@@ -9,24 +9,33 @@
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH3
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH4
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH5
+#   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH6
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh EVIDENCE
+#   nix develop -c bash tests/lock-executor-hotpath-contract.sh INJECT-EVIDENCE
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh SCOPE
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh all
 #
-# The shell builds `controls` once, runs the strict record-detector self-test (accepting the five canonical
+# The shell builds `controls` once, runs the strict record-detector self-test (accepting the six canonical
 # LH records and the PWC4 record shape, rejecting structural and relational near-misses), then invokes
 # `lake exe controls --lock-hotpath <case>` under an external watchdog. Each live record must print exactly one
 # line after the controls baseline header, in the exact field order below, and satisfy the case's relations.
 #
 # `EVIDENCE` reads the committed bench/results records, docs/PERFORMANCE.md §19 and the parameterized harness
 # instead of building or running `controls`; it checks the documented measurement/evidence claims and historical
-# §1-§17 boundary without git or a live clock. `SCOPE` pins the protected-file hashes, the unchanged submission
+# §1-§17 boundary without git or a live clock. `INJECT-EVIDENCE` also reads repository files directly without
+# building or running `controls`; it checks the committed `docs/PERFORMANCE.md` P280 section and the P280
+# raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
+# protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact union of L256's paths, merged release/0.26.0 paths, the
-# authorized integration paths, and the 14 E276 evidence paths); without `.git` metadata it runs the file
+# path allowlist against the base commit (the exact 135-entry union of the 11 original L256 paths plus
+# LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
+# stop-drain-owned paths, the 55 baseline branch paths already changed at base eece636, the 14 E276
+# evidence paths and the 14 P280 evidence paths); without `.git`
+# metadata it runs the file
 # and symbol checks only.
 #
-# Exit status: 0 the scenario's Then and all same-run controls hold (for EVIDENCE, every evidence assertion holds);
+# Exit status: 0 the scenario's Then and all same-run controls hold (for EVIDENCE or INJECT-EVIDENCE, every
+# evidence assertion holds);
 # 1 the selected scenario's Then fails on its record fields, relations or evidence content; 2 setup before the
 # Then - build/executable failure, watchdog, unknown selector, absent/repeated/malformed record, field, file or
 # section, or a failed detector control. A timeout is setup, never the Then.
@@ -54,6 +63,18 @@ readonly evidence_sidecar="bench/results/campaign-lock-hotpath-14a0ea4.md"
 readonly evidence_harness="bench/results/lock-hotpath-harness-14a0ea4.sh"
 readonly evidence_docs="docs/PERFORMANCE.md"
 readonly evidence_docs_prefix_sha256="ee5d72c559d0c335544de58b9df69bae8ebd0ce5ef1656f9c23f79615106ebdd"
+readonly inject_docs="docs/PERFORMANCE.md"
+readonly inject_callgrind="bench/results/callgrind-p280-f6d09da.txt"
+readonly inject_cpu="bench/results/cpu-p280-f6d09da.txt"
+readonly inject_echo="bench/results/echo-p280-paired.txt"
+readonly inject_campaign="bench/results/campaign-p280-f6d09da.md"
+readonly inject_formal="bench/results/p280-formal-impact.md"
+readonly inject_base_full="f6d09dae536d347972850f9231f586212bb702a4"
+readonly inject_base_short="f6d09da"
+readonly inject_head_full="de2c552881bf11df27de983cfa6626356fb74a2c"
+readonly inject_head_short="de2c552"
+readonly inject_e276_heading='## E276: shared-executor and multi-carrier wake optimization (measured on `eece6363` and `425a9b5`)'
+readonly inject_a255_heading='## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)'
 readonly scope_base_full="c4373a601aeeeda8db413209c01520cfdc202e79"
 readonly scope_netuv="c/netuv.c"
 readonly scope_io="LeanIn/Runtime/Io.lean"
@@ -73,9 +94,9 @@ assertion_failed() {
 }
 
 case "$scenario" in
-  PARSER | LH1 | LH2 | LH3 | LH4 | LH5 | EVIDENCE | SCOPE | all) ;;
+  PARSER | LH1 | LH2 | LH3 | LH4 | LH5 | LH6 | EVIDENCE | INJECT-EVIDENCE | SCOPE | all) ;;
   *)
-    setup_error "usage: $0 PARSER|LH1|LH2|LH3|LH4|LH5|EVIDENCE|SCOPE|all" \
+    setup_error "usage: $0 PARSER|LH1|LH2|LH3|LH4|LH5|LH6|EVIDENCE|INJECT-EVIDENCE|SCOPE|all" \
       "got '${scenario}'"
     ;;
 esac
@@ -92,6 +113,7 @@ expected_fields_for() {
     LH3) printf '%s' "case parkedBeforeClose receiverResult closeWokeReceiver preStopAdmission admittedAfterStopRan postStopAdmission heldAfter stopping" ;;
     LH4) printf '%s' "case nestedOwnerDrive foreignStartedBeforeRelease foreignDrive sessionReleased postReleaseDrive errors" ;;
     LH5) printf '%s' "case offLaneParked offLaneValue offLaneDelivered onLanePushAccepted onLaneDelivered onLaneValue stoppedAdmission stoppedDelivered heldAfter parkedAfter stopping" ;;
+    LH6) printf '%s' "case multiCarrierWorkers sharedRounds sharedDispatchDelivered sharedDispatchValue sharedDispatchValuesMatch parkedBeforeShared wakeSentinel wakeDelivered ownerLaneParked ownerLaneAdmission ownerLaneValue ownerLaneDelivered ownerLaneBroadcastDelta stopPreAdmission stopPreDelivered stopPostAdmission stopPostDelivered stopPostRegister stopHookDrained stopHookValue canceledHookDrained channelParkedBeforeClose channelCloseValue channelCloseResult heldAfter parkedAfter stopping" ;;
     *) return 1 ;;
   esac
 }
@@ -103,6 +125,7 @@ canonical_record_for() {
     LH3) printf '%s' "record:lockhotpath|case=LH3|parkedBeforeClose=yes|receiverResult=closed|closeWokeReceiver=yes|preStopAdmission=accepted|admittedAfterStopRan=yes|postStopAdmission=refused|heldAfter=0|stopping=yes" ;;
     LH4) printf '%s' "record:lockhotpath|case=LH4|nestedOwnerDrive=ok|foreignStartedBeforeRelease=yes|foreignDrive=ok|sessionReleased=yes|postReleaseDrive=ok|errors=none" ;;
     LH5) printf '%s' "record:lockhotpath|case=LH5|offLaneParked=yes|offLaneValue=71|offLaneDelivered=1|onLanePushAccepted=yes|onLaneDelivered=1|onLaneValue=72|stoppedAdmission=refused|stoppedDelivered=0|heldAfter=0|parkedAfter=0|stopping=yes" ;;
+    LH6) printf '%s' "record:lockhotpath|case=LH6|multiCarrierWorkers=4|sharedRounds=8|sharedDispatchDelivered=8|sharedDispatchValue=102|sharedDispatchValuesMatch=yes|parkedBeforeShared=yes|wakeSentinel=101|wakeDelivered=1|ownerLaneParked=yes|ownerLaneAdmission=accepted|ownerLaneValue=103|ownerLaneDelivered=1|ownerLaneBroadcastDelta=1|stopPreAdmission=accepted|stopPreDelivered=1|stopPostAdmission=refused|stopPostDelivered=0|stopPostRegister=none|stopHookDrained=1|stopHookValue=104|canceledHookDrained=0|channelParkedBeforeClose=yes|channelCloseValue=105|channelCloseResult=closed|heldAfter=0|parkedAfter=0|stopping=yes" ;;
     *) return 1 ;;
   esac
 }
@@ -270,6 +293,83 @@ check_case_relations() {
         onLanePushAccepted=yes onLaneDelivered=1 onLaneValue=72 \
         stoppedAdmission=refused stoppedDelivered=0 heldAfter=0 parkedAfter=0 stopping=yes || return 1
       ;;
+    LH6)
+      local k
+      for k in multiCarrierWorkers sharedRounds sharedDispatchDelivered sharedDispatchValue \
+          wakeSentinel wakeDelivered ownerLaneValue ownerLaneDelivered ownerLaneBroadcastDelta \
+          stopPreDelivered stopPostDelivered stopHookDrained stopHookValue canceledHookDrained \
+          channelCloseValue heldAfter parkedAfter; do
+        numeric_field "$k" || return 1
+      done
+      local workers_v=$((10#${REC[multiCarrierWorkers]}))
+      local rounds_v=$((10#${REC[sharedRounds]}))
+      local delivered_v=$((10#${REC[sharedDispatchDelivered]}))
+      if [ "$workers_v" -ne 4 ]; then
+        CHECK_ERROR="multiCarrierWorkers=$workers_v, expected requested 4"; return 1
+      fi
+      if [ "$rounds_v" -ne 8 ]; then
+        CHECK_ERROR="sharedRounds=$rounds_v, expected requested 8"; return 1
+      fi
+      if [ "$delivered_v" -ne "$rounds_v" ]; then
+        CHECK_ERROR="sharedDispatchDelivered=$delivered_v, expected sharedRounds=$rounds_v"; return 1
+      fi
+      local wake_v=$((10#${REC[wakeSentinel]}))
+      local shared_v=$((10#${REC[sharedDispatchValue]}))
+      local owner_v=$((10#${REC[ownerLaneValue]}))
+      local hook_v=$((10#${REC[stopHookValue]}))
+      local channel_v=$((10#${REC[channelCloseValue]}))
+      if [ "$wake_v" -ne 101 ]; then
+        CHECK_ERROR="wakeSentinel=$wake_v, expected 101"; return 1
+      fi
+      if [ "$shared_v" -ne 102 ]; then
+        CHECK_ERROR="sharedDispatchValue=$shared_v, expected 102"; return 1
+      fi
+      if [ "$owner_v" -ne 103 ]; then
+        CHECK_ERROR="ownerLaneValue=$owner_v, expected 103"; return 1
+      fi
+      if [ "$hook_v" -ne 104 ]; then
+        CHECK_ERROR="stopHookValue=$hook_v, expected 104"; return 1
+      fi
+      if [ "$channel_v" -ne 105 ]; then
+        CHECK_ERROR="channelCloseValue=$channel_v, expected 105"; return 1
+      fi
+      if [ "$wake_v" -eq "$shared_v" ] || [ "$wake_v" -eq "$owner_v" ] || \
+         [ "$wake_v" -eq "$hook_v" ] || [ "$wake_v" -eq "$channel_v" ] || \
+         [ "$shared_v" -eq "$owner_v" ] || [ "$shared_v" -eq "$hook_v" ] || \
+         [ "$shared_v" -eq "$channel_v" ] || [ "$owner_v" -eq "$hook_v" ] || \
+         [ "$owner_v" -eq "$channel_v" ] || [ "$hook_v" -eq "$channel_v" ]; then
+        CHECK_ERROR="phase sentinels are not distinct"; return 1
+      fi
+      if [ "$((10#${REC[wakeDelivered]}))" -ne 1 ]; then
+        CHECK_ERROR="wakeDelivered=${REC[wakeDelivered]}, expected 1"; return 1
+      fi
+      if [ "$((10#${REC[ownerLaneDelivered]}))" -ne 1 ]; then
+        CHECK_ERROR="ownerLaneDelivered=${REC[ownerLaneDelivered]}, expected 1"; return 1
+      fi
+      if [ "$((10#${REC[ownerLaneBroadcastDelta]}))" -ne 1 ]; then
+        CHECK_ERROR="ownerLaneBroadcastDelta=${REC[ownerLaneBroadcastDelta]}, expected 1"; return 1
+      fi
+      if [ "$((10#${REC[stopPreDelivered]}))" -ne 1 ]; then
+        CHECK_ERROR="stopPreDelivered=${REC[stopPreDelivered]}, expected 1"; return 1
+      fi
+      if [ "$((10#${REC[stopPostDelivered]}))" -ne 0 ]; then
+        CHECK_ERROR="stopPostDelivered=${REC[stopPostDelivered]}, expected 0"; return 1
+      fi
+      if [ "$((10#${REC[stopHookDrained]}))" -ne 1 ]; then
+        CHECK_ERROR="stopHookDrained=${REC[stopHookDrained]}, expected 1"; return 1
+      fi
+      if [ "$((10#${REC[canceledHookDrained]}))" -ne 0 ]; then
+        CHECK_ERROR="canceledHookDrained=${REC[canceledHookDrained]}, expected 0"; return 1
+      fi
+      if [ "${REC[stopPreAdmission]}" = "${REC[stopPostAdmission]}" ]; then
+        CHECK_ERROR="stopPreAdmission and stopPostAdmission are both ${REC[stopPreAdmission]}, expected accepted/refused"
+        return 1
+      fi
+      expect_pairs sharedDispatchValuesMatch=yes parkedBeforeShared=yes ownerLaneParked=yes \
+        ownerLaneAdmission=accepted stopPreAdmission=accepted stopPostAdmission=refused \
+        stopPostRegister=none channelParkedBeforeClose=yes channelCloseResult=closed \
+        heldAfter=0 parkedAfter=0 stopping=yes || return 1
+      ;;
     *)
       CHECK_ERROR="unknown case $case_id"
       return 1
@@ -287,7 +387,7 @@ check_record() {
 
 run_parser_selftest() {
   local c line expected rejected=0
-  for c in LH1 LH2 LH3 LH4 LH5; do
+  for c in LH1 LH2 LH3 LH4 LH5 LH6; do
     line="$(canonical_record_for "$c")"
     expected="$(expected_fields_for "$c")"
     if ! check_record_structural "$c" "$line"; then
@@ -312,12 +412,13 @@ run_parser_selftest() {
     fi
   done
 
-  local lh1 lh2 lh3 lh4 lh5
+  local lh1 lh2 lh3 lh4 lh5 lh6
   lh1="$(canonical_record_for LH1)"
   lh2="$(canonical_record_for LH2)"
   lh3="$(canonical_record_for LH3)"
   lh4="$(canonical_record_for LH4)"
   lh5="$(canonical_record_for LH5)"
+  lh6="$(canonical_record_for LH6)"
 
   expect_reject_structural() {
     local name="$1" case_id="$2" candidate="$3" fields
@@ -419,8 +520,96 @@ run_parser_selftest() {
   mut="${lh5/stopping=yes/stopping=no}"
   [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong stopping mutation"
   expect_reject_relation "LH5-wrong-stopping" LH5 "$mut"
+  mut="${lh6/|ownerLaneDelivered=1/}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 missing-field mutation"
+  expect_reject_structural "LH6-missing-field" LH6 "$mut"
+  expect_reject_structural "LH6-extra-field" LH6 "$lh6|extra=1"
+  mut="${lh6/|ownerLaneValue=103|ownerLaneDelivered=1/|ownerLaneDelivered=1|ownerLaneValue=103}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 reordered-field mutation"
+  expect_reject_structural "LH6-reordered-fields" LH6 "$mut"
+  mut="${lh6/multiCarrierWorkers=4/multiCarrierWorkers=3}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong workers mutation"
+  expect_reject_relation "LH6-wrong-workers" LH6 "$mut"
+  mut="${lh6/sharedRounds=8/sharedRounds=7}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong rounds mutation"
+  expect_reject_relation "LH6-wrong-rounds" LH6 "$mut"
+  mut="${lh6/sharedDispatchDelivered=8/sharedDispatchDelivered=7}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong shared delivered mutation"
+  expect_reject_relation "LH6-wrong-shared-delivered" LH6 "$mut"
+  mut="${lh6/sharedDispatchValuesMatch=yes/sharedDispatchValuesMatch=no}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong shared match mutation"
+  expect_reject_relation "LH6-wrong-shared-match" LH6 "$mut"
+  mut="${lh6/sharedDispatchValue=102/sharedDispatchValue=101}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong shared sentinel mutation"
+  expect_reject_relation "LH6-wrong-shared-sentinel" LH6 "$mut"
+  mut="${lh6/wakeSentinel=101/wakeSentinel=102}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 duplicate wake sentinel mutation"
+  expect_reject_relation "LH6-duplicate-wake-sentinel" LH6 "$mut"
+  mut="${lh6/wakeDelivered=1/wakeDelivered=2}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong wake delivered mutation"
+  expect_reject_relation "LH6-wrong-wake-delivered" LH6 "$mut"
+  mut="${lh6/parkedBeforeShared=yes/parkedBeforeShared=no}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong parked mutation"
+  expect_reject_relation "LH6-wrong-parkedBeforeShared" LH6 "$mut"
+  mut="${lh6/ownerLaneParked=yes/ownerLaneParked=no}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong owner lane parked mutation"
+  expect_reject_relation "LH6-wrong-ownerLaneParked" LH6 "$mut"
+  mut="${lh6/ownerLaneAdmission=accepted/ownerLaneAdmission=refused}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong owner lane admission mutation"
+  expect_reject_relation "LH6-wrong-ownerLaneAdmission" LH6 "$mut"
+  mut="${lh6/ownerLaneValue=103/ownerLaneValue=104}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 duplicate owner lane sentinel mutation"
+  expect_reject_relation "LH6-duplicate-owner-lane-sentinel" LH6 "$mut"
+  mut="${lh6/ownerLaneDelivered=1/ownerLaneDelivered=2}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong owner lane delivered mutation"
+  expect_reject_relation "LH6-wrong-ownerLaneDelivered" LH6 "$mut"
+  mut="${lh6/ownerLaneBroadcastDelta=1/ownerLaneBroadcastDelta=0}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong broadcast delta mutation"
+  expect_reject_relation "LH6-wrong-broadcast-delta" LH6 "$mut"
+  mut="${lh6/stopPreAdmission=accepted/stopPreAdmission=refused}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong pre-stop admission mutation"
+  expect_reject_relation "LH6-wrong-stopPreAdmission" LH6 "$mut"
+  mut="${lh6/stopPreDelivered=1/stopPreDelivered=0}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong pre-stop delivered mutation"
+  expect_reject_relation "LH6-wrong-stopPreDelivered" LH6 "$mut"
+  mut="${lh6/stopPostAdmission=refused/stopPostAdmission=accepted}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong post-stop admission mutation"
+  expect_reject_relation "LH6-wrong-stopPostAdmission" LH6 "$mut"
+  mut="${lh6/stopPostDelivered=0/stopPostDelivered=1}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong post-stop delivered mutation"
+  expect_reject_relation "LH6-wrong-stopPostDelivered" LH6 "$mut"
+  mut="${lh6/stopPostRegister=none/stopPostRegister=some}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong post-stop register mutation"
+  expect_reject_relation "LH6-wrong-stopPostRegister" LH6 "$mut"
+  mut="${lh6/stopHookDrained=1/stopHookDrained=0}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong stop hook drained mutation"
+  expect_reject_relation "LH6-wrong-stopHookDrained" LH6 "$mut"
+  mut="${lh6/stopHookValue=104/stopHookValue=103}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 duplicate stop hook sentinel mutation"
+  expect_reject_relation "LH6-duplicate-stop-hook-sentinel" LH6 "$mut"
+  mut="${lh6/canceledHookDrained=0/canceledHookDrained=1}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong canceled hook mutation"
+  expect_reject_relation "LH6-wrong-canceledHookDrained" LH6 "$mut"
+  mut="${lh6/channelParkedBeforeClose=yes/channelParkedBeforeClose=no}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong channel parked mutation"
+  expect_reject_relation "LH6-wrong-channelParkedBeforeClose" LH6 "$mut"
+  mut="${lh6/channelCloseValue=105/channelCloseValue=104}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 duplicate channel sentinel mutation"
+  expect_reject_relation "LH6-duplicate-channel-sentinel" LH6 "$mut"
+  mut="${lh6/channelCloseResult=closed/channelCloseResult=value}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong channel result mutation"
+  expect_reject_relation "LH6-wrong-channelCloseResult" LH6 "$mut"
+  mut="${lh6/heldAfter=0/heldAfter=1}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong heldAfter mutation"
+  expect_reject_relation "LH6-wrong-heldAfter" LH6 "$mut"
+  mut="${lh6/parkedAfter=0/parkedAfter=1}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong parkedAfter mutation"
+  expect_reject_relation "LH6-wrong-parkedAfter" LH6 "$mut"
+  mut="${lh6/stopping=yes/stopping=no}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong stopping mutation"
+  expect_reject_relation "LH6-wrong-stopping" LH6 "$mut"
 
-  printf 'lock-executor-hotpath-contract: PARSER ok: accepted 5 canonical records and the PWC4 record shape; rejected %d near-misses\n' "$rejected"
+  printf 'lock-executor-hotpath-contract: PARSER ok: accepted 6 canonical records and the PWC4 record shape; rejected %d near-misses\n' "$rejected"
 }
 
 ensure_controls_built() {
@@ -1141,6 +1330,10 @@ IODIRECTCALLERS
     scope_allow[docs/PERFORMANCE.md]=1
     scope_allow[tests/lock-executor-hotpath-contract.md]=1
     scope_allow[tests/lock-executor-hotpath-contract.sh]=1
+    scope_allow[docs/design/10-using.md]=1
+    scope_allow[docs/releases/0.27.1.md]=1
+    scope_allow[tests/interpreter-loader-contract.md]=1
+    scope_allow[tests/interpreter-loader-contract.sh]=1
     scope_allow[bench/results/campaign-lock-hotpath-14a0ea4.md]=1
     scope_allow[bench/results/lock-hotpath-14a0ea4.txt]=1
     scope_allow[bench/results/lock-hotpath-harness-14a0ea4.sh]=1
@@ -1159,6 +1352,21 @@ IODIRECTCALLERS
     scope_allow[bench/results/campaign-e276-eece6363.md]=1
     scope_allow[bench/results/e276-formal-impact.md]=1
     scope_allow[bench/results/e276-clean-verify.txt]=1
+    # P280 shared-executor optimization evidence paths.
+    scope_allow[bench/results/callgrind-p280-f6d09da.txt]=1
+    scope_allow[bench/results/profile-p280-base-async-w1.txt]=1
+    scope_allow[bench/results/profile-p280-base-async-w2.txt]=1
+    scope_allow[bench/results/profile-p280-base-async-w4.txt]=1
+    scope_allow[bench/results/profile-p280-base-async-w8.txt]=1
+    scope_allow[bench/results/profile-p280-head-async-w1.txt]=1
+    scope_allow[bench/results/profile-p280-head-async-w2.txt]=1
+    scope_allow[bench/results/profile-p280-head-async-w4.txt]=1
+    scope_allow[bench/results/profile-p280-head-async-w8.txt]=1
+    scope_allow[bench/results/cpu-p280-f6d09da.txt]=1
+    scope_allow[bench/results/echo-p280-paired.txt]=1
+    scope_allow[bench/results/campaign-p280-f6d09da.md]=1
+    scope_allow[bench/results/p280-formal-impact.md]=1
+    scope_allow[bench/results/p280-clean-verify.txt]=1
     # Integration with merged release/0.26.0 (D254/A255) and the newly authorized integration paths.
     scope_allow[LeanIn/Async.lean]=1
     scope_allow[LeanIn/Runtime/Net.lean]=1
@@ -1685,8 +1893,1142 @@ PERFSYMS
     "$evidence_raw" "$evidence_sidecar" "$evidence_harness" "$evidence_docs"
 }
 
+declare -A INJECT_ATTR_STATUS=()
+declare -A INJECT_ATTR_SELF=()
+declare -A INJECT_ATTR_INCL=()
+declare -A INJECT_ATTR_CALLS=()
+
+inject_require_file() {
+  local path="$1"
+  if [ ! -f "$path" ]; then
+    setup_error "INJECT-EVIDENCE: required file is missing: $path"
+  fi
+  if [ ! -r "$path" ]; then
+    setup_error "INJECT-EVIDENCE: required file is unreadable: $path"
+  fi
+  if [ ! -s "$path" ]; then
+    setup_error "INJECT-EVIDENCE: required file is empty: $path"
+  fi
+}
+
+inject_expect_literal() {
+  local name="$1" haystack="$2" needle="$3"
+  if ! grep -Fq -- "$needle" <<< "$haystack"; then
+    assertion_failed "$name does not contain required literal [$needle]"
+  fi
+}
+
+inject_contains() {
+  grep -Fq -- "$2" <<< "$1"
+}
+
+inject_expect_regex() {
+  local name="$1" haystack="$2" pattern="$3"
+  if ! grep -Eq -- "$pattern" <<< "$haystack"; then
+    assertion_failed "$name does not match required pattern [$pattern]"
+  fi
+}
+
+inject_expect_regex_i() {
+  local name="$1" haystack="$2" pattern="$3"
+  if ! grep -Eiq -- "$pattern" <<< "$haystack"; then
+    assertion_failed "$name does not match required pattern (case-insensitive) [$pattern]"
+  fi
+}
+
+inject_flat() {
+  printf '%s\n' "$1" | tr '\n' ' ' | tr -s ' '
+}
+
+inject_bt() {
+  printf '`%s`' "$1"
+}
+
+inject_commas() {
+  evidence_commas "$1"
+}
+
+inject_commas_decimal() {
+  evidence_commas_decimal "$1"
+}
+
+inject_join() {
+  local sep="$1"; shift
+  local out="" v
+  for v in "$@"; do
+    if [ -z "$out" ]; then out="$v"; else out="${out}${sep}${v}"; fi
+  done
+  printf '%s' "$out"
+}
+
+inject_kv() {
+  local line="$1" key="$2" which="${3:-last}" all out
+  all="$(printf '%s\n' "$line" | tr '|' '\n' | sed -n "s/^${key}=//p")"
+  if [ "$which" = first ]; then
+    out="$(printf '%s\n' "$all" | head -n1)"
+  else
+    out="$(printf '%s\n' "$all" | tail -n1)"
+  fi
+  printf '%s' "$out"
+}
+
+inject_pct_change() {
+  local b="$1" h="$2"
+  awk -v b="$b" -v h="$h" 'BEGIN { printf "%.2f", (h - b) / b * 100 }'
+}
+
+inject_pct_share() {
+  local part="$1" total="$2"
+  awk -v p="$part" -v t="$total" 'BEGIN { printf "%.2f", p / t * 100 }'
+}
+
+inject_lane_helper_totals() {
+  local lam="$1" boxed="$2" mutex="$3" entry="$4"
+  local total with_entry
+  total=$((lam + boxed + mutex))
+  with_entry=$((total + entry))
+  printf '%s %s' "$total" "$with_entry"
+}
+
+inject_lane_helper_phrase() {
+  local total with_entry
+  read -r total with_entry <<< "$(inject_lane_helper_totals "$1" "$2" "$3" "$4")"
+  printf 'its lambda/boxed/mutex helper symbols total %s self Ir, %s including the entry symbol' \
+    "$(inject_commas "$total")" "$(inject_commas "$with_entry")"
+}
+
+inject_ir_per_req() {
+  local total="$1"
+  awk -v t="$total" 'BEGIN { printf "%.1f", t / 2048 }'
+}
+
+inject_stats5() {
+  local decimals="$1"
+  LC_ALL=C sort -n | LC_ALL=C awk -v d="$decimals" '{
+    a[NR] = $1
+  }
+  END {
+    if (NR != 5) exit 3
+    if (d == 4) printf "%.4f %.4f %.4f", a[3], a[1], a[NR]
+    else printf "%.1f %.1f %.1f", a[3], a[1], a[NR]
+  }'
+}
+
+inject_find_row() {
+  local name="$1" text="$2" c2="$3" v2="$4" c3="$5" v3="$6" c4="${7:-0}" v4="${8:-0}"
+  local row
+  row="$(printf '%s\n' "$text" | awk -F'|' -v c2="$c2" -v v2="$v2" -v c3="$c3" -v v3="$v3" -v c4="$c4" -v v4="$v4" '
+    function trim(s){gsub(/^[[:space:]]+|[[:space:]]+$/,"",s); return s}
+    /^\|/ {
+      if (trim($c2) != v2) next
+      if (c3 > 0 && trim($c3) != v3) next
+      if (c4 > 0 && trim($c4) != v4) next
+      print $0; exit
+    }')"
+  if [ -z "$row" ]; then
+    assertion_failed "$name table row is absent for column $c2=[$v2] column $c3=[$v3]${c4:+ column $c4=[$v4]}"
+  fi
+  INJECT_ROW="$row"
+}
+
+inject_expect_cell() {
+  local name="$1" row="$2" idx="$3" want="$4" got
+  got="$(printf '%s\n' "$row" | awk -F'|' -v i="$idx" 'function trim(s){gsub(/^[[:space:]]+|[[:space:]]+$/,"",s); return s} { print trim($i) }')"
+  if [ "$got" != "$want" ]; then
+    assertion_failed "$name cell $idx mismatch: got [$got], expected [$want]" "row=[$row]"
+  fi
+}
+
+inject_raw_section() {
+  local text="$1" marker="$2" block
+  block="$(awk -v m="$marker" 'found && (/^== / || /^## /){exit} $0==m{found=1;next} found{print}' <<< "$text")"
+  if [ -z "$block" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: missing block [$marker]"
+  fi
+  INJECT_BLOCK="$block"
+}
+
+inject_callgrind_label_total() {
+  local label="$1" block total_lines unac_lines comp_lines total unac comp
+  inject_raw_section "$callgrind_text" "## $label"
+  block="$INJECT_BLOCK"
+  total_lines="$(grep -c -E '^TOTAL_IR=[0-9]+$' <<< "$block" || true)"
+  if [ "$total_lines" -ne 1 ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label has $total_lines TOTAL_IR row(s), expected 1"
+  fi
+  total="$(sed -n 's/^TOTAL_IR=//p' <<< "$block" | head -n1)"
+  unac_lines="$(grep -c -E '^UNACCOUNTED_IR=' <<< "$block" || true)"
+  if [ "$unac_lines" -ne 1 ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label has $unac_lines UNACCOUNTED_IR row(s), expected 1"
+  fi
+  unac="$(grep -E '^UNACCOUNTED_IR=' <<< "$block" | head -n1)"
+  if [ "$unac" != "UNACCOUNTED_IR=0" ]; then
+    assertion_failed "raw label $label UNACCOUNTED_IR is not 0" "line=[$unac]"
+  fi
+  comp_lines="$(grep -c -E '^COMPLETENESS=' <<< "$block" || true)"
+  if [ "$comp_lines" -ne 1 ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label has $comp_lines COMPLETENESS row(s), expected 1"
+  fi
+  comp="$(grep -E '^COMPLETENESS=' <<< "$block" | head -n1)"
+  if [ "$comp" != "COMPLETENESS=ok" ]; then
+    assertion_failed "raw label $label COMPLETENESS is not ok" "line=[$comp]"
+  fi
+  INJECT_TOTAL="$total"
+}
+
+inject_callgrind_bucket() {
+  local label="$1" bucket="$2" block line
+  inject_raw_section "$callgrind_text" "## $label"
+  block="$INJECT_BLOCK"
+  line="$(grep -F "BUCKET|${bucket}|" <<< "$block" | head -n1 || true)"
+  if [ -z "$line" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label has no BUCKET row for $bucket"
+  fi
+  INJECT_BUCKET_SELF="$(sed -n 's/.*|self_ir=\([0-9][0-9]*\)|.*/\1/p' <<< "$line")"
+  INJECT_BUCKET_SHARE="$(sed -n 's/.*|share=\([0-9.]*%\).*/\1/p' <<< "$line")"
+  if [ -z "$INJECT_BUCKET_SELF" ] || [ -z "$INJECT_BUCKET_SHARE" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label BUCKET row is unparsable" "line=[$line]"
+  fi
+}
+
+inject_callgrind_top_self_section() {
+  local label="$1" block top
+  inject_raw_section "$callgrind_text" "## $label"
+  block="$INJECT_BLOCK"
+  top="$(awk '/^--- TOP_SELF ---$/{p=1;next} /^--- /{if(p) exit} p' <<< "$block")"
+  if [ -z "$top" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label has no TOP_SELF section"
+  fi
+  INJECT_BLOCK="$top"
+}
+
+inject_callgrind_top_self_exact() {
+  local label="$1" symbol="$2" top line
+  inject_callgrind_top_self_section "$label"
+  top="$INJECT_BLOCK"
+  line="$(grep -F "SYMBOL|${symbol}|" <<< "$top" | head -n1 || true)"
+  if [ -z "$line" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label TOP_SELF has no $symbol row"
+  fi
+  INJECT_TOP_SELF="$(sed -n 's/.*|self_ir=\([0-9][0-9]*\)|.*/\1/p' <<< "$line")"
+  INJECT_TOP_SHARE="$(sed -n 's/.*|share=\([0-9.]*%\).*/\1/p' <<< "$line")"
+  if [ -z "$INJECT_TOP_SELF" ] || [ -z "$INJECT_TOP_SHARE" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label TOP_SELF $symbol row is unparsable" "line=[$line]"
+  fi
+}
+
+inject_callgrind_top_self_substring() {
+  local label="$1" needle="$2" top line
+  inject_callgrind_top_self_section "$label"
+  top="$INJECT_BLOCK"
+  line="$(grep -F "SYMBOL|" <<< "$top" | grep -F -- "$needle" | head -n1 || true)"
+  if [ -z "$line" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label TOP_SELF has no symbol containing [$needle]"
+  fi
+  INJECT_TOP_SELF="$(sed -n 's/.*|self_ir=\([0-9][0-9]*\)|.*/\1/p' <<< "$line")"
+  INJECT_TOP_SHARE="$(sed -n 's/.*|share=\([0-9.]*%\).*/\1/p' <<< "$line")"
+  if [ -z "$INJECT_TOP_SELF" ] || [ -z "$INJECT_TOP_SHARE" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label TOP_SELF symbol containing [$needle] is unparsable" "line=[$line]"
+  fi
+}
+
+inject_callgrind_bucket_symbol_exact() {
+  local label="$1" bucket="$2" symbol="$3" block sec line
+  inject_raw_section "$callgrind_text" "## $label"
+  block="$INJECT_BLOCK"
+  sec="$(awk -v b="$bucket" '
+    /^--- TOP_BY_BUCKET ---$/{p=1; next}
+    p && /^--- /{exit}
+    p && $0 == ("=== " b){f=1; next}
+    p && f && /^=== /{exit}
+    f{print}' <<< "$block")"
+  if [ -z "$sec" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label has no TOP_BY_BUCKET section for $bucket"
+  fi
+  line="$(grep -F "SYMBOL|${symbol}|" <<< "$sec" | head -n1 || true)"
+  if [ -z "$line" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label TOP_BY_BUCKET $bucket has no $symbol row"
+  fi
+  INJECT_BUCKET_SYMBOL_SELF="$(sed -n 's/.*|self_ir=\([0-9][0-9]*\)|.*/\1/p' <<< "$line")"
+  if [ -z "$INJECT_BUCKET_SYMBOL_SELF" ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw record: label $label TOP_BY_BUCKET $bucket $symbol row is unparsable" "line=[$line]"
+  fi
+}
+
+inject_attr_load() {
+  local label="$1"; shift
+  local symbol line rest key
+  inject_raw_section "$callgrind_text" "== $label"
+  INJECT_ATTR_BLOCK="$INJECT_BLOCK"
+  for symbol in "$@"; do
+    line="$(grep -F "  ${symbol}: " <<< "$INJECT_ATTR_BLOCK" | head -n1 || true)"
+    if [ -z "$line" ]; then
+      setup_error "INJECT-EVIDENCE: malformed raw record: missing attribution line for [$symbol] in $label"
+    fi
+    rest="${line#"  ${symbol}: "}"
+    key="$label|$symbol"
+    if [ "$rest" = "absent" ]; then
+      INJECT_ATTR_STATUS["$key"]="absent"
+      INJECT_ATTR_SELF["$key"]=""
+      INJECT_ATTR_INCL["$key"]=""
+      INJECT_ATTR_CALLS["$key"]=""
+    elif [[ "$rest" =~ ^self=([0-9]+)\ incl=([0-9]+)\ calls=([0-9]+)$ ]]; then
+      INJECT_ATTR_STATUS["$key"]="present"
+      INJECT_ATTR_SELF["$key"]="${BASH_REMATCH[1]}"
+      INJECT_ATTR_INCL["$key"]="${BASH_REMATCH[2]}"
+      INJECT_ATTR_CALLS["$key"]="${BASH_REMATCH[3]}"
+    else
+      setup_error "INJECT-EVIDENCE: malformed raw record: attribution line for [$symbol] in $label is unparsable" "line=[$line]"
+    fi
+  done
+}
+
+inject_attr_get() {
+  local label="$1" symbol="$2" key
+  key="$label|$symbol"
+  if [ "${INJECT_ATTR_STATUS[$key]-}" != "present" ]; then
+    assertion_failed "raw attribution $label $symbol is not present" "status=[${INJECT_ATTR_STATUS[$key]-}]"
+  fi
+  INJECT_ATTR_SELF="${INJECT_ATTR_SELF[$key]}"
+  INJECT_ATTR_INCL="${INJECT_ATTR_INCL[$key]}"
+  INJECT_ATTR_CALLS="${INJECT_ATTR_CALLS[$key]}"
+}
+
+inject_perf_top_symbol_pct() {
+  local text="$1" symbol="$2" line pct
+  line="$(awk -F'|' -v s="$symbol" '/^#   SYMBOL\|/ { if ($4 == s) { print $0; exit } }' <<< "$text")"
+  if [ -z "$line" ]; then
+    setup_error "INJECT-EVIDENCE: malformed perf profile: top bucket row missing for symbol [$symbol]"
+  fi
+  pct="$(printf '%s\n' "$line" | awk -F'|' '{ print $3 }')"
+  if [ -z "$pct" ]; then
+    setup_error "INJECT-EVIDENCE: malformed perf profile: top bucket percentage missing for symbol [$symbol]" "line=[$line]"
+  fi
+  INJECT_TOP_PCT="$pct"
+}
+
+inject_p280_between_e276_a255() {
+  local text="$1" e276="${2-}" a255="${3-}"
+  local n276 nP nA
+  if [ -n "$e276" ] && [ -n "$a255" ]; then
+    n276="$(grep -n -Fx -- "$e276" <<< "$text" | head -n1 | cut -d: -f1)"
+    nA="$(grep -n -Fx -- "$a255" <<< "$text" | head -n1 | cut -d: -f1)"
+  else
+    n276="$(grep -n '^## E276:' <<< "$text" | head -n1 | cut -d: -f1)"
+    nA="$(grep -n '^## A255:' <<< "$text" | head -n1 | cut -d: -f1)"
+  fi
+  nP="$(grep -n '^## P280:' <<< "$text" | head -n1 | cut -d: -f1)"
+  if [ -z "$n276" ] || [ -z "$nP" ] || [ -z "$nA" ]; then return 1; fi
+  [ "$n276" -lt "$nP" ] && [ "$nP" -lt "$nA" ]
+}
+
+inject_forbidden_claim_pattern='(throughput|rps)[[:space:]]+(speedup|gain|improvement)[[:space:]]+of[[:space:]]+[0-9]|[0-9.]+%[[:space:]]+(faster|higher[[:space:]]+throughput)|(wall-clock)[[:space:]]+(speedup|improvement)[[:space:]]+of[[:space:]]+[0-9]|timing[[:space:]]+threshold[[:space:]]+(of|at)[[:space:]]+[0-9]'
+
+inject_has_forbidden_claim() {
+  grep -Eiq -- "$inject_forbidden_claim_pattern" <<< "$1"
+}
+
+inject_self_test() {
+  if ! inject_contains "record ## P280: f6d09da" "## P280:"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: literal detector missed present text"
+  fi
+  if inject_contains "record ## P28O: f6d09da" "## P280:"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: literal detector accepted a near-miss heading"
+  fi
+  if inject_p280_between_e276_a255 $'## E276: x\n## A255: y\n## P280: z'; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: heading-order check accepted P280 after A255"
+  fi
+  if ! inject_p280_between_e276_a255 $'## E276: x\n## P280: z\n## A255: y'; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: heading-order check rejected canonical order"
+  fi
+  if ! inject_contains "| 21,916,799 | 10,701.6 |" "| 21,916,799 | 10,701.6 |"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: cell-literal control missed present text"
+  fi
+  if inject_contains "| 21,916,798 | 10,701.6 |" "| 21,916,799 | 10,701.6 |"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: cell-literal control accepted a near-miss value"
+  fi
+  if ! inject_has_forbidden_claim "measured throughput speedup of 2x"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: forbidden-claim detector missed an affirmative claim"
+  fi
+  if inject_has_forbidden_claim "no throughput speedup is claimed"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: forbidden-claim detector flagged negated wording"
+  fi
+  if [ "$(inject_lane_helper_phrase 481422 122467 194258 118244)" != \
+    "its lambda/boxed/mutex helper symbols total 798,147 self Ir, 916,391 including the entry symbol" ]; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: lane helper-sum relation rejected canonical inputs"
+  fi
+  if [ "$(inject_lane_helper_phrase 481422 122467 194259 118244)" = \
+    "its lambda/boxed/mutex helper symbols total 798,147 self Ir, 916,391 including the entry symbol" ]; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: lane helper-sum relation accepted a near-miss mutex value"
+  fi
+  if [ "$(inject_lane_helper_phrase 481422 122467 194258 118243)" = \
+    "its lambda/boxed/mutex helper symbols total 798,147 self Ir, 916,391 including the entry symbol" ]; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: lane helper-sum relation accepted a near-miss entry value"
+  fi
+}
+
+run_inject_evidence_pin() {
+  local docs_text callgrind_text cpu_text echo_text campaign_text campaign_flat formal_text
+  local section_p280 section_p280_1 section_p280_2 section_p280_3 section_p280_4 section_p280_5 section_p280_6
+  local flat_p280 flat_p280_1 flat_p280_2 flat_p280_3 flat_p280_4 flat_p280_5 flat_p280_6
+  local n276 nA nP e276_count a255_count p_count last_h2 last_line_no last_line_text
+  local cg_base_full cg_head_full
+  local profile_path ptext first_line label c_full c_short cap_lines samples report_print samples_cell
+  local bucket bline bcount pct perf_symbol
+  local cpu_lines line count label workers_v mode_v conns_v payload_v rounds_all rounds_param rounds_total
+  local wall_v server_v client_v rps_v wall_fmt server_fmt client_fmt us_fmt rps_fmt rawin expected_raw_derived want_us
+  local w side run total label fmt total_fmt irreq_fmt irreq main_pct rep_pct
+  local bm br hm hr bm_total br_total hm_total hr_total bm_fmt br_fmt hm_fmt hr_fmt bm_irreq br_irreq hm_irreq hr_irreq
+  local heap_share locks_share sched_share loop_share other_share
+  local block cycle_lines pair_lines cline bline_pair b_rps h_rps hob ratio bp_rps hp_rps
+  local bmed_raw bmin_raw bmax_raw hmed_raw hmin_raw hmax_raw bmed bmin bmax hmed hmin hmax
+  local cycles_list med min max range raw_range base_cell head_cell expected_raw_cycles expected_raw_rps
+  local base_w8_total head_w8_total b_lane_incl h_lane_incl b_lane_pct h_lane_pct
+  local b_dec_self h_dec_self b_mark_self h_mark_self b_mi_self h_mi_self b_alloc_self h_alloc_self
+  local b_pthread_attr_self b_pthread_self b_pthread_share b_pop_lam_self b_pop_lam_top b_pop_lam_share
+  local b_try_lam_self h_try_lam_self b_try_lam_top b_try_lam_share b_pop_redarg_incl h_pop_redarg_incl
+  local b_try_redarg_incl h_try_redarg_incl b_refswap_incl h_refswap_incl b_refget_self h_refget_self
+  local b_push_self h_push_self b_pop_self h_pop_self b_steal_self h_steal_self
+  local h_lock_self h_lock_incl h_lock_calls h_once_self h_once_calls h_both_self h_both_calls
+  local b_pushitems_self b_ownertoken_self h_alloc_obj_self b_ctx_acq_self h_ctx_acq_self h_ctx_acq_incl h_ctx_acq_calls
+  local b_ctx_owner_self h_ctx_owner_self h_ctx_owner_incl b_ctx_rel_self h_ctx_rel_self h_ctx_rel_incl
+  local b_wheel_self h_wheel_self h_wheel_incl h_drive_self h_drive_incl h_carrier_self
+  local b_dec_bucket_self b_dec_diff b_mark_top b_mi_top b_alloc_top
+  local b_heap_self h_heap_self b_locks_self h_locks_self b_sched_self h_sched_self b_loop_self h_loop_self b_other_self h_other_self
+  local h_mark_pct h_dec_pct h_mi_pct h_alloc_pct
+  local h_lane_self h_lane_incl h_lane_calls h_lane_lam_self b_lane_self b_lane_calls
+  local h_lane_lam_helper_self h_lane_boxed_helper_self h_lane_mutex_helper_self h_lane_entry_self h_lane_helpers_phrase
+  local seg surface want_prefix
+  local -a vals=() base_rps_vals=() head_rps_vals=()
+  local -A perf_pct=()
+  local -A cpu_us_base=() cpu_us_head=()
+  local -A echo_med_expected=([1]="0.8355" [2]="1.1947" [4]="1.0620" [8]="1.0271")
+
+  inject_self_test
+
+  inject_require_file "$inject_docs"
+  inject_require_file "$inject_callgrind"
+  inject_require_file "$inject_cpu"
+  inject_require_file "$inject_echo"
+  inject_require_file "$inject_campaign"
+  inject_require_file "$inject_formal"
+
+  docs_text="$(<"$inject_docs")"
+  callgrind_text="$(<"$inject_callgrind")"
+  cpu_text="$(<"$inject_cpu")"
+  echo_text="$(<"$inject_echo")"
+  campaign_text="$(<"$inject_campaign")"
+  campaign_flat="$(inject_flat "$campaign_text")"
+  formal_text="$(<"$inject_formal")"
+
+  # Heading placement and numbered sections.
+  e276_count="$(grep -Fxc -- "$inject_e276_heading" "$inject_docs" || true)"
+  if [ "$e276_count" -ne 1 ]; then
+    setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: expected exactly one unchanged E276 heading, saw $e276_count"
+  fi
+  a255_count="$(grep -Fxc -- "$inject_a255_heading" "$inject_docs" || true)"
+  if [ "$a255_count" -ne 1 ]; then
+    setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: expected exactly one unchanged A255 heading, saw $a255_count"
+  fi
+  p_count="$(grep -c '^## P280:' "$inject_docs" || true)"
+  if [ "$p_count" -eq 0 ]; then
+    setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: no ## P280: heading"
+  fi
+  if [ "$p_count" -ne 1 ]; then
+    assertion_failed "docs/PERFORMANCE.md has $p_count ## P280: headings, expected exactly 1"
+  fi
+  n276="$(grep -n -Fx -- "$inject_e276_heading" "$inject_docs" | head -n1 | cut -d: -f1)"
+  nA="$(grep -n -Fx -- "$inject_a255_heading" "$inject_docs" | head -n1 | cut -d: -f1)"
+  nP="$(grep -n '^## P280:' "$inject_docs" | head -n1 | cut -d: -f1)"
+  if [ "$n276" -ge "$nP" ] || [ "$nP" -ge "$nA" ]; then
+    assertion_failed "docs P280 heading is not placed after E276 and before A255" "e276=$n276 p280=$nP a255=$nA"
+  fi
+  last_h2="$(grep -n '^## ' "$inject_docs" | tail -n1)"
+  last_line_no="${last_h2%%:*}"
+  last_line_text="${last_h2#*:}"
+  if [ "$last_line_no" != "$nA" ] || [ "$last_line_text" != "$inject_a255_heading" ]; then
+    assertion_failed "docs A255 heading is not the last top-level ## heading" "last=[$last_h2]"
+  fi
+  mapfile -t num_heads < <(grep -E '^## [0-9]+\. ' "$inject_docs" | sed -E 's/^## ([0-9]+)\..*/\1/')
+  if [ "${#num_heads[@]}" -ne 20 ]; then
+    assertion_failed "docs numbered section count is ${#num_heads[@]}, expected 20"
+  fi
+  for i in {1..20}; do
+    if [ "${num_heads[$((i - 1))]}" != "$i" ]; then
+      assertion_failed "docs numbered sections are not 1..20 in order at position $i" "got=${num_heads[$((i - 1))]}"
+    fi
+  done
+
+  section_p280="$(awk '/^## P280:/{p=1; print; next} p && /^## /{exit} p{print}' "$inject_docs")"
+  if [ -z "$section_p280" ]; then
+    setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: P280 section region is empty"
+  fi
+  for num in 1 2 3 4 5 6; do
+    sub="$(awk -v p="### P280.${num} " 'index($0,p)==1{found=1; print; next} found && /^###? /{exit} found{print}' "$inject_docs")"
+    if [ -z "$sub" ]; then
+      setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: P280.${num} subsection is absent"
+    fi
+    printf -v "section_p280_${num}" '%s' "$sub"
+  done
+  flat_p280="$(inject_flat "$section_p280")"
+  flat_p280_1="$(inject_flat "$section_p280_1")"
+  flat_p280_2="$(inject_flat "$section_p280_2")"
+  flat_p280_3="$(inject_flat "$section_p280_3")"
+  flat_p280_4="$(inject_flat "$section_p280_4")"
+  flat_p280_5="$(inject_flat "$section_p280_5")"
+  flat_p280_6="$(inject_flat "$section_p280_6")"
+
+  # Base/head commits from raw headers and docs provenance.
+  cg_base_full="$(sed -n 's/^# base_commit=//p' "$inject_callgrind" | head -n1)"
+  cg_head_full="$(sed -n 's/^# head_commit=//p' "$inject_callgrind" | head -n1)"
+  if [ "$cg_base_full" != "$inject_base_full" ]; then
+    assertion_failed "raw callgrind base_commit header mismatch" "got=[$cg_base_full]"
+  fi
+  if [ "$cg_head_full" != "$inject_head_full" ]; then
+    assertion_failed "raw callgrind head_commit header mismatch" "got=[$cg_head_full]"
+  fi
+  inject_expect_literal "raw callgrind" "$callgrind_text" "# measured base: $inject_base_full"
+  inject_expect_literal "raw callgrind" "$callgrind_text" "# measured head: $inject_head_full"
+  inject_expect_literal "raw cpu" "$cpu_text" "# measured base: $inject_base_full ($inject_base_short)"
+  inject_expect_literal "raw cpu" "$cpu_text" "# measured head: $inject_head_full ($inject_head_short)"
+  inject_expect_literal "raw echo" "$echo_text" "# measured base: $inject_base_full ($inject_base_short)"
+  inject_expect_literal "raw echo" "$echo_text" "# measured head: $inject_head_full ($inject_head_short)"
+  seg="The measured base is commit $(inject_bt "$inject_base_full") ($(inject_bt "$inject_base_short")); the measured head is commit $(inject_bt "$inject_head_full") ($(inject_bt "$inject_head_short")"
+  inject_expect_literal "docs P280.1 provenance commits" "$flat_p280_1" "$seg"
+  inject_expect_literal "docs P280.1 date" "$flat_p280_1" "2026-12-20 UTC"
+  inject_expect_literal "docs P280.1 shared host" "$flat_p280_1" "shared host $(inject_bt guanyin)"
+  inject_expect_literal "docs P280.1 kernel" "$flat_p280_1" "kernel $(inject_bt 6.18.68)"
+  inject_expect_literal "docs P280.1 CPU" "$flat_p280_1" "AMD Ryzen 9 7950X3D 16-Core Processor"
+  inject_expect_literal "docs P280.1 CPU count" "$flat_p280_1" "32 online logical CPUs"
+  inject_expect_literal "docs P280.1 RAM" "$flat_p280_1" "124.9 GiB RAM"
+  inject_expect_literal "docs P280.1 loopback" "$flat_p280_1" "loopback $(inject_bt 127.0.0.1)"
+  inject_expect_literal "docs P280.1 pinning" "$flat_p280_1" "no CPU pinning"
+  inject_expect_literal "docs P280.1 clean archive" "$flat_p280_1" \
+    "Both sides are clean archives with no $(inject_bt .git) and no $(inject_bt .lake) before build"
+  inject_expect_literal "docs P280.1 callgrind count" "$flat_p280_1" "2,048 requests per label"
+  inject_expect_literal "docs P280.1 perf count" "$flat_p280_1" "512,000 requests per label"
+  inject_expect_literal "docs P280.1 cpu count" "$flat_p280_1" "128,000 requests per row"
+  inject_expect_literal "docs P280.1 paired count" "$flat_p280_1" "128,000 requests per arm"
+  for harness in \
+    "bench/results/c275-profile-harness-3bd6967.sh cg" \
+    "bench/results/c275-profile-harness-3bd6967.sh perf" \
+    "bench/results/c275-buckets.py cg" \
+    "bench/results/c275-cpu-probe.py" \
+    "bench/results/lock-hotpath-harness-14a0ea4.sh paired"; do
+    inject_expect_literal "docs P280.1 harness [$harness]" "$flat_p280_1" "$harness"
+  done
+
+  # Callgrind 16-label totals, Ir/request, deltas and base bucket-share table.
+  for w in 1 2 4 8; do
+    bm="base-cg-async-w${w}"
+    br="base-rep-cg-async-w${w}"
+    hm="head-cg-async-w${w}"
+    hr="head-rep-cg-async-w${w}"
+    inject_callgrind_label_total "$bm"; bm_total="$INJECT_TOTAL"
+    inject_callgrind_label_total "$br"; br_total="$INJECT_TOTAL"
+    inject_callgrind_label_total "$hm"; hm_total="$INJECT_TOTAL"
+    inject_callgrind_label_total "$hr"; hr_total="$INJECT_TOTAL"
+    bm_fmt="$(inject_commas "$bm_total")"
+    br_fmt="$(inject_commas "$br_total")"
+    hm_fmt="$(inject_commas "$hm_total")"
+    hr_fmt="$(inject_commas "$hr_total")"
+    bm_irreq="$(inject_commas_decimal "$(inject_ir_per_req "$bm_total")")"
+    br_irreq="$(inject_commas_decimal "$(inject_ir_per_req "$br_total")")"
+    hm_irreq="$(inject_commas_decimal "$(inject_ir_per_req "$hm_total")")"
+    hr_irreq="$(inject_commas_decimal "$(inject_ir_per_req "$hr_total")")"
+    main_pct="$(inject_pct_change "$bm_total" "$hm_total")%"
+    rep_pct="$(inject_pct_change "$br_total" "$hr_total")%"
+    case "$w" in
+      1) if [ "$main_pct" != "-0.07%" ] || [ "$rep_pct" != "-0.02%" ]; then assertion_failed "raw callgrind w1 delta mismatch" "main=$main_pct repeat=$rep_pct"; fi ;;
+      2) if [ "$main_pct" != "-1.57%" ] || [ "$rep_pct" != "-1.26%" ]; then assertion_failed "raw callgrind w2 delta mismatch" "main=$main_pct repeat=$rep_pct"; fi ;;
+      4) if [ "$main_pct" != "-1.44%" ] || [ "$rep_pct" != "-4.55%" ]; then assertion_failed "raw callgrind w4 delta mismatch" "main=$main_pct repeat=$rep_pct"; fi ;;
+      8) if [ "$main_pct" != "-1.71%" ] || [ "$rep_pct" != "-0.97%" ]; then assertion_failed "raw callgrind w8 delta mismatch" "main=$main_pct repeat=$rep_pct"; fi ;;
+    esac
+    inject_find_row "docs P280.2 before/after" "$section_p280_2" 2 "w${w}" 3 "$bm_fmt"
+    inject_expect_cell "docs P280.2 before/after w${w}" "$INJECT_ROW" 4 "$bm_irreq"
+    inject_expect_cell "docs P280.2 before/after w${w}" "$INJECT_ROW" 5 "$br_fmt"
+    inject_expect_cell "docs P280.2 before/after w${w}" "$INJECT_ROW" 6 "$br_irreq"
+    inject_expect_cell "docs P280.2 before/after w${w}" "$INJECT_ROW" 7 "$hm_fmt"
+    inject_expect_cell "docs P280.2 before/after w${w}" "$INJECT_ROW" 8 "$hm_irreq"
+    inject_expect_cell "docs P280.2 before/after w${w}" "$INJECT_ROW" 9 "$hr_fmt"
+    inject_expect_cell "docs P280.2 before/after w${w}" "$INJECT_ROW" 10 "$hr_irreq"
+    inject_expect_cell "docs P280.2 before/after w${w}" "$INJECT_ROW" 11 "$main_pct"
+    inject_expect_cell "docs P280.2 before/after w${w}" "$INJECT_ROW" 12 "$rep_pct"
+    for run in main repeat; do
+      if [ "$run" = main ]; then label="$bm"; else label="$br"; fi
+      inject_callgrind_label_total "$label"; total="$INJECT_TOTAL"
+      total_fmt="$(inject_commas "$total")"
+      irreq_fmt="$(inject_commas_decimal "$(inject_ir_per_req "$total")")"
+      inject_callgrind_bucket "$label" "heap/refcount/GC"; heap_share="$INJECT_BUCKET_SHARE"
+      inject_callgrind_bucket "$label" "locks/syscalls"; locks_share="$INJECT_BUCKET_SHARE"
+      inject_callgrind_bucket "$label" "scheduler/executor"; sched_share="$INJECT_BUCKET_SHARE"
+      inject_callgrind_bucket "$label" "loop/libuv/FFI"; loop_share="$INJECT_BUCKET_SHARE"
+      inject_callgrind_bucket "$label" "other"; other_share="$INJECT_BUCKET_SHARE"
+      inject_find_row "docs P280.2 base profile" "$section_p280_2" 2 "w${w}" 3 "$run"
+      inject_expect_cell "docs P280.2 base profile w${w} $run" "$INJECT_ROW" 4 "$total_fmt"
+      inject_expect_cell "docs P280.2 base profile w${w} $run" "$INJECT_ROW" 5 "$irreq_fmt"
+      inject_expect_cell "docs P280.2 base profile w${w} $run" "$INJECT_ROW" 6 "$heap_share"
+      inject_expect_cell "docs P280.2 base profile w${w} $run" "$INJECT_ROW" 7 "$locks_share"
+      inject_expect_cell "docs P280.2 base profile w${w} $run" "$INJECT_ROW" 8 "$sched_share"
+      inject_expect_cell "docs P280.2 base profile w${w} $run" "$INJECT_ROW" 9 "$loop_share"
+      inject_expect_cell "docs P280.2 base profile w${w} $run" "$INJECT_ROW" 10 "$other_share"
+    done
+  done
+  inject_callgrind_label_total "base-cg-async-w8"; base_w8_total="$INJECT_TOTAL"
+  inject_callgrind_label_total "head-cg-async-w8"; head_w8_total="$INJECT_TOTAL"
+
+  # Key w8 main attribution values bound to raw attribution and TOP_SELF lines.
+  inject_attr_load base-cg-async-w8 \
+    sharedPush.redArg sharedPush.boxed tryPushInjectRaw.redArg tryPushInjectRaw.lam tryPushInjectRaw.lam.boxed \
+    popInject.redArg popInject.lam popInject.lam.boxed InjectCell.withLock InjectCell.atomicallyOnceHot \
+    InjectCell.atomicallyBoth Deque.push Deque.pop stealInto lean_st_ref_get lean_st_ref_swap lean_mark_mt \
+    lean_dec_ref_cold lean_alloc_small_object_core lean_alloc_object mi_free lean_free_object \
+    'LaneProvenance.currentLane?' 'LaneProvenance.currentLane?.lam' ctx_acquire ctx_owner_check ctx_release \
+    np_uv_ctx_wheel_wake CarrierLoop.driveOnce CarrierLoop.drainAcceptRegs carrierShift Item.fireWith \
+    attemptPinned takeOrdinary loadPoolBits park.lam2 pthread_mutex_lock
+  inject_attr_load head-cg-async-w8 \
+    sharedPush.redArg sharedPush.boxed tryPushInjectRaw.redArg tryPushInjectRaw.lam tryPushInjectRaw.lam.boxed \
+    popInject.redArg popInject.lam popInject.lam.boxed InjectCell.withLock InjectCell.atomicallyOnceHot \
+    InjectCell.atomicallyBoth Deque.push Deque.pop stealInto lean_st_ref_get lean_st_ref_swap lean_mark_mt \
+    lean_dec_ref_cold lean_alloc_small_object_core lean_alloc_object mi_free lean_free_object \
+    'LaneProvenance.currentLane?' 'LaneProvenance.currentLane?.lam' ctx_acquire ctx_owner_check ctx_release \
+    np_uv_ctx_wheel_wake CarrierLoop.driveOnce CarrierLoop.drainAcceptRegs carrierShift Item.fireWith \
+    attemptPinned takeOrdinary loadPoolBits park.lam2 pthread_mutex_lock
+
+  inject_attr_get base-cg-async-w8 lean_dec_ref_cold; b_dec_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 lean_mark_mt; b_mark_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 mi_free; b_mi_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 lean_alloc_small_object_core; b_alloc_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 pthread_mutex_lock; b_pthread_attr_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 popInject.lam; b_pop_lam_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 tryPushInjectRaw.lam; b_try_lam_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 tryPushInjectRaw.redArg; b_try_redarg_incl="$INJECT_ATTR_INCL"
+  inject_attr_get base-cg-async-w8 popInject.redArg; b_pop_redarg_incl="$INJECT_ATTR_INCL"
+  inject_attr_get base-cg-async-w8 lean_st_ref_swap; b_refswap_incl="$INJECT_ATTR_INCL"
+  inject_attr_get base-cg-async-w8 'LaneProvenance.currentLane?'; b_lane_incl="$INJECT_ATTR_INCL"
+  b_lane_self="$INJECT_ATTR_SELF"; b_lane_calls="$INJECT_ATTR_CALLS"
+  inject_attr_get base-cg-async-w8 ctx_acquire; b_ctx_acq_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 ctx_owner_check; b_ctx_owner_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 ctx_release; b_ctx_rel_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 np_uv_ctx_wheel_wake; b_wheel_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 lean_st_ref_get; b_refget_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 Deque.push; b_push_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 Deque.pop; b_pop_self="$INJECT_ATTR_SELF"
+  inject_attr_get base-cg-async-w8 stealInto; b_steal_self="$INJECT_ATTR_SELF"
+
+  inject_callgrind_top_self_exact base-cg-async-w8 lean_dec_ref_cold
+  b_dec_bucket_self="$INJECT_TOP_SELF"
+  b_dec_share="$INJECT_TOP_SHARE"
+  b_dec_diff=$((b_dec_bucket_self - b_dec_self))
+  inject_callgrind_top_self_exact base-cg-async-w8 lean_mark_mt
+  b_mark_top="$INJECT_TOP_SELF"; b_mark_share="$INJECT_TOP_SHARE"
+  if [ "$b_mark_top" != "$b_mark_self" ]; then assertion_failed "raw base w8 lean_mark_mt attribution and TOP_SELF self differ" "attr=$b_mark_self top=$b_mark_top"; fi
+  inject_callgrind_top_self_exact base-cg-async-w8 mi_free
+  b_mi_top="$INJECT_TOP_SELF"; b_mi_share="$INJECT_TOP_SHARE"
+  if [ "$b_mi_top" != "$b_mi_self" ]; then assertion_failed "raw base w8 mi_free attribution and TOP_SELF self differ" "attr=$b_mi_self top=$b_mi_top"; fi
+  inject_callgrind_top_self_exact base-cg-async-w8 lean_alloc_small_object_core
+  b_alloc_top="$INJECT_TOP_SELF"; b_alloc_share="$INJECT_TOP_SHARE"
+  if [ "$b_alloc_top" != "$b_alloc_self" ]; then assertion_failed "raw base w8 lean_alloc_small_object_core attribution and TOP_SELF self differ" "attr=$b_alloc_self top=$b_alloc_top"; fi
+  inject_callgrind_top_self_exact base-cg-async-w8 'pthread_mutex_lock@@GLIBC_2.2.5'
+  b_pthread_self="$INJECT_TOP_SELF"; b_pthread_share="$INJECT_TOP_SHARE"
+  if [ "$b_pthread_self" != "$b_pthread_attr_self" ]; then assertion_failed "raw base w8 pthread_mutex_lock attribution and TOP_SELF self differ" "attr=$b_pthread_attr_self top=$b_pthread_self"; fi
+  inject_callgrind_top_self_exact base-cg-async-w8 'lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0'
+  b_pop_lam_top="$INJECT_TOP_SELF"; b_pop_lam_share="$INJECT_TOP_SHARE"
+  if [ "$b_pop_lam_top" != "$b_pop_lam_self" ]; then assertion_failed "raw base w8 popInject lambda attribution and TOP_SELF self differ" "attr=$b_pop_lam_self top=$b_pop_lam_top"; fi
+  inject_callgrind_top_self_exact base-cg-async-w8 'lp_leanin_LeanIn_Sched_Executor_tryPushInjectRaw___redArg___lam__0'
+  b_try_lam_top="$INJECT_TOP_SELF"; b_try_lam_share="$INJECT_TOP_SHARE"
+  if [ "$b_try_lam_top" != "$b_try_lam_self" ]; then assertion_failed "raw base w8 tryPushInjectRaw lambda attribution and TOP_SELF self differ" "attr=$b_try_lam_self top=$b_try_lam_top"; fi
+  inject_callgrind_top_self_substring base-cg-async-w8 'pushItems_spec__1___redArg'
+  b_pushitems_self="$INJECT_TOP_SELF"
+  inject_callgrind_top_self_substring base-cg-async-w8 'OwnerToken_mint_spec__0___redArg'
+  b_ownertoken_self="$INJECT_TOP_SELF"
+
+  inject_attr_get head-cg-async-w8 lean_dec_ref_cold; h_dec_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 lean_mark_mt; h_mark_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 mi_free; h_mi_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 lean_alloc_small_object_core; h_alloc_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 tryPushInjectRaw.lam; h_try_lam_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 popInject.lam; h_pop_lam_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 tryPushInjectRaw.redArg; h_try_redarg_incl="$INJECT_ATTR_INCL"
+  inject_attr_get head-cg-async-w8 popInject.redArg; h_pop_redarg_incl="$INJECT_ATTR_INCL"
+  inject_attr_get head-cg-async-w8 lean_st_ref_swap; h_refswap_incl="$INJECT_ATTR_INCL"
+  inject_attr_get head-cg-async-w8 lean_st_ref_get; h_refget_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 Deque.push; h_push_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 Deque.pop; h_pop_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 stealInto; h_steal_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 InjectCell.withLock
+  h_lock_self="$INJECT_ATTR_SELF"; h_lock_incl="$INJECT_ATTR_INCL"; h_lock_calls="$INJECT_ATTR_CALLS"
+  inject_attr_get head-cg-async-w8 InjectCell.atomicallyOnceHot
+  h_once_self="$INJECT_ATTR_SELF"; h_once_calls="$INJECT_ATTR_CALLS"
+  inject_attr_get head-cg-async-w8 InjectCell.atomicallyBoth
+  h_both_self="$INJECT_ATTR_SELF"; h_both_calls="$INJECT_ATTR_CALLS"
+  inject_attr_get head-cg-async-w8 'LaneProvenance.currentLane?'
+  h_lane_self="$INJECT_ATTR_SELF"; h_lane_incl="$INJECT_ATTR_INCL"; h_lane_calls="$INJECT_ATTR_CALLS"
+  inject_attr_get head-cg-async-w8 'LaneProvenance.currentLane?.lam'
+  h_lane_lam_self="$INJECT_ATTR_SELF"
+  inject_callgrind_top_self_exact head-cg-async-w8 'lp_leanin_LeanIn_Sched_LaneProvenance_currentLane_x3f___lam__0'
+  h_lane_lam_helper_self="$INJECT_TOP_SELF"
+  inject_callgrind_bucket_symbol_exact head-cg-async-w8 scheduler/executor 'lp_leanin_LeanIn_Sched_LaneProvenance_currentLane_x3f___lam__0___boxed'
+  h_lane_boxed_helper_self="$INJECT_BUCKET_SYMBOL_SELF"
+  inject_callgrind_top_self_exact head-cg-async-w8 'lp_leanin_Std_Mutex_atomically___at___00LeanIn_Sched_LaneProvenance_currentLane_x3f_spec__1___redArg'
+  h_lane_mutex_helper_self="$INJECT_TOP_SELF"
+  inject_callgrind_bucket_symbol_exact head-cg-async-w8 scheduler/executor 'lp_leanin_LeanIn_Sched_LaneProvenance_currentLane_x3f'
+  h_lane_entry_self="$INJECT_BUCKET_SYMBOL_SELF"
+  if [ "$h_lane_lam_helper_self" != "$h_lane_lam_self" ]; then
+    assertion_failed "raw head w8 LaneProvenance lambda TOP_SELF self differs from attribution" "top=$h_lane_lam_helper_self attr=$h_lane_lam_self"
+  fi
+  if [ "$h_lane_entry_self" != "$h_lane_self" ]; then
+    assertion_failed "raw head w8 LaneProvenance entry TOP_BY_BUCKET self differs from attribution" "bucket=$h_lane_entry_self attr=$h_lane_self"
+  fi
+  h_lane_helpers_phrase="$(inject_lane_helper_phrase "$h_lane_lam_helper_self" "$h_lane_boxed_helper_self" "$h_lane_mutex_helper_self" "$h_lane_entry_self")"
+  inject_attr_get head-cg-async-w8 lean_alloc_object; h_alloc_obj_self="$INJECT_ATTR_SELF"
+  inject_attr_get head-cg-async-w8 ctx_acquire
+  h_ctx_acq_self="$INJECT_ATTR_SELF"; h_ctx_acq_incl="$INJECT_ATTR_INCL"; h_ctx_acq_calls="$INJECT_ATTR_CALLS"
+  inject_attr_get head-cg-async-w8 ctx_owner_check
+  h_ctx_owner_self="$INJECT_ATTR_SELF"; h_ctx_owner_incl="$INJECT_ATTR_INCL"
+  inject_attr_get head-cg-async-w8 ctx_release
+  h_ctx_rel_self="$INJECT_ATTR_SELF"; h_ctx_rel_incl="$INJECT_ATTR_INCL"
+  inject_attr_get head-cg-async-w8 np_uv_ctx_wheel_wake
+  h_wheel_self="$INJECT_ATTR_SELF"; h_wheel_incl="$INJECT_ATTR_INCL"
+  inject_attr_get head-cg-async-w8 CarrierLoop.driveOnce
+  h_drive_self="$INJECT_ATTR_SELF"; h_drive_incl="$INJECT_ATTR_INCL"
+  inject_attr_get head-cg-async-w8 carrierShift; h_carrier_self="$INJECT_ATTR_SELF"
+
+  inject_callgrind_bucket base-cg-async-w8 "heap/refcount/GC"; b_heap_self="$INJECT_BUCKET_SELF"
+  inject_callgrind_bucket head-cg-async-w8 "heap/refcount/GC"; h_heap_self="$INJECT_BUCKET_SELF"
+  inject_callgrind_bucket base-cg-async-w8 "locks/syscalls"; b_locks_self="$INJECT_BUCKET_SELF"
+  inject_callgrind_bucket head-cg-async-w8 "locks/syscalls"; h_locks_self="$INJECT_BUCKET_SELF"
+  inject_callgrind_bucket base-cg-async-w8 "scheduler/executor"; b_sched_self="$INJECT_BUCKET_SELF"
+  inject_callgrind_bucket head-cg-async-w8 "scheduler/executor"; h_sched_self="$INJECT_BUCKET_SELF"
+  inject_callgrind_bucket base-cg-async-w8 "loop/libuv/FFI"; b_loop_self="$INJECT_BUCKET_SELF"
+  inject_callgrind_bucket head-cg-async-w8 "loop/libuv/FFI"; h_loop_self="$INJECT_BUCKET_SELF"
+  inject_callgrind_bucket base-cg-async-w8 "other"; b_other_self="$INJECT_BUCKET_SELF"
+  inject_callgrind_bucket head-cg-async-w8 "other"; h_other_self="$INJECT_BUCKET_SELF"
+
+  b_lane_pct="$(inject_pct_share "$b_lane_incl" "$base_w8_total")"
+  h_lane_pct="$(inject_pct_share "$h_lane_incl" "$head_w8_total")"
+  h_mark_pct="$(inject_pct_share "$h_mark_self" "$head_w8_total")"
+  h_dec_pct="$(inject_pct_share "$h_dec_self" "$head_w8_total")"
+  h_mi_pct="$(inject_pct_share "$h_mi_self" "$head_w8_total")"
+  h_alloc_pct="$(inject_pct_share "$h_alloc_self" "$head_w8_total")"
+
+  seg="$(inject_bt lean_dec_ref_cold) $(inject_commas "$b_dec_self") raw exact self (bucket row $(inject_commas "$b_dec_bucket_self") = $(inject_commas "$b_dec_self") plus $(inject_commas "$b_dec_diff") $(inject_bt "lean_dec_ref_cold'2"); ${b_dec_share} bucket share)"
+  inject_expect_literal "docs P280.2 base w8 lean_dec_ref_cold attribution" "$flat_p280_2" "$seg"
+  seg="$(inject_bt lean_mark_mt) $(inject_commas "$b_mark_self") ($b_mark_share)"
+  inject_expect_literal "docs P280.2 base w8 lean_mark_mt attribution" "$flat_p280_2" "$seg"
+  seg="$(inject_bt mi_free) $(inject_commas "$b_mi_self") ($b_mi_share)"
+  inject_expect_literal "docs P280.2 base w8 mi_free attribution" "$flat_p280_2" "$seg"
+  seg="$(inject_bt lean_alloc_small_object_core) $(inject_commas "$b_alloc_self") ($b_alloc_share)"
+  inject_expect_literal "docs P280.2 base w8 lean_alloc_small_object_core attribution" "$flat_p280_2" "$seg"
+  seg="$(inject_bt 'pthread_mutex_lock@@GLIBC_2.2.5') $(inject_commas "$b_pthread_self") ($b_pthread_share)"
+  inject_expect_literal "docs P280.2 base w8 pthread attribution" "$flat_p280_2" "$seg"
+  seg="$(inject_bt popInject) lambda $(inject_commas "$b_pop_lam_self") ($b_pop_lam_share)"
+  inject_expect_literal "docs P280.2 base w8 popInject lambda attribution" "$flat_p280_2" "$seg"
+  seg="$(inject_bt tryPushInjectRaw) lambda $(inject_commas "$b_try_lam_self") ($b_try_lam_share)"
+  inject_expect_literal "docs P280.2 base w8 tryPushInjectRaw lambda attribution" "$flat_p280_2" "$seg"
+  seg="$(inject_bt tryPushInjectRaw) redArg inclusive $(inject_commas "$b_try_redarg_incl") and $(inject_bt popInject) redArg inclusive $(inject_commas "$b_pop_redarg_incl")"
+  inject_expect_literal "docs P280.2 base w8 redArg inclusive attribution" "$flat_p280_2" "$seg"
+  seg="$(inject_bt lean_st_ref_swap) inclusive $(inject_commas "$b_refswap_incl")"
+  inject_expect_literal "docs P280.2 base w8 lean_st_ref_swap attribution" "$flat_p280_2" "$seg"
+  seg="$(inject_bt 'LaneProvenance.currentLane?') inclusive $(inject_commas "$b_lane_incl") (${b_lane_pct}% of base total)"
+  inject_expect_literal "docs P280.2 base w8 LaneProvenance attribution" "$flat_p280_2" "$seg"
+  seg="$(inject_bt ctx_acquire) self $(inject_commas "$b_ctx_acq_self"), $(inject_bt ctx_owner_check) $(inject_commas "$b_ctx_owner_self"), $(inject_bt ctx_release) $(inject_commas "$b_ctx_rel_self") and $(inject_bt np_uv_ctx_wheel_wake) $(inject_commas "$b_wheel_self")"
+  inject_expect_literal "docs P280.2 base w8 ctx attribution" "$flat_p280_2" "$seg"
+  inject_expect_literal "docs P280.2 unaccounted/completeness wording" "$flat_p280_2" \
+    "$(inject_bt 'UNACCOUNTED_IR=0') and $(inject_bt 'COMPLETENESS=ok') hold on every label; bucket shares are instruction shares, not wall timing."
+
+  seg="$(inject_bt lean_mark_mt) self $(inject_commas "$b_mark_self") -> $(inject_commas "$h_mark_self") ($(inject_pct_change "$b_mark_self" "$h_mark_self")%)"
+  inject_expect_literal "docs P280.2 le_mark_mt change" "$flat_p280_2" "$seg"
+  seg="$(inject_bt lean_dec_ref_cold) self $(inject_commas "$b_dec_self") -> $(inject_commas "$h_dec_self") ($(inject_pct_change "$b_dec_self" "$h_dec_self")%)"
+  inject_expect_literal "docs P280.2 lean_dec_ref_cold change" "$flat_p280_2" "$seg"
+  seg="$(inject_bt tryPushInjectRaw) lambda self $(inject_commas "$b_try_lam_self") -> $(inject_commas "$h_try_lam_self") ($(inject_pct_change "$b_try_lam_self" "$h_try_lam_self")%)"
+  inject_expect_literal "docs P280.2 tryPushInjectRaw lambda change" "$flat_p280_2" "$seg"
+  seg="$(inject_bt popInject) lambda self $(inject_commas "$b_pop_lam_self") -> $(inject_commas "$h_pop_lam_self") ($(inject_pct_change "$b_pop_lam_self" "$h_pop_lam_self")%)"
+  inject_expect_literal "docs P280.2 popInject lambda change" "$flat_p280_2" "$seg"
+  seg="$(inject_bt tryPushInjectRaw) redArg inclusive $(inject_commas "$b_try_redarg_incl") -> $(inject_commas "$h_try_redarg_incl")"
+  inject_expect_literal "docs P280.2 tryPushInjectRaw redArg change" "$flat_p280_2" "$seg"
+  seg="$(inject_bt popInject) redArg inclusive $(inject_commas "$b_pop_redarg_incl") -> $(inject_commas "$h_pop_redarg_incl")"
+  inject_expect_literal "docs P280.2 popInject redArg change" "$flat_p280_2" "$seg"
+  seg="$(inject_bt lean_st_ref_swap) inclusive $(inject_commas "$b_refswap_incl") -> $(inject_commas "$h_refswap_incl") ($(inject_pct_change "$b_refswap_incl" "$h_refswap_incl")%)"
+  inject_expect_literal "docs P280.2 lean_st_ref_swap change" "$flat_p280_2" "$seg"
+  seg="$(inject_bt lean_st_ref_get) self $(inject_commas "$b_refget_self") -> $(inject_commas "$h_refget_self")"
+  inject_expect_literal "docs P280.2 lean_st_ref_get change" "$flat_p280_2" "$seg"
+  seg="$(inject_bt Deque.push) $(inject_commas "$b_push_self") -> $(inject_commas "$h_push_self"), $(inject_bt Deque.pop) $(inject_commas "$b_pop_self") -> $(inject_commas "$h_pop_self"), $(inject_bt stealInto) $(inject_commas "$b_steal_self") -> $(inject_commas "$h_steal_self")"
+  inject_expect_literal "docs P280.2 Deque/stealInto change" "$flat_p280_2" "$seg"
+  seg="$(inject_bt InjectCell.withLock) self $(inject_commas "$h_lock_self") (inclusive $(inject_commas "$h_lock_incl"), $(inject_commas "$h_lock_calls") calls), $(inject_bt InjectCell.atomicallyOnceHot) self $(inject_commas "$h_once_self") ($(inject_commas "$h_once_calls") calls) and $(inject_bt InjectCell.atomicallyBoth) self $(inject_commas "$h_both_self") ($(inject_commas "$h_both_calls") calls)"
+  inject_expect_literal "docs P280.2 InjectCell helper values" "$flat_p280_2" "$seg"
+  seg="$(inject_bt Std_Mutex_atomically) $(inject_bt pushItems) ($(inject_commas "$b_pushitems_self") self) and $(inject_bt OwnerToken_mint) ($(inject_commas "$b_ownertoken_self") self)"
+  inject_expect_literal "docs P280.2 base wrapper values" "$flat_p280_2" "$seg"
+  seg="Bucket totals at w8 main move from heap/refcount/GC $(inject_commas "$b_heap_self") -> $(inject_commas "$h_heap_self"), locks/syscalls $(inject_commas "$b_locks_self") -> $(inject_commas "$h_locks_self"), scheduler/executor $(inject_commas "$b_sched_self") -> $(inject_commas "$h_sched_self"), loop/libuv/FFI $(inject_commas "$b_loop_self") -> $(inject_commas "$h_loop_self") and other $(inject_commas "$b_other_self") -> $(inject_commas "$h_other_self")"
+  inject_expect_literal "docs P280.2 w8 bucket totals" "$flat_p280_2" "$seg"
+  seg="$(inject_bt 'LaneProvenance.currentLane?') remains inclusive $(inject_commas "$b_lane_incl") -> $(inject_commas "$h_lane_incl") at w8 main (${h_lane_pct}% of head total; self $(inject_commas "$h_lane_self"), $(inject_commas "$h_lane_calls") calls)"
+  inject_expect_literal "docs P280.2 LaneProvenance remaining values" "$flat_p280_2" "$seg"
+  seg="$(inject_bt ctx_acquire)/$(inject_bt ctx_owner_check)/$(inject_bt ctx_release) are $(inject_commas "$b_ctx_acq_self") -> $(inject_commas "$h_ctx_acq_self"), $(inject_commas "$b_ctx_owner_self") -> $(inject_commas "$h_ctx_owner_self") and $(inject_commas "$b_ctx_rel_self") -> $(inject_commas "$h_ctx_rel_self") self"
+  inject_expect_literal "docs P280.2 ctx remaining values" "$flat_p280_2" "$seg"
+
+  # Perf profile files, labels, bucket lines and docs P280.3 perf table.
+  for w in 1 2 4 8; do
+    for side in base head; do
+      profile_path="bench/results/profile-p280-${side}-async-w${w}.txt"
+      inject_require_file "$profile_path"
+      ptext="$(<"$profile_path")"
+      label="${side}-perf-async-w${w}"
+      first_line="$(head -n1 "$profile_path")"
+      if [ "$first_line" != "# label: $label" ]; then
+        assertion_failed "perf profile $profile_path label line mismatch" "got=[$first_line] expected=[# label: $label]"
+      fi
+      if [ "$side" = base ]; then c_full="$inject_base_full"; c_short="$inject_base_short"; else c_full="$inject_head_full"; c_short="$inject_head_short"; fi
+      inject_expect_literal "perf profile $label commit line" "$ptext" "# measured on: ${side} commit ${c_full} (${c_short})"
+      inject_expect_literal "perf profile $label harness command" "$ptext" "bench/results/c275-profile-harness-3bd6967.sh perf ${label}"
+      inject_expect_literal "perf profile $label perf record command" "$ptext" "record -e cpu-clock -F 999"
+      inject_expect_literal "perf profile $label client record" "$ptext" "client|rounds=512000|"
+      cap_lines="$(grep -E '^\[ perf record: Captured and wrote .*\([0-9]+ samples\) \]$' <<< "$ptext" || true)"
+      if [ "$(printf '%s\n' "$cap_lines" | grep -c . || true)" -ne 1 ]; then
+        setup_error "INJECT-EVIDENCE: malformed perf profile $label: expected one captured samples line"
+      fi
+      samples="$(sed -n 's/.*(\([0-9][0-9]*\) samples).*/\1/p' <<< "$cap_lines")"
+      report_print="$(sed -n 's/^#   SAMPLES=# Samples: \([^ ]*\).*/\1/p' <<< "$ptext" | head -n1)"
+      if [ -z "$samples" ] || [ -z "$report_print" ]; then
+        setup_error "INJECT-EVIDENCE: malformed perf profile $label: missing sample count"
+      fi
+      if [ "$samples" = "$report_print" ]; then samples_cell="$samples"; else samples_cell="${samples} (${report_print})"; fi
+      for bucket in "heap/refcount/GC" "locks/syscalls" "scheduler/executor" "loop/libuv/FFI" "other"; do
+        bline="$(grep -F "#   BUCKET|${bucket}|" <<< "$ptext" | head -n1 || true)"
+        if [ -z "$bline" ]; then
+          setup_error "INJECT-EVIDENCE: malformed perf profile $label: missing BUCKET row for $bucket"
+        fi
+        bcount="$(grep -Fc "#   BUCKET|${bucket}|" <<< "$ptext" || true)"
+        if [ "$bcount" -ne 1 ]; then
+          setup_error "INJECT-EVIDENCE: malformed perf profile $label: repeated BUCKET row for $bucket"
+        fi
+        pct="$(sed -n 's/.*|pct=\([0-9][0-9.]*%\)|.*/\1/p' <<< "$bline")"
+        if [ -z "$pct" ]; then
+          setup_error "INJECT-EVIDENCE: malformed perf profile $label: BUCKET row unparsable for $bucket" "line=[$bline]"
+        fi
+        perf_pct["$bucket"]="$pct"
+      done
+      inject_find_row "docs P280.3 perf" "$section_p280_3" 2 "w${w}" 3 "$side" 4 "$samples_cell"
+      inject_expect_cell "docs P280.3 perf w${w} $side" "$INJECT_ROW" 4 "$samples_cell"
+      inject_expect_cell "docs P280.3 perf w${w} $side" "$INJECT_ROW" 5 "${perf_pct[heap/refcount/GC]}"
+      inject_expect_cell "docs P280.3 perf w${w} $side" "$INJECT_ROW" 6 "${perf_pct[locks/syscalls]}"
+      inject_expect_cell "docs P280.3 perf w${w} $side" "$INJECT_ROW" 7 "${perf_pct[scheduler/executor]}"
+      inject_expect_cell "docs P280.3 perf w${w} $side" "$INJECT_ROW" 8 "${perf_pct[loop/libuv/FFI]}"
+      inject_expect_cell "docs P280.3 perf w${w} $side" "$INJECT_ROW" 9 "${perf_pct[other]}"
+    done
+  done
+
+  # Docs P280.3 w8 top self-time rows bound to raw perf top-bucket lines.
+  local base_w8_perf head_w8_perf
+  base_w8_perf="$(<"bench/results/profile-p280-base-async-w8.txt")"
+  head_w8_perf="$(<"bench/results/profile-p280-head-async-w8.txt")"
+  inject_perf_top_symbol_pct "$base_w8_perf" lean_dec_ref_cold; local b_p="$INJECT_TOP_PCT"
+  inject_perf_top_symbol_pct "$head_w8_perf" lean_dec_ref_cold; local h_p="$INJECT_TOP_PCT"
+  inject_expect_literal "docs P280.3 w8 top symbol lean_dec_ref_cold" "$flat_p280_3" "$(inject_bt lean_dec_ref_cold) ${b_p} base -> ${h_p} head"
+  inject_perf_top_symbol_pct "$base_w8_perf" '__GI___lll_lock_wake'; b_p="$INJECT_TOP_PCT"
+  inject_perf_top_symbol_pct "$head_w8_perf" '__GI___lll_lock_wake'; h_p="$INJECT_TOP_PCT"
+  inject_expect_literal "docs P280.3 w8 top symbol lll_lock_wake" "$flat_p280_3" "$(inject_bt '__GI___lll_lock_wake') ${b_p} -> ${h_p}"
+  inject_perf_top_symbol_pct "$base_w8_perf" syscall; b_p="$INJECT_TOP_PCT"
+  inject_perf_top_symbol_pct "$head_w8_perf" syscall; h_p="$INJECT_TOP_PCT"
+  inject_expect_literal "docs P280.3 w8 top symbol syscall" "$flat_p280_3" "$(inject_bt syscall) ${b_p} -> ${h_p}"
+  inject_perf_top_symbol_pct "$base_w8_perf" lean_st_ref_get; b_p="$INJECT_TOP_PCT"
+  inject_perf_top_symbol_pct "$head_w8_perf" lean_st_ref_get; h_p="$INJECT_TOP_PCT"
+  inject_expect_literal "docs P280.3 w8 top symbol lean_st_ref_get" "$flat_p280_3" "$(inject_bt lean_st_ref_get) ${b_p} -> ${h_p}"
+  inject_perf_top_symbol_pct "$base_w8_perf" mi_free; b_p="$INJECT_TOP_PCT"
+  inject_perf_top_symbol_pct "$head_w8_perf" mi_free; h_p="$INJECT_TOP_PCT"
+  inject_expect_literal "docs P280.3 w8 top symbol mi_free" "$flat_p280_3" "$(inject_bt mi_free) ${b_p} -> ${h_p}"
+  inject_perf_top_symbol_pct "$base_w8_perf" 'pthread_mutex_lock@@GLIBC_2.2.5'; b_p="$INJECT_TOP_PCT"
+  inject_perf_top_symbol_pct "$head_w8_perf" 'pthread_mutex_lock@@GLIBC_2.2.5'; h_p="$INJECT_TOP_PCT"
+  inject_expect_literal "docs P280.3 w8 top symbol pthread" "$flat_p280_3" "$(inject_bt 'pthread_mutex_lock@@GLIBC_2.2.5') ${b_p} -> ${h_p}"
+  inject_perf_top_symbol_pct "$base_w8_perf" 'lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg'; b_p="$INJECT_TOP_PCT"
+  inject_perf_top_symbol_pct "$head_w8_perf" 'lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg'; h_p="$INJECT_TOP_PCT"
+  inject_expect_literal "docs P280.3 w8 top symbol carrierShift" "$flat_p280_3" "the $(inject_bt carrierShift) repeat loop ${b_p} -> ${h_p}"
+  inject_perf_top_symbol_pct "$base_w8_perf" 'lp_leanin_LeanIn_Sched_Executor_popInject___redArg'; b_p="$INJECT_TOP_PCT"
+  inject_perf_top_symbol_pct "$head_w8_perf" 'lp_leanin_LeanIn_Sched_Executor_popInject___redArg'; h_p="$INJECT_TOP_PCT"
+  inject_expect_literal "docs P280.3 w8 top symbol popInject" "$flat_p280_3" "$(inject_bt popInject) redArg ${b_p} -> ${h_p}"
+  inject_perf_top_symbol_pct "$base_w8_perf" lean_alloc_small_object_core; b_p="$INJECT_TOP_PCT"
+  inject_perf_top_symbol_pct "$head_w8_perf" lean_alloc_small_object_core; h_p="$INJECT_TOP_PCT"
+  inject_expect_literal "docs P280.3 w8 top symbol lean_alloc_small_object_core" "$flat_p280_3" "$(inject_bt lean_alloc_small_object_core) ${b_p} -> ${h_p}"
+  inject_perf_top_symbol_pct "$base_w8_perf" '__GI___lll_lock_wait'; b_p="$INJECT_TOP_PCT"
+  inject_perf_top_symbol_pct "$head_w8_perf" '__GI___lll_lock_wait'; h_p="$INJECT_TOP_PCT"
+  inject_expect_literal "docs P280.3 w8 top symbol lll_lock_wait" "$flat_p280_3" "$(inject_bt '__GI___lll_lock_wait') ${b_p} -> ${h_p}"
+
+  # CPU-time probe raw rows and derived server us/request.
+  cpu_lines="$(grep -E '^CPU\|' "$inject_cpu" || true)"
+  if [ "$(printf '%s\n' "$cpu_lines" | grep -c . || true)" -ne 8 ]; then
+    setup_error "INJECT-EVIDENCE: malformed raw CPU record: expected 8 CPU| rows"
+  fi
+  for w in 1 2 4 8; do
+    for side in base head; do
+      label="${side}-cpu-async-w${w}"
+      line="$(grep -F "CPU|label=${label}|" <<< "$cpu_lines" | head -n1 || true)"
+      count="$(grep -F "CPU|label=${label}|" <<< "$cpu_lines" | grep -c . || true)"
+      if [ "$count" -ne 1 ]; then
+        setup_error "INJECT-EVIDENCE: malformed raw CPU record: label $label seen $count times"
+      fi
+      workers_v="$(inject_kv "$line" workers)"
+      mode_v="$(inject_kv "$line" mode)"
+      conns_v="$(inject_kv "$line" conns)"
+      payload_v="$(inject_kv "$line" payload)"
+      rounds_all="$(printf '%s\n' "$line" | tr '|' '\n' | sed -n 's/^rounds=//p')"
+      rounds_param="$(printf '%s\n' "$rounds_all" | head -n1)"
+      rounds_total="$(printf '%s\n' "$rounds_all" | tail -n1)"
+      wall_v="$(inject_kv "$line" wall_s)"
+      server_v="$(inject_kv "$line" server_cpu_s)"
+      client_v="$(inject_kv "$line" client_cpu_s)"
+      rps_v="$(inject_kv "$line" rps)"
+      if [ "$workers_v" != "$w" ] || [ "$mode_v" != "async" ] || [ "$conns_v" != "64" ] || [ "$payload_v" != "1024" ] || [ "$rounds_param" != "2000" ] || [ "$rounds_total" != "128000" ]; then
+        assertion_failed "raw CPU row $label shape mismatch" "line=[$line]"
+      fi
+      if [ -z "$wall_v" ] || [ -z "$server_v" ] || [ -z "$client_v" ] || [ -z "$rps_v" ]; then
+        setup_error "INJECT-EVIDENCE: malformed raw CPU row $label: missing timing/rps field"
+      fi
+      wall_fmt="$(awk -v v="$wall_v" 'BEGIN{printf "%.3f", v}')"
+      server_fmt="$(awk -v v="$server_v" 'BEGIN{printf "%.3f", v}')"
+      client_fmt="$(awk -v v="$client_v" 'BEGIN{printf "%.3f", v}')"
+      us_fmt="$(awk -v s="$server_v" -v r="$rounds_total" 'BEGIN{printf "%.2f", s*1000000/r}')"
+      rps_fmt="$(evidence_commas_decimal "$(awk -v v="$rps_v" 'BEGIN{printf "%.1f", v}')")"
+      case "${side}-${w}" in
+        base-1) want_us="4.45" ;;
+        base-2) want_us="11.48" ;;
+        base-4) want_us="20.08" ;;
+        base-8) want_us="37.34" ;;
+        head-1) want_us="4.22" ;;
+        head-2) want_us="10.31" ;;
+        head-4) want_us="18.67" ;;
+        head-8) want_us="40.31" ;;
+      esac
+      if [ "$us_fmt" != "$want_us" ]; then
+        assertion_failed "raw CPU derived server us/request for w${w} ${side} is $us_fmt, expected $want_us"
+      fi
+      if [ "$side" = base ]; then cpu_us_base["$w"]="$us_fmt"; else cpu_us_head["$w"]="$us_fmt"; fi
+      inject_find_row "docs P280.3 CPU" "$section_p280_3" 2 "w${w}" 3 "$side" 4 "$wall_fmt"
+      inject_expect_cell "docs P280.3 CPU w${w} $side" "$INJECT_ROW" 4 "$wall_fmt"
+      inject_expect_cell "docs P280.3 CPU w${w} $side" "$INJECT_ROW" 5 "$server_fmt"
+      inject_expect_cell "docs P280.3 CPU w${w} $side" "$INJECT_ROW" 6 "$us_fmt"
+      inject_expect_cell "docs P280.3 CPU w${w} $side" "$INJECT_ROW" 7 "$client_fmt"
+      inject_expect_cell "docs P280.3 CPU w${w} $side" "$INJECT_ROW" 8 "$rps_fmt"
+    done
+    rawin="$(grep -F "#   w${w}:" "$inject_cpu" | head -n1 || true)"
+    expected_raw_derived="#   w${w}: base ${cpu_us_base[$w]}, head ${cpu_us_head[$w]}"
+    if [ "$rawin" != "$expected_raw_derived" ]; then
+      assertion_failed "raw CPU derived summary for w${w} mismatch" "got=[$rawin] expected=[$expected_raw_derived]"
+    fi
+  done
+  inject_expect_literal "docs P280.3 w8 CPU prose" "$flat_p280_3" \
+    "The head w8 CPU probe row is above base on that single session (${cpu_us_head[8]} vs ${cpu_us_base[8]} µs/request)"
+
+  # Paired interleaved echo raw paircycle/pair lines and docs P280.4 table.
+  for w in 1 2 4 8; do
+    inject_raw_section "$echo_text" "== paired-w${w} =="
+    block="$INJECT_BLOCK"
+    cycle_lines="$(grep -E '^paircycle\|' <<< "$block" || true)"
+    pair_lines="$(grep -E '^pair\|' <<< "$block" || true)"
+    if [ "$(printf '%s\n' "$cycle_lines" | grep -c . || true)" -ne 5 ]; then
+      setup_error "INJECT-EVIDENCE: malformed raw echo record: w${w} expected 5 paircycle rows"
+    fi
+    if [ "$(printf '%s\n' "$pair_lines" | grep -c . || true)" -ne 10 ]; then
+      setup_error "INJECT-EVIDENCE: malformed raw echo record: w${w} expected 10 pair rows"
+    fi
+    vals=()
+    base_rps_vals=()
+    head_rps_vals=()
+    for i in 1 2 3 4 5; do
+      cline="$(grep -F "|i=${i}|" <<< "$cycle_lines" | head -n1 || true)"
+      if [ -z "$cline" ]; then
+        setup_error "INJECT-EVIDENCE: malformed raw echo record: w${w} missing paircycle i=$i"
+      fi
+      workers_v="$(inject_kv "$cline" workers)"
+      rounds_v="$(inject_kv "$cline" rounds)"
+      b_rps="$(inject_kv "$cline" baseRps)"
+      h_rps="$(inject_kv "$cline" headRps)"
+      hob="$(inject_kv "$cline" headOverBase)"
+      if [ "$workers_v" != "$w" ] || [ "$rounds_v" != "2000" ] || [ -z "$b_rps" ] || [ -z "$h_rps" ] || [ -z "$hob" ]; then
+        assertion_failed "raw echo paircycle w${w} i=$i shape mismatch" "line=[$cline]"
+      fi
+      ratio="$(awk -v h="$h_rps" -v b="$b_rps" 'BEGIN{printf "%.4f", h/b}')"
+      if [ "$ratio" != "$hob" ]; then
+        assertion_failed "raw echo w${w} cycle $i headOverBase mismatch" "headRps/baseRps=$ratio headOverBase=$hob"
+      fi
+      vals+=("$hob")
+      bline_pair="$(grep -F "|i=${i}|" <<< "$pair_lines" | grep -F "|side=base|" | head -n1 || true)"
+      if [ -z "$bline_pair" ]; then
+        setup_error "INJECT-EVIDENCE: malformed raw echo record: w${w} missing base pair row i=$i"
+      fi
+      hp_line_pair="$(grep -F "|i=${i}|" <<< "$pair_lines" | grep -F "|side=head|" | head -n1 || true)"
+      if [ -z "$hp_line_pair" ]; then
+        setup_error "INJECT-EVIDENCE: malformed raw echo record: w${w} missing head pair row i=$i"
+      fi
+      bp_rps="$(inject_kv "$bline_pair" rps)"
+      hp_rps="$(inject_kv "$hp_line_pair" rps)"
+      if [ -z "$bp_rps" ] || [ -z "$hp_rps" ]; then
+        setup_error "INJECT-EVIDENCE: malformed raw echo pair row: missing rps"
+      fi
+      if [ "$bp_rps" != "$b_rps" ] || [ "$hp_rps" != "$h_rps" ]; then
+        assertion_failed "raw echo w${w} cycle $i paircycle and pair rps disagree" "paircycle=($b_rps,$h_rps) pair=($bp_rps,$hp_rps)"
+      fi
+      base_rps_vals+=("$bp_rps")
+      head_rps_vals+=("$hp_rps")
+    done
+    cycles_list="$(inject_join ', ' "${vals[@]}")"
+    read -r med min max <<< "$(printf '%s\n' "${vals[@]}" | inject_stats5 4)"
+    if [ "$med" != "${echo_med_expected[$w]}" ]; then
+      assertion_failed "raw echo w${w} headOverBase median is $med, expected ${echo_med_expected[$w]}"
+    fi
+    range="${min}–${max}"
+    raw_range="${min}-${max}"
+    expected_raw_cycles="#   w${w} cycles [${cycles_list}] median ${med} range ${raw_range} (unit: ×; construction: headRps/baseRps per paircycle)"
+    if [ "$(grep -Fxc -- "$expected_raw_cycles" "$inject_echo" || true)" -ne 1 ]; then
+      assertion_failed "raw echo summary cycles line mismatch for w${w}" "expected=[$expected_raw_cycles]"
+    fi
+    read -r bmed_raw bmin_raw bmax_raw <<< "$(printf '%s\n' "${base_rps_vals[@]}" | inject_stats5 1)"
+    read -r hmed_raw hmin_raw hmax_raw <<< "$(printf '%s\n' "${head_rps_vals[@]}" | inject_stats5 1)"
+    bmed="$(evidence_commas_decimal "$bmed_raw")"
+    bmin="$(evidence_commas_decimal "$bmin_raw")"
+    bmax="$(evidence_commas_decimal "$bmax_raw")"
+    hmed="$(evidence_commas_decimal "$hmed_raw")"
+    hmin="$(evidence_commas_decimal "$hmin_raw")"
+    hmax="$(evidence_commas_decimal "$hmax_raw")"
+    expected_raw_rps="#   w${w} base median ${bmed_raw} [${bmin_raw}-${bmax_raw}] requests/s; head median ${hmed_raw} [${hmin_raw}-${hmax_raw}] requests/s"
+    if [ "$(grep -Fxc -- "$expected_raw_rps" "$inject_echo" || true)" -ne 1 ]; then
+      assertion_failed "raw echo summary rps line mismatch for w${w}" "expected=[$expected_raw_rps]"
+    fi
+    base_cell="${bmed} [${bmin}–${bmax}]"
+    head_cell="${hmed} [${hmin}–${hmax}]"
+    inject_find_row "docs P280.4 echo" "$section_p280_4" 2 "w${w}" 3 "$cycles_list"
+    inject_expect_cell "docs P280.4 echo w${w}" "$INJECT_ROW" 4 "$med"
+    inject_expect_cell "docs P280.4 echo w${w}" "$INJECT_ROW" 5 "$range"
+    inject_expect_cell "docs P280.4 echo w${w}" "$INJECT_ROW" 6 "$base_cell"
+    inject_expect_cell "docs P280.4 echo w${w}" "$INJECT_ROW" 7 "$head_cell"
+  done
+  inject_expect_literal "docs P280.4 paired limits wording" "$flat_p280_4" \
+    "Every range crosses 1 on the shared host; the paired sweep is not a timing threshold and no throughput or wall-clock speedup is claimed from it."
+
+  # Campaign sidecar sections, provenance and links.
+  for want_prefix in \
+    "## Provenance" \
+    "## Host shape and toolchain" \
+    "## Build state" \
+    "## Measurement windows" \
+    "## Load ranges" \
+    "## Setup — replay recipe and preflight" \
+    "## Exact commands" \
+    "## Coverage and file index" \
+    "## Observed results" \
+    "## Decision" \
+    "## Next-bottleneck decision note" \
+    "## Limits and residual findings"; do
+    if [ "$(grep -Fxc -- "$want_prefix" "$inject_campaign" || true)" -ne 1 ]; then
+      assertion_failed "campaign sidecar heading missing or repeated: [$want_prefix]"
+    fi
+  done
+  local cbase_line chead_line
+  cbase_line="$(grep -m1 '^- \*\*Measured base commit:' "$inject_campaign" || true)"
+  chead_line="$(grep -m1 '^- \*\*Measured head commit:' "$inject_campaign" || true)"
+  inject_expect_literal "campaign sidecar base commit line" "$cbase_line" "$inject_base_full"
+  inject_expect_literal "campaign sidecar base commit short" "$cbase_line" "$inject_base_short"
+  inject_expect_literal "campaign sidecar head commit line" "$chead_line" "$inject_head_full"
+  inject_expect_literal "campaign sidecar head commit short" "$chead_line" "$inject_head_short"
+  inject_expect_literal "campaign sidecar host" "$campaign_flat" "shared host $(inject_bt guanyin)"
+  inject_expect_literal "campaign sidecar device" "$campaign_flat" "AMD Ryzen 9 7950X3D 16-Core Processor"
+  inject_expect_literal "campaign sidecar systemd-run scope" "$campaign_flat" "systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0"
+  inject_expect_literal "campaign sidecar no cloud" "$campaign_flat" "no cloud worker"
+  for seg in \
+    "bench/results/c275-profile-harness-3bd6967.sh" \
+    "bench/results/c275-cpu-probe.py" \
+    "bench/results/c275-buckets.py" \
+    "bench/results/lock-hotpath-harness-14a0ea4.sh" \
+    "bench/results/callgrind-p280-f6d09da.txt" \
+    "bench/results/cpu-p280-f6d09da.txt" \
+    "bench/results/echo-p280-paired.txt" \
+    "bench/results/campaign-p280-f6d09da.md" \
+    "bench/results/p280-formal-impact.md" \
+    "bench/results/profile-p280-base-async-w{1,2,4,8}.txt" \
+    "bench/results/profile-p280-head-async-w{1,2,4,8}.txt"; do
+    inject_expect_literal "campaign sidecar reference [$seg]" "$campaign_flat" "$seg"
+  done
+  inject_expect_literal "campaign sidecar decision keep" "$campaign_flat" "**Keep.**"
+  inject_expect_literal "campaign sidecar chosen next target" "$campaign_flat" "Chosen next target:"
+  inject_expect_literal "campaign sidecar remeasurement trigger" "$campaign_flat" "Remeasurement trigger:"
+  inject_expect_regex_i "campaign sidecar no claim wording" "$campaign_flat" \
+    'no[^.]{0,100}throughput[^.]{0,120}timing[[:space:]]+threshold'
+
+  # Formal-impact disposition rows and docs P280.5 reference.
+  local fcount
+  fcount="$(grep -F "| $(inject_bt LeanIn/Sched/Executor.lean) |" <<< "$formal_text" | grep -c . || true)"
+  if [ "$fcount" -ne 3 ]; then
+    assertion_failed "formal-impact disposition has $fcount rows for LeanIn/Sched/Executor.lean, expected 3"
+  fi
+  for surface in wake-waiter owner-stop-close-drain handoff; do
+    want_prefix="| $(inject_bt LeanIn/Sched/Executor.lean) | $(inject_bt "$surface") | $(inject_bt 'semantics preserved + matching controls') |"
+    if ! grep -Fq -- "$want_prefix" <<< "$formal_text"; then
+      assertion_failed "formal-impact disposition missing required row [$want_prefix]"
+    fi
+  done
+  inject_expect_literal "docs P280.5 formal-impact path" "$flat_p280_5" "bench/results/p280-formal-impact.md"
+  seg="three $(inject_bt 'semantics preserved + matching controls') rows for $(inject_bt LeanIn/Sched/Executor.lean) on $(inject_bt wake-waiter), $(inject_bt owner-stop-close-drain) and $(inject_bt handoff)"
+  inject_expect_literal "docs P280.5 formal-impact summary" "$flat_p280_5" "$seg"
+
+  # P280.6 required prior-evidence citations, decision note, trigger, limits and no-claim wording.
+  inject_expect_regex "docs P280.6 C275 citation" "$flat_p280_6" \
+    'C275.{0,120}3bd6967.{0,220}5\.31→44\.30 µs/request.{0,120}10,698→33,862'
+  inject_expect_literal "docs P280.6 C275 CPU range" "$flat_p280_6" "5.31→44.30 µs/request"
+  inject_expect_literal "docs P280.6 C275 Ir range" "$flat_p280_6" "10,698→33,862"
+  inject_expect_regex "docs P280.6 E276 citation" "$flat_p280_6" \
+    'E276.{0,120}eece6363.{0,120}425a9b5.{0,220}−21\.08%.{0,80}−19\.55%.{0,140}−8\.38%.{0,80}−9\.14%.{0,120}no wall-clock claim'
+  inject_expect_literal "docs P280.6 E276 w8 main" "$flat_p280_6" "−21.08%"
+  inject_expect_literal "docs P280.6 E276 w4 main" "$flat_p280_6" "−8.38%"
+  inject_expect_regex "docs P280.6 sc-http-lean citation" "$flat_p280_6" \
+    'sc-http-lean.{0,80}h2-shared-n.{0,180}23\.3k.{0,80}n=1.{0,80}29\.4k.{0,80}n=2.{0,80}28\.7k.{0,80}n=4.{0,100}13\.4k.{0,80}n=8'
+  inject_expect_literal "docs P280.6 sc-http-lean external context" "$flat_p280_6" "external downstream context only"
+  inject_expect_literal "docs P280.6 sc-http-lean provenance limit" "$flat_p280_6" "not available in this repository"
+  inject_expect_literal "docs P280.6 sc-http-lean not locally measured" "$flat_p280_6" "not locally re-measured here"
+  inject_expect_literal "docs P280.6 sc-http-lean no local commit" "$flat_p280_6" "no local commit attribution"
+  inject_expect_literal "docs P280.6 decision note heading" "$flat_p280_6" "Next-bottleneck decision note"
+  seg="$(inject_bt 'LaneProvenance.currentLane?') global $(inject_bt 'Std.Mutex (List LaneEntry)') lookup (inclusive $(inject_commas "$h_lane_incl") Ir / ${h_lane_pct}% of $(inject_commas "$head_w8_total"); self $(inject_commas "$h_lane_self"), $(inject_commas "$h_lane_calls") calls; ${h_lane_helpers_phrase})"
+  inject_expect_literal "docs P280.6 lane lookup and helper self Ir" "$flat_p280_6" "$seg"
+  seg="residual shared-inject work ($(inject_bt tryPushInjectRaw) redArg inclusive $(inject_commas "$h_try_redarg_incl"); $(inject_bt popInject) redArg inclusive $(inject_commas "$h_pop_redarg_incl"); lambda self $(inject_commas "$h_try_lam_self") and $(inject_commas "$h_pop_lam_self"))"
+  inject_expect_literal "docs P280.6 residual shared-inject values" "$flat_p280_6" "$seg"
+  seg="per-item refcount/marking/allocation ($(inject_bt lean_mark_mt) self $(inject_commas "$h_mark_self") / ${h_mark_pct}%, $(inject_bt lean_dec_ref_cold) self $(inject_commas "$h_dec_self") / ${h_dec_pct}%, $(inject_bt mi_free) $(inject_commas "$h_mi_self") / ${h_mi_pct}%, $(inject_bt lean_alloc_small_object_core) $(inject_commas "$h_alloc_self") / ${h_alloc_pct}%, $(inject_bt lean_alloc_object) $(inject_commas "$h_alloc_obj_self"), $(inject_bt Deque.push) $(inject_commas "$h_push_self"), $(inject_bt Deque.pop) $(inject_commas "$h_pop_self"), $(inject_bt stealInto) $(inject_commas "$h_steal_self"))"
+  inject_expect_literal "docs P280.6 per-item refcount/marking/allocation values" "$flat_p280_6" "$seg"
+  seg="cross-carrier loop-context handoff residual ($(inject_bt ctx_acquire) self $(inject_commas "$h_ctx_acq_self") / inclusive $(inject_commas "$h_ctx_acq_incl"), $(inject_commas "$h_ctx_acq_calls") calls; $(inject_bt ctx_owner_check) $(inject_commas "$h_ctx_owner_self") / $(inject_commas "$h_ctx_owner_incl"); $(inject_bt ctx_release) $(inject_commas "$h_ctx_rel_self") / $(inject_commas "$h_ctx_rel_incl"); $(inject_bt np_uv_ctx_wheel_wake) $(inject_commas "$h_wheel_self") / $(inject_commas "$h_wheel_incl"); $(inject_bt CarrierLoop.driveOnce) self $(inject_commas "$h_drive_self") / inclusive $(inject_commas "$h_drive_incl"); $(inject_bt carrierShift) $(inject_commas "$h_carrier_self"))"
+  inject_expect_literal "docs P280.6 cross-carrier loop-context handoff values" "$flat_p280_6" "$seg"
+  inject_expect_regex "docs P280.6 chosen next target" "$flat_p280_6" \
+    'Chosen next target:.{0,220}LaneProvenance\.currentLane\?'
+  inject_expect_literal "docs P280.6 prior #261" "$flat_p280_6" "#261"
+  inject_expect_literal "docs P280.6 prior #188" "$flat_p280_6" "#188"
+  inject_expect_regex "docs P280.6 remeasurement trigger" "$flat_p280_6" \
+    'Remeasurement trigger:.{0,160}re-measure these P280 rows on a fresh clean base/head archive pair whenever'
+  inject_expect_literal "docs P280.6 remeasurement harnesses" "$flat_p280_6" "committed harnesses change"
+  inject_expect_regex_i "docs P280 limits instruction not wall timing" "$flat_p280" 'instruction (shares|counts) are not wall timing'
+  inject_expect_regex_i "docs P280 limits perf user-space" "$flat_p280" 'perf cpu-clock samples are user-space self-time symbols only'
+  inject_expect_literal "docs P280 limits not paired ratios" "$flat_p280" "not paired ratios"
+  inject_expect_regex_i "docs P280 limits single-session" "$flat_p280" 'single-session'
+  inject_expect_regex_i "docs P280 limits ranges cross 1" "$flat_p280" 'ranges cross 1'
+  inject_expect_regex_i "docs P280 limits no node/tokio" "$flat_p280" 'no node/tokio'
+  inject_expect_regex_i "docs P280 limits shared host" "$flat_p280" 'shared host'
+  inject_expect_regex_i "docs P280 limits timing threshold negated" "$flat_p280" 'no[[:space:]]+timing[[:space:]]+threshold[[:space:]]+is[[:space:]]+asserted'
+  inject_expect_regex_i "docs P280 no throughput/timing claim" "$flat_p280" 'no[^.]{0,100}throughput[^.]{0,100}timing[[:space:]]+threshold'
+  inject_expect_literal "docs P280.6 limits wording" "$flat_p280" \
+    "no throughput speedup, wall-clock claim or timing threshold is made"
+  if inject_has_forbidden_claim "$flat_p280"; then
+    assertion_failed "docs P280 contains an affirmative speedup or timing-threshold claim" \
+      "$(grep -Ein -- "$inject_forbidden_claim_pattern" <<< "$flat_p280" | head -n1)"
+  fi
+  if inject_has_forbidden_claim "$campaign_flat"; then
+    assertion_failed "campaign sidecar contains an affirmative speedup or timing-threshold claim" \
+      "$(grep -Ein -- "$inject_forbidden_claim_pattern" <<< "$campaign_flat" | head -n1)"
+  fi
+
+  printf 'INJECT-EVIDENCE: Then holds — P280 record, raw callgrind/perf/CPU/paired records, campaign sidecar, formal-impact rows and required citations verified\n'
+}
+
 if [ "$scenario" = "EVIDENCE" ]; then
   run_evidence_pin
+  exit 0
+fi
+
+if [ "$scenario" = "INJECT-EVIDENCE" ]; then
+  run_inject_evidence_pin
   exit 0
 fi
 
@@ -1703,7 +3045,7 @@ fi
 run_parser_selftest
 
 if [ "$scenario" = "all" ]; then
-  for c in LH1 LH2 LH3 LH4 LH5; do
+  for c in LH1 LH2 LH3 LH4 LH5 LH6; do
     run_one_case "$c"
   done
   exit 0

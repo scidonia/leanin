@@ -32,26 +32,21 @@ The four totals over the scope are:
 | M1 | 209 |
 | M2 | 213 |
 | M3a | 675 |
-| M3b | 426 |
+| M3b | 429 |
 
-Sum of the four marker-line counts: 1523.
+Sum of the four marker-line counts: 1526.
 
-### Re-pin (2026-12-20) — merged A271/P270/L268 collector census
+### Re-pin (2026-12-20) — merged v0.27.1 patch and 0.28 refinement slices
 
-The merged collector includes the pinned-cell concrete refinement fixture
-`tests/pinned-cell-core-refinement-contract.sh`, the lane-handoff SPSC concrete refinement fixture
-`tests/spsc-core-refinement-contract.sh`, and the runtime-boundary contract fixture
-`tests/runtime-boundary-contract.sh`, measured with the unchanged detector over
-`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C` (197 scope files).
-Measured final totals: `197 209 213 675 426`. Old -> new pinned values: M1 `209 -> 209`, M2
-`199 -> 213`, M3a `675 -> 675`, M3b `426 -> 426`, sum `1509 -> 1523`. The provenance is:
-`tests/pinned-cell-core-refinement-contract.sh` contributes `0/8/0/0` (M2 +8),
-`tests/spsc-core-refinement-contract.sh` contributes `0/6/0/0` (M2 +6), and
-`tests/runtime-boundary-contract.sh` contributes `0/0/0/0`; the three fixtures are the 195th, 196th
-and 197th scope files and account for the whole M2 +14 delta, with M1, M3a and M3b unchanged. The
-old values remain recorded above and in the earlier re-pin history as withdrawn rather than erased.
-The detector, affirmative needles, ported files and migrated-surface arms are unchanged and still
-hold. Measured on 2026-12-20; `DC1` exits 0 with `M1=209 M2=213 M3a=675 M3b=426`.
+The merged collector combines the A271/P270/L268 0.28 census (197 scope files; M1=209 M2=213
+M3a=675 M3b=426) with the P280 LH6 focused regression control and the v0.27.1 patch history.
+Measured final totals: `209/213/675/429` (sum `1526`). Provenance: the pinned-cell refinement
+fixture contributes M2 +8; the SPSC refinement fixture contributes M2 +6; `LeanIn/Test/Control.lean`
+LH6 adds M3b +3 (`wakeProgram`, `multiProgram` and `chanProgram`), while M1/M2/M3a stay 209/213/675.
+The v0.27.1 patch's D279 interpreter-loader fixtures and docs add no marker lines. The prior
+1523/1512 and 1509 totals remain recorded above as withdrawn rather than erased; the detector,
+affirmative needles, ported files and migrated-surface arms are unchanged and still hold.
+Measured on 2026-12-20; `DC1` exits 0 with `M1=209 M2=213 M3a=675 M3b=429`.
 
 ### Re-pin (2026-12-19) — E276 shared-push wake elision merged collector census
 

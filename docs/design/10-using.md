@@ -20,6 +20,26 @@ Read this as one loop/executor pair serving inbound connections and driving outb
 
 `Runtime.serveShared` runs a `Conn -> Shared` body. The downstream pool is a separate API over the same `lp`/`e`; its `controls` factory is not a per-request `sendBounded` stop or deadline argument.
 
+## Interpreter loading
+
+`lake env lean --run` needs LeanIn's native symbols in the Lean interpreter, and one loader entry is the whole
+invocation. Build the self-contained shared library once with `lake build LeanIn:shared`:
+
+```sh
+nix develop -c lake build LeanIn:shared
+nix develop -c lake env lean --load-dynlib=<LeanIn package>/.lake/build/lib/libleanin_LeanIn.so --run <file.lean>
+```
+
+`libleanin_LeanIn.so` links the package's production native archives (`netuv`, `pinned_cell`,
+`lane_handoff_common`, `lane_handoff_mpsc`, `lane_handoff_spsc`, `sync_core`) directly and declares no LeanIn
+native-library `NEEDED` entry, so no separate native-library list or load order is needed. A downstream Lake
+package builds the dependency with `nix develop -c lake build @leanin/LeanIn:shared` and passes that package's
+`.lake/build/lib/libleanin_LeanIn.so`; the invocation works from arbitrary downstream package and benchmark
+directories and from a copied closure holding only `libleanin_LeanIn.so` and the `.olean` tree. No `LD_PRELOAD`
+or symbol-interposition step is involved, compiled executables keep their existing static-archive links, and a
+missing or unreadable loader path fails the run loudly. The focused contract is
+[`tests/interpreter-loader-contract.md`](../../tests/interpreter-loader-contract.md) (`NL1`–`NL4`).
+
 ## References
 
 The caller-owned serving entry point and composition are in [`docs/interface.md`](../interface.md); the transport stop/deadline contract is in [`docs/transport.md`](../transport.md); the authoring surface is in [`docs/async-guide.md`](../async-guide.md).

@@ -73,6 +73,17 @@ One gotcha, because it looks like a code failure when it happens: the flake's `l
 
 `lake build` also prints the `#print axioms` audit from `LeanIn/Theory/Bridge.lean`, reporting what the model's theorems rest on: the pure-model theorems rest on Lean's `propext`, `Quot.sound` and `Classical.choice`, and the bridge theorems additionally name the primitive specifications they consume as axioms (`clock_spec`, `lock_spec`, `unlock_spec`, `wait_spec`, `notifyOne_spec`, `notifyAll_spec`) — the trusted base that [`docs/proof-strategy.md`](docs/proof-strategy.md) describes.
 
+## Interpreter loading
+
+The Lean interpreter runs `@[extern]` declarations through a shared library. Build LeanIn's self-contained interpreter entry once, then run a Lean file with one `--load-dynlib` argument; no per-library list or load order is needed:
+
+```sh
+nix develop -c lake build LeanIn:shared
+nix develop -c lake env lean --load-dynlib=.lake/build/lib/libleanin_LeanIn.so --run <file.lean>
+```
+
+`libleanin_LeanIn.so` folds the package's production native archives (`netuv`, `pinned_cell`, `lane_handoff_common`, `lane_handoff_mpsc`, `lane_handoff_spsc`, `sync_core`) into one library with no LeanIn native-library `NEEDED` entries. A downstream Lake package builds it with `lake build @leanin/LeanIn:shared` and passes that package's `.lake/build/lib/libleanin_LeanIn.so` to `lake env lean --load-dynlib=... --run ...`; a copied closure holding only `libleanin_LeanIn.so` and the `.olean` tree runs without sibling native libraries, and a missing or unreadable loader path fails the run loudly. The contract is [`tests/interpreter-loader-contract.md`](tests/interpreter-loader-contract.md) (`NL1`–`NL4`; run one with `nix develop -c bash tests/interpreter-loader-contract.sh NL1`).
+
 ## Run
 
 Each executable builds on demand. No LeanIn executable serves HTTP: the `server`, `stdServer`, `hello`, `h1bench`, `stdEcho`, `streamEcho`, `dispatchBench`, `stdBench`, `compatProbe` and `h1Target` programs were removed in 0.11.0 with the library target, handler layer and benchmark harness they were built for.
@@ -94,6 +105,7 @@ nix develop -c bash tests/machine-await-contract.sh MA1     # pinned-body machin
 nix develop -c bash tests/compiled-item-guard-contract.sh CIG1  # compiled awaited-item guard for raw IO step throws from awaited caller-supplied Task.Async ops (CIG1–CIG4)
 nix develop -c bash tests/worker-observation-contract.sh WO1  # task-op worker and owner-lane observations (WO1–WO6)
 nix develop -c bash tests/native-sync-contract.sh NS1       # native sync cores and public Task.Sync boundary (NS1–NS4, NS6, stress)
+nix develop -c bash tests/interpreter-loader-contract.sh NL1  # self-contained interpreter loader and downstream/copied-closure runs (NL1–NL4)
 nix develop -c bash tests/sync-core-channel-trace-contract.sh CCT1  # sync_core channel C trace driver vs concrete model (CCT1–CCT6)
 nix develop -c bash tests/pinned-cell-core-refinement-contract.sh PCC1  # pinned-cell owner/foreign queue C trace driver vs concrete model (PCC1–PCC7)
 nix develop -c bash tests/spsc-core-refinement-contract.sh SPR1  # lane-handoff SPSC arm/doorbell C trace driver vs concrete model (SPR1–SPR6)
@@ -218,6 +230,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/releases/0.26.0.md`](docs/releases/0.26.0.md)               | The 0.26.0 release record: ordinary direct delivery, allocation/lock follow-ups, native-registration triage and pinned caller-owned serving |
 | [`docs/releases/0.26.1.md`](docs/releases/0.26.1.md)               | The 0.26.1 patch record: raw-registry overflow fast-out and settled withdrawal skip (#261 slice A) |
 | [`docs/releases/0.27.0.md`](docs/releases/0.27.0.md)               | The 0.27.0 release record: bounded formal freeze, native-verification spikes, capacity profile, dispatch/wake optimization and stop-drain fix |
+| [`docs/releases/0.27.1.md`](docs/releases/0.27.1.md)               | The 0.27.1 patch record: self-contained interpreter loader and shared-executor inject-cell optimization |
 | [`ROADMAP-0.14.md`](ROADMAP-0.14.md)                               | The 0.14.0 plan: the stream abstraction, pipes and subprocess stdio, and the accept-time pinning work                               |
 | [`docs/decisions.md`](docs/decisions.md)                           | D0–D39 plus the R1 rider, all closed, each with its evidence — and the limits each entry leaves open                                |
 | [`docs/channels.md`](docs/channels.md)                             | The bounded channel mailbox pattern, its native core, owner-route wake and sibling handoffs                                          |
@@ -237,6 +250,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`tests/spsc-core-refinement-contract.md`](tests/spsc-core-refinement-contract.md) | The test-only C trace driver and differential conformance harness for the lane-handoff SPSC concrete model (SPR1–SPR6) |
 | [`tests/pinned-cell-core-refinement-contract.md`](tests/pinned-cell-core-refinement-contract.md) | The test-only C trace driver and differential conformance harness for the pinned-cell owner/foreign queue concrete model (PCC1–PCC7 and base) |
 | [`tests/formal-impact-contract.md`](tests/formal-impact-contract.md) | Native-seam formal-impact coverage map and disposition checks (FI1–FI2)                                                           |
+| [`tests/interpreter-loader-contract.md`](tests/interpreter-loader-contract.md) | Self-contained `libleanin_LeanIn.so` interpreter loading, downstream/benchmark directories, copied closures and the missing-loader failure (NL1–NL4) |
 | [`tests/compiled-item-guard-contract.md`](tests/compiled-item-guard-contract.md) | Compiled awaited-item guard for raw IO step throws (CIG1–CIG4)                                                              |
 | [`tests/worker-observation-contract.md`](tests/worker-observation-contract.md) | Public `Task.Async` worker and owner-lane observations: live carrier identity, unbound/synthetic `none`, rebound continuation, pinned monadic/compiled parity and the non-pinned compiled limit (WO1–WO6) |
 | [`tests/pinned-placement-entry-contract.md`](tests/pinned-placement-entry-contract.md) | Public pinned-lane placement entry from unpinned `Task.EAsync` and `Shared` steps: current/explicit start, typed refusals, owner-lane body invariants, settlement and cancel/drop/stop semantics, and no connection (PE1–PE13) |
@@ -292,4 +306,5 @@ Copyright 2026 Scidonia Limited.
 - **0.26.0** — echo profile follow-ups and pinned caller-owned serving: ordinary `serveShared` direct delivery and the #232 S2 non-material decision (#254), compiled async allocation/refcount reductions (#255), lock/syscall and executor hot-path occupancy mirrors (#256), native-registration expectation triage (#248), and the public `Runtime.servePinned` caller-owned serve entry for `PinnedConn` bodies (#259). Released as `v0.26.0` ([`docs/releases/0.26.0.md`](docs/releases/0.26.0.md)).
 - **0.26.1** — raw-registry overflow fast-out and settled withdrawal skip (#261 slice A): `np_ctx_raw_take_t` fast-outs on an empty overflow pool with occupancy accounting/check, and withdrawable raw actions skip the exact-ticket native take after a synchronous settled marker. Patch release; no public API change. Released as `v0.26.1` ([`docs/releases/0.26.1.md`](docs/releases/0.26.1.md)).
 - **0.27.0** — bounded abstract lower-layer freeze with concrete `sync_core` channel model and C trace conformance (#264/#265), formal-impact map (#274), Sealean and machine-entry NO-GO spikes (#273/#188), 64-connection capacity profile (#275), shared-executor dispatch/wake reduction (#276), stop-drain fix (#247), and the v0.26.1 raw-registry patch. Released as `v0.27.0` ([`docs/releases/0.27.0.md`](docs/releases/0.27.0.md)).
+- **0.27.1** — patch: self-contained `libleanin_LeanIn.so` interpreter loading (#279) and post-E276 shared-executor inject-cell optimization with 64-connection evidence (#280). Patch-class only; no public API/semantic change. Released as `v0.27.1` ([`docs/releases/0.27.1.md`](docs/releases/0.27.1.md)).
 - **0.16.0** - scoped spawn: `Process.withSpawn`/`withSpawnPinned` brackets guarantee kill-then-await on every exit path, making the live-child release refusal structurally impossible for scoped spawns (#171); the `select!` sugar desugars heterogeneous branches onto the homogeneous select (#167); `Runtime.withDeadline` races a deadline with full-protocol loser cancellation (#168); and `Registry.cancelAll` cancels all members with exactly-once cleanup held under a two-carrier race (#169). Released as `v0.16.0` ([`docs/releases/0.16.0.md`](docs/releases/0.16.0.md)).
