@@ -27,10 +27,10 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 159-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 161-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
-# stop-drain-owned paths, the 55 baseline branch paths already changed at base eece636, the 14 E276
-# evidence paths and the 14 P280 evidence paths); without `.git`
+# stop-drain-owned paths, the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths
+# already changed at base eece636, the 14 E276 evidence paths and the 14 P280 evidence paths); without `.git`
 # metadata it runs the file
 # and symbol checks only.
 #
@@ -1166,10 +1166,10 @@ run_scope_pin() {
   done
   scope_expect_lineset "$scope_netuv" "uv_async_send" 23 \
     "1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8" "submission wake uv_async_send"
-  scope_expect_lineset "$scope_netuv" "direct" 236 \
-    "4fff32526942face3d642c4d142517c3040641840876b8c8bd2cc09a27d36b2f" "D254 direct token"
-  scope_expect_lineset "$scope_io" "direct" 212 \
-    "3f584e0f2c5c8af2bb125c1450995310b20d23afcf9f705406a93d57f3085ada" "D254 direct token"
+  scope_expect_lineset "$scope_netuv" "direct" 295 \
+    "2e447e7097bdeeafd9d106c976d1b8d1d1b042158ab2a4686bdbdfd1164ff138" "D254 direct token"
+  scope_expect_lineset "$scope_io" "direct" 215 \
+    "927ab6a8630b53e62b9f3218f1b41be3594762df41a488265419acdfe92aeda9" "D254 direct token"
   scope_expect_lineset "$scope_io" "setDelivery" 15 \
     "bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed" "D254 setDelivery token"
   scope_expect_lineset "$scope_netuv" "direct_entry_t" 12 \
@@ -1209,7 +1209,7 @@ isDirectTicket|b1daa6c7bb045b138282365a19bb88fb1a63fbc8f128aa066ff665e3158ad096
 directOpRead|077cea64e3c87c192d9e82f9c1d1c20f0b9290bf983cb57bf5797df329d5d9ed
 directOpWrite|20676807d4ae2c64a59645a6bc39ce917e34c62961aaca14c39017fe12bb4471
 DirectPoll|624117db4803b1341ecc9cbea94d5e916cbc0ad383dc75f1377a0eab9b9fa964
-drainDirectOn|ff4c2b2a72f124c7003073fc1100984cdb4573bf54201e2515537125c99b2e8e
+drainDirectOn|185bba4a0b4b6c039218ca0830904326299258a2cd5efe24662ef049f647a8a7
 connDirectView|c487beb6a54e96cb2a6d415a4b22836226bbe795c9c12b9d896f60fe61ac1e8c
 Conn.setDelivery|e2558487669dd9fd3abc32ada30f21800ee4c7b5054616a0bac1196e94fdcbe8
 CarrierLoop.directOpCounts|0d1b06000d42bb3833552f8ed610cc7fd1914559f3904452b44783a269bff9a4
@@ -1246,26 +1246,30 @@ direct_mint_stamp|a99c424d08faa8bc02e0235a35085acab0c90ca639bb7f540a8b306b8bd482
 direct_insert_checked_locked|eff38c9d9da5f683b21d04c59168f411af09e56f0013aed2f9f9d1c4258f08b5
 direct_remove_slot_dec|48f6987020f262eb222cc95db360ec731b3bbca1ac5dc1fb8e1ec7b0b63adfe2
 direct_drain|2c488c614a243f77521410f3caba1df352bb70783ffa7591306440d2ab803bcd
-np_ctx_direct_stamp|7c2623271d62fdde1e1b6160e428a52ed509def5cf0142c82c04cbe1542e0627
-np_ctx_direct_register|bc0c9815fd7c6e5970195433bc68488b4347201c1d7d505754230c3fd93f894c
-np_ctx_direct_take|4cb8e3a6a75950b6c51e1b6c2cbcef566b305c1883c06a0cf5f30aa1375a7a7a
-np_ctx_direct_clear|fb432c190db05d681468f9e633219424bffa2906b5f2298e5e0fd89723c9f315
-np_ctx_direct_take_all|e474da592a313749f1e16b4454d170875c95157c9895bd6afcd78bcd20d75913
-np_ctx_direct_live|45869aad9fcfb645ded072d1227af3641d34833c6de480dbf1b766c6db210988
-np_ctx_direct_next_deadline|ab30c5d8e292c9075b244a5cb3d52115ed9fc6192d61a5f37d55d7ad98d9daea
-np_ctx_direct_sweep|45459df624c77fc586abe69a5ca9443bebb60dde67019703e3fe81ac5bd3b468
+np_ctx_direct_stamp|7aa4f00383bc9ed503374f23c47c6e68c588b471033ae4f6a14b6438a8499a31
+np_ctx_direct_register|124abc04b94e3eba71f2c7c9b74db69cac7b05c6ba8d11b07578e023ddb0e198
+np_ctx_direct_take|9821800754e4b155e9d9941eabe08ba0ba334c5a0d2d460c7f05376f9fd59f13
+np_ctx_direct_clear|0319bdbc998d6f222ae8fba9ea74626996b5ab2d85dba46ec19479c612ab3217
+np_ctx_direct_take_all|43de2ae7631907baf8040e810e4b02c15bd0469e103a5d07510e797940d4d79a
+np_ctx_direct_live|16402575f97769a929b6cb73cdd35bdc5d8ed60e9c9dea1a959063b4b96b5084
+np_ctx_direct_next_deadline|64b28f0bab9bb092a94e8b876593a80233af911ba47a2d7d1ae7fd91803e3598
+np_ctx_direct_sweep|23030a23b869ce5db231ceb45e584b720a17a0edf748f0d81f8cdf89af5170a1
 direct_counts_result|13fc8173da5c9319bb75dfa6ee3720225d4b634b6215e1b66981dd1703e798de
 np_ctx_direct_counts|5c51a9060bcaf43d08691bd81b99c56e77c798e0bf05be2b7fe5b92d71893fb3
 np_ctx_direct_note_fallback|36fcf0b009c5ce4c1fa4ad40d38b9e207889b7aedf1aac15d2d250d2ba32f41f
-direct_admit_ctx|d5a85f7b7a68b1c6a6dd473a135887c7dde1ff7c3fadc9c0f5525d4d072eba46
-np_ctx_direct_read|3c900d8aa6203e92fae8a09ce6d81222db5d16b93ad3fe8d02144822677c2e12
+direct_gate_enter|f621e960106256e5d57fdda818f023578f100b18b56ef474f50707ff40132b1b
+direct_gate_leave|8f3fc846aaf6b437b79c342880f969883d3bd0d911a5874d4ba4a480b310ac3a
+direct_gate_reset|4d099aad23ef3a246e63b7a98f10681843fa70daf216e2767bcf7ee15fe8c850
+direct_admit_ctx|ee4fd509605cf35a61a2752c1590f93ae18d3e751cc6a82dd81fa29039fa1fdf
+direct_admit_release|fb529500b459bb6d6f2fe3000904b96075a9717b7088754f73a0e0d7df8842b0
+np_ctx_direct_read|4cd1b3c064263bdc87cb76a1eebe711b531b417356390befe6b6f4a5a4f86fc3
 direct_copy_bytes|5cf05c397d372592178e039d9ee3b6b475f21576d0d933c3e02acbbfd884e120
 direct_copy_chunks|812fe9f006c531cdb55d7f47f8591722e25387449b8ebac284b63c82c70c8361
 direct_push_writev|eeb1b3acdb6a2811c3252e7eeeb444d4e66a38fd44fc0d3848a2ea2d16435fd1
-np_ctx_direct_write|5bccabacba09aeccd2d101ddb1c448f0d695c7fdf27bf091095a78c0eff68f88
-np_ctx_direct_writev|2bff866e293527e8a62cc0f688de8405f7bfd5d7cdd607c351849d840a05e346
+np_ctx_direct_write|b93498aecab677eb130250ca8df51d698b5010a4af28c357c71fb266d2b8a936
+np_ctx_direct_writev|2aa193fb979c68bc7c0e265f19d1bb81830e64b89d7d8ade6f6af328094f1cc2
 direct_poll_result|208581dc3ff9a7263b836f5cdec65ce3afd6489eee4dd38ef5d2cf7d1ad2abcc
-np_ctx_direct_poll|3ea704c8a40bdabcaf6fe2fc3e8d596563fcaa1cb696b73c0c14fdb03278ac51
+np_ctx_direct_poll|fee7cc9e308492dad0ecd5b6c4808f2d2f0e41d051250979e36e1407add9dbfb
 NETUVDIRECT
   while IFS='|' read -r fn want_sha; do
     [ -n "$fn" ] || continue
@@ -1466,6 +1470,8 @@ IODIRECTCALLERS
     scope_allow[tests/native-registration-contract.md]=1
     scope_allow[tests/native-registration-contract.sh]=1
     scope_allow[tests/native-registration-driver.c]=1
+    scope_allow[tests/raw-vm-multi-carrier-contract.md]=1
+    scope_allow[tests/raw-vm-multi-carrier-contract.sh]=1
     scope_allow[tests/pinned-caller-owned-serve-contract.md]=1
     scope_allow[tests/pinned-caller-owned-serve-contract.sh]=1
     scope_allow[LeanIn/Model/PinnedCellCore.lean]=1

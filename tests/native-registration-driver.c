@@ -109,6 +109,7 @@ extern lean_object *np_ctx_raw_register_t(uint64_t handle, uint32_t conn, uint32
                                           lean_object *k);
 extern lean_object *np_ctx_raw_count(uint64_t handle);
 extern lean_object *np_ctx_raw_take(uint64_t handle, uint32_t idx, uint32_t op);
+extern lean_object *np_ctx_raw_take_t(uint64_t handle, uint32_t conn, uint32_t op, uint64_t ticket);
 extern lean_object *np_ctx_raw_live(uint64_t handle);
 extern int __real_pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex);
 extern void __real_uv_cond_wait(void *cond, void *mutex);
@@ -966,6 +967,33 @@ static lean_object *cb_m1(lean_object *a) { (void)a; return lean_box(0); }
 static lean_object *cb_m2(lean_object *a) { (void)a; return lean_box(0); }
 static lean_object *cb_m3(lean_object *a) { (void)a; return lean_box(0); }
 static lean_object *cb_m4(lean_object *a) { (void)a; return lean_box(0); }
+static lean_object *cb_m5(lean_object *a) { (void)a; return lean_box(0); }
+
+/* The one multi-threaded predicate NR32 uses for every before/after reading: the included Lean header's
+ * `lean_is_mt`, which reports the negative reference-count mark `lean_mark_mt` sets on a shared object. */
+static int mt_of(lean_object *k) {
+  if (k == NULL || lean_is_scalar(k)) return 0;
+  return lean_is_mt(k) ? 1 : 0;
+}
+
+typedef struct { uint32_t ok; uint32_t some; long fun; int mt; } mt_take_info;
+
+/* Observe a raw-take result while its returned closure is still live: presence, function pointer and MT
+ * mark, read with the same predicate as the Given controls. */
+static mt_take_info observe_mt_take(lean_object *r) {
+  mt_take_info out = {0, 0, -1, 0};
+  if (!lean_io_result_is_ok(r)) { lean_dec(r); return out; }
+  lean_object *v = (lean_object *)lean_io_result_take_value(r);
+  out.ok = 1;
+  if (!lean_is_scalar(v) && lean_ptr_tag(v) == 1) {
+    lean_object *k = (lean_object *)lean_ctor_get(v, 0);
+    out.some = 1;
+    if (lean_is_closure(k)) out.fun = (long)(uintptr_t)lean_closure_fun(k);
+    out.mt = mt_of(k);
+  }
+  lean_dec(v);
+  return out;
+}
 
 /* The raw-take result's optional closure function pointer; -1 when empty. */
 static long take_fun(lean_object *r) {
@@ -2693,6 +2721,55 @@ static int sel_nr28(void) {
   return 0;
 }
 
+/* --- NR32: accepted raw callbacks are marked multi-threaded -------------------------------------- */
+
+static int sel_nr32(void) {
+  uint64_t h = new_plain("NR32");
+  if (h == 0) return setup_fail("NR32 context", "np_uv_ctx_new returned 0");
+  lean_object *zero_k = mk_cb((void *)cb_m1);
+  lean_object *dup_k = mk_cb((void *)cb_m2);
+  lean_object *pri_k = mk_cb((void *)cb_m3);
+  lean_object *ovf_k = mk_cb((void *)cb_m4);
+  lean_object *leg_k = mk_cb((void *)cb_m5);
+  int zero_mt_before = mt_of(zero_k);
+  int dup_mt_before = mt_of(dup_k);
+  int pri_mt_before = mt_of(pri_k);
+  int ovf_mt_before = mt_of(ovf_k);
+  int leg_mt_before = mt_of(leg_k);
+  long pri_fun_before = (long)(uintptr_t)lean_closure_fun(pri_k);
+  long ovf_fun_before = (long)(uintptr_t)lean_closure_fun(ovf_k);
+  long leg_fun_before = (long)(uintptr_t)lean_closure_fun(leg_k);
+  rec("event=given|zeroMtBefore=%d|duplicateMtBefore=%d|primaryMtBefore=%d|"
+      "overflowMtBefore=%d|legacyMtBefore=%d",
+      zero_mt_before, dup_mt_before, pri_mt_before, ovf_mt_before, leg_mt_before);
+  /* The two refusal objects keep one extra reference so they remain live to inspect after the refused
+   * registration has released the reference it was handed. */
+  lean_inc(zero_k);
+  lean_inc(dup_k);
+  uint32_t pri_reg = ok_u32(np_ctx_raw_register_t(h, 1, 0, 101, pri_k));
+  uint32_t ovf_reg = ok_u32(np_ctx_raw_register_t(h, 1, 0, 102, ovf_k));
+  uint32_t leg_reg = ok_u32(np_ctx_raw_register(h, 2, 0, leg_k));
+  uint32_t zero_reg = ok_u32(np_ctx_raw_register_t(h, 1, 0, 0, zero_k));
+  uint32_t dup_reg = ok_u32(np_ctx_raw_register_t(h, 1, 0, 101, dup_k));
+  int zero_mt_after = mt_of(zero_k);
+  int dup_mt_after = mt_of(dup_k);
+  mt_take_info pri = observe_mt_take(np_ctx_raw_take_t(h, 1, 0, 101));
+  mt_take_info ovf = observe_mt_take(np_ctx_raw_take_t(h, 1, 0, 102));
+  mt_take_info leg = observe_mt_take(np_ctx_raw_take(h, 2, 0));
+  rec("event=then|zeroReg=%u|zeroMtAfter=%d|duplicateReg=%u|duplicateMtAfter=%d|"
+      "primaryReg=%u|primaryTake=%u|primaryMtAfter=%d|primaryFunBefore=%ld|primaryFunAfter=%ld|"
+      "overflowReg=%u|overflowTake=%u|overflowMtAfter=%d|overflowFunBefore=%ld|overflowFunAfter=%ld|"
+      "legacyReg=%u|legacyTake=%u|legacyMtAfter=%d|legacyFunBefore=%ld|legacyFunAfter=%ld",
+      zero_reg, zero_mt_after, dup_reg, dup_mt_after,
+      pri_reg, pri.some, pri.mt, pri_fun_before, pri.fun,
+      ovf_reg, ovf.some, ovf.mt, ovf_fun_before, ovf.fun,
+      leg_reg, leg.some, leg.mt, leg_fun_before, leg.fun);
+  lean_dec(zero_k);
+  lean_dec(dup_k);
+  free_ctx("NR32", h);
+  return 0;
+}
+
 /* --- pass-through event gate (NR1/NR5/NR6/NR7) ---------------------------------------------------- */
 
 extern lean_object *__real_np_uv_ctx_events(uint64_t handle);
@@ -3458,6 +3535,7 @@ static struct entry g_selectors[] = {
   {"NR17e", sel_nr17e}, {"NR17f", sel_nr17f},
   {"NR24", sel_nr24}, {"NR25", sel_nr25}, {"NR26", sel_nr26},
   {"NR27", sel_nr27}, {"NR28", sel_nr28},
+  {"NR32", sel_nr32},
   {NULL, NULL}
 };
 

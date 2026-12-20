@@ -787,7 +787,8 @@ working tree/index and untracked nonignored files.
 * **Invariant mapping.** `D254` direct-delivery: `direct` line sets in `c/netuv.c` and `LeanIn/Runtime/Io.lean`,
   `direct_entry_t` in `c/netuv.c`, `npCtxDirectPoll` in `LeanIn/Runtime/Io.lean`, and `setDelivery` in
   `LeanIn/Runtime/Io.lean` (absent in `c/netuv.c`), plus full-function block hashes for all direct-route
-  helper declarations and their caller/dispatch/completion blocks. `A255` codegen/allocation: the protected
+  helper declarations (including the direct teardown-gate helpers) and their caller/dispatch/completion blocks.
+  `A255` codegen/allocation: the protected
   hashes of `LeanIn/Async.lean` (the merged release/0.28.0 W283 value; the other eight protected files are at
   their `c4373a6` base hashes, and `LeanIn/Runtime/Basic.lean` is at the E276 digest),
   `LeanIn/Task/Basic.lean`, `LeanIn/Exe/DefuncEcho.lean` (and the remaining protected library/core files). Submission wakes: `uv_async_send` line set in `c/netuv.c`, zero occurrences in
@@ -796,9 +797,13 @@ working tree/index and untracked nonignored files.
 * **Token line-set invariants.** Sorted (`LC_ALL=C sort`) matching-line SHA-256 and exact line counts:
   - `c/netuv.c` `uv_async_send`: 23 lines, `1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
-  - `c/netuv.c` `direct`: 236 lines, `4fff32526942face3d642c4d142517c3040641840876b8c8bd2cc09a27d36b2f`;
-    `LeanIn/Runtime/Io.lean` `direct`: 212 lines, `3f584e0f2c5c8af2bb125c1450995310b20d23afcf9f705406a93d57f3085ada`
-    (includes the merged D254 doc-comment lines; direct function bodies stay byte-identical).
+  - `c/netuv.c` `direct`: 295 lines, `2e447e7097bdeeafd9d106c976d1b8d1d1b042158ab2a4686bdbdfd1164ff138`;
+    `LeanIn/Runtime/Io.lean` `direct`: 215 lines, `927ab6a8630b53e62b9f3218f1b41be3594762df41a488265419acdfe92aeda9`
+    (includes the merged D254 doc-comment lines plus the #287 direct teardown-gate comments and helpers,
+    including the direct drain-done publication in `c/netuv.c`, and the #286 teardown-aggregation lines in
+    `LeanIn/Runtime/Io.lean`; the #287 gate edits and
+    #286 `drainDirectOn` edit changed those direct-route bodies, and their final bytes are pinned below while
+    the untouched bodies stay byte-identical).
   - `LeanIn/Runtime/Io.lean` `setDelivery`: 15 lines,
     `bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed`; `c/netuv.c` `setDelivery`: 0 lines.
   - `c/netuv.c` `direct_entry_t`: 12 lines,
@@ -819,19 +824,28 @@ working tree/index and untracked nonignored files.
     `Conn.setDelivery`, `CarrierLoop.directOpCounts`, `DirectViewPlan`, `directViewPlan`, `directReadDone`,
     `directWriteDone`, `DirectAttempt`, `directOwnerOk`, `armDirect`, `noteDirectFallback`, `wakeDirectLoop`,
     `guardDirectCallback`, `DirectReadAdmit`, `CarrierLoop.admitDirectRead`, `directReadAttempt`,
-    `directWriteAttempt`.
-  - `c/netuv.c` (29 `static`/`LEAN_EXPORT` definitions, extracted by brace-depth `awk` discarding prototypes
+    `directWriteAttempt`. `drainDirectOn` changed for #286 teardown aggregation and is pinned to its final
+    bytes; the other 23 are byte-identical at base `c4373a6` and final.
+  - `c/netuv.c` (33 `static`/`LEAN_EXPORT` definitions, extracted by brace-depth `awk` discarding prototypes
     and forward declarations): `direct_index`, `direct_ensure`, `direct_deadline_remove`, `direct_validate`,
     `direct_slot_check`, `direct_mint_stamp`, `direct_insert_checked_locked`, `direct_remove_slot_dec`,
     `direct_drain`, `np_ctx_direct_stamp`, `np_ctx_direct_register`, `np_ctx_direct_take`,
     `np_ctx_direct_clear`, `np_ctx_direct_take_all`, `np_ctx_direct_live`, `np_ctx_direct_next_deadline`,
     `np_ctx_direct_sweep`, `direct_counts_result`, `np_ctx_direct_counts`, `np_ctx_direct_note_fallback`,
-    `direct_admit_ctx`, `np_ctx_direct_read`, `direct_copy_bytes`, `direct_copy_chunks`,
-    `direct_push_writev`, `np_ctx_direct_write`, `np_ctx_direct_writev`, `direct_poll_result`,
-    `np_ctx_direct_poll`.
-  - Each block is byte-identical at base `c4373a6` and final and pinned to its exact raw SHA-256 in the script;
-    token-preserving body mutation (for example `directReadAttempt` `.taken` → `.fallback`) fails. These
-    checks run before and without git metadata, so the isolated-archive fallback includes them.
+    `direct_gate_enter`, `direct_gate_leave`, `direct_gate_reset`, `direct_admit_ctx`, `direct_admit_release`,
+    `np_ctx_direct_read`, `direct_copy_bytes`, `direct_copy_chunks`, `direct_push_writev`,
+    `np_ctx_direct_write`, `np_ctx_direct_writev`, `direct_poll_result`, `np_ctx_direct_poll`.
+  - The #287 direct teardown-gate work changed the bodies of `np_ctx_direct_stamp`,
+    `np_ctx_direct_register`, `np_ctx_direct_take`, `np_ctx_direct_clear`, `np_ctx_direct_take_all`,
+    `np_ctx_direct_live`, `np_ctx_direct_next_deadline`, `np_ctx_direct_sweep`, `direct_admit_ctx`,
+    `np_ctx_direct_read`, `np_ctx_direct_write`, `np_ctx_direct_writev` and `np_ctx_direct_poll`, and added
+    the `direct_gate_enter`/`direct_gate_leave`/`direct_gate_reset` helpers and `direct_admit_release`, with
+    `np_ctx_direct_take_all`, `np_ctx_direct_live` and `direct_gate_reset` carrying the drain-done publication
+    and wait; those blocks are pinned to their final bytes. Every other C block in this list is byte-identical at base
+    `c4373a6` and final and pinned to its exact raw SHA-256, and the Lean `drainDirectOn` block is pinned to
+    its #286 teardown-aggregation final bytes while the remaining Lean blocks stay byte-identical. Token-
+    preserving body mutation (for example `directReadAttempt` `.taken` → `.fallback`) fails. These checks run
+    before and without git metadata, so the isolated-archive fallback includes them.
   - Additional D254 caller/dispatch/completion blocks in `LeanIn/Runtime/Io.lean` are pinned the same way:
     `npCtxDirectPoll` (attribute-prefixed `@[extern ...] private opaque` declaration, extracted after stripping
     the leading attribute), `rawRegistrySelfTest` (`isDirectTicket` check), `readDone` and `opDone`
@@ -843,7 +857,10 @@ working tree/index and untracked nonignored files.
     byte-identical at base and final except `recvStallRaw`, whose base differs only in the L256 stall-mirror
     lines (`defaultLoopMirrors`/`defaultStallInsert`/`defaultStallErase`) while its direct dispatch lines are
     unchanged, and `CarrierLoop.driveOnce`, whose base differs only in the E276 `drainAcceptRegs` result return
-    while its direct call and poll-result handoff lines are unchanged; each pinned hash is the final full block.
+    while its direct call and poll-result handoff lines are unchanged; these caller/dispatch/completion blocks
+    remain byte-identical at base `c4373a6` and final, and each pinned hash is the final full block. The Lean
+    direct-route block `drainDirectOn` in the list above changed for #286 teardown aggregation and is likewise
+    pinned to its final bytes.
     Token-free caller-arm mutations (for example `recvRaw`
     `.taken` → `.fallback`) fail in both git and no-git modes because these block checks run before the git
     branch.
@@ -872,7 +889,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 159-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices and the P280 LH6/evidence paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 161-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths and the two `tests/raw-vm-multi-carrier-contract.{md,sh}` paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git
