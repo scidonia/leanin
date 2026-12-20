@@ -213,6 +213,53 @@ Initial scope is the next unblocked native-verification/conformance slices: sync
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#user",
+      "reason": "L268 conductor integration: shared indexes/docs, DC1 census and lock-executor SCOPE allowlist",
+      "changes": [
+        {
+          "item": "L268",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Model/LaneHandoffSpsc.lean",
+            "c/lane_handoff_spsc.c",
+            "c/lane_handoff_common.c",
+            "tests/spsc-core-refinement-contract.md",
+            "tests/spsc-core-refinement-contract.sh",
+            "tests/spsc-core-refinement-driver.c",
+            "docs/design/17-spsc-refinement.md"
+          ],
+          "to": [
+            "LeanIn/Model/LaneHandoffSpsc.lean",
+            "c/lane_handoff_spsc.c",
+            "c/lane_handoff_common.c",
+            "tests/spsc-core-refinement-contract.md",
+            "tests/spsc-core-refinement-contract.sh",
+            "tests/spsc-core-refinement-driver.c",
+            "docs/design/17-spsc-refinement.md",
+            "README.md",
+            "AGENTS.md",
+            "docs/introduction.md",
+            "docs/design/00-glossary.md",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "docs/interface.md",
+            "docs/design/03-synchronization.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/formal-impact-contract.md",
+            "tests/formal-impact-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.28",
@@ -273,7 +320,23 @@ Initial scope is the next unblocked native-verification/conformance slices: sync
         "tests/spsc-core-refinement-contract.md",
         "tests/spsc-core-refinement-contract.sh",
         "tests/spsc-core-refinement-driver.c",
-        "docs/design/17-spsc-refinement.md"
+        "docs/design/17-spsc-refinement.md",
+        "README.md",
+        "AGENTS.md",
+        "docs/introduction.md",
+        "docs/design/00-glossary.md",
+        "docs/design/13-runtime-contract.md",
+        "docs/proof-strategy.md",
+        "docs/decisions.md",
+        "docs/primitive-theory.md",
+        "docs/interface.md",
+        "docs/design/03-synchronization.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "tests/lock-executor-hotpath-contract.md",
+        "tests/lock-executor-hotpath-contract.sh",
+        "tests/formal-impact-contract.md",
+        "tests/formal-impact-contract.sh"
       ],
       "overlap": "advisory",
       "order": 2,
