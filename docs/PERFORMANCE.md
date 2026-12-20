@@ -5924,6 +5924,8 @@ is 8 connections × 5,000 rounds × 1,024 bytes with `--workers 2`, 6 alternatin
 for head). All raw callgrind and paired files were kept as external scratch evidence and
 are not committed under `bench/results/`.
 
+Post-measurement source-hash refresh (2026-12-20): W283 changed `LeanIn/Async.lean` only in compiler comments and an exhaustive `readySelectTerm` no-op branch for the new `SelectArm` constructors; the measured `amEcho` lowering and workload are unchanged and the A255 measurements were not rerun. The pre-W283 source hash was `8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7`.
+
 Record metadata
 
 ```text
@@ -5935,7 +5937,7 @@ host=guanyin
 kernel=6.18.68
 cpu=AMD Ryzen 9 7950X3D 16-Core Processor
 cpus=32
-asyncSha256=8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7
+asyncSha256=83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660
 machineSha256=1abb4dc41046a1e96f3dbeb070ab0138b99dfed7880e92831312d606fa4aa5c7
 taskBasicSha256=b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388
 defuncEchoSha256=d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc
