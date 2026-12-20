@@ -27,7 +27,7 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 142-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 147-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 55 baseline branch paths already changed at base eece636, the 14 E276
 # evidence paths and the 14 P280 evidence paths); without `.git`
@@ -1103,7 +1103,7 @@ run_scope_pin() {
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
     "b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc"
-    "8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7"
+    "83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660"
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
     "3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60"
@@ -1341,6 +1341,11 @@ IODIRECTCALLERS
     scope_allow[tests/sync-core-semaphore-waiter-trace-contract.md]=1
     scope_allow[tests/sync-core-semaphore-waiter-trace-contract.sh]=1
     scope_allow[tests/sync-core-semaphore-waiter-trace-driver.c]=1
+    scope_allow[LeanIn/Runtime/VM.lean]=1
+    scope_allow[docs/design/14-direct-machine-fast-path.md]=1
+    scope_allow[tests/owner-lane-arms-contract.lean]=1
+    scope_allow[tests/owner-lane-arms-contract.md]=1
+    scope_allow[tests/owner-lane-arms-contract.sh]=1
     scope_allow[bench/results/campaign-lock-hotpath-14a0ea4.md]=1
     scope_allow[bench/results/lock-hotpath-14a0ea4.txt]=1
     scope_allow[bench/results/lock-hotpath-harness-14a0ea4.sh]=1
