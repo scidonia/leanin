@@ -116,9 +116,7 @@ def sharedPush (e : Executor cap) : Task.Item → BaseIO Unit :=
         -- lane is guaranteed, and teardown invokes outstanding raw callbacks whose non-pinned route can come
         -- back here. Any active teardown therefore forces the all-loop wake, while only an on-lane push
         -- outside teardown may skip it.
-        let onLane ← match ← LeanIn.Sched.LaneProvenance.currentLane? with
-          | some (inst, _) => pure (inst == Sched.Executor.ownerInstanceId e)
-          | none => pure false
+        let onLane ← LeanIn.Sched.LaneProvenance.isInstance (Sched.Executor.ownerInstanceId e)
         let teardownDepth ← match ← carrierTeardownDepth? with
           | some depth => LeanIn.Runtime.AtomicUInt64.loadAcquire depth
           | none => pure (1 : UInt64)

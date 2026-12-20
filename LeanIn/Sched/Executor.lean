@@ -830,19 +830,15 @@ admitted before the close, and its own lane takes whatever it enqueues when that
 every lane — a caller, an off-carrier producer, a teardown thread — is not admitted. This is the predicate the
 post-close gates answer with: a chain already in flight may keep producing for the drain that is waiting on it,
 while a source that never was admitted is refused. -/
-private def Executor.callerIsAdmitted (e : Executor α cap) : BaseIO Bool := do
-  match ← LeanIn.Sched.LaneProvenance.currentLane? with
-  | some (inst, _) => pure (inst == e.instanceId)
-  | none           => pure false
+private def Executor.callerIsAdmitted (e : Executor α cap) : BaseIO Bool :=
+  LeanIn.Sched.LaneProvenance.isInstance e.instanceId
 
 /-- **Whether the calling thread is worker `i`'s registered driver.** The lane registration names both the
 executor instance and the worker's normalized index; only that exact pair is the owner of worker `i`'s queue, so
 a thread on no lane, on another worker's lane or on another executor's same-numbered lane is a foreign maker for
 this queue. -/
-private def Executor.isOwnerMaker (e : Executor α cap) (i : Nat) : BaseIO Bool := do
-  match ← LeanIn.Sched.LaneProvenance.currentLane? with
-  | some (inst, index) => pure (inst == e.instanceId && index == i % e.workerCount)
-  | none               => pure false
+private def Executor.isOwnerMaker (e : Executor α cap) (i : Nat) : BaseIO Bool :=
+  LeanIn.Sched.LaneProvenance.isLane e.instanceId (i % e.workerCount)
 
 /-- **Publish a foreign maker's append to worker `i`'s own queue.** The release store of worker `i`'s
 local-ready word is sequenced before the shared inject section, and the park predicates load that word inside
@@ -1437,10 +1433,11 @@ close. -/
 private def Executor.commitStopItemOwner (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α) :
     BaseIO Executor.PinnedAdmission := do
   let (ownerOrigin, admitted) ←
-    match ← LeanIn.Sched.LaneProvenance.currentLane? with
-    | some (inst, index) =>
-        pure (inst == e.instanceId && index == who.index % e.workerCount, inst == e.instanceId)
-    | none => pure (false, false)
+    match ← LeanIn.Sched.LaneProvenance.classify e.instanceId (who.index % e.workerCount) with
+    | .exact       => pure (true, true)
+    | .otherWorker => pure (false, true)
+    | .otherExecutor => pure (false, false)
+    | .unbound     => pure (false, false)
   e.commitStopItemCore who id x ownerOrigin (some admitted)
 
 /-- **Commit a settlement that may arrive from any thread**, retiring the registration in the same transition:
@@ -1798,13 +1795,13 @@ runtime installed for the calling thread and writes that lane's TID at that inde
 names this executor. With no binding, or a binding on another executor, it writes nothing, so the metric can
 never be made to name a lane the caller does not run. The runtime's carrier loop is the only caller. -/
 def Executor.recordCarrierTid (e : Executor α cap) : IO Unit := do
-  match ← LeanIn.Sched.LaneProvenance.currentLane? with
-  | none => pure ()
-  | some (inst, index) =>
-      if inst == e.instanceId then
+  if ← LeanIn.Sched.LaneProvenance.isInstance e.instanceId then
+    match ← LeanIn.Sched.LaneProvenance.currentLane? with
+    | some (_, index) =>
         let tid ← IO.getTID
         e.counters.atomically do
           set (countersAt index (fun c => { c with tid := tid }) (← get))
+    | none => pure ()
 
 /-- **One worker's owner-keyed close-hook capability.** Its representation is private and the only value is the
 one `Executor.ownerStop` mints for a worker of this executor, so the capability is reached through its
@@ -1913,10 +1910,11 @@ context cannot supply its own provenance. A settlement holding a runtime capabil
 `some false` refuses an owner origin even when the identity comparison matched. An identity-only reading
 (`Ctx.currentOwnerLane?`) stays an observation and is never an owner-origin authority. -/
 def firesOnRegisteredLane? (c : Executor.OwnerStop α) : BaseIO (Option Bool) := do
-  match ← LeanIn.Sched.LaneProvenance.currentLane? with
-  | none     => pure none
-  | some (inst, index) =>
-      pure (some (inst == c.instanceId && index == c.who.index))
+  match ← LeanIn.Sched.LaneProvenance.classify c.instanceId c.who.index with
+  | .unbound       => pure none
+  | .exact         => pure (some true)
+  | .otherExecutor => pure (some false)
+  | .otherWorker   => pure (some false)
 
 /-- **Whether two capabilities were minted for the same worker of the same executor.** The comparison is
 `identifies` against the other capability's worker identity — the executor's minted token and the normalized
