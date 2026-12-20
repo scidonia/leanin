@@ -1363,8 +1363,9 @@ private structure ConnImpl where
   continuation on the loop thread; a capability-less awaited completion follows that published route's foreign
   push, preserving any caller-owned lane the serving root published. A group listener's connection has the
   accepting worker's two pinned verbs published here before its body starts, so an owner-made delivery takes
-  the lane alone and a foreign one wakes the owner; an empty cell keeps the inline delivery for a connection
-  served outside that wrapper and for every default-context connection. -/
+  the lane alone with no loop wake and a foreign one made off the owner loop thread wakes the owner; an empty
+  cell keeps the inline delivery for a connection served outside that wrapper and for every default-context
+  connection. -/
   route : RouteCell
   /-- The carrier thread of the loop that currently owns this connection. An accepted connection that has not
   been moved names the accepting listener's thread (when that listener has one), a connection produced by
@@ -1374,10 +1375,10 @@ private structure ConnImpl where
   /-- Whether this connection's completions belong to a recorded owner. Set for a connection a group listener
   accepted (`reuseport`/`handoff`): its route is that worker's pinned verbs, so a raw or awaited completion is
   taken by that carrier and resumes there — the lane alone when the owner delivers, with the readiness bit and
-  broadcast otherwise — and the owning loop is woken natively after the enqueue. An exclusive listener leaves it
-  `false`; so does an ordinary `connect`, while a connect pinned to its registering step's owner
-  (`connectPinnedChecked`) and the three stdio ends of a pinned spawn (`processSpawnPinned`) set it and publish
-  that owner's route before returning. -/
+  broadcast otherwise — and the owning loop is woken natively after a foreign enqueue off the owning loop
+  thread. An exclusive listener leaves it `false`; so does an ordinary `connect`, while a connect pinned to its
+  registering step's owner (`connectPinnedChecked`) and the three stdio ends of a pinned spawn
+  (`processSpawnPinned`) set it and publish that owner's route before returning. -/
   pinned : Bool
   /-- The owner lane of a born-pinned connection (an executor token and the normalized worker index): awaited
   operations on the connection compare the step's current firing identity against it and refuse off-owner. Set
@@ -1638,6 +1639,19 @@ private def ConnImpl.noteClosed (ci : ConnImpl) : IO Unit := do
   ci.life.noteClosed
   let _ ← ci.loop.takeConnLife ci.id
 
+/-- Wake a pinned connection's owning loop after a foreign delivery enqueued its continuation. The wake reaches
+a carrier parked in its native loop poll; it is skipped when the current thread is provably that loop's own
+thread — `acceptedLoop` names the carrier thread of the loop that currently owns the connection — because that
+thread is already running the loop. A connection with no recorded owner thread keeps the wake, as does a
+non-pinned or default-context connection, which issues none. -/
+private def ConnImpl.wakeForeignOwnerLoop (ci : ConnImpl) : IO Unit := do
+  if ci.pinned && ci.ctx != 0 then
+    match ci.acceptedLoop with
+    | some tid =>
+        unless (← IO.getTID).toNat == tid do
+          npUvCtxWheelWake ci.ctx
+    | none => npUvCtxWheelWake ci.ctx
+
 /-- **Deliver an asynchronous completion to the connection.** When a route is installed, the continuation is
 enqueued through it; otherwise it runs inline on the delivering thread.
 
@@ -1649,8 +1663,12 @@ worker index decides the origin: the runtime's lane registration for the calling
 the match reads.
 
 The enqueue alone reaches a carrier parked on the executor's condition variable, but not one parked in its
-native loop poll; for a pinned connection the owning loop is woken through its own context after the enqueue.
-An ordinary route is the shared push, which already wakes every carrier loop. `closeRaw` is a synchronous
+native loop poll; for a pinned connection a foreign enqueue wakes the owning loop through its own context. An
+owner-made delivery (`foreign = false`, which runs on the owning loop thread) issues no loop wake: that thread
+is already running the loop and sees the enqueue on its next drain. A foreign delivery also skips the wake when
+the current thread is provably the owning loop's own thread — compared against `acceptedLoop` when it names one
+— because that loop is again already running; a connection with no recorded owner thread keeps the wake. An
+ordinary route is the shared push, which already wakes every carrier loop. `closeRaw` is a synchronous
 submission and does not use this. -/
 private def Conn.deliverOn (c : Conn) (foreign : Bool) (act : IO Unit) : IO Unit := do
   let ci := c.toImpl
@@ -1662,7 +1680,7 @@ private def Conn.deliverOn (c : Conn) (foreign : Bool) (act : IO Unit) : IO Unit
         | some admission =>
             match ← admission item with
             | .accepted =>
-                if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
+                ci.wakeForeignOwnerLoop
             | .refused  =>
                 -- The owner's executor has closed admission, so the completion cannot be enqueued through the
                 -- gated verb. The owner-keyed close hook settles it on the owner's lane while registration is
@@ -1677,10 +1695,9 @@ private def Conn.deliverOn (c : Conn) (foreign : Bool) (act : IO Unit) : IO Unit
                 | none => pure ()
         | none =>
             d.foreignPush item
-            if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
+            ci.wakeForeignOwnerLoop
       else
         d.ownerPush item
-        if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
   | none => act
 
 /-- Deliver a completion made by the connection's own loop. -/
@@ -3136,15 +3153,19 @@ def isStoppedLoop (e : IO.Error) : Bool :=
 /-- **End a native park on every live carrier's loop.** An executor push from a thread that owns no carrier loop
 notifies the executor's own park but cannot reach a carrier that is parked in its loop's bounded poll, and that
 carrier may be the one that will run the pushed item one loop-iteration earlier. The handle view names every live
-loop — a displaced one included, so it cannot be stranded — and the registry's lock is held across the wakes.
-A successful release removes its loop in that same critical section, so no wake can name a context that has
-already gone. The default context is not in this registry: a caller that must reach it too composes this with
-`npUvWheelWake` (`Runtime.wakeOwnerLoops`).
+loop — a displaced one included, so it cannot be stranded. The handles are snapshotted under the registry lock
+and the lock is released before any native wake runs, so a wake holds no registry lock while it waits on a loop's
+own lock. A loop released after the snapshot has already left the registry; its stale handle is refused inertly
+by the shim's native handle admission, which sends nothing after the async handle closes, and every other
+snapshotted loop is still woken. The default context is not in this registry: a caller that must reach it too
+composes this with `npUvWheelWake` (`Runtime.wakeOwnerLoops`).
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
-def wakeCarrierLoops : BaseIO Unit :=
-  carrierLoops.atomically do
-    for p in (← get).byHandle do
-      npUvCtxWheelWake p.2.nativeHandle
+def wakeCarrierLoops : BaseIO Unit := do
+  let handles ← carrierLoops.atomically do
+    let reg ← get
+    return reg.byHandle.map (fun p => p.2.nativeHandle)
+  for h in handles do
+    npUvCtxWheelWake h
 
 /-- The owner refusal `CarrierLoop` operations report on a thread other than the loop's bound owner. -/
 def carrierLoopOwnerRefusedMessage (owner here : Nat) : String :=
@@ -7870,9 +7891,10 @@ def Conn.pinsOwner? (c : Conn) : IO Bool := return (c.toImpl).pinned
 
 /-- **Deliver a continuation on the connection's owner.** The value is handed to `k` by the connection's
 installed delivery route — the foreign verb, which enqueues on the owner's lane, sets its readiness and wakes
-the owning loop — so a completion that arrives on a timer thread or another carrier resumes its step on the
-carrier that owns the connection. The continuation and its value are the whole interface: no task item, context,
-queue or route is exposed.
+the owning loop unless the calling thread is provably that loop's own thread (compared against the
+connection's recorded owner thread `acceptedLoop`) — so a completion that arrives on a timer thread or another
+carrier resumes its step on the carrier that owns the connection. The continuation and its value are the whole
+interface: no task item, context, queue or route is exposed.
 
 The route is required. A connection with none is a caller's error, reported rather than served inline: running
 the continuation where it arrived would put an owner-pinned step on a carrier that does not own it, which is
@@ -7883,7 +7905,7 @@ def Conn.deliverOnOwner {α : Type} (c : Conn) (k : α → IO Unit) (v : α) : I
   match ← routeCellAcquire ci.route with
   | some d =>
       d.foreignPush (Task.Item.ofAction (k v))
-      if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
+      ci.wakeForeignOwnerLoop
   | none =>
       throw (.userError "Io.Conn.deliverOnOwner: the connection has no installed delivery route")
 
