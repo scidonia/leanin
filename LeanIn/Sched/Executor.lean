@@ -623,6 +623,21 @@ structure Executor (α : Type) (cap : Nat) where
   is simply never needed, and by the loop-driving entries, the default-context driver included, before they
   drive. Empty until such an installation; harmless for an executor with no native-park owner. -/
   private carrierWake       : IO.Ref (Option (BaseIO Unit))
+  /-- **Per-worker synchronized home-lane state**, one cell per worker, built with the other per-carrier arrays
+  in `Executor.new`. Each cell holds a worker's started carrier-loop native handle together with its targeted
+  wake callback, so readers on carrier and foreign threads see a consistent pair under the cell's mutex while
+  the installing thread writes it. `Executor.installHomeWake` stores both values, `Executor.clearHomeWake`
+  clears them only when the stored handle matches the caller's, `Executor.startedLoopHandle?` reads the handle,
+  and `Executor.tryPushHomeRaw` runs only the target lane's callback after an accepted home push. Both entries
+  are `none` until the runtime installs a loop, in which case the shared-cell broadcast is the only wake. -/
+  private homeStates        : Array (Std.Mutex (Option UInt64 × Option (BaseIO Unit)))
+  /-- **Per-worker targeted home-wake dispatch counts**, one atomic per worker, incremented only when an
+  accepted home push invokes that worker's installed wake callback. Never touched by a refused push. -/
+  private homeWakeCounts    : Array LeanIn.Runtime.AtomicUInt64
+  /-- The home-state and home-wake-counter arrays are built from the same carrier count as every other
+  per-carrier array and are therefore nonempty. -/
+  private homeStatesPos     : 0 < homeStates.size
+  private homeWakeCountsPos : 0 < homeWakeCounts.size
   /-- **This executor's stable identity**, minted once by `Executor.new`. The runtime puts it on every `Ctx` it
   fires, so an owner-only operation can distinguish this executor's worker `i` from the same index of another
   executor; a worker index alone cannot. -/
@@ -673,12 +688,17 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
     let p ← LeanIn.Runtime.AtomicUInt64.new 0
     let u ← LeanIn.Runtime.AtomicUInt64.new 0
     pure (p, u))
+  let ⟨hms, hhms⟩ ← buildCells n
+    (Std.Mutex.new ((none : Option UInt64), (none : Option (BaseIO Unit))))
+  let ⟨hmc, hhmc⟩ ← buildCells n (LeanIn.Runtime.AtomicUInt64.new 0)
   have hn : 0 < n := Nat.lt_of_lt_of_le Nat.zero_lt_one (Nat.le_max_left 1 workers)
   have hw : 0 < ws.size := by rw [hws]; exact hn
   have hp : 0 < ps.size := by rw [hps]; exact hn
   have hl : 0 < ls.size := by rw [hls]; exact hn
   have hq : 0 < qb.size := by rw [hqb]; exact hn
   have hb : 0 < bs.size := by rw [hbs]; exact hn
+  have hmsPos : 0 < hms.size := by rw [hhms]; exact hn
+  have hmcPos : 0 < hmc.size := by rw [hhmc]; exact hn
   let stoppingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   let finishedMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   let pollPendingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
@@ -702,6 +722,10 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            metered           := false
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
            carrierWake       := ← IO.mkRef (none : Option (BaseIO Unit))
+           homeStates        := hms
+           homeWakeCounts    := hmc
+           homeStatesPos     := hmsPos
+           homeWakeCountsPos := hmcPos
            token             := token
            instanceId        := instanceId }
 
@@ -754,6 +778,17 @@ private def Executor.pinnedCell (e : Executor α cap) (i : Nat) : LeanIn.Runtime
 /-- Worker `i`'s pinned readiness word, read from the cell at the index its lane resolves at. -/
 private def Executor.pinnedReady (e : Executor α cap) (i : Nat) : BaseIO UInt64 :=
   LeanIn.Runtime.PinnedCell.ready (e.pinnedCell i)
+
+/-- Worker `i`'s synchronized home-lane state cell: the started-loop handle and the targeted wake callback,
+resolved modulo the home-state array's size like the pinned cell, so an index aliases the same worker lane the
+pinned cell does. -/
+private def Executor.homeStateCell (e : Executor α cap) (i : Nat) :
+    Std.Mutex (Option UInt64 × Option (BaseIO Unit)) :=
+  e.homeStates[i % e.homeStates.size]'(Nat.mod_lt _ e.homeStatesPos)
+
+/-- Worker `i`'s home-wake dispatch counter cell, resolved at the same normalized index as its pinned cell. -/
+private def Executor.homeWakeCountCell (e : Executor α cap) (i : Nat) : LeanIn.Runtime.AtomicUInt64 :=
+  e.homeWakeCounts[i % e.homeWakeCounts.size]'(Nat.mod_lt _ e.homeWakeCountsPos)
 
 /-- Worker `i`'s local-ready word, resolved at the same modulo-normalized index as its pool. -/
 private def Executor.localReadyWord (e : Executor α cap) (i : Nat) : LeanIn.Runtime.AtomicUInt64 :=
@@ -1194,6 +1229,59 @@ calling this. -/
 def Executor.pushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
   let _ ← e.tryPushPinnedRaw i x
 
+/-- **Enqueue on worker `i`'s home lane with only that worker's targeted loop wake.**
+
+The lane is worker `i`'s existing pinned cell, resolved at the same modulo-normalized worker index as
+`Executor.tryPushPinnedRaw` and `Executor.pinnedCell`, so the payload uses the cell's submission mutex across
+admission, marking, append and readiness release-store, shares the owner FIFO/backlog and the stop drain, and
+pays no new queue. On acceptance the shared cell is entered once for the broadcast alone, exactly as
+`Executor.tryPushPinnedRaw` does: when a waiter is parked, `pinnedBroadcasts` is incremented and the executor's
+condition variable is notified. Because that condition variable remains one with `notifyAll`, a parked waiter on
+any lane may wake spuriously; only the target lane's readiness word is set, and other woken workers re-check
+their own lanes and re-park.
+
+Outside the shared cell the target lane's synchronized home state is read under its mutex. If a callback is
+installed, the lane's home-wake dispatch count is incremented and the callback runs (the runtime installs the
+registry-guarded wake for the target loop there). `Executor.carrierWake` is never run from this path, so the
+process-wide loop wake of `Executor.tryPushPinnedRaw` is not part of a home push; a worker with no installed
+callback runs no native loop wake, and the shared-cell broadcast is its only wake. The dispatch counter moves
+only for an accepted push that actually invokes an installed callback.
+
+Refusal is the pinned cell's decision: when `stop` has closed admission, or the cell is a teardown tombstone, the
+push appends nothing, marks nothing, stores no readiness, enters no shared section, increments no counter and
+runs no wake, and the owned reference is consumed exactly once. An accepted push is therefore either taken by
+the worker or served by the stop drain; a refused push is never a silent success. -/
+def Executor.tryPushHomeRaw (e : Executor α cap) (i : Nat) (x : α) :
+    BaseIO Executor.PinnedAdmission := do
+  -- The cell's submission mutex covers admission, marking, append and readiness publication; the shared cell
+  -- below is entered only for the broadcast, sharing `pinnedBroadcasts` with the existing foreign pinned push.
+  let admitted ← LeanIn.Runtime.PinnedCell.tryPushForeign (e.pinnedCell i) x
+  if admitted ≠ 0 then
+    e.inject.atomicallyBoth fun hotRef coldRef => do
+      let hot ← hotRef.get
+      if 0 < hot.parked then
+        let cold ← coldRef.get
+        coldRef.set { cold with pinnedBroadcasts := cold.pinnedBroadcasts + 1 }
+        e.cv.notifyAll
+    -- Only the target lane's installed loop wake runs; a home push does not run the process-wide carrier wake.
+    let wake ← (e.homeStateCell i).atomically do
+      let state ← get
+      return state.2
+    match wake with
+    | some wake =>
+        let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed (e.homeWakeCountCell i) 1
+        wake
+    | none => pure ()
+    return .accepted
+  else
+    return .refused
+
+/-- **The outcome-discarding spelling of a home-lane enqueue**, for a caller with no place to report the
+result: the placement is the one `Executor.tryPushHomeRaw` performs, so a refusal leaves the lane, the
+readiness word, the wake counts and the parked waiters untouched. -/
+def Executor.pushHome (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
+  let _ ← e.tryPushHomeRaw i x
+
 /-- Pop one entry off worker `i`'s pinned lane. The owner FIFO first with no mutex, then the owner-only foreign
 backlog with no mutex; the submission mutex is acquired only when the cell's readiness word reports a pending
 inbound foreign submission, and in that section the whole inbound list is detached into the backlog in O(1) and
@@ -1458,6 +1546,59 @@ its complete owner wake — every registered carrier loop and the default contex
 thread and from the loop-driving entries before they drive; the executor itself does not know the loop layer. -/
 def Executor.setCarrierWake (e : Executor α cap) (wake : BaseIO Unit) : IO Unit :=
   e.carrierWake.set (some wake)
+
+/-- **Install worker `worker`'s started carrier-loop handle and targeted home-lane wake.**
+
+This is runtime-internal plumbing for the carrier-start and loop-driving entries: the runtime stores the native
+handle of the loop that drives the worker and the callback an accepted home push should run for that worker,
+together in the worker's synchronized home-state cell under its mutex. The index is exact and range-checked
+against `Executor.workerCount`: an index outside the executor's lanes is rejected with a `userError`, never
+normalized onto another worker's lane, and nothing is overwritten. Within the range the per-worker arrays are
+built from the same carrier count, so the stored entry is the worker's own. Re-installing replaces both values. -/
+def Executor.installHomeWake (e : Executor α cap) (worker : Nat) (loopHandle : UInt64)
+    (wake : BaseIO Unit) : IO Unit := do
+  if worker >= e.workerCount then
+    throw (IO.userError
+      s!"Executor.installHomeWake: worker {worker} is outside the executor's {e.workerCount} workers")
+  (e.homeStateCell worker).atomically do
+    set (some loopHandle, some wake)
+
+/-- **Clear worker `worker`'s home-lane state when it still names `loopHandle`.**
+
+A matching-handle clear for loop-owner teardown: the worker's synchronized home-state cell returns to
+`(none, none)` only when its stored started-loop handle equals `loopHandle`, so a newer installation that
+replaced the released loop's state is never cleared by the older loop's teardown. An out-of-range worker is
+rejected with a `userError`, never normalized onto another worker's lane. -/
+def Executor.clearHomeWake (e : Executor α cap) (worker : Nat) (loopHandle : UInt64) : IO Unit := do
+  if worker >= e.workerCount then
+    throw (IO.userError
+      s!"Executor.clearHomeWake: worker {worker} is outside the executor's {e.workerCount} workers")
+  (e.homeStateCell worker).atomically do
+    let state ← get
+    match state with
+    | (some handle, _) =>
+        if handle == loopHandle then
+          set ((none : Option UInt64), (none : Option (BaseIO Unit)))
+    | (none, _) => pure ()
+
+/-- **The started carrier-loop native handle stored for worker `worker`.** An exact-index read of the worker's
+synchronized home-state cell under its mutex, not a modulo alias: an out-of-range index answers `none`, and an
+in-range worker whose loop has not been installed or whose installation has been cleared answers `none`.
+Read-only; it changes no wake, handle or lane state. -/
+def Executor.startedLoopHandle? (e : Executor α cap) (worker : Nat) : IO (Option UInt64) := do
+  if worker >= e.workerCount then
+    return none
+  else
+    (e.homeStateCell worker).atomically do
+      let state ← get
+      return state.1
+
+/-- **How many accepted home pushes have invoked worker `worker`'s installed home-wake callback.** Reads the
+worker lane's scheduler-safe atomic with an acquire load. The lane resolves modulo the executor's carrier count
+exactly as `Executor.tryPushHomeRaw` resolves the pinned cell it pushes to, so an out-of-range index aliases the
+same lane its push does. Read-only; a worker with no accepted targeted pushes reads `0`. -/
+def Executor.homeWakeCount (e : Executor α cap) (worker : Nat) : IO Nat := do
+  return (← LeanIn.Runtime.AtomicUInt64.loadAcquire (e.homeWakeCountCell worker)).toNat
 
 /-- **Shutdown: close foreign pinned admission, then set the flag under the shared lock and wake every parked
 carrier.**

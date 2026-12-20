@@ -3146,6 +3146,20 @@ def wakeCarrierLoops : BaseIO Unit :=
     for p in (← get).byHandle do
       npUvCtxWheelWake p.2.nativeHandle
 
+/-- **Wake one carrier loop if its native context is still registered.** Runs under the same registry lock as
+`wakeCarrierLoops`, which `releaseCarrierLoop` also holds across the native free: the lookup and the wake are
+one critical section with the removal, so a loop whose context has been released is never passed to the native
+wheel wake, and a loop still present is woken before any later free can start. Only this loop is woken; other
+registered loops are untouched.
+This is an internal helper local to `Runtime.Io` — the registry-guarded targeted wake — not supported
+consumer-facing API; its shape carries no downstream stability guarantee.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def _root_.LeanIn.Runtime.wakeCarrierLoopIfRegistered (l : CarrierLoop) : BaseIO Unit :=
+  carrierLoops.atomically do
+    match (← get).byHandle.find? (fun p => p.1 == l.nativeHandle) with
+    | some _ => npUvCtxWheelWake l.nativeHandle
+    | none   => pure ()
+
 /-- The owner refusal `CarrierLoop` operations report on a thread other than the loop's bound owner. -/
 def carrierLoopOwnerRefusedMessage (owner here : Nat) : String :=
   s!"Io.CarrierLoop: a loop is driven only by its owning carrier thread ({owner}), not {here}; drive it on its owner thread inside Runtime.withCarrierLoop with Runtime.runOn"
