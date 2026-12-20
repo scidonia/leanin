@@ -227,7 +227,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | Document                                                           | Contents                                                                                                                             |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
 | [`PLAN.md`](docs/PLAN.md#012-roadmap)                              | The plan, the 0.12 roadmap that shipped, and the status                                                                              |
-| [`ROADMAP.md`](ROADMAP.md)                                         | The 0.28.0 roadmap: owner-lane arms, directional finish and refinement slices                                                                          |
+| [`ROADMAP.md`](ROADMAP.md)                                         | The 0.29.0 roadmap: leanin-core split and sequential helper formalization                                                                          |
 | [`docs/releases/0.14.0.md`](docs/releases/0.14.0.md)               | The 0.14.0 release record: the stream abstraction and the pinning work                                                               |
 | [`docs/releases/0.14.1.md`](docs/releases/0.14.1.md)               | The 0.14.1 release record: fixture repairs, rehome robustness, listener close, and the pinned-cell wake fixes                                  |
 | [`docs/releases/0.15.0.md`](docs/releases/0.15.0.md)               | The 0.15.0 release record: async-def awaitability, the stream seam's next half, and runtime robustness                              |
