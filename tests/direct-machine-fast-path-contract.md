@@ -542,8 +542,10 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
     existing cell+`RawCell.await` path under the immediate-only collapse rule, and
     `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
-  - `docs/interface.md` §4 awaitability table has 10 class headings and 591 table rows, including
-    the worker and owner-lane observation `task-op` rows `LeanIn.Task.Async.currentOwnerLane?` and
+  - `docs/interface.md` §4 awaitability table has 10 class headings and 595 table rows, including
+    the owner-lane arms rows `LeanIn.Runtime.Submitted.start` and `LeanIn.Runtime.selectOwner`
+    (`task-op`) and `LeanIn.Runtime.Submitted.take?` and `LeanIn.Runtime.Submitted.waiterCount`
+    (`io`), the worker and owner-lane observation `task-op` rows `LeanIn.Task.Async.currentOwnerLane?` and
     `LeanIn.Task.Async.worker?`, the controlled UDP receive `machine-op` rows
     `LeanIn.Net.Udp.Client.recvFromWith?` and `LeanIn.Net.Udp.PinnedClient.recvFromWith?`, the two
     F246 single-owner direct-path `io` rows `LeanIn.Runtime.Io.CarrierLoop.directOpCounts` and
@@ -553,20 +555,21 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `LeanIn.Runtime.Pinned.startShared`, `LeanIn.Runtime.Pinned.startOnShared`,
     `LeanIn.Runtime.PinnedEntry.await`, `LeanIn.Runtime.PinnedEntry.awaitShared`,
     `LeanIn.Runtime.PinnedEntry.cancel` and `LeanIn.Runtime.PinnedEntry.cancelShared`
-    (re-pinned on 2026-12-18 with the CIG4/DM6 extraction
+    (re-pinned on 2026-12-20 with the CIG4/DM6 extraction
     `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
-    from the prior 582-row / `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8`
+    from the withdrawn 591-row / `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`
+    value, the prior 582-row / `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8`
     value and the earlier 578-row /
     `0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf`,
     580-row / `51ffd998c7221c760bcf5ebc04aca8963e5b3fd512e68fef59a2b4dc1e7702f4` and
     580-row / `a655a3cd4f5abbbf92310af316b7f8968a4c202d227bb7e1affee3da871d9aaa` pins, the earlier
     576-row / `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d` pin and the withdrawn
     590-row / `ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f` pin, now hashing to
-    `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`), the
+    `89affa2dabeadb4998cfa7dbab0cc039a7dc34c2563c5b7cbe9ac1f85bc65238`), the
     machine-awaitable pinned send `machine-op` rows `LeanIn.Runtime.PinnedConn.sendAsync` and
     `LeanIn.Runtime.PinnedConn.sendAllAsync` beside C224's `LeanIn.Runtime.PinnedConn.recvAsync` row
     and the retained classes and rows, including `machine-op`, `machine-direct`, `cps-only` and `io`;
-    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (591 rows, 10 headings, the same
+    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (595 rows, 10 headings, the same
     21 machine-direct rows and the 82-row refusal table/hash unchanged); the machine-direct rows are
     exactly the same 21 existing
     rows (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
@@ -581,7 +584,13 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `Runtime.select` cell scan and limits (`selectRaw`, standalone timer), immediate spawn+join
     collapse with value/ascription/pinned rules and retained shapes, no new public
     declaration/classifier name/awaitability row/effect verb, and that the effect-set table and
-    classifier groups remain unchanged.
+    classifier groups remain unchanged. The owner-lane arms paragraph states the four new
+    awaitability rows, retained opaque `Submitted` operations (`Submitted.start`/`take?`/`waiterCount`),
+    `SelectArm.submitted`/`deadline`, `selectOwner` typed `OwnerArmRefusal` preflight refusals with no
+    shared route fallback, single-owner spent-slot handling (plain `select` skips, `selectOwner`
+    refuses `.spentSubmitted`), losing-arm Lean-only withdrawal that never cancels an accepted native
+    read or submitted operation, and the no lossless-cancelable receive promise, no new
+    compiler/classifier/`Awaitable`/`select!` and no C/weak-memory limits.
   - `docs/decisions.md` contains `### D39` recording the narrowed direct fast-path decision:
     ready channel/mutex/semaphore in-step/fallback, ready-first select scan/limits, immediate
     single-use spawn+join collapse value/ascription/pinned/fallback shapes, unchanged surfaces and
@@ -593,9 +602,13 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D39.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 209`, `M2 = 222`, `M3a = 675`, `M3b = 429`, the page's pinned table and sum carry the
-    same four values and sum `1535` (199 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for the 2026-12-19 E276
+    `M1 = 213`, `M2 = 226`, `M3a = 695`, `M3b = 449`, the page's pinned table and sum carry the
+    same four values and sum `1583` (201 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-20 owner-lane
+    wait-any-of arms fixture re-pin (`tests/owner-lane-arms-contract.lean` contributes `4/4/20/20`
+    adding M1 +4, M2 +4, M3a +20 and M3b +20; new `tests/owner-lane-arms-contract.sh` `0/0/0/0`
+    adds the 201st scope file; other changed scope fixtures add no marker lines; totals
+    `209/222/675/429` -> `213/226/695/449`, sum `1535` -> `1583`), the 2026-12-19 E276
     shared-push wake elision merged collector re-pin (`tests/stop-drain-contract.sh` moved
     `3/7/0/10` -> `4/9/3/11` adding M1 +1, M2 +2, M3a +3, M3b +1; new
     `tests/sync-core-channel-trace-contract.sh` `0/7/0/0` adding M2 +7 and the 194th scope file;

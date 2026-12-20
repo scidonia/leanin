@@ -53,6 +53,18 @@ concurrency patterns — spawn a handler and join it, race two computations of o
 a connection loop does. A worker producing a *different* type writes it into a shared cell the parent owns,
 returning `Unit` both ways.
 
+**Task-layer select arms.** Beside the machine interpreter this module carries the task-layer heterogeneous
+select surface: `SelectArm` with cell, relative timer, retained `Submitted` operation and absolute
+`Clock.now` deadline arms, the non-owner `select` preserving its cell/timer contract, and the owner-lane
+`selectOwner` with typed `OwnerArmRefusal` preflight refusals and no shared-route fallback. A retained
+submission starts an operation once with a fresh unexposed token, keeps its first-wins result across losing
+arms, and is consumed once by a winning arm or `take?`; a losing arm withdraws only its Lean registrations
+and never cancels the submitted operation. Limits: no lossless-cancelable receive promise is made (a losing
+select does not cancel an accepted native read, and `stop`/`deadline` remain teardown controls with the
+underlying operation's existing behavior), no C-source, weak-memory, FFI or source-level end-to-end IO proof
+is claimed, no compiler form or `Awaitable` instance is added, and no fairness or timing claim is stated
+beyond the list-order tie and first-ready rule.
+
 The representation is the parameterized free machine: `Monad.bind` is `partial` (O(depth) re-wrap, fine for
 connection loops), and `runK` interprets incrementally by raw resume.
 -/
@@ -221,13 +233,210 @@ def deadlineCell (push : LeanIn.Task.Item → BaseIO Unit) (c : Clock)
       RawCell.resolve cell (some v))))
   return cell
 
+/-- Typed refusal from the owner-lane select surface: no identity token or opaque handle is printed in a
+refusal, only the operation name and worker indexes the caller already observes. -/
+inductive OwnerArmRefusal where
+  | noOwnerCapability (op : String)
+  | noLaneIdentity (op : String)
+  | ownerCapabilityMismatch (op : String) (firing : Nat)
+  | wrongLane (op : String) (firing owner : Nat)
+  | noOwnerRoute (op : String)
+  | foreignSubmitted (op : String) (firing owner : Nat)
+  | spentSubmitted (op : String)
+deriving BEq, Repr, Inhabited
+
+/-- Whether a retained submission's value has been taken by a winning select arm or `take?`. -/
+private structure SubmittedState where
+  consumed : Bool := false
+
+/-- The representation behind a `Submitted`: the retained first-wins result cell, its once-consumed state and
+the captured owner-lane identity. Private so no eliminator reaches the cell, the flag or the capability. -/
+private structure SubmittedImpl (α : Type) where
+  /-- The retained first-wins result cell the operation's completion publishes into. -/
+  cell : Task.Join α
+  /-- Whether the retained result has already been consumed. -/
+  state : Std.Mutex SubmittedState
+  /-- The owner-stop capability of the lane that submitted the operation. -/
+  ownerStop : Sched.Executor.OwnerStop Task.Item
+  /-- The submitting lane's executor token, compared to tell a foreign executor from another lane. -/
+  ownerToken : Sched.Executor.OwnerToken
+  /-- The normalized worker index of the submitting owner lane. -/
+  ownerWorker : Nat
+
+/-- The operations behind a retained submission, kept in a private spec so the public type has no public
+eliminator: no `cases` can reach the result cell, the consumed flag or the captured owner lane. -/
+private structure SubmittedSpec (α : Type) where
+  ty : Type
+  ofImpl : SubmittedImpl α → ty
+  toImpl : ty → SubmittedImpl α
+
+private def submittedSpecImpl (α : Type) : SubmittedSpec α where
+  ty := SubmittedImpl α
+  ofImpl := id
+  toImpl := id
+
+private opaque submittedSpec (α : Type) : SubmittedSpec α := submittedSpecImpl α
+
+/-- **An opaque retained submission**: one operation started once on an owner lane whose first-wins result
+stays in a retained cell until a winning `selectOwner`/`select` arm or `take?` consumes it. A token rather
+than a record: its representation is the private spec above, so a caller can hold one and hand it to
+`take?`, `waiterCount` and the select arms, but cannot read the cell, construct one, or cancel it. There is
+no public `cancel` and no public lossless-cancelable receive promise: a losing arm withdraws only its own
+Lean waiter registration, never the submitted operation, and teardown uses the underlying operation's own
+controls (`PinnedClient.close`, a teardown stop handle, or a receive deadline). -/
+def Submitted (α : Type) : Type := (submittedSpec α).ty
+
+/-- The validated owner-lane gate of one firing step: the capability, executor token, normalized worker
+index and recorded owner route that passed `ownerStepGate`. Private and short-lived. -/
+private structure OwnerLaneGate where
+  stop : Sched.Executor.OwnerStop Task.Item
+  token : Sched.Executor.OwnerToken
+  worker : Nat
+  route : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+
+/-- Validate the firing step's owner-stop capability, current identity, owner-stop lane match and recorded
+owner route before any arm, waiter, timer or submission state is touched. The refusal order is fixed: no
+owner-stop capability, no current firing identity, a capability/lane mismatch, then no recorded owner route
+(never a shared fallback). -/
+private def ownerStepGate (op : String) (ctx : Task.Ctx) :
+    IO (Except OwnerArmRefusal OwnerLaneGate) := do
+  match ctx.ownerStop with
+  | none => pure (.error (.noOwnerCapability op))
+  | some cap =>
+    match ctx.currentOwnerLane? with
+    | none => pure (.error (.noLaneIdentity op))
+    | some (token, firing) =>
+      match ← ctx.matchesCurrentOwnerStop cap with
+      | some true =>
+        match ctx.ownerWake? with
+        | none => pure (.error (.noOwnerRoute op))
+        | some route =>
+            pure (.ok { stop := cap, token := token, worker := firing, route := route })
+      | some false => pure (.error (.ownerCapabilityMismatch op firing))
+      | none => pure (.error (.noLaneIdentity op))
+
+/-- A remaining absolute deadline as a relative millisecond offset, rounded up so the timer never fires
+before the requested instant. -/
+private def ceilMillisOffset (nanos : Nat) : Std.Time.Millisecond.Offset :=
+  Std.Time.Millisecond.Offset.ofNat ((nanos + 999999) / 1000000)
+
+namespace Submitted
+
+private def ofImpl {α : Type} (i : SubmittedImpl α) : Submitted α := (submittedSpec α).ofImpl i
+private def toImpl {α : Type} (s : Submitted α) : SubmittedImpl α := (submittedSpec α).toImpl s
+
+/-- Whether the slot's retained value has already been consumed. -/
+private def isSpent {α : Type} (s : Submitted α) : IO Bool :=
+  (Submitted.toImpl s).state.atomically do
+    return (← get).consumed
+
+/-- Atomically claim the retained value once under the slot's state mutex: if the slot is already consumed
+answer `none`; otherwise read the retained cell, and on a published value mark the slot consumed and return
+it (leaving an empty cell unspent). Shared by `take?` and winning select arms so exactly one consumer
+across all of them can ever receive a submitted value. -/
+private def claim? {α : Type} (s : Submitted α) : IO (Option α) := do
+  let impl := Submitted.toImpl s
+  impl.state.atomically do
+    let st ← get
+    if st.consumed then
+      return (none : Option α)
+    else
+      match (← liftM (Task.Join.value? impl.cell)) with
+      | some v =>
+          set ({ st with consumed := true } : SubmittedState)
+          return (some v)
+      | none => return (none : Option α)
+
+/-- **Submit one operation on the calling owner lane.** Validates the firing step's owner-stop capability,
+current owner identity, owner-stop lane match and recorded owner route before starting anything, returning a
+typed refusal on failure. On success it starts `a` once with a fresh, unexposed cancellation token through
+the captured owner route (`ctx.ownerWake?` admission), never the caller's `ctx.resume`/`ctx.resumeShared`;
+a refused admission is discarded with no shared fallback. The operation runs under a context whose
+`resume`, `routeAt`, `resumeShared` and `resumeSharedAdmission` all take that captured owner route (so an
+operation using `ctx.resume`/`Task.Async.spawn`/`ctx.resumeShared` enqueues only through the owner route,
+never a foreign/shared push carried by a pinned-body context), while its identity, owner-stop capability,
+executor token, worker index and owner-wake table are the firing owner lane's. The operation's completion
+is delivered on the same captured owner route and publishes into the retained result cell first-wins. The
+operation runs once and is never cancelled by `Submitted.start`, `selectOwner`, `select` or an arm
+withdrawal; its result stays in the slot until `take?` or a winning select arm consumes it. Because
+`EAsync ε α` is `Async (Except ε α)`, a submitted `recvFromWith?` yields
+`Submitted (Except LeanIn.Net.Error RecvFrom)` and a submitted `Mpsc.awaitOwner` yields
+`Submitted OwnerReady`. No lossless-cancelable receive promise is added: `stop`/`deadline` remain teardown
+controls with the underlying operation's own behavior.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def start {α : Type} (a : Task.Async α) : Task.EAsync OwnerArmRefusal (Submitted α) :=
+  ⟨fun k ctx => do
+    match ← ownerStepGate "Submitted.start" ctx with
+    | .error r => k (.error r) ctx
+    | .ok gate => do
+        let ownerPush : Task.Item → BaseIO Unit := fun it => do
+          let _ ← gate.route it
+          pure ()
+        let cell ← (Task.Join.new : IO (Task.Join α))
+        let state : Std.Mutex SubmittedState ← Std.Mutex.new ({} : SubmittedState)
+        let impl : SubmittedImpl α :=
+          { cell := cell
+            state := state
+            ownerStop := gate.stop
+            ownerToken := gate.token
+            ownerWorker := gate.worker }
+        let slot := Submitted.ofImpl impl
+        let cancel ← Task.Cancel.new
+        ownerPush (Task.Item.ofIndexed (some cancel) (fun i =>
+          let rebased := ctx.rebind i
+          let opCtx : Task.Ctx :=
+            { rebased with
+                cancel := cancel
+                resume := ownerPush
+                routeAt := fun _ => ownerPush
+                resumeShared := ownerPush
+                resumeSharedAdmission := some gate.route }
+          a.step (fun v _ => Task.settleCompleted ⟨cell, cancel⟩ ownerPush v) opCtx))
+        k (.ok slot) ctx⟩
+
+/-- **Take the retained value once.** Atomically returns the retained value and marks the slot consumed;
+answers `none` when the operation has not completed or the slot was already consumed. This is the same
+one-shot consumption a winning select arm performs, usable on its own or after a losing arm left the result
+retained.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def take? {α : Type} (s : Submitted α) : IO (Option α) :=
+  Submitted.claim? s
+
+/-- Read-only count of retained select waiter registrations on the slot's result cell. This is the public
+positive/withdrawal control: it rises while a select arm waits, drops when that arm's Lean waiter is
+withdrawn or the cell resolves, and changes no runtime decision.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def waiterCount {α : Type} (s : Submitted α) : IO Nat :=
+  Task.Join.waiterCount (Submitted.toImpl s).cell
+
+end Submitted
 
 /-- What one native select call's shared claim has decided so far. `pendingWin` records the winner during the
 registration barrier without settling the result cell; a terminal completion changes it to `won` before
 withdrawing losers, and cancellation changes an unclaimed select to `cancelled`. -/
+private structure SelectWinner (ρ : Type) where
+  armId : Nat
+  route : Task.Item → BaseIO Unit
+  /-- Whether this winner is a submitted arm. -/
+  submitted : Bool
+  /-- Whether this winner already holds its atomic slot claim; cancellation must not flip an already-claimed
+  pending winner to `cancelled` because the claim linearized before the cancellation. -/
+  claimed : Bool := false
+  /-- Produce the mapped winner value on settlement. A submitted arm's winning attempt claims the slot once
+  inside the select state transition; a claimed or non-submitted winner answers its already-known value.
+  `none` means the slot was already consumed by another consumer. -/
+  claim : IO (Option ρ)
+
+/-- What a submitted arm's ready callback decided while holding the shared select state: nothing to do
+(barrier pending or a plain-select lost claim that leaves other arms eligible), or settle a winner with the
+recorded withdrawals. -/
+private inductive SelectClaimDecision (ρ : Type) where
+  | noop
+  | settle (withdrawals : List (Nat × IO Unit)) (winner : SelectWinner ρ)
+
 private inductive SelectOutcome (ρ : Type) where
   | pending
-  | pendingWin (value : ρ) (route : Task.Item → BaseIO Unit) (armId : Nat)
+  | pendingWin (winner : SelectWinner ρ)
   | won
   | cancelled
 
@@ -236,170 +445,381 @@ the per-arm withdrawal actions recorded as registration proceeds, all under one 
 private structure SelectState (ρ : Type) where
   barrierOpen : Bool := true
   outcome : SelectOutcome ρ := .pending
-  pendingTimer : Option (ρ × (Task.Item → BaseIO Unit) × Nat) := none
+  pendingTimer : Option (SelectWinner ρ) := none
   withdrawals : List (Nat × IO Unit) := []
 
 /-- What the registration pass must do after it closes the barrier. -/
 private inductive SelectClose (ρ : Type) where
   | proceed
-  | settle (withdrawals : List (Nat × IO Unit)) (winnerId : Nat)
-      (route : Task.Item → BaseIO Unit) (value : ρ)
+  | settle (withdrawals : List (Nat × IO Unit)) (winner : SelectWinner ρ)
   | withdraw (withdrawals : List (Nat × IO Unit))
 
-/-- One arm of a native heterogeneous select: a completion cell mapped into the common result type,
-or a one-shot timer that produces its value on fire. -/
+/-- One arm of a native heterogeneous select: a completion cell mapped into the common result type, a
+one-shot timer that produces its value on fire, an already-submitted retained operation consumed once on a
+winning arm, or an absolute clock deadline ready immediately at or before `Clock.now`. -/
 inductive SelectArm (ρ : Type) where
   | cell {α : Type} (cell : Task.Join α) (onValue : α → ρ)
   | timer (clock : Clock) (delay : Std.Time.Millisecond.Offset) (onFire : ρ)
+  | submitted {α : Type} (slot : Submitted α) (onValue : α → ρ)
+  | deadline (clock : Clock) (atNanos : Nat) (onFire : ρ)
 
 /-- First-ready native select over one or more heterogeneous arms. No child task is spawned.
-Among cell arms already resolved at the call, list order wins; while waiting, the first completion
-to take the shared first-wins claim wins. Timer arms become ready only when their executor-delivered
-fire runs, so an already-resolved later cell arm wins over an earlier timer arm. On selection, every
-losing cell waiter and every losing timer wheel entry is withdrawn synchronously before the winning
-continuation runs. The select withdraws only its own registrations; it does not cancel producers.
+Among cell and pre-completed submitted arms already resolved at the call, list order wins; while waiting,
+the first completion to take the shared first-wins claim wins. Timer arms become ready only when their
+executor-delivered fire runs, so an already-resolved later cell arm wins over an earlier timer arm. A
+deadline at or before `Clock.now` at the ready scan is ready immediately (subject to list order among
+already-ready arms); a future deadline arms one timer, rounded up in milliseconds so it never fires early.
+On selection, every losing cell/submitted waiter and every losing timer/deadline wheel entry is withdrawn
+synchronously before the winning continuation runs, and a winning submitted arm claims its retained value
+atomically once at settlement (`take?` shares the same claim). The select withdraws only its own Lean
+registrations; it does not cancel producers or submitted operations, and does not consume a losing submitted
+result. A submitted slot already spent is skipped; a claim lost during registration skips that arm and
+continues in list order, and a lost parked claim leaves the other arms registered so one of them can still
+win (plain select delivers no duplicate and never becomes ready if no other arm does; `selectOwner` withdraws
+the other arms and settles `.spentSubmitted "selectOwner"`). No lossless-cancelable receive promise is made
+and no fairness or timing claim is stated beyond the list-order tie and first-ready rule.
 **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
-def select {ρ : Type} (arm : SelectArm ρ) (arms : List (SelectArm ρ)) : Task.Async ρ :=
-  ⟨fun k ctx => do
-    let result ← (Task.Join.new : IO (Task.Join ρ))
-    let state ← Std.Mutex.new ({} : SelectState ρ)
-    let watchIdCell ← Std.Mutex.new (none : Option Nat)
-    let readWatchId : IO (Option Nat) := watchIdCell.atomically do get
-    let unwatchSelect : IO Unit := do
-      match ← readWatchId with
-      | some id => Task.Cancel.unwatch ctx.cancel id
-      | none    => pure ()
-    let settleWin (ws : List (Nat × IO Unit)) (winnerId : Nat)
-        (route : Task.Item → BaseIO Unit) (value : ρ) : IO Unit := do
-      unwatchSelect
-      for p in ws do
-        if p.1 != winnerId then p.2
-      let _ ← Task.Join.resolveFirst? result route value
-      pure ()
-    let cancelAct : IO Unit := do
-      let ws? ← state.atomically do
-        let s : SelectState ρ ← get
-        match s.outcome with
-        | .pending | .pendingWin _ _ _ =>
+private def selectCore {ρ : Type} (ownerPush? : Option (Task.Item → BaseIO Unit))
+    (arm : SelectArm ρ) (arms : List (SelectArm ρ))
+    (k : Except OwnerArmRefusal ρ → Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit := do
+  let deliverRoute (fallback : Task.Item → BaseIO Unit) : Task.Item → BaseIO Unit :=
+    match ownerPush? with
+    | some push => push
+    | none      => fallback
+  let timerRoute := deliverRoute ctx.resumeShared
+  let result ← (Task.Join.new : IO (Task.Join (Except OwnerArmRefusal ρ)))
+  let state ← Std.Mutex.new ({} : SelectState ρ)
+  let watchIdCell ← Std.Mutex.new (none : Option Nat)
+  let readWatchId : IO (Option Nat) := watchIdCell.atomically do get
+  let unwatchSelect : IO Unit := do
+    match ← readWatchId with
+    | some id => Task.Cancel.unwatch ctx.cancel id
+    | none    => pure ()
+  let settleWin (ws : List (Nat × IO Unit)) (winner : SelectWinner ρ) : IO Unit := do
+    unwatchSelect
+    let v? ← winner.claim
+    match v? with
+    | some v => do
+        for p in ws do
+          if p.1 != winner.armId then p.2
+        let _ ← Task.Join.resolveFirst? result winner.route (Except.ok v)
+        pure ()
+    | none => do
+        match ownerPush? with
+        | some _ => do
+            -- Owner select: the submitted claim lost to another consumer; withdraw every other arm and
+            -- settle the typed refusal, delivering no value.
+            for p in ws do p.2
+            let _ ← Task.Join.resolveFirst? result winner.route
+              (Except.error (OwnerArmRefusal.spentSubmitted "selectOwner"))
+            pure ()
+        | none => pure ()
+  let cancelAct : IO Unit := do
+    let ws? ← state.atomically do
+      let s : SelectState ρ ← get
+      match s.outcome with
+      | .pending =>
+          set ({ s with outcome := .cancelled, pendingTimer := none } : SelectState ρ)
+          if s.barrierOpen then
+            return (none : Option (List (Nat × IO Unit)))
+          else
+            return (some s.withdrawals)
+      | .pendingWin winner =>
+          if winner.claimed then
+            return (none : Option (List (Nat × IO Unit)))
+          else
             set ({ s with outcome := .cancelled, pendingTimer := none } : SelectState ρ)
             if s.barrierOpen then
               return (none : Option (List (Nat × IO Unit)))
             else
               return (some s.withdrawals)
-        | _ => return (none : Option (List (Nat × IO Unit)))
-      match ws? with
-      | none   => pure ()
-      | some ws => do
-          unwatchSelect
-          for p in ws do p.2
-    let watchId ← Task.Cancel.watch ctx.cancel cancelAct
-    watchIdCell.atomically do set watchId
-    let rec go (rest : List (SelectArm ρ)) (nextId : Nat) : IO Unit := do
-      match rest with
-      | [] => pure ()
-      | a :: rest' => do
-          let stillPending ← state.atomically do
-            let s : SelectState ρ ← get
-            return s.barrierOpen && match s.outcome with
-              | .pending => true
-              | _ => false
-          if !stillPending then
-            pure ()
-          else
-            match a with
-            | .cell (α := α) cell onValue => do
+      | _ => return (none : Option (List (Nat × IO Unit)))
+    match ws? with
+    | none   => pure ()
+    | some ws => do
+        unwatchSelect
+        for p in ws do p.2
+  let watchId ← Task.Cancel.watch ctx.cancel cancelAct
+  watchIdCell.atomically do set watchId
+  let armTimer (id : Nat) (clock : Clock) (delay : Std.Time.Millisecond.Offset)
+      (onFire : ρ) : IO (IO Unit) := do
+    let timerToken ← Task.Cancel.new
+    let winner : SelectWinner ρ :=
+      { armId := id, route := timerRoute, submitted := false, claim := pure (some onFire) }
+    let fireItem : IO Unit := do
+      if ← Task.Cancel.isSet timerToken then
+        pure ()
+      else do
+        let ws? ← state.atomically do
+          let s : SelectState ρ ← get
+          match s.outcome with
+          | .pending =>
+              if s.barrierOpen then
+                match s.pendingTimer with
+                | some _ => return (none : Option (List (Nat × IO Unit)))
+                | none =>
+                    set ({ s with pendingTimer := some winner } : SelectState ρ)
+                    return (none : Option (List (Nat × IO Unit)))
+              else
+                set ({ s with outcome := .won } : SelectState ρ)
+                return (some s.withdrawals)
+          | _ => return (none : Option (List (Nat × IO Unit)))
+        match ws? with
+        | none    => pure ()
+        | some ws => settleWin ws winner
+    let fire : IO Unit := do
+      timerRoute (Task.Item.ofAction fireItem)
+    let retire ← clock.scheduleCancel delay timerToken fire (pure ())
+    let withdraw : IO Unit := do
+      Task.Cancel.set timerToken
+      retire
+    return withdraw
+  let rec go (rest : List (SelectArm ρ)) (nextId : Nat) : IO Unit := do
+    match rest with
+    | [] => pure ()
+    | a :: rest' => do
+        let stillPending ← state.atomically do
+          let s : SelectState ρ ← get
+          return s.barrierOpen && match s.outcome with
+            | .pending => true
+            | _ => false
+        if !stillPending then
+          pure ()
+        else
+          match a with
+          | .cell (α := α) cell onValue => do
+              let id := nextId
+              let armToken ← Task.Cancel.new
+              let wrapper : Task.Ctx := { ctx with cancel := armToken }
+              Task.Join.onReady cell wrapper (fun (v : α) (armCtx : Task.Ctx) => do
+                let winner : SelectWinner ρ :=
+                  { armId := id, route := deliverRoute armCtx.resume, submitted := false,
+                    claim := pure (some (onValue v)) }
+                let ws? ← state.atomically do
+                  let s : SelectState ρ ← get
+                  match s.outcome with
+                  | .pending =>
+                      if s.barrierOpen then
+                        set ({ s with outcome := .pendingWin winner } : SelectState ρ)
+                        return (none : Option (List (Nat × IO Unit)))
+                      else
+                        set ({ s with outcome := .won } : SelectState ρ)
+                        return (some s.withdrawals)
+                  | _ => return (none : Option (List (Nat × IO Unit)))
+                match ws? with
+                | none    => pure ()
+                | some ws => settleWin ws winner)
+              let withdraw : IO Unit := Task.Cancel.cancel armToken
+              state.atomically do
+                let s : SelectState ρ ← get
+                set ({ s with withdrawals := s.withdrawals ++ [(id, withdraw)] } : SelectState ρ)
+              go rest' (nextId + 1)
+          | .submitted (α := α) slot onValue => do
+              if ← Submitted.isSpent slot then
+                match ownerPush? with
+                | some push =>
+                    let id := nextId
+                    let failed : SelectWinner ρ :=
+                      { armId := id, route := push, submitted := true,
+                        claim := pure (none : Option ρ) }
+                    state.atomically do
+                      let s : SelectState ρ ← get
+                      match s.outcome with
+                      | .pending => set ({ s with outcome := .pendingWin failed } : SelectState ρ)
+                      | _ => pure ()
+                    go rest' (nextId + 1)
+                | none => go rest' (nextId + 1)
+              else do
                 let id := nextId
                 let armToken ← Task.Cancel.new
                 let wrapper : Task.Ctx := { ctx with cancel := armToken }
-                Task.Join.onReady cell wrapper (fun (v : α) (armCtx : Task.Ctx) => do
-                  let value := onValue v
-                  let route := armCtx.resume
-                  let ws? ← state.atomically do
-                    let s : SelectState ρ ← get
-                    match s.outcome with
-                    | .pending =>
-                        if s.barrierOpen then
-                          set ({ s with outcome := .pendingWin value route id } : SelectState ρ)
-                          return (none : Option (List (Nat × IO Unit)))
-                        else
-                          set ({ s with outcome := .won } : SelectState ρ)
-                          return (some s.withdrawals)
-                    | _ => return (none : Option (List (Nat × IO Unit)))
-                  match ws? with
-                  | none    => pure ()
-                  | some ws => settleWin ws id route value)
+                Task.Join.onReady (Submitted.toImpl slot).cell wrapper
+                  (fun (_v : α) (armCtx : Task.Ctx) => do
+                    let route := deliverRoute armCtx.resume
+                    let decision : SelectClaimDecision ρ ← state.atomically do
+                      let s : SelectState ρ ← get
+                      match s.outcome with
+                      | .pending =>
+                          if ← liftM (Task.Cancel.isSet ctx.cancel) then
+                            if s.barrierOpen then
+                              set ({ s with outcome := .cancelled, pendingTimer := none } : SelectState ρ)
+                            return .noop
+                          else if s.barrierOpen then
+                            match ← liftM (Submitted.claim? slot) with
+                            | some v =>
+                                let claimed : SelectWinner ρ :=
+                                  { armId := id, route := route, submitted := true, claimed := true,
+                                    claim := pure (some (onValue v)) }
+                                set ({ s with outcome := .pendingWin claimed } : SelectState ρ)
+                                return .noop
+                            | none =>
+                                match ownerPush? with
+                                | some _ =>
+                                    let failed : SelectWinner ρ :=
+                                      { armId := id, route := route, submitted := true,
+                                        claim := pure (none : Option ρ) }
+                                    set ({ s with outcome := .pendingWin failed } : SelectState ρ)
+                                    return .noop
+                                | none => return .noop
+                          else
+                            match ← liftM (Submitted.claim? slot) with
+                            | some v =>
+                                let claimed : SelectWinner ρ :=
+                                  { armId := id, route := route, submitted := true, claimed := true,
+                                    claim := pure (some (onValue v)) }
+                                set ({ s with outcome := .won } : SelectState ρ)
+                                return (.settle s.withdrawals claimed)
+                            | none =>
+                                match ownerPush? with
+                                | some _ =>
+                                    let lost : SelectWinner ρ :=
+                                      { armId := id, route := route, submitted := true,
+                                        claim := pure (none : Option ρ) }
+                                    set ({ s with outcome := .won } : SelectState ρ)
+                                    return (.settle s.withdrawals lost)
+                                | none => return .noop
+                      | _ => return .noop
+                    match decision with
+                    | .noop => pure ()
+                    | .settle ws w => settleWin ws w)
                 let withdraw : IO Unit := Task.Cancel.cancel armToken
                 state.atomically do
                   let s : SelectState ρ ← get
                   set ({ s with withdrawals := s.withdrawals ++ [(id, withdraw)] } : SelectState ρ)
                 go rest' (nextId + 1)
-            | .timer clock delay onFire => do
+          | .timer clock delay onFire => do
+              let id := nextId
+              let withdraw ← armTimer id clock delay onFire
+              state.atomically do
+                let s : SelectState ρ ← get
+                set ({ s with withdrawals := s.withdrawals ++ [(id, withdraw)] } : SelectState ρ)
+              go rest' (nextId + 1)
+          | .deadline clock atNanos onFire => do
+              let now ← clock.now
+              if atNanos ≤ now then
                 let id := nextId
-                let timerToken ← Task.Cancel.new
-                let fireItem : IO Unit := do
-                  if ← Task.Cancel.isSet timerToken then
-                    pure ()
-                  else do
-                    let ws? ← state.atomically do
-                      let s : SelectState ρ ← get
-                      match s.outcome with
-                      | .pending =>
-                          if s.barrierOpen then
-                            match s.pendingTimer with
-                            | some _ => return (none : Option (List (Nat × IO Unit)))
-                            | none =>
-                                set ({ s with pendingTimer := some (onFire, ctx.resumeShared, id) } : SelectState ρ)
-                                return (none : Option (List (Nat × IO Unit)))
-                          else
-                            set ({ s with outcome := .won } : SelectState ρ)
-                            return (some s.withdrawals)
-                      | _ => return (none : Option (List (Nat × IO Unit)))
-                    match ws? with
-                    | none    => pure ()
-                    | some ws => settleWin ws id ctx.resumeShared onFire
-                let fire : IO Unit := do
-                  ctx.resumeShared (Task.Item.ofAction fireItem)
-                let retire ← clock.scheduleCancel delay timerToken fire (pure ())
-                let withdraw : IO Unit := do
-                  Task.Cancel.set timerToken
-                  retire
+                let winner : SelectWinner ρ :=
+                  { armId := id, route := timerRoute, submitted := false,
+                    claim := pure (some onFire) }
+                let ws? ← state.atomically do
+                  let s : SelectState ρ ← get
+                  match s.outcome with
+                  | .pending =>
+                      if s.barrierOpen then
+                        set ({ s with outcome := .pendingWin winner } : SelectState ρ)
+                        return (none : Option (List (Nat × IO Unit)))
+                      else
+                        set ({ s with outcome := .won } : SelectState ρ)
+                        return (some s.withdrawals)
+                  | _ => return (none : Option (List (Nat × IO Unit)))
+                match ws? with
+                | none    => pure ()
+                | some ws => settleWin ws winner
+                go rest' (nextId + 1)
+              else
+                let id := nextId
+                let withdraw ← armTimer id clock (ceilMillisOffset (atNanos - now)) onFire
                 state.atomically do
                   let s : SelectState ρ ← get
                   set ({ s with withdrawals := s.withdrawals ++ [(id, withdraw)] } : SelectState ρ)
                 go rest' (nextId + 1)
-    go (arm :: arms) 0
-    let close ← state.atomically do
-      let s : SelectState ρ ← get
-      match s.outcome with
-      | .cancelled =>
-          set ({ s with barrierOpen := false, pendingTimer := none } : SelectState ρ)
-          return (SelectClose.withdraw s.withdrawals)
-      | .pendingWin value route winnerId =>
-          set ({ s with barrierOpen := false, outcome := .won, pendingTimer := none } : SelectState ρ)
-          return (SelectClose.settle s.withdrawals winnerId route value)
-      | .pending =>
-          match s.pendingTimer with
-          | some (value, route, winnerId) =>
-              set ({ s with barrierOpen := false, outcome := .won, pendingTimer := none } : SelectState ρ)
-              return (SelectClose.settle s.withdrawals winnerId route value)
-          | none =>
-              set ({ s with barrierOpen := false } : SelectState ρ)
-              return (SelectClose.proceed : SelectClose ρ)
-      | .won =>
-          set ({ s with barrierOpen := false } : SelectState ρ)
-          return (SelectClose.proceed : SelectClose ρ)
-    let deliverStep : IO Unit := do
-      match ← Task.Join.value? result with
-      | some w => k w ctx
-      | none   => Task.Join.onReady result ctx k
-    match close with
-    | .proceed => deliverStep
-    | .settle ws winnerId route value => do
-        settleWin ws winnerId route value
-        deliverStep
-    | .withdraw ws => do
-        unwatchSelect
-        for p in ws do p.2⟩
+  go (arm :: arms) 0
+  let close ← state.atomically do
+    let s : SelectState ρ ← get
+    match s.outcome with
+    | .cancelled =>
+        set ({ s with barrierOpen := false, pendingTimer := none } : SelectState ρ)
+        return (SelectClose.withdraw s.withdrawals)
+    | .pendingWin winner =>
+        set ({ s with barrierOpen := false, outcome := .won, pendingTimer := none } : SelectState ρ)
+        return (SelectClose.settle s.withdrawals winner)
+    | .pending =>
+        match s.pendingTimer with
+        | some winner =>
+            set ({ s with barrierOpen := false, outcome := .won, pendingTimer := none } : SelectState ρ)
+            return (SelectClose.settle s.withdrawals winner)
+        | none =>
+            set ({ s with barrierOpen := false } : SelectState ρ)
+            return (SelectClose.proceed : SelectClose ρ)
+    | .won =>
+        set ({ s with barrierOpen := false } : SelectState ρ)
+        return (SelectClose.proceed : SelectClose ρ)
+  let deliverStep : IO Unit := do
+    match ← Task.Join.value? result with
+    | some w => k w ctx
+    | none   => Task.Join.onReady result ctx k
+  match close with
+  | .proceed => deliverStep
+  | .settle ws winner => do
+      settleWin ws winner
+      deliverStep
+  | .withdraw ws => do
+      unwatchSelect
+      for p in ws do p.2
+
+/-- First-ready native select over heterogeneous arms: the non-owner entry. Existing `.cell` and `.timer`
+semantics are unchanged; `.submitted` observes a retained `Submitted` result cell, claims and consumes it
+atomically once on a winning settlement and leaves a losing arm or lost claim's result untouched, and
+`.deadline` is an absolute clock instant ready immediately when at or before `Clock.now`. It withdraws only
+its own Lean registrations, never cancels a producer or submitted operation, and uses the shared route for
+its executor-delivered fires; use `selectOwner` on an owner lane for typed owner-lane refusals and
+owner-route delivery. A spent `Submitted` slot is skipped; a parked claim lost to another consumer leaves
+the other registered arms eligible to win and never delivers a duplicate (if no other arm becomes ready the
+select never does), and a lost claim during registration skips that arm and continues in list order. This
+entry never emits an `OwnerArmRefusal`; `selectOwner` refuses `.spentSubmitted` instead.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def select {ρ : Type} (arm : SelectArm ρ) (arms : List (SelectArm ρ)) : Task.Async ρ :=
+  ⟨fun k ctx => selectCore none arm arms
+    (fun r ctx' => match r with
+      | .ok v => k v ctx'
+      | .error _ => pure ()) ctx⟩
+
+/-- Validate every submitted arm's captured owner lane against the firing lane, and refuse a spent slot,
+before any arm, waiter or timer is registered. The per-slot order is fixed: foreign executor first, then
+same-executor wrong worker, then spent. -/
+private partial def validateSubmittedArms {ρ : Type} (op : String) (arms : List (SelectArm ρ))
+    (gate : OwnerLaneGate) : IO (Option OwnerArmRefusal) := do
+  match arms with
+  | [] => pure none
+  | a :: rest =>
+      match a with
+      | .submitted slot _ =>
+          let impl := Submitted.toImpl slot
+          if Sched.Executor.OwnerToken.same impl.ownerToken gate.token then
+            if impl.ownerWorker != gate.worker then
+              pure (some (.wrongLane op gate.worker impl.ownerWorker))
+            else if (← Submitted.isSpent slot) then
+              pure (some (.spentSubmitted op))
+            else validateSubmittedArms op rest gate
+          else
+            pure (some (.foreignSubmitted op gate.worker impl.ownerWorker))
+      | _ => validateSubmittedArms op rest gate
+
+/-- **Owner-lane wait-any-of select.** Validate the firing step's owner-stop capability, current owner
+identity, owner-stop lane match and recorded owner route, then every `.submitted` arm's captured owner lane
+and spent state, before registering any waiter or timer or consuming anything; refusals are typed
+`OwnerArmRefusal` values in `.error` and never fall back to the shared route. On success the captured owner
+route delivers timer/deadline fires and the winner's next step to the owner lane; a losing arm withdraws
+only its Lean registration and leaves the submitted operation running with its result retained; a winning
+submitted arm claims the retained value atomically once at settlement (sharing the claim with `take?` and
+other consumers) and a lost claim withdraws the other arms and settles `.spentSubmitted "selectOwner"`
+without delivering a value; cancellation withdraws all arm waiters and retires all timers without
+cancelling submitted operations or consuming their results. No lossless-cancelable receive promise is added;
+`stop`/`deadline` remain the underlying operation's teardown controls.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def selectOwner {ρ : Type} (arm : SelectArm ρ) (arms : List (SelectArm ρ)) :
+    Task.EAsync OwnerArmRefusal ρ :=
+  ⟨fun k ctx => do
+    match ← ownerStepGate "selectOwner" ctx with
+    | .error r => k (.error r) ctx
+    | .ok gate =>
+        match ← validateSubmittedArms "selectOwner" (arm :: arms) gate with
+        | some r => k (.error r) ctx
+        | none =>
+            let ownerPush : Task.Item → BaseIO Unit := fun it => do
+              let _ ← gate.route it
+              pure ()
+            selectCore (some ownerPush) arm arms k ctx⟩
 
 /-- **How a machine ended under its scope.** The request boundary gets an ordinary raise and a transport abort
 as *values*, so it can distinguish them: an ordinary raise is answered, an abort is only closed. The raise

@@ -104,6 +104,7 @@ nix develop -c bash tests/machine-bracket-contract.sh MB1   # finalizer brackets
 nix develop -c bash tests/machine-await-contract.sh MA1     # pinned-body machine-await, spawned bracket-task settlement and machine-awaitable pinned sends (MA1–MA17)
 nix develop -c bash tests/compiled-item-guard-contract.sh CIG1  # compiled awaited-item guard for raw IO step throws from awaited caller-supplied Task.Async ops (CIG1–CIG4)
 nix develop -c bash tests/worker-observation-contract.sh WO1  # task-op worker and owner-lane observations (WO1–WO6)
+nix develop -c bash tests/owner-lane-arms-contract.sh OA1     # owner-lane wait-any-of arms over retained submissions, deadlines and mailbox wakes (OA1–OA9)
 nix develop -c bash tests/native-sync-contract.sh NS1       # native sync cores and public Task.Sync boundary (NS1–NS4, NS6, stress)
 nix develop -c bash tests/interpreter-loader-contract.sh NL1  # self-contained interpreter loader and downstream/copied-closure runs (NL1–NL4)
 nix develop -c bash tests/sync-core-channel-trace-contract.sh CCT1  # sync_core channel C trace driver vs concrete model (CCT1–CCT6)
@@ -249,6 +250,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/design/20-event-loop-seam.md`](docs/design/20-event-loop-seam.md) | The event-loop capability seam: concrete Lean loop model, twelve-entry assumption register and bounded retain-libuv decision note |
 | [`tests/lower-layer-contract.md`](tests/lower-layer-contract.md)   | The lower-layer contract and Lean model fixture (LL1–LL6 and the base-absence observation)                                           |
 | [`tests/event-loop-seam-contract.md`](tests/event-loop-seam-contract.md) | The event-loop capability seam contract and fixture (EL1–EL8 and the base-absence observation) |
+| [`tests/owner-lane-arms-contract.md`](tests/owner-lane-arms-contract.md) | Owner-lane wait-any-of arms: retained `Submitted` ops, absolute deadlines and `selectOwner` typed refusals, first-ready outcomes, claim-before-pendingWin shared atomic consumption (a committed submitted winner cannot lose later; a plain-select lost claim leaves the outcome pending and keeps registered/later arms eligible), losing-arm Lean-only withdrawal and no-loss settlement (OA1–OA9) |
 | [`tests/sync-core-channel-trace-contract.md`](tests/sync-core-channel-trace-contract.md) | The test-only C trace driver and differential conformance harness for the sync_core channel concrete model (CCT1–CCT6) |
 | [`tests/spsc-core-refinement-contract.md`](tests/spsc-core-refinement-contract.md) | The test-only C trace driver and differential conformance harness for the lane-handoff SPSC concrete model (SPR1–SPR6) |
 | [`tests/pinned-cell-core-refinement-contract.md`](tests/pinned-cell-core-refinement-contract.md) | The test-only C trace driver and differential conformance harness for the pinned-cell owner/foreign queue concrete model (PCC1–PCC7 and base) |
