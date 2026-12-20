@@ -3905,12 +3905,13 @@ def spawnShared (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) := do
   return ⟨cell, cancel⟩
 
 /-- **Wait for the program a route drives on carriers it already started, then release them.** The caller does
-not park on the carriers' condition variable: it polls the program's completion cell, so a `notifyOne` meant for
-a worker cannot be taken by the caller. The poll also watches the carriers themselves (`Carriers.anyFinished`),
-so a carrier that ends before the program completes — an exception escaping its shift — ends the wait instead of
-leaving the caller polling for a completion that cannot arrive. The carriers are stopped and joined on every
-exit, and a worker's own failure is raised by the join rather than reported as a clean run; a carrier that left
-without a result surfaces as the existing no-result error. -/
+not park on the carriers' condition variable: it awaits its own completion cell and the carriers' exit cell, so
+a `notifyOne` meant for a worker cannot be taken by the caller. The wait also observes the carriers themselves
+(`Carriers.anyFinished` and `Executor.carrierExited`), so a carrier that ends before the program completes — an
+exception escaping its shift, including a pre-shift failure — releases the wait instead of leaving the caller
+waiting for a completion that cannot arrive. The carriers are stopped and joined on every exit, and a worker's
+own failure is raised by the join rather than reported as a clean run; a carrier that left without a result
+surfaces as the existing no-result error. -/
 private def waitCarriers (e : Executor cap) (c : Carriers cap) (a : Task.Async α) : IO α := do
   -- Everything after startup — allocating the completion cell, clearing the flag, building and pushing the root's
   -- item, the wait, and reading the result — is under one cleanup: any failure stops the carriers it was given and
@@ -3923,20 +3924,26 @@ private def waitCarriers (e : Executor cap) (c : Carriers cap) (a : Task.Async �
     let finish : α → Task.Ctx → IO Unit := fun v _ => do
       let (_, failure) ← Task.Cancel.settle cancel .completed
       done.atomically do set (some v)
+      e.notifyCarrierWaiters
       e.noteFinished
       if let some e := failure then throw e
     let it := Task.Item.ofIndexed (some cancel) (fired cancel e a finish)
     e.pushInjectIO (Task.Item.sendable it)
-    -- **Stop waiting when the program finishes, or when a carrier leaves.** Polling only the program's own cell
-    -- would wait forever if a carrier raised: the exception ends that thread and nothing then delivers the
-    -- completion. The cadence is `Executor.waitFinished`'s — one millisecond between reads, and no wait on `e.cv`,
-    -- because a push wakes one waiter and the caller competing for that wake would leave a carrier asleep.
+    -- **Stop waiting when the program finishes, or when a carrier leaves.** Waiting only on the program's own
+    -- cell would wait forever if a carrier raised: the exception ends that thread and nothing then delivers the
+    -- completion. The wait is on the executor's carrier-exit condition with `done` as its ready predicate, not on
+    -- `e.cv`, because a push wakes one waiter and the caller competing for that wake would leave a carrier asleep.
     let mut waiting := true
     while waiting do
       let finished ← done.atomically do return (← get).isSome
       if finished then waiting := false
-      else if ← c.anyFinished then waiting := false
-      else IO.sleep 1
+      else
+        let anyFinished ← c.anyFinished
+        if anyFinished then waiting := false
+        else if ← e.carrierExited then waiting := false
+        else
+          e.waitCarrierExitOrReady
+            (ready := do return (← done.atomically do return (← get)).isSome)
     -- Read the result after the wait only: a completion recorded while a carrier is leaving is still returned,
     -- and a carrier that left without one surfaces as the existing no-result error.
     match ← done.atomically do return (← get) with
@@ -3951,10 +3958,10 @@ private def waitCarriers (e : Executor cap) (c : Carriers cap) (a : Task.Async �
       c.join
 
 /-- **Run `a` on `p` carriers and wait for it.** The caller does not park on the carriers' condition
-variable: it polls the program's completion cell, so a `notifyOne` meant for a worker cannot be taken by the
-caller. The poll also watches the carriers themselves (`Carriers.anyFinished`), so a carrier that ends before the
-program completes — an exception escaping its shift — ends the wait instead of leaving the caller polling for a
-completion that cannot arrive. The carriers are stopped and joined on every exit after they start, and a worker's
+variable: it awaits the program's completion cell and the carriers' exit cell, so a `notifyOne` meant for a
+worker cannot be taken by the caller. The wait also observes the carriers themselves (`Carriers.anyFinished` and
+`Executor.carrierExited`), so a carrier that ends before the program completes — an exception escaping its
+shift — ends the wait instead of leaving the caller waiting for a completion that cannot arrive. The carriers are stopped and joined on every exit after they start, and a worker's
 own failure is raised by the join rather than reported as a clean run; a carrier that left without a result
 surfaces as the existing no-result error. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and the calling thread itself owns no loop; see `docs/interface.md` §8.
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
@@ -6586,10 +6593,11 @@ private def servePinnedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
     (some session)
 
 /-- **Drive worker `0`'s executor loop on the calling thread with a caller-owned loop.** The driver loop matches
-`Driver.blockOnCarrierLoop`, plus a nonblocking native pump when an idle `driveOnce` reports nothing to drive
-while the executor is stopping: a close queued during the drain (for example a refused connection accepted after
-close) is then applied while the serving program is still draining, instead of waiting for the finish pumps.
-The finish path applies the loop's queue twice as before. -/
+`Driver.blockOnCarrierLoop`, plus a nonblocking native pump and the executor's stopping drain wait when an idle
+`driveOnce` reports nothing to drive while the executor is stopping: a close queued during the drain (for example
+a refused connection accepted after close) is then applied while the serving program is still draining, instead of
+waiting for the finish pumps. The stopping wait is on the executor condition (no timed poll); the finish path
+applies the loop's queue twice as before. -/
 private def blockOnPinnedCarrierLoop (e : Executor cap) (lp : Io.CarrierLoop) (now : IO Nat)
     (finished : IO Bool) : IO Unit :=
   LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
@@ -6615,7 +6623,7 @@ private def blockOnPinnedCarrierLoop (e : Executor cap) (lp : Io.CarrierLoop) (n
           if !drove then
             if ← e.isStopping then
               let _ ← npUvCtxRunNowait lp.nativeHandle
-              IO.sleep 1
+              e.waitForDrainWork
             else
               e.waitForWork
 

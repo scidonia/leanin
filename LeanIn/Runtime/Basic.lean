@@ -526,30 +526,33 @@ private def launchCarrier (e : Executor cap) (worker : Nat) (onStart onExit : Na
     (lp : Io.CarrierLoop) (ids : Std.Mutex (List UInt64)) :
     IO (_root_.Task (Except IO.Error Unit)) :=
   IO.asTask (do
-      let recordTid : IO Unit := ids.atomically do set ((← get) ++ [← IO.getTID])
       try
+        let recordTid : IO Unit := ids.atomically do set ((← get) ++ [← IO.getTID])
         try
-          onStart worker
+          try
+            onStart worker
+          finally
+            recordTid
+          try
+            lp.bindOwner
+            lp.bootstrap
+            Io.registerCarrierLoop lp
+            -- The shift's own entry binds this thread to worker `i`: the launched thread is that lane.
+            Driver.carrierShift e (fun idx it => it.fireWith idx) worker lp
+          finally
+            onExit worker
         finally
-          recordTid
-        try
-          lp.bindOwner
-          lp.bootstrap
-          Io.registerCarrierLoop lp
-          -- The shift's own entry binds this thread to worker `i`: the launched thread is that lane.
-          Driver.carrierShift e (fun idx it => it.fireWith idx) worker lp
-        finally
-          onExit worker
+          let some depth ← carrierTeardownDepth?
+            | throw (IO.userError "Runtime.launchCarrier: the carrier teardown-depth cell was not initialised")
+          let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth 1
+          try
+            LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId ((e.workerId worker).index)
+              lp.shutdownAndFree
+          finally
+            let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth (UInt64.ofNat 18446744073709551615)
+            pure ()
       finally
-        let some depth ← carrierTeardownDepth?
-          | throw (IO.userError "Runtime.launchCarrier: the carrier teardown-depth cell was not initialised")
-        let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth 1
-        try
-          LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId ((e.workerId worker).index)
-            lp.shutdownAndFree
-        finally
-          let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth (UInt64.ofNat 18446744073709551615)
-          pure ()) _root_.Task.Priority.dedicated
+        e.noteCarrierExit) _root_.Task.Priority.dedicated
 
 /-- Install `lp`'s owner wake for `worker` of `e`: one no-op item pushed through the executor's foreign pinned
 lane. The push marks that lane ready and broadcasts to a carrier parked on the executor's condition variable,
@@ -573,6 +576,7 @@ private def startCarriersOn (e : Executor cap) (first p : Nat) (onStart onExit :
   -- carrier loop and the default context a `blockOnIo` driver owns, because the executor holds no per-instance
   -- handle to either. It is installed on every carrier start — including a zero-carrier start, where it is never
   -- needed — before any carrier thread runs, so a carrier that parks during startup is already reachable.
+  e.resetCarrierExit
   e.setCarrierWake wakeOwnerLoops
   let tids ← Std.Mutex.new ([] : List UInt64)
   let mut ts : Array (_root_.Task (Except IO.Error Unit)) := #[]

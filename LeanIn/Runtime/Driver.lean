@@ -120,12 +120,13 @@ def blockOnWith (e : Sched.Executor Task.Item cap) (now : IO Nat) (idle : IO Boo
           -- take or with the value the caller is waiting for. The bound on a drain that cannot finish is a
           -- deadline, which is the caller's to impose and W7's to make cheap.
           --
-          -- **Poll the program's own completion, not the initiator of a wait.** A program can finish on another
+          -- **Await the drain on the executor condition, not a timed poll.** A program can finish on another
           -- carrier while this driver is the one waiting; the one completion token `noteFinished` records is
-          -- consumed by whichever wait releases first, and a worker's park can take it, leaving this driver parked
-          -- after its program is done. `finished` is level-triggered and the caller's cell, so a short poll is the
-          -- wake that cannot be stolen.
-          unless (← finished) do IO.sleep 1
+          -- consumed by whichever wait releases first. `finished` is level-triggered and rechecked here, and
+          -- when it is false `waitForDrainWork` parks until work, a wake, an owner-poll prompt, the completion
+          -- level, or worker `0`'s readiness arrives; `stopping` alone is not its readiness predicate, so an
+          -- unfinished drain does not spin.
+          unless (← finished) do e.waitForDrainWork
 
 /-- **Drive worker `0`'s loop on the caller's thread, and the I/O loop with it**, bound to worker `0` for the
 whole call.
@@ -163,15 +164,14 @@ def blockOnIo (e : Sched.Executor Task.Item cap) (now : IO Nat) (finished : IO B
             -- Always pump when the queues are empty, stopping or not: a stop is a *drain*, and the in-flight
             -- completions that finish it arrive only if the loop is still being driven. Parking on the condvar
             -- here instead is the hang the two-thread shape avoided by keeping its loop thread alive through the
-            -- drain. Only when the pump reports the loop stopped or nothing to drive does the driver re-read the
-            -- drain at the bounded interval below.
+            -- drain. Only when the pump reports the loop stopped or nothing to drive does the driver re-enter
+            -- its wait on the executor condition below.
             let drove ← Io.driveOnce true
             if !drove then
-              -- **The drain's completion is level-triggered, so its wait is bounded.** `waitForWork` releases on
-              -- a published close, and a wake it would otherwise have consumed may have been taken by another
-              -- waiter; re-reading after a 1 ms sleep is what keeps a stolen wake from stranding this driver
-              -- for the rest of the run. Before the close the park is the ordinary unbounded wait.
-              if ← e.isStopping then IO.sleep 1 else e.waitForWork
+              -- **The stopping drain waits on the executor condition, not a timed poll.** `waitForDrainWork`
+              -- releases on ready work, a wake token, the completion level, or worker `0`'s readiness, and never
+              -- on `stopping` alone; before the close the park is the ordinary unbounded `waitForWork`.
+              if ← e.isStopping then e.waitForDrainWork else e.waitForWork
     finally
       Io.releaseDriver
 
@@ -201,9 +201,9 @@ def blockOnCarrierLoop (e : Sched.Executor Task.Item cap) (lp : Io.CarrierLoop) 
         | none   =>
           let drove ← lp.driveOnce true
           if !drove then
-            -- The same bounded drain wait as `blockOnIo`: a published close releases the park, and the caller's
-            -- re-read at a 1 ms interval is the wake that cannot be stolen by another waiter.
-            if ← e.isStopping then IO.sleep 1 else e.waitForWork
+            -- The same stopping drain wait as `blockOnIo`: ready work, a completion wake, an owner-poll prompt
+            -- or worker `0`'s readiness releases the park, never `stopping` alone.
+            if ← e.isStopping then e.waitForDrainWork else e.waitForWork
 
 end Driver
 end LeanIn.Runtime

@@ -88,7 +88,7 @@ while another session was driving finds its own completion as soon as it acquire
 at once. The cell's `wakes` counts completion tokens for a driver parked in `waitForWork`: a token recorded
 before the park is seen by it, and the wait it releases consumes one, so under the lease one run's completion
 cannot erase an unfinished driver's latest wake or make it spin. `finished` remains the level-triggered
-condition a `waitFinished` poll reads. Neither is a stop condition for another run's driver.
+condition `waitFinished` awaits on its own condition variable. Neither is a stop condition for another run's driver.
 
 **Overlapping `Runtime.run` calls with no listener bound are not supported on one executor.** Such a call
 creates a loop context of the caller's own and drives it on the caller's thread (`Runtime.Io.CarrierLoop`),
@@ -99,8 +99,8 @@ was never told arrived. That is a possible lost wake, which is why the listener-
 supported overlapping `Runtime.run` shape on one shared executor.
 
 `runCarriersWait` is a different rule, not a variant of this one. It starts its own carriers, each drives the
-loop context it owns (`Runtime.Io.CarrierLoop`), and the calling thread only polls the completion cell without
-driving anything. Those loops are independent and stay owner-bound, driven only by the thread that owns them;
+loop context it owns (`Runtime.Io.CarrierLoop`), and the calling thread only awaits the completion and
+carrier-exit cells without driving anything. Those loops are independent and stay owner-bound, driven only by the thread that owns them;
 they are a distinct mechanism from the listener-bound route, which does not replace them. That route uses one
 default context with one active driver, and its exclusive session is not a claim that any loop may be driven
 from two threads.
@@ -329,7 +329,7 @@ structure InjectState (α : Type) where
   stopping : Bool := false
   /-- Items this cell has served. -/
   served   : Nat := 0
-  /-- **The completion condition a `waitFinished` poll reads.**
+  /-- **The completion condition `waitFinished` awaits.**
 
 Set by `noteFinished`, cleared by `clearFinished` at a run's start. It is level-triggered, which is what a
 polling caller needs: a completion that arrived before the poll is still read. It is deliberately *not* the
@@ -400,7 +400,7 @@ flag, the stop registrations, the owner-poll sink and the foreign-broadcast coun
 private structure InjectCold (α : Type) where
   /-- Carriers in total. Constant: carriers neither arrive nor leave. -/
   total            : Nat := 0
-  /-- The level-triggered completion condition a `waitFinished` poll reads. -/
+  /-- The level-triggered completion condition `waitFinished` awaits. -/
   finished         : Bool := false
   /-- How many foreign pinned enqueues broadcast to a parked waiter. -/
   pinnedBroadcasts : Nat := 0
@@ -470,6 +470,27 @@ private def InjectCell.atomicallyOnceHot {α : Type} {m : Type → Type} [Monad 
   cell.atomicallyHot (m := m) do
     cv.waitUntil cell.mutex pred
     k
+
+/-- Wait on the condition variable until a cold-state predicate holds, then run the cold-state action, all
+under the cell's one lock and released in `finally`, mirroring `Std.Mutex.atomicallyOnce`. -/
+private def InjectCell.atomicallyOnceCold {α : Type} {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+    [MonadFinally m] (cell : InjectCell α) (cv : Std.Condvar)
+    (pred : Std.AtomicT (InjectCold α) m Bool) (k : Std.AtomicT (InjectCold α) m β) : m β :=
+  let _ : MonadLift BaseIO (Std.AtomicT (InjectCold α) m) := ⟨liftM⟩
+  cell.atomicallyCold (m := m) do
+    cv.waitUntil cell.mutex pred
+    k
+
+/-- Wait on the condition variable until a predicate spanning the hot and cold states holds, then run the
+action, all under the cell's one lock and released in `finally`, mirroring `Std.Mutex.atomicallyOnce`. -/
+private def InjectCell.atomicallyOnceBoth {α : Type} {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+    [MonadFinally m] (cell : InjectCell α) (cv : Std.Condvar)
+    (pred : IO.Ref (InjectHot α) → IO.Ref (InjectCold α) → m Bool)
+    (k : IO.Ref (InjectHot α) → IO.Ref (InjectCold α) → m β) : m β :=
+  let _ : MonadLift BaseIO (Std.AtomicT (InjectHot α) m) := ⟨liftM⟩
+  cell.atomicallyBoth (m := m) fun hotRef coldRef => do
+    cv.waitUntil cell.mutex (pred hotRef coldRef)
+    k hotRef coldRef
 
 /-- The composition's own accounting, read component by component: every worker's pool and pinned lane, the shared
 list, the owner-poll sink's pending items, and the two counters that say what has left. `held` uses the same sum
@@ -593,6 +614,15 @@ structure Executor (α : Type) (cap : Nat) where
   predicate under. -/
   private inject            : InjectCell α
   private cv                : Std.Condvar
+  /-- Dedicated condition variable for the level-triggered completion wait `waitFinished`: a caller waiting for
+  the program to finish does not compete with carriers for `notifyOne` wakes on `cv`. -/
+  private finishedCv        : Std.Condvar
+  /-- **How many carrier threads have left `launchCarrier`**, guarded by this mutex together with
+  `carrierExitCv`: the exit count and its wake share one section, so a carrier that leaves around a waiter's
+  check is always observed by `waitCarrierExitOrReady`. -/
+  private carrierExitState  : Std.Mutex Nat
+  /-- Condition variable notifying every waiter of `carrierExitState` when a carrier leaves. -/
+  private carrierExitCv     : Std.Condvar
   /-- **Lock-free read mirrors of the polling predicates**, updated under the inject mutex and published with
   release stores: `stopping`, `finished`, and the pending owner-poll item count. Readers acquire the mirror so
   a lock-free observation never misses a transition while the authoritative decisions stay under the lock. -/
@@ -684,6 +714,7 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
   let pollPendingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   let injectPendingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   let inject ← InjectCell.new (α := α) n
+  let carrierExitState ← Std.Mutex.new (0 : Nat)
   return { workers           := ws
            pinned            := ps
            localReady        := ls
@@ -695,6 +726,9 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            boundaryPos       := hb
            inject            := inject
            cv                := ← Std.Condvar.new
+           finishedCv        := ← Std.Condvar.new
+           carrierExitState  := carrierExitState
+           carrierExitCv     := ← Std.Condvar.new
            stoppingMirror    := stoppingMirror
            finishedMirror    := finishedMirror
            pollPendingMirror := pollPendingMirror
@@ -1239,6 +1273,7 @@ def Executor.noteFinished (e : Executor α cap) : IO Unit :=
     coldRef.set { cold with finished := true }
     LeanIn.Runtime.AtomicUInt64.storeRelease e.finishedMirror 1
     e.cv.notifyAll
+    e.finishedCv.notifyAll
 
 /-- Clear the polling completion condition before a run starts, so a sequential run does not inherit the
 previous one's. The wake tokens (`wakes`) are not cleared: another run may still be in flight and waiting for
@@ -1762,22 +1797,128 @@ def Executor.waitForWork (e : Executor α cap) : IO Unit := do
       -- The park's exit clears worker `0`'s local-ready word; the driver's take loop follows every exit.
       LeanIn.Runtime.AtomicUInt64.storeRelease (e.localReadyWord 0) 0)
 
+/-- **The stopping driver's wait on the executor condition**: block until the shared list holds work, a wake
+token or the program's completion is recorded, worker `0`'s pinned or local-ready word is set, or the owner-poll
+sink holds a pending prompt — never on `stopping` alone. Internal runtime plumbing for the driver loops'
+stop-drain paths (`Driver.blockOn*` and `Net.blockOnPinnedCarrierLoop`). It records itself in `parked` and
+consumes one wake token exactly as `waitForWork` does, so a shared push (`notifyOne`), a foreign pinned or local
+push (`notifyAll`), an owner-poll offer (`notifyAll`) and `noteFinished` (`wakes` plus `notifyAll`) all release
+it without a new per-push signal. It is not a boundary wait and keeps `park`/`waitForWork`'s counters unchanged. -/
+def Executor.waitForDrainWork (e : Executor α cap) : IO Unit := do
+  let recorded ← IO.mkRef false
+  e.inject.atomicallyOnceHot e.cv
+    (pred := do
+      let st ← get
+      let ready ← e.pinnedReady 0
+      let localReady ← e.localReadySet 0
+      if st.items.size ≠ 0 ∨ st.wakes ≠ 0 ∨ ready ≠ 0 ∨ localReady ≠ 0 ∨
+          (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.pollPendingMirror) != 0 ∨
+          (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.finishedMirror) != 0 then
+        return true
+      else
+        let already ← recorded.get
+        if !already then
+          set { st with parked := st.parked + 1 }
+          recorded.set true
+        return false)
+    (k := do
+      let st ← get
+      let was ← recorded.get
+      let st := if was then
+          { st with parked := if 0 < st.parked then st.parked - 1 else 0 }
+        else st
+      let st := if st.wakes ≠ 0 then { st with wakes := st.wakes - 1 } else st
+      recorded.set false
+      set st
+      -- The wait's exit clears worker `0`'s local-ready word; the driver's take loop follows every exit.
+      LeanIn.Runtime.AtomicUInt64.storeRelease (e.localReadyWord 0) 0)
+
+/-- **Worker `0`'s stop-drain wait**: block until the owner-poll sink closes, holds a pending prompt, or a
+shared-ready source holds work or a wake token — never on `stopping` alone. Internal runtime plumbing called by
+`Executor.drainAfterStop` in place of a timed re-read. The sink's close (`endOwnerPoll`) and offer
+(`offerOwnerItem`) notify under the cell's lock, and shared or pinned readiness releases it as `waitForDrainWork`
+does. It records itself in `parked`, consumes one wake token and clears worker `0`'s local-ready word on exit;
+it is not a boundary wait and keeps `park`/`waitForWork`'s counters unchanged. -/
+def Executor.waitForOwnerPollDrain (e : Executor α cap) : IO Unit := do
+  let recorded ← IO.mkRef false
+  e.inject.atomicallyOnceBoth e.cv
+    (pred := fun hotRef coldRef => do
+      let hot ← hotRef.get
+      let cold ← coldRef.get
+      let ready ← e.pinnedReady 0
+      let localReady ← e.localReadySet 0
+      if cold.pollClosed ∨
+          (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.pollPendingMirror) != 0 ∨
+          hot.items.size ≠ 0 ∨ hot.wakes ≠ 0 ∨ ready ≠ 0 ∨ localReady ≠ 0 then
+        return true
+      else
+        let already ← recorded.get
+        if !already then
+          hotRef.set { hot with parked := hot.parked + 1 }
+          recorded.set true
+        return false)
+    (k := fun hotRef _ => do
+      let hot ← hotRef.get
+      let was ← recorded.get
+      let hot := if was then
+          { hot with parked := if 0 < hot.parked then hot.parked - 1 else 0 }
+        else hot
+      let hot := if hot.wakes ≠ 0 then { hot with wakes := hot.wakes - 1 } else hot
+      recorded.set false
+      hotRef.set hot
+      -- The wait's exit clears worker `0`'s local-ready word; the drain's take loop follows every exit.
+      LeanIn.Runtime.AtomicUInt64.storeRelease (e.localReadyWord 0) 0)
+
 /-- **The parallel entry's wait**: block the calling thread until the program records its completion.
 
-The caller is not a carrier and does not run a worker loop, so it reads the completion flag the program's
-last step sets (`noteFinished`). It polls rather than waiting on `e.cv`: a push wakes one waiter
-(`notifyOne`), and a caller parked there competes with the carrier that wake is meant for. A caller's
-predicate is only `finished`, so it would re-park and leave the carrier asleep. `noteFinished` still
-`notifyAll`s the carriers' condition variable for any driver parked there. -/
+The caller is not a carrier and does not run a worker loop, so it awaits the completion flag the program's last
+step sets (`noteFinished`). It waits on a dedicated `finishedCv` under the shared cell's lock, not on `e.cv`: a
+shared push wakes one waiter (`notifyOne`), and a caller parked there would compete with the carrier that wake is
+meant for. `noteFinished` sets `finished` and notifies `finishedCv` in that same section, so a completion before
+the wait is seen by the predicate and one after it releases the wait; `finishedCv` consumers never take a
+carrier's wake token. -/
 def Executor.waitFinished (e : Executor α cap) : IO Unit := do
-  -- **Not on the carriers' condition variable.** A push uses `notifyOne`, and a caller parked on `e.cv`
-  -- competes with a carrier for that wake: the caller's predicate is only `finished`, so it re-parks and the
-  -- carrier stays asleep. Poll the flag instead, leaving `e.cv` to the carriers (and the single-carrier
-  -- driver) for which its one-wake accounting is written.
-  let mut done := false
-  while !done do
-    done := (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.finishedMirror) != 0
-    unless done do IO.sleep 1
+  e.inject.atomicallyOnceCold e.finishedCv
+    (pred := do return (← get).finished)
+    (k := pure ())
+
+/-- **Record that one carrier thread has reached the end of `launchCarrier`.** Internal runtime plumbing for
+`Runtime.waitCarriers`: the exit count and the broadcast share the carrier-exit lock, so a carrier that leaves
+around its waiter's check is always observed instead of being missed between a check and a park. -/
+def Executor.noteCarrierExit (e : Executor α cap) : IO Unit :=
+  e.carrierExitState.atomically do
+    set ((← get) + 1)
+    e.carrierExitCv.notifyAll
+
+/-- **Wake waiters on the carrier-exit condition without changing the exit count.** Internal runtime plumbing
+for `Runtime.waitCarriers`: a completion that makes the ready predicate true calls this after publishing its
+result, so a waiter parked on `carrierExitCv` with that predicate is released. The caller must not hold a lock
+that a `waitCarrierExitOrReady` predicate takes while calling this. -/
+def Executor.notifyCarrierWaiters (e : Executor α cap) : IO Unit :=
+  e.carrierExitState.atomically do
+    e.carrierExitCv.notifyAll
+
+/-- **Clear the carrier-exit count before a new carrier set starts.** Internal runtime plumbing for
+`Runtime.startCarriersOn`, called before any carrier thread is launched so a pre-shift failure still publishes
+its exit after the reset. Starting carriers while another wait is active is not supported: the reset clears the
+shared count under the carrier-exit lock. -/
+def Executor.resetCarrierExit (e : Executor α cap) : IO Unit :=
+  e.carrierExitState.atomically do
+    set (0 : Nat)
+
+/-- Whether any carrier has signalled its exit through `Executor.noteCarrierExit`. -/
+def Executor.carrierExited (e : Executor α cap) : IO Bool :=
+  e.carrierExitState.atomically do return (← get) > 0
+
+/-- **Wait until a carrier exit is recorded or `ready` reports true**, evaluating `ready` under the carrier-exit
+lock after the exit count is found zero. Internal runtime plumbing for `Runtime.waitCarriers`; `ready` reads its
+own completion cell and takes no lock this module holds. -/
+def Executor.waitCarrierExitOrReady (e : Executor α cap) (ready : IO Bool) : IO Unit :=
+  e.carrierExitState.atomicallyOnce e.carrierExitCv
+    (pred := do
+      if (← get) > 0 then return true
+      else ready)
+    (k := pure ())
 
 /-! ### The carrier loop -/
 
@@ -1980,11 +2121,10 @@ def Executor.drainAfterStop (e : Executor α cap) (who : Executor.WorkerId) (i :
         if i = 0 then
           if ← e.ownerPollClosed then go := false
           else
-            -- **A bounded re-read, not a park on one notification.** The sink's close is level-triggered: an
-            -- offer that lands after this read is served by the next take, so the owner only has to look again,
-            -- and a wake that was consumed by someone else cannot strand the drain here.
-            e.waitForWork
-            IO.sleep 1
+            -- **Wait on the sink's close or a ready source, never on `stopping` alone.** The sink's close and an
+            -- offer notify the shared condition, so the loop re-takes after every wake; when the sink closes
+            -- with no pending prompt, the next take finds nothing and the closed check ends the drain.
+            e.waitForOwnerPollDrain
         else go := false
   -- The owner's exit, after its final drain: release what is left once, free the native queue and tombstone the
   -- shell. Idempotent, so a repeated drain cannot release anything twice.
