@@ -148,6 +148,47 @@ Initial scope is the next unblocked native-verification/conformance slices: sync
         "lake build, LL/contract controls, axiom audit with allowed axioms only and no sorry; standalone design page records scope/limits and conductor-owned index updates are reported"
       ],
       "commit": "model: mechanize event-loop capability seam assumptions"
+    },
+    {
+      "id": "W283",
+      "title": "Owner-lane wait-any-of arms over UDP receive, timer and control mailbox (#283)",
+      "outcome": "Extend the owner-lane select surface so an owner actor can wait on an already-submitted retained UDP receive, a timer and a control/data mailbox wake with first-ready typed outcomes, preserving an already-completed datagram across a losing arm and never cancelling an accepted native read per command; include focused no-loss/owner-lane/close contracts and docs, with no public lossless-cancelable receive promise.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Runtime/VM.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/owner-lane-arms-contract.md",
+        "tests/owner-lane-arms-contract.sh",
+        "tests/owner-lane-arms-contract.lean",
+        "docs/async-guide.md",
+        "docs/interface.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/13-runtime-contract.md",
+        "docs/decisions.md",
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "overlap": "advisory",
+      "order": 6,
+      "overlapNote": "Runtime select/UDP owner-lane work; shares docs and awaitability pins with other tracks; conductor integrates shared docs/pins.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "owner-lane arms contract scenarios: datagram/timer/control wait-any-of, losing-arm no-loss, close/stop/cancel settlement, no stop-token cancel per command, owner-lane refusal",
+        "existing recvFromWith?/Udp.PinnedClient and select contracts stay green; no new lossless-cancelable receive promise",
+        "lake build, focused contract, axiom/census/doc pin checks green; docs state exact limits and public surface"
+      ],
+      "commit": "runtime: add owner-lane wait-any-of arms for UDP receive, timer and control mailbox"
     }
   ]
 }
