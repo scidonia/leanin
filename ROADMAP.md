@@ -1,8 +1,8 @@
-# Roadmap: 0.29.0 - leanin-core split and sequential helper formalization
+# Roadmap: 0.29.0 - leanin-core split and downstream performance asks
 
-This release creates the low-level `leanin-core` and separate `leanin-core-proofs` packages, migrates the `sync_core` family as the first vertical slice, and then starts the bounded Sealean 0.3.0 sequential-helper formalization route on the new proof package. The package split keeps ordinary runtime builds free of Sealean and proof payloads while making the native seam and its assumptions explicit.
+This release lands the `leanin-core` / `leanin-core-proofs` package split (C285) and then prioritizes the sc-http-lean server-arm synthesis asks for the runtime/hot path: netuv event-ready/parked-only wake and owner-submit reductions, owner-origin commit + targeted wake + TLS lane identity, Pinned owner-lane primitives, chosen-worker/rehome/direct slots, and async/executor primitives.
 
-The v0.28.1 bug-fix patch lane (#286/#287) is separate and will be reconciled before this release is cut.
+The bounded sequential sync_core Sealean formalization (#278) is deferred to the release after 0.29.0 so the downstream asks stay on the current release. The v0.28.1 bug-fix patch lane (#286/#287, PR #288) is merged into this release at `4740b9a`.
 
 ```json
 {
@@ -47,7 +47,7 @@ The v0.28.1 bug-fix patch lane (#286/#287) is separate and will be reconciled be
       ],
       "overlap": "advisory",
       "order": 1,
-      "overlapNote": "Foundational package split and sync_core migration; the conductor owns ROADMAP.md and shared pin reconciliation after the item lands.",
+      "overlapNote": "Foundational package split and sync_core migration; already landed on the collector (f12804b + b173536).",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -58,38 +58,129 @@ The v0.28.1 bug-fix patch lane (#286/#287) is separate and will be reconciled be
       "commit": "build: split leanin-core and leanin-core-proofs packages"
     },
     {
-      "id": "S278",
-      "title": "Formalize a bounded sequential sync_core helper family with Sealean 0.3.0",
-      "outcome": "On leanin-core-proofs, one bounded sequential `sync_core` helper family (for example semaphore cold dec/inc and a list lock-held helper) is normalized into the admitted C subset, validated against an explicit compiler-checked layout table, given named opaque assumptions for pthread/allocator/Lean ABI, and proved through Sealean.External with postcondition-bearing sequential contracts and partial/abort handling. The theorem composes with the existing concrete model and empirical trace evidence while recording that concurrency/weak-memory/FFI and C-source correspondence remain explicit limits.",
-      "dependsOn": [
-        "C285"
-      ],
-      "consumes": [
-        "COREPKG"
-      ],
+      "id": "W291",
+      "title": "netuv event-ready return, parked-only wake, owner-submit and write/wake syscall reductions",
+      "outcome": "The netuv loop returns from blocking wait when submissions are queued (no hidden 100ms wheel-timeout stall), uses a lifecycle-safe parked-only wake handshake across submit/write/writev/wheel/stop/abort/rehome, avoids owner-thread uv_async_send and owner-loop wheel wakes, avoids pre-uv_try_write request malloc, evaluates borrowed vectored write, and does not hold the global registry mutex across per-loop wakes. Focused wake/lifecycle contracts and paired measurements are recorded with exact limits.",
+      "dependsOn": [],
       "ownedPaths": [
-        "leanin-core/",
-        "leanin-core-proofs/",
+        "c/",
+        "LeanIn/",
         "tests/",
         "docs/",
-        "lakefile.lean",
-        "lake-manifest.json",
-        "flake.nix",
-        "flake.lock",
+        "bench/",
         "AGENTS.md",
         "README.md"
       ],
-      "overlap": "advisory",
+      "overlap": "serialize",
       "order": 2,
-      "overlapNote": "Depends on C285's package layout and sync_core contract surface; package and documentation paths are shared sequentially after C285 lands.",
-      "profile": "Assurance",
-      "workflow": "lean-proof",
+      "overlapNote": "All five downstream performance items share LeanIn/Runtime/Io.lean, Net.lean, Sched/Executor.lean and docs/PERFORMANCE.md; they land serially in order to avoid semantic conflicts and re-pin churn.",
+      "profile": "Standard",
+      "workflow": "build-first",
       "evidence": [
-        "approved formalization contract and statement before proof effort; kernel-checked theorem(s) with non-triviality witness and allowed-axiom audit only (no sorryAx)",
-        "C layout tables validated by the compiler-checked layout ABI harness; opaque/partial assumptions and trust boundary are explicitly listed and visible",
-        "focused trace/contract harness and docs state the sequential-helper scope, composition with the P264 concrete model, and the non-claim limits (no C-source/weak-memory/concurrency proof)"
+        "focused queued-submit, owner-thread submit, parked-only wake, stop/close/abort/rehome lifecycle contracts",
+        "existing native-sync, raw-registry, owner-lane, stop-drain and loader contracts stay green",
+        "paired before/after measurements and docs/PERFORMANCE.md record with exact limits; no unsupported timing claim"
       ],
-      "commit": "proof: formalize sequential sync_core helpers via Sealean.External"
+      "commit": "runtime: add netuv event-ready wake and owner-submit reductions"
+    },
+    {
+      "id": "O290",
+      "title": "Owner-origin commit audit (all 11 sites), targeted wake and TLS lane identity",
+      "outcome": "Owner-origin settlement commits are audited and implemented at all 11 commitStop sites including commitCallerItem, using registered-lane provenance with foreign fallback; Executor.tryPushPinnedRaw/Conn.deliverOn use an owner-lane fast path and owner-targeted single-loop wake instead of all-loop wakes; lane identity uses TLS lane binding/owner predicate without per-op gettid/global mutex scans. Stop/close/cancel/first-wins/owner-lane semantics remain contract-verified with paired n=1/n=8 measurements.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/",
+        "c/",
+        "tests/",
+        "docs/",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "overlap": "serialize",
+      "order": 3,
+      "overlapNote": "Shared Runtime/Net, Io, Executor and PERFORMANCE surfaces with the other downstream performance items; serial order preserves semantic review.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "all 11 commitStop sites audited with provenance/stop-vs-commit/first-wins/close/cancel/post-R228 contracts",
+        "owner-lane fast path and TLS lane identity preserve foreign fallback and no-loss semantics",
+        "paired n=1/n=8 measurements and PERFORMANCE record; no cross-run ratio claim"
+      ],
+      "commit": "runtime: add owner-origin commits, targeted wake and TLS lane identity"
+    },
+    {
+      "id": "P292",
+      "title": "Pinned owner-lane primitives, owner-lane non-MT state and representation overhead",
+      "outcome": "Contract-verified pinned owner-lane primitives are available or evaluated with explicit limits: PinnedConn.liftIO, direct recvWithPinned, no-controls receive fast path, owner-lane raw send/recv with deadline/stop/cancel/close settlement and borrowed vectored sendAll, owner-lane non-MT mutable cell/mark-on-publish, and Pinned combinator/representation overhead reductions. Focused owner-lane/lifetime/error-precedence contracts and paired measurements are recorded.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/",
+        "tests/",
+        "docs/",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "overlap": "serialize",
+      "order": 4,
+      "overlapNote": "Shared Runtime/Net, Async.lean, Test/Control.lean and docs/PERFORMANCE.md with the other downstream asks; serial order avoids conflicting semantics and pins.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "owner-lane affinity, stop/close/cancel/abort, no lost completion, buffer lifetime and error-precedence contracts",
+        "no lossless-cancelable receive promise added; non-MT cell publication rules explicit",
+        "paired measurements and PERFORMANCE record; limits documented"
+      ],
+      "commit": "runtime: add pinned owner-lane primitives and non-MT state"
+    },
+    {
+      "id": "L293",
+      "title": "Chosen-worker placement, connection rehome and direct raw-slot lanes",
+      "outcome": "Public carrier loop handles and Spawn-on-worker placement exist with home-lane single-waiter/targeted wake; an accepted connection can be rehomed to a chosen worker loop, with a buffered body run on that worker's owner lane and direct raw-slot admission or general fallback. Typed refusals and owner-lane/stop/close/no-loss semantics are contract-verified with paired queued-placement measurements.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/",
+        "tests/",
+        "docs/",
+        "bench/",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "overlap": "serialize",
+      "order": 5,
+      "overlapNote": "Shared Runtime/Net, Io, Basic, Executor and docs/PERFORMANCE surfaces with the other downstream asks; serial order avoids conflicting placement/lifecycle semantics.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "chosen-worker/refusal/rehome/home-lane/direct-slot contracts preserving owner-lane/stop/close/no-loss",
+        "paired queued-placement measurements distinguish placement correctness from throughput",
+        "limitations and fallback behavior documented"
+      ],
+      "commit": "runtime: add chosen-worker placement and connection rehome lanes"
+    },
+    {
+      "id": "A294",
+      "title": "Async and executor bookkeeping, stream-job/mailbox and wake primitives",
+      "outcome": "Bounded async/executor primitives reduce per-request bookkeeping while preserving Task/async/owner-lane/stop/cancel semantics: reusable await context/completion slot, lightweight native-ring stream job/mailbox, inline first-step completion for spawnShared/Task handlers, blocking-pool direct continuation, O(1) drain/ticket and allocation trimming, and condvar/cell wait replacing 1ms sleep polling. Focused lifecycle/cancellation contracts and paired measurements are recorded.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/",
+        "tests/",
+        "docs/",
+        "bench/",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "overlap": "serialize",
+      "order": 6,
+      "overlapNote": "Shared Task/Basic, Executor, Runtime/Basic, Io and docs/PERFORMANCE surfaces with the other downstream asks; serial order preserves concurrency/stop semantics and pins.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "await-context/stream-job/inline-completion/blocking-pool/drain/ticketing contracts preserve cancellation and owner-lane semantics",
+        "no 1ms sleep polling remains on the targeted wait paths; limits documented",
+        "paired measurements and PERFORMANCE record; no scheduler/progress proof claim"
+      ],
+      "commit": "runtime: add async and executor fast-path primitives"
     }
   ]
 }
