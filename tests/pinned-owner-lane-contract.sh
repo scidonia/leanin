@@ -37,9 +37,9 @@ readonly watchdog="${LEANIN_PINNED_OWNER_LANE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f) ;;
+  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b) ;;
   *)
-    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f\n' "$0" >&2
+    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -99,6 +99,63 @@ readonly -a OWN1E_KEYS=(
 readonly -a OWN1F_KEYS=(
   ownerTid metric0Tid closed preActRuns postActRuns routeKind routeText done
 )
+readonly -a OWN2A_KEYS=(
+  ownerTid callerTid resumeTid1 resumeTid2 dataClass dataHex dataLen dataSize dataCount lateClass
+  lateHex lateLen lateCount firstCountAfterLate exit done
+)
+readonly -a OWN2B_KEYS=(
+  callerTid eofOwnerTid eofResumeTid eofClass eofErrKind eofCount eofExit resetOwnerTid
+  resetResumeTid resetClass resetErrKind resetErrDetailLen resetCount resetExit done
+)
+readonly -a OWN2C_KEYS=(
+  ownerTid metric0Tid foreignCallerTid foreignBodyTid foreignSettlement foreignClass foreignErrKind
+  foreignErrDetailLen foreignCount peerSlotClosed ownerResumeTid ownerClass ownerHex ownerLen
+  ownerSize ownerCount done
+)
+readonly -a OWN3A_KEYS=(
+  swDataClass swDataHex swDataLen swDataCount swDataPendArmed swDataPendAfter swEofClass swEofCount
+  swEofPendArmed swEofPendAfter swStallClass swStallErrKind swStallCount swStallPendArmed
+  swStallPendAfter swStallAfterLate scDataClass scDataHex scDataLen scDataCount scDataPendArmed
+  scDataPendAfter scEofClass scEofCount scEofPendArmed scEofPendAfter scStallClass scStallErrKind
+  scStallCount scStallPendArmed scStallPendAfter scStallAfterLate ndDataClass ndDataHex ndDataLen
+  ndDataCount ndDataPendArmed ndDataPendAfter done
+)
+readonly -a OWN3B_KEYS=(
+  tokPendArmed tokWaiterArmed tokClass tokErrKind tokErrDetailLen tokCount tokWaiterAfterCancel
+  tokPendAfterCancel tokPendAfter tokWaiterAfter tokAfterLate cellPendArmed cellWaiterArmed
+  cellWaiterBefore cellClass cellErrKind cellErrDetailLen cellCount cellTokenUnset cellPendAfter
+  cellWaiterAfter cellAfterLate readyPendArmed readyWaiterArmed readyClass readyErrKind
+  readyErrDetailLen readyCount readyTokenSet readyWaiterDone readyPendDone rwPendArmed
+  rwWaiterArmed rwClass rwHex rwLen rwSize rwCount rwPendAfter rwWaiterAfterResult
+  rwWaiterAfterStop rwPendDone rwAfterStop done
+)
+readonly -a OWN3C_KEYS=(
+  readyClass readyErrKind readyErrDetailLen readyCount readyPendArmed readyWaiterArmed
+  readyPendAfter readyWaiterAfter readyAdvanceMoved stopPendArmed stopWaiterArmed stopClass
+  stopErrKind stopErrDetailLen stopCount stopPendAfterCancel stopWaiterAfterCancel stopAdvanceAfter
+  stopAfterLate deadlinePendArmed deadlineWaiterArmed deadlineClass deadlineErrKind
+  deadlineErrDetailLen deadlineCount deadlinePendAfter deadlineWaiterAfter deadlineAdvanceMoved
+  deadlineAfterLate deadlineAdvanceAfterLate deadlineWaiterAfterStop deadlineStopCount done
+)
+readonly -a OWN4A_KEYS=(
+  ownerTid callerTid fastResumeTid1 fastResumeTid2 fastParkedClass fastParkedErrKind
+  fastParkedErrDetailLen fastParkedCount fastReadyClass fastReadyErrKind fastReadyErrDetailLen
+  fastReadyCount fastReadyPend fastAfterLate fastExit genResumeTid1 genResumeTid2 genPendArmed
+  genWaiterArmed genPendAfterCancel genWaiterAfterCancel genStopTokenUnset genAdvanceAfterCancel
+  genParkedClass genParkedErrKind genParkedErrDetailLen genParkedCount genPendAfter genWaiterAfter
+  genAfterLate genReadyClass genReadyErrKind genReadyErrDetailLen genReadyCount genReadyPend
+  genExit rwResumeTid rwClass rwHex rwLen rwSize rwCount rwTokenSet rwCountAfterCancel rwExit done
+)
+readonly -a OWN4B_KEYS=(
+  ownerTid callerTid parkedResumeTid parkedClass parkedErrKind parkedErrDetailLen parkedCount
+  parkedPendAfter parkedLateWrite parkedExit readyResumeTid readyClass readyErrKind
+  readyErrDetailLen readyCount readyPendArmed readyWaiterArmed readyExit takePendArmed
+  takeWaiterArmed takeResumeTid takeClass takeErrKind takeErrDetailLen takeCount
+  takePendAfterCancel takeWaiterAfterCancel takeStopTokenSet takeCtxTokenSet takePendAfter
+  takeWaiterAfter takeAdvanceAfter takeLateWrite takeExit explResumeTid explClass explErrKind
+  explErrDetailLen explCount explPendAfter explExit rwResumeTid rwClass rwHex rwLen rwSize rwCount
+  rwAfterClose rwExit done
+)
 
 case "$scenario" in
   OWN1a) scenario_keys=("${OWN1A_KEYS[@]}") ;;
@@ -107,6 +164,14 @@ case "$scenario" in
   OWN1d) scenario_keys=("${OWN1D_KEYS[@]}") ;;
   OWN1e) scenario_keys=("${OWN1E_KEYS[@]}") ;;
   OWN1f) scenario_keys=("${OWN1F_KEYS[@]}") ;;
+  OWN2a) scenario_keys=("${OWN2A_KEYS[@]}") ;;
+  OWN2b) scenario_keys=("${OWN2B_KEYS[@]}") ;;
+  OWN2c) scenario_keys=("${OWN2C_KEYS[@]}") ;;
+  OWN3a) scenario_keys=("${OWN3A_KEYS[@]}") ;;
+  OWN3b) scenario_keys=("${OWN3B_KEYS[@]}") ;;
+  OWN3c) scenario_keys=("${OWN3C_KEYS[@]}") ;;
+  OWN4a) scenario_keys=("${OWN4A_KEYS[@]}") ;;
+  OWN4b) scenario_keys=("${OWN4B_KEYS[@]}") ;;
 esac
 
 check_nat() {
@@ -144,6 +209,30 @@ check_kind() {
   case "$(field "$record" "$key")" in
     none | userError | other) ;;
     *) setup_error "record field '$key' is not none|userError|other" "record=[$record]" ;;
+  esac
+}
+
+check_class() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    data | eof | none | error) ;;
+    *) setup_error "record field '$key' is not data|eof|none|error" "record=[$record]" ;;
+  esac
+}
+
+check_err_kind() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    none | connect | dns | deadline | cancelled | busy | closed | io) ;;
+    *) setup_error "record field '$key' is not a receive error kind" "record=[$record]" ;;
+  esac
+}
+
+check_exit() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    done | lost | refused) ;;
+    *) setup_error "record field '$key' is not done|lost|refused" "record=[$record]" ;;
   esac
 }
 
@@ -234,6 +323,137 @@ validate_fields() {
       for key in preActRuns postActRuns; do check_nat "$key"; done
       check_kind routeKind
       check_text routeText
+      check_done
+      ;;
+    OWN2a)
+      for key in ownerTid callerTid resumeTid1 resumeTid2; do check_nat_or_none "$key"; done
+      for key in dataClass lateClass; do check_class "$key"; done
+      for key in dataHex lateHex; do check_hex "$key"; done
+      for key in dataLen dataSize dataCount lateLen lateCount firstCountAfterLate; do
+        check_nat "$key"
+      done
+      check_exit exit
+      check_done
+      ;;
+    OWN2b)
+      for key in callerTid eofOwnerTid eofResumeTid resetOwnerTid resetResumeTid; do
+        check_nat_or_none "$key"
+      done
+      for key in eofClass resetClass; do check_class "$key"; done
+      for key in eofErrKind resetErrKind; do check_err_kind "$key"; done
+      for key in eofCount resetErrDetailLen resetCount; do check_nat "$key"; done
+      for key in eofExit resetExit; do check_exit "$key"; done
+      check_done
+      ;;
+    OWN2c)
+      for key in ownerTid metric0Tid foreignCallerTid foreignBodyTid ownerResumeTid; do
+        check_nat_or_none "$key"
+      done
+      check_settlement foreignSettlement
+      for key in foreignClass ownerClass; do check_class "$key"; done
+      check_err_kind foreignErrKind
+      for key in foreignErrDetailLen foreignCount ownerLen ownerSize ownerCount; do
+        check_nat "$key"
+      done
+      check_bit peerSlotClosed
+      check_hex ownerHex
+      check_done
+      ;;
+    OWN3a)
+      for key in swDataClass swEofClass swStallClass scDataClass scEofClass scStallClass \
+          ndDataClass; do
+        check_class "$key"
+      done
+      for key in swDataHex scDataHex ndDataHex; do check_hex "$key"; done
+      for key in swStallErrKind scStallErrKind; do check_err_kind "$key"; done
+      for key in swDataLen swDataCount swDataPendArmed swDataPendAfter \
+          swEofCount swEofPendArmed swEofPendAfter \
+          swStallCount swStallPendArmed swStallPendAfter swStallAfterLate \
+          scDataLen scDataCount scDataPendArmed scDataPendAfter \
+          scEofCount scEofPendArmed scEofPendAfter \
+          scStallCount scStallPendArmed scStallPendAfter scStallAfterLate \
+          ndDataLen ndDataCount ndDataPendArmed ndDataPendAfter; do
+        check_nat "$key"
+      done
+      check_done
+      ;;
+    OWN3b)
+      for key in tokClass cellClass readyClass rwClass; do check_class "$key"; done
+      for key in tokErrKind cellErrKind readyErrKind; do check_err_kind "$key"; done
+      check_hex rwHex
+      for key in cellTokenUnset readyTokenSet; do check_bit "$key"; done
+      for key in tokPendArmed tokWaiterArmed tokErrDetailLen tokCount \
+          tokWaiterAfterCancel tokPendAfterCancel tokPendAfter tokWaiterAfter tokAfterLate \
+          cellPendArmed cellWaiterArmed cellWaiterBefore cellErrDetailLen cellCount \
+          cellPendAfter cellWaiterAfter cellAfterLate \
+          readyPendArmed readyWaiterArmed readyErrDetailLen readyCount \
+          readyWaiterDone readyPendDone \
+          rwPendArmed rwWaiterArmed rwLen rwSize rwCount rwPendAfter \
+          rwWaiterAfterResult rwWaiterAfterStop rwPendDone rwAfterStop; do
+        check_nat "$key"
+      done
+      check_done
+      ;;
+    OWN3c)
+      for key in readyClass stopClass deadlineClass; do check_class "$key"; done
+      for key in readyErrKind stopErrKind deadlineErrKind; do check_err_kind "$key"; done
+      for key in readyAdvanceMoved stopAdvanceAfter deadlineAdvanceMoved \
+          deadlineAdvanceAfterLate; do
+        check_bit "$key"
+      done
+      for key in readyErrDetailLen readyCount readyPendArmed readyWaiterArmed \
+          readyPendAfter readyWaiterAfter \
+          stopPendArmed stopWaiterArmed stopErrDetailLen stopCount \
+          stopPendAfterCancel stopWaiterAfterCancel stopAfterLate \
+          deadlinePendArmed deadlineWaiterArmed deadlineErrDetailLen deadlineCount \
+          deadlinePendAfter deadlineWaiterAfter deadlineAfterLate \
+          deadlineWaiterAfterStop deadlineStopCount; do
+        check_nat "$key"
+      done
+      check_done
+      ;;
+    OWN4a)
+      for key in ownerTid callerTid fastResumeTid1 fastResumeTid2 genResumeTid1 genResumeTid2 \
+          rwResumeTid; do
+        check_nat_or_none "$key"
+      done
+      for key in fastParkedClass fastReadyClass genParkedClass genReadyClass rwClass; do
+        check_class "$key"
+      done
+      for key in fastParkedErrKind fastReadyErrKind genParkedErrKind genReadyErrKind; do
+        check_err_kind "$key"
+      done
+      check_hex rwHex
+      for key in fastExit genExit rwExit; do check_exit "$key"; done
+      for key in genStopTokenUnset genAdvanceAfterCancel rwTokenSet; do check_bit "$key"; done
+      for key in fastParkedErrDetailLen fastParkedCount fastReadyErrDetailLen fastReadyCount \
+          fastReadyPend fastAfterLate genPendArmed genWaiterArmed genPendAfterCancel \
+          genWaiterAfterCancel genParkedErrDetailLen genParkedCount genPendAfter genWaiterAfter \
+          genAfterLate genReadyErrDetailLen genReadyCount genReadyPend rwLen rwSize rwCount \
+          rwCountAfterCancel; do
+        check_nat "$key"
+      done
+      check_done
+      ;;
+    OWN4b)
+      for key in ownerTid callerTid parkedResumeTid readyResumeTid takeResumeTid explResumeTid \
+          rwResumeTid; do
+        check_nat_or_none "$key"
+      done
+      for key in parkedClass readyClass takeClass explClass rwClass; do check_class "$key"; done
+      for key in parkedErrKind readyErrKind takeErrKind explErrKind; do check_err_kind "$key"; done
+      check_hex rwHex
+      for key in parkedExit readyExit takeExit explExit rwExit; do check_exit "$key"; done
+      for key in parkedLateWrite takeStopTokenSet takeCtxTokenSet takeAdvanceAfter \
+          takeLateWrite; do
+        check_bit "$key"
+      done
+      for key in parkedErrDetailLen parkedCount parkedPendAfter readyErrDetailLen readyCount \
+          readyPendArmed readyWaiterArmed takePendArmed takeWaiterArmed takeErrDetailLen \
+          takeCount takePendAfterCancel takeWaiterAfterCancel takePendAfter takeWaiterAfter \
+          explErrDetailLen explCount explPendAfter rwLen rwSize rwCount rwAfterClose; do
+        check_nat "$key"
+      done
       check_done
       ;;
     *)
@@ -352,6 +572,96 @@ record_loader_selftest() {
 
   printf '%s\n' "${valid/|value=7/|value=7|}" >"$dir/empty_member"
   selftest_case "$dir/empty_member" "an extra empty member" reject
+
+  own2_mk_record() {
+    local case_id="$1"
+    shift
+    local out="record:pinnedOwnerLane|case=$case_id" key val
+    for key in "$@"; do
+      case "$key" in
+        *Class) val=data ;;
+        *ErrKind) val=none ;;
+        exit | *Exit) val=done ;;
+        *Settlement) val=completed ;;
+        *Hex) val=4142 ;;
+        peerSlotClosed | cellTokenUnset | readyTokenSet | genStopTokenUnset | \
+          genAdvanceAfterCancel | readyAdvanceMoved | stopAdvanceAfter | deadlineAdvanceMoved | \
+          deadlineAdvanceAfterLate | rwTokenSet | parkedLateWrite | takeStopTokenSet | \
+          takeCtxTokenSet | takeAdvanceAfter | takeLateWrite) val=1 ;;
+        *) val=1 ;;
+      esac
+      out="$out|$key=$val"
+    done
+    printf '%s\n' "$out"
+  }
+
+  selftest_new_case() {
+    local case_id="$1" file="$2" desc="$3" expect="$4" rc
+    local -a keys
+    case "$case_id" in
+      OWN2a) keys=("${OWN2A_KEYS[@]}") ;;
+      OWN2b) keys=("${OWN2B_KEYS[@]}") ;;
+      OWN2c) keys=("${OWN2C_KEYS[@]}") ;;
+      OWN3a) keys=("${OWN3A_KEYS[@]}") ;;
+      OWN3b) keys=("${OWN3B_KEYS[@]}") ;;
+      OWN3c) keys=("${OWN3C_KEYS[@]}") ;;
+      OWN4a) keys=("${OWN4A_KEYS[@]}") ;;
+      OWN4b) keys=("${OWN4B_KEYS[@]}") ;;
+    esac
+    ( load_record_file "$file" "$case_id" "${keys[@]}" ) >/dev/null 2>&1
+    rc=$?
+    if [ "$expect" = "reject" ]; then
+      [ "$rc" -eq 2 ] ||
+        setup_error "record-loader self-test: $desc was not rejected with exit 2 (got $rc)"
+    else
+      [ "$rc" -eq 0 ] ||
+        setup_error "record-loader self-test: $desc was rejected with exit $rc"
+    fi
+  }
+
+  local nid nkeys nvalid valid2 valid3 valid4
+  for nid in OWN2a OWN2b OWN2c OWN3a OWN3b OWN3c OWN4a OWN4b; do
+    case "$nid" in
+      OWN2a) nkeys=("${OWN2A_KEYS[@]}") ;;
+      OWN2b) nkeys=("${OWN2B_KEYS[@]}") ;;
+      OWN2c) nkeys=("${OWN2C_KEYS[@]}") ;;
+      OWN3a) nkeys=("${OWN3A_KEYS[@]}") ;;
+      OWN3b) nkeys=("${OWN3B_KEYS[@]}") ;;
+      OWN3c) nkeys=("${OWN3C_KEYS[@]}") ;;
+      OWN4a) nkeys=("${OWN4A_KEYS[@]}") ;;
+      OWN4b) nkeys=("${OWN4B_KEYS[@]}") ;;
+    esac
+    own2_mk_record "$nid" "${nkeys[@]}" >"$dir/valid_$nid"
+    selftest_new_case "$nid" "$dir/valid_$nid" "a well-formed $nid record" accept
+  done
+
+  valid2="$(cat "$dir/valid_OWN2a")"
+  valid3="$(cat "$dir/valid_OWN2b")"
+  valid4="$(cat "$dir/valid_OWN2c")"
+
+  printf '%s\n' "${valid2/dataClass=data/dataClass=bogus}" >"$dir/new_bad_class"
+  selftest_new_case OWN2a "$dir/new_bad_class" "a wrong Class on a new case" reject
+
+  printf '%s\n' "${valid3/eofErrKind=none/eofErrKind=bogus}" >"$dir/new_bad_err_kind"
+  selftest_new_case OWN2b "$dir/new_bad_err_kind" "a wrong ErrKind on a new case" reject
+
+  printf '%s\n' "${valid2/exit=done/exit=bogus}" >"$dir/new_bad_exit"
+  selftest_new_case OWN2a "$dir/new_bad_exit" "a wrong Exit on a new case" reject
+
+  printf '%s\n' "${valid3/case=OWN2b/case=OWN2a}" >"$dir/new_wrong_case"
+  selftest_new_case OWN2b "$dir/new_wrong_case" "a wrong case id on a new case" reject
+
+  printf '%s\n' "$valid2|extra=1" >"$dir/new_extra_key"
+  selftest_new_case OWN2a "$dir/new_extra_key" "an extra key on a new case" reject
+
+  printf '%s\n' "${valid2/|dataHex=4142/}" >"$dir/new_missing_key"
+  selftest_new_case OWN2a "$dir/new_missing_key" "a missing key on a new case" reject
+
+  printf '%s\n' "${valid2/|lateCount=1/|lateCount=1|lateCount=1}" >"$dir/new_repeated_key"
+  selftest_new_case OWN2a "$dir/new_repeated_key" "a repeated key on a new case" reject
+
+  printf '%s\n' "${valid4/peerSlotClosed=1/peerSlotClosed=2}" >"$dir/new_bad_bit"
+  selftest_new_case OWN2c "$dir/new_bad_bit" "an out-of-domain bit on a new case" reject
 }
 
 assert_present() {
@@ -386,6 +696,27 @@ assert_num_gt() {
   fi
   [ "$got" -gt "$bound" ] ||
     assertion_failed "$what (field $key=$got, want > $bound)" "record=[$record]"
+}
+
+assert_num_lt() {
+  local key="$1" bound="$2" what="$3" got
+  got="$(field "$record" "$key")"
+  if [ "$got" = "none" ] || ! is_nat "$got"; then
+    assertion_failed "$what (field $key=$got is not a present decimal)" "record=[$record]"
+  fi
+  [ "$got" -lt "$bound" ] ||
+    assertion_failed "$what (field $key=$got, want < $bound)" "record=[$record]"
+}
+
+assert_num_ne() {
+  local k1="$1" k2="$2" what="$3" a b
+  a="$(field "$record" "$k1")"
+  b="$(field "$record" "$k2")"
+  if [ "$a" = "none" ] || [ "$b" = "none" ] || ! is_nat "$a" || ! is_nat "$b"; then
+    assertion_failed "$what (fields $k1=$a and $k2=$b are not both present decimals)" "record=[$record]"
+  fi
+  [ "$a" -ne "$b" ] ||
+    assertion_failed "$what (field $k1=$a == $k2=$b)" "record=[$record]"
 }
 
 assert_same_num() {
@@ -531,6 +862,303 @@ assert_own1f() {
   assert_eq routeText "OL1F:err:userError:closed:0:matchesPinned:1" "the route-live refusal did not precede the connection-close refusal"
 }
 
+assert_own2a() {
+  local expected_hex
+  for key in ownerTid callerTid resumeTid1 resumeTid2 dataClass dataHex dataLen dataSize \
+      dataCount lateClass lateHex lateLen lateCount firstCountAfterLate exit; do
+    assert_present "$key" "the $key observation is absent"
+  done
+  assert_same_num ownerTid callerTid "the body owner identity differs from the caller identity"
+  assert_same_num resumeTid1 ownerTid "the first receive continuation ran on a different identity"
+  assert_same_num resumeTid2 ownerTid "the second receive continuation ran on a different identity"
+  assert_eq exit done "the connect episode did not exit done"
+  assert_num_eq dataSize 64 "the requested receive size is not 64"
+  assert_eq dataClass data "the first receive did not return data"
+  assert_num_eq dataLen 11 "the short read length is not 11"
+  assert_num_lt dataLen 64 "the short read length is not below the requested size"
+  expected_hex="$(expected_hex_of 'own2a-short')"
+  assert_eq dataHex "$expected_hex" "the first receive returned unexpected bytes"
+  assert_hex_len dataHex dataLen "the first data hex length does not match dataLen"
+  assert_num_eq dataCount 1 "the first receive did not settle exactly once"
+  assert_eq lateClass data "the fence receive did not return data"
+  assert_num_eq lateLen 10 "the fence read length is not 10"
+  expected_hex="$(expected_hex_of 'own2a-late')"
+  assert_eq lateHex "$expected_hex" "the fence receive returned unexpected bytes"
+  assert_hex_len lateHex lateLen "the fence hex length does not match lateLen"
+  assert_num_eq lateCount 1 "the fence receive did not settle exactly once"
+  assert_num_eq firstCountAfterLate 1 "the first receive settled again or accumulated late data"
+}
+
+assert_own2b() {
+  local key
+  for key in callerTid eofOwnerTid eofResumeTid resetOwnerTid resetResumeTid; do
+    assert_present "$key" "the $key observation is absent"
+    assert_same_num "$key" callerTid "the $key identity differs from the caller identity"
+  done
+  assert_eq eofExit done "the EOF episode did not exit done"
+  assert_eq resetExit done "the reset episode did not exit done"
+  assert_eq eofClass eof "the EOF receive did not report clean end of stream"
+  assert_eq eofErrKind none "the EOF receive carried an error kind"
+  assert_num_eq eofCount 1 "the EOF receive did not settle exactly once"
+  assert_eq resetClass error "the reset receive did not report an error"
+  assert_eq resetErrKind io "the reset receive error is not io"
+  assert_num_gt resetErrDetailLen 0 "the reset receive error detail is empty"
+  assert_num_eq resetCount 1 "the reset receive did not settle exactly once"
+}
+
+assert_own2c() {
+  local expected_hex
+  for key in ownerTid metric0Tid foreignCallerTid foreignBodyTid ownerResumeTid \
+      foreignSettlement foreignClass foreignErrKind foreignErrDetailLen foreignCount \
+      peerSlotClosed ownerClass ownerHex ownerLen ownerSize ownerCount; do
+    assert_present "$key" "the $key observation is absent"
+  done
+  assert_same_num ownerTid metric0Tid "the handler owner identity differs from worker 0's carrier identity"
+  assert_same_num ownerResumeTid ownerTid "the owner receive continuation ran on a different identity"
+  assert_same_num foreignBodyTid foreignCallerTid "the foreign body ran on a different identity than the foreign caller"
+  assert_num_ne ownerTid foreignBodyTid "the owner and foreign body identities are not distinct"
+  assert_eq foreignSettlement completed "the foreign pinned entry did not settle completed"
+  assert_num_eq foreignCount 1 "the foreign receive did not record one settlement"
+  assert_eq peerSlotClosed 1 "the peer slot did not close"
+  assert_eq ownerClass data "the owner receive did not return data"
+  assert_num_eq ownerLen 10 "the owner read length is not 10"
+  expected_hex="$(expected_hex_of 'own2c-keep')"
+  assert_eq ownerHex "$expected_hex" "the owner receive returned unexpected bytes"
+  assert_hex_len ownerHex ownerLen "the owner hex length does not match ownerLen"
+  assert_num_eq ownerSize 64 "the owner receive size is not 64"
+  assert_num_eq ownerCount 1 "the owner receive did not settle exactly once"
+  assert_eq foreignClass error "the foreign-lane receive did not report an error"
+  assert_eq foreignErrKind io "the foreign-lane refusal error is not io"
+  assert_num_gt foreignErrDetailLen 0 "the foreign-lane refusal detail is empty"
+}
+
+assert_own3a() {
+  local dhex key
+  dhex="$(expected_hex_of 'own3a-data')"
+  assert_eq swDataClass data "the swept data receive did not return data"
+  assert_eq scDataClass data "the scheduled data receive did not return data"
+  assert_eq ndDataClass data "the no-deadline data receive did not return data"
+  assert_eq swDataHex "$dhex" "the swept data receive returned unexpected bytes"
+  assert_eq scDataHex "$dhex" "the scheduled data receive returned unexpected bytes"
+  assert_eq ndDataHex "$dhex" "the no-deadline data receive returned unexpected bytes"
+  assert_num_eq swDataLen 10 "the swept data length is not 10"
+  assert_num_eq scDataLen 10 "the scheduled data length is not 10"
+  assert_num_eq ndDataLen 10 "the no-deadline data length is not 10"
+  assert_hex_len swDataHex swDataLen "the swept data hex length does not match swDataLen"
+  assert_hex_len scDataHex scDataLen "the scheduled data hex length does not match scDataLen"
+  assert_hex_len ndDataHex ndDataLen "the no-deadline data hex length does not match ndDataLen"
+  assert_same_num swDataLen scDataLen "the swept and scheduled data lengths differ"
+  assert_num_eq swDataCount 1 "the swept data receive did not settle exactly once"
+  assert_num_eq scDataCount 1 "the scheduled data receive did not settle exactly once"
+  assert_num_eq ndDataCount 1 "the no-deadline data receive did not settle exactly once"
+  assert_eq swEofClass eof "the swept EOF receive did not report clean end of stream"
+  assert_eq scEofClass eof "the scheduled EOF receive did not report clean end of stream"
+  assert_num_eq swEofCount 1 "the swept EOF receive did not settle exactly once"
+  assert_num_eq scEofCount 1 "the scheduled EOF receive did not settle exactly once"
+  assert_eq swStallClass none "the swept stall receive did not report outer none"
+  assert_eq scStallClass none "the scheduled stall receive did not report outer none"
+  assert_eq swStallErrKind none "the swept stall receive carried an error kind"
+  assert_eq scStallErrKind none "the scheduled stall receive carried an error kind"
+  assert_num_eq swStallCount 1 "the swept stall receive did not settle exactly once"
+  assert_num_eq scStallCount 1 "the scheduled stall receive did not settle exactly once"
+  assert_num_eq swStallAfterLate 1 "the swept stall receive settled again after late data"
+  assert_num_eq scStallAfterLate 1 "the scheduled stall receive settled again after late data"
+  assert_num_gt scDataPendArmed 0 "the scheduled data receive armed no pending deadline"
+  assert_num_gt scStallPendArmed 0 "the scheduled stall receive armed no pending deadline"
+  for key in swDataPendAfter swEofPendAfter swStallPendAfter \
+      scDataPendAfter scEofPendAfter scStallPendAfter; do
+    assert_num_eq "$key" 0 "the pending deadline was not retired ($key)"
+  done
+  assert_num_eq ndDataPendArmed 0 "the no-deadline receive armed a timer while parked"
+  assert_num_eq ndDataPendAfter 0 "the no-deadline receive left a timer after completion"
+}
+
+assert_own3b() {
+  local expected_hex
+  assert_num_gt tokPendArmed 0 "the parked token episode armed no pending deadline"
+  assert_num_gt tokWaiterArmed 0 "the parked token episode installed no stop cell waiter"
+  assert_eq tokClass error "the parked token receive did not report an error"
+  assert_eq tokErrKind cancelled "the parked token receive error is not cancelled"
+  assert_num_eq tokErrDetailLen 0 "the parked token cancellation carried an error detail"
+  assert_num_eq tokCount 1 "the parked token receive did not settle exactly once"
+  assert_num_eq tokWaiterAfterCancel 0 "the stop cell waiter remained after token cancel"
+  assert_num_eq tokPendAfterCancel 0 "the deadline timer remained after token cancel"
+  assert_num_eq tokPendAfter 0 "the token episode left a pending deadline"
+  assert_num_eq tokWaiterAfter 0 "the token episode left a stop cell waiter"
+  assert_num_eq tokAfterLate 1 "the token receive settled again after late events"
+  assert_num_gt cellPendArmed 0 "the parked cell episode armed no pending deadline"
+  assert_num_gt cellWaiterArmed 0 "the parked cell episode installed no stop cell waiter"
+  assert_num_gt cellWaiterBefore 0 "the parked cell episode had no waiter before resolution"
+  assert_eq cellClass error "the parked cell receive did not report an error"
+  assert_eq cellErrKind cancelled "the parked cell receive error is not cancelled"
+  assert_num_eq cellErrDetailLen 0 "the parked cell cancellation carried an error detail"
+  assert_num_eq cellCount 1 "the parked cell receive did not settle exactly once"
+  assert_eq cellTokenUnset 1 "the direct cell resolution also set the stop token"
+  assert_num_eq cellPendAfter 0 "the cell episode left a pending deadline"
+  assert_num_eq cellWaiterAfter 0 "the cell episode left a stop cell waiter"
+  assert_num_eq cellAfterLate 1 "the cell receive settled again after late events"
+  assert_eq readyClass error "the ready stop receive did not report an error"
+  assert_eq readyErrKind cancelled "the ready stop receive error is not cancelled"
+  assert_num_eq readyErrDetailLen 0 "the ready stop cancellation carried an error detail"
+  assert_num_eq readyCount 1 "the ready stop receive did not settle exactly once"
+  assert_eq readyTokenSet 1 "the ready stop token was not set"
+  assert_num_eq readyPendArmed 0 "the ready stop receive armed a timer"
+  assert_num_eq readyWaiterArmed 0 "the ready stop receive installed a stop cell waiter"
+  assert_num_eq readyWaiterDone 0 "the ready stop receive left a stop cell waiter"
+  assert_num_eq readyPendDone 0 "the ready stop receive left a pending deadline"
+  assert_num_gt rwPendArmed 0 "the read-win episode armed no pending deadline"
+  assert_num_gt rwWaiterArmed 0 "the read-win episode installed no stop cell waiter"
+  assert_eq rwClass data "the read-win receive did not return data"
+  assert_num_eq rwLen 9 "the read-win length is not 9"
+  assert_num_eq rwSize 64 "the read-win requested size is not 64"
+  expected_hex="$(expected_hex_of 'own3b-win')"
+  assert_eq rwHex "$expected_hex" "the read-win receive returned unexpected bytes"
+  assert_hex_len rwHex rwLen "the read-win hex length does not match rwLen"
+  assert_num_eq rwCount 1 "the read-win receive did not settle exactly once"
+  assert_num_eq rwPendAfter 0 "the read-win episode left a pending deadline"
+  assert_num_eq rwWaiterAfterResult 0 "the read-win episode left a stop cell waiter after the result"
+  assert_num_eq rwWaiterAfterStop 0 "the late stop left a stop cell waiter"
+  assert_num_eq rwPendDone 0 "the late stop left a pending deadline"
+  assert_num_eq rwAfterStop 1 "the late stop replaced or re-settled the read-win result"
+}
+
+assert_own3c() {
+  assert_eq readyClass error "the ready stop receive did not report an error"
+  assert_eq readyErrKind cancelled "the ready stop receive error is not cancelled"
+  assert_num_eq readyErrDetailLen 0 "the ready stop cancellation carried an error detail"
+  assert_num_eq readyCount 1 "the ready stop receive did not settle exactly once"
+  assert_num_eq readyPendArmed 0 "the ready stop receive armed a timer"
+  assert_num_eq readyWaiterArmed 0 "the ready stop receive installed a stop cell waiter"
+  assert_num_eq readyPendAfter 0 "the ready stop episode left a pending deadline"
+  assert_num_eq readyWaiterAfter 0 "the ready stop episode left a stop cell waiter"
+  assert_eq readyAdvanceMoved 0 "the ready stop episode had a harness deadline to advance to"
+  assert_num_gt stopPendArmed 0 "the stop-first episode armed no pending deadline"
+  assert_num_gt stopWaiterArmed 0 "the stop-first episode installed no stop cell waiter"
+  assert_eq stopClass error "the stop-first receive did not report an error"
+  assert_eq stopErrKind cancelled "the stop-first receive error is not cancelled"
+  assert_num_eq stopErrDetailLen 0 "the stop-first cancellation carried an error detail"
+  assert_num_eq stopCount 1 "the stop-first receive did not settle exactly once"
+  assert_num_eq stopPendAfterCancel 0 "the stop-first episode left a pending deadline after cancel"
+  assert_num_eq stopWaiterAfterCancel 0 "the stop-first episode left a stop cell waiter after cancel"
+  assert_eq stopAdvanceAfter 0 "the stop-first episode left a harness deadline to advance to"
+  assert_num_eq stopAfterLate 1 "the stop-first receive settled again after late events"
+  assert_num_gt deadlinePendArmed 0 "the deadline-first episode armed no pending deadline"
+  assert_num_gt deadlineWaiterArmed 0 "the deadline-first episode installed no stop cell waiter"
+  assert_eq deadlineAdvanceMoved 1 "the deadline-first harness clock did not advance to expiry"
+  assert_eq deadlineClass none "the deadline-first receive did not report outer none"
+  assert_eq deadlineErrKind none "the deadline-first receive carried an error kind"
+  assert_num_eq deadlineErrDetailLen 0 "the deadline-first expiry carried an error detail"
+  assert_num_eq deadlineCount 1 "the deadline-first receive did not settle exactly once"
+  assert_num_eq deadlineAfterLate 1 "the deadline-first receive settled again after late events"
+  assert_num_eq deadlineStopCount 1 "the late stop re-settled the deadline-first receive"
+  assert_num_eq deadlinePendAfter 0 "the deadline-first episode left a pending deadline"
+  assert_num_eq deadlineWaiterAfter 0 "the deadline-first episode left a stop cell waiter"
+  assert_eq deadlineAdvanceAfterLate 0 "the late advance moved a harness deadline after expiry"
+  assert_num_eq deadlineWaiterAfterStop 0 "the late stop left a stop cell waiter"
+}
+
+assert_own4a() {
+  local key expected_hex
+  for key in ownerTid callerTid fastResumeTid1 fastResumeTid2 genResumeTid1 genResumeTid2 \
+      rwResumeTid; do
+    assert_present "$key" "the $key observation is absent"
+    assert_same_num "$key" ownerTid "the $key identity differs from the owner identity"
+  done
+  assert_same_num callerTid ownerTid "the caller identity differs from the owner identity"
+  assert_eq fastParkedClass error "the fast parked receive did not report an error"
+  assert_eq fastParkedErrKind cancelled "the fast parked receive error is not cancelled"
+  assert_num_eq fastParkedErrDetailLen 0 "the fast parked cancellation carried an error detail"
+  assert_num_eq fastParkedCount 1 "the fast parked receive did not settle exactly once"
+  assert_eq fastReadyClass error "the fast ready receive did not report an error"
+  assert_eq fastReadyErrKind cancelled "the fast ready receive error is not cancelled"
+  assert_num_eq fastReadyErrDetailLen 0 "the fast ready cancellation carried an error detail"
+  assert_num_eq fastReadyCount 1 "the fast ready receive did not settle exactly once"
+  assert_eq fastExit done "the fast episode did not exit done"
+  assert_num_gt genPendArmed 0 "the general parked receive armed no pending deadline"
+  assert_num_gt genWaiterArmed 0 "the general parked receive installed no stop cell waiter"
+  assert_eq genParkedClass error "the general parked receive did not report an error"
+  assert_eq genParkedErrKind cancelled "the general parked receive error is not cancelled"
+  assert_num_eq genParkedErrDetailLen 0 "the general parked cancellation carried an error detail"
+  assert_num_eq genParkedCount 1 "the general parked receive did not settle exactly once"
+  assert_eq genReadyClass error "the general ready receive did not report an error"
+  assert_eq genReadyErrKind cancelled "the general ready receive error is not cancelled"
+  assert_num_eq genReadyErrDetailLen 0 "the general ready cancellation carried an error detail"
+  assert_num_eq genReadyCount 1 "the general ready receive did not settle exactly once"
+  assert_eq genStopTokenUnset 1 "the context cancel also set the stop token"
+  assert_eq genExit done "the general episode did not exit done"
+  assert_eq rwClass data "the read-win receive did not return data"
+  assert_num_eq rwLen 9 "the read-win length is not 9"
+  assert_num_eq rwSize 64 "the read-win requested size is not 64"
+  expected_hex="$(expected_hex_of 'own4a-win')"
+  assert_eq rwHex "$expected_hex" "the read-win receive returned unexpected bytes"
+  assert_hex_len rwHex rwLen "the read-win hex length does not match rwLen"
+  assert_num_eq rwCount 1 "the read-win receive did not settle exactly once"
+  assert_eq rwTokenSet 1 "the late context cancel did not set the token"
+  assert_eq rwExit done "the read-win episode did not exit done"
+  assert_num_eq fastReadyPend 0 "the fast ready call left a pending deadline"
+  assert_num_eq genReadyPend 0 "the general ready call left a pending deadline"
+  assert_num_eq genPendAfterCancel 0 "the general parked episode left a pending deadline after cancel"
+  assert_num_eq genWaiterAfterCancel 0 "the general parked episode left a stop cell waiter after cancel"
+  assert_eq genAdvanceAfterCancel 0 "the general parked episode left a harness deadline to advance to"
+  assert_num_eq genPendAfter 0 "the general episode left a pending deadline"
+  assert_num_eq genWaiterAfter 0 "the general episode left a stop cell waiter"
+  assert_num_eq fastAfterLate 1 "the fast parked receive settled again after late data"
+  assert_num_eq genAfterLate 1 "the general parked receive settled again after late data"
+  assert_num_eq rwCountAfterCancel 1 "the late context cancel re-settled the read-win receive"
+}
+
+assert_own4b() {
+  local key expected_hex
+  for key in ownerTid callerTid parkedResumeTid readyResumeTid takeResumeTid explResumeTid \
+      rwResumeTid; do
+    assert_present "$key" "the $key observation is absent"
+    assert_same_num "$key" ownerTid "the $key identity differs from the owner identity"
+  done
+  assert_same_num callerTid ownerTid "the caller identity differs from the owner identity"
+  for key in parkedExit readyExit takeExit explExit rwExit; do
+    assert_eq "$key" done "the $key episode did not exit done"
+  done
+  assert_eq parkedClass error "the parked close receive did not report an error"
+  assert_eq parkedErrKind closed "the parked close receive error is not closed"
+  assert_num_eq parkedErrDetailLen 0 "the parked close settlement carried an error detail"
+  assert_num_eq parkedCount 1 "the parked close receive did not settle exactly once"
+  assert_eq parkedLateWrite 1 "the parked episode late peer write failed"
+  assert_eq readyClass error "the ready close-and-stop receive did not report an error"
+  assert_eq readyErrKind cancelled "the ready close-and-stop receive error is not cancelled"
+  assert_num_eq readyErrDetailLen 0 "the ready close-and-stop cancellation carried an error detail"
+  assert_num_eq readyCount 1 "the ready close-and-stop receive did not settle exactly once"
+  assert_num_gt takePendArmed 0 "the take episode armed no pending deadline"
+  assert_num_gt takeWaiterArmed 0 "the take episode installed no stop cell waiter"
+  assert_eq takeClass error "the take receive did not report an error"
+  assert_eq takeErrKind closed "the take receive error is not closed"
+  assert_num_eq takeErrDetailLen 0 "the take close settlement carried an error detail"
+  assert_num_eq takeCount 1 "the take receive did not settle exactly once"
+  assert_eq takeStopTokenSet 1 "the take episode stop token was not set"
+  assert_eq takeCtxTokenSet 1 "the take episode context token was not set"
+  assert_eq takeLateWrite 1 "the take episode late peer write failed"
+  assert_eq explClass error "the explicit-close receive did not report an error"
+  assert_eq explErrKind io "the explicit-close receive error is not io"
+  assert_num_gt explErrDetailLen 0 "the explicit-close receive error detail is empty"
+  assert_num_eq explCount 1 "the explicit-close receive did not settle exactly once"
+  assert_eq rwClass data "the read-win receive did not return data"
+  assert_num_eq rwLen 8 "the read-win length is not 8"
+  assert_num_eq rwSize 64 "the read-win requested size is not 64"
+  expected_hex="$(expected_hex_of 'own4b-rw')"
+  assert_eq rwHex "$expected_hex" "the read-win receive returned unexpected bytes"
+  assert_hex_len rwHex rwLen "the read-win hex length does not match rwLen"
+  assert_num_eq rwCount 1 "the read-win receive did not settle exactly once"
+  assert_num_eq parkedPendAfter 0 "the parked episode left a pending deadline"
+  assert_num_eq readyPendArmed 0 "the ready close-and-stop receive armed a timer"
+  assert_num_eq readyWaiterArmed 0 "the ready close-and-stop receive installed a stop cell waiter"
+  assert_num_eq takePendAfterCancel 0 "the take episode left a pending deadline after cancel"
+  assert_num_eq takeWaiterAfterCancel 0 "the take episode left a stop cell waiter after cancel"
+  assert_num_eq takePendAfter 0 "the take episode left a pending deadline"
+  assert_num_eq takeWaiterAfter 0 "the take episode left a stop cell waiter"
+  assert_eq takeAdvanceAfter 0 "the take episode left a harness deadline to advance to"
+  assert_num_eq explPendAfter 0 "the explicit-close episode left a pending deadline"
+  assert_num_eq rwAfterClose 1 "the late owner close re-settled the read-win receive"
+}
+
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
 [[ -f LeanIn/Runtime/Net.lean ]] || setup_error "LeanIn/Runtime/Net.lean is absent"
@@ -594,7 +1222,51 @@ build_driver() {
   [ -x "$tmp/caller" ] || setup_error "the OWN1 caller was not produced"
 }
 
-build_driver
+build_own2_driver() {
+  local rsp="$repo_root/.lake/build/bin/controls.rsp"
+  local link="$tmp/link2.rsp" obj name
+  bounded_build lake build controls >"$tmp/build2.log" 2>&1 ||
+    setup_error "the controls executable did not build" "$(tail -n 20 "$tmp/build2.log")"
+  [ -f "$rsp" ] ||
+    setup_error "missing link response file: $rsp" "run: nix develop -c lake build controls"
+  [ -f "$atomic_obj" ] ||
+    setup_error "missing interpreter object: $atomic_obj" "run: nix develop -c lake build controls"
+  [ -f "$netuv_lib" ] ||
+    setup_error "missing socket shim archive: $netuv_lib" "run: nix develop -c lake build controls"
+  bounded_build cc -shared -fPIC -o "$loader_so" "$atomic_obj" "$netuv_lib" -luv \
+    >"$tmp/loader2.log" 2>&1 ||
+    setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/loader2.log")"
+
+  grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$rsp" >"$link" ||
+    setup_error "could not read the link response file: $rsp"
+  for name in Runtime/Basic Runtime/Io Runtime/Multi Runtime/VM Runtime/Leaf Runtime/Clock \
+    Runtime/Time Runtime/Net Task/Basic Task/Send Task/Error Sched/Basic Sched/Executor; do
+    if ! grep -q "LeanIn/$name\.c\.o\.export" "$link"; then
+      obj="$repo_root/.lake/build/ir/LeanIn/$name.c.o.export"
+      [ -f "$obj" ] ||
+        setup_error "the $name object is absent from the link response and the build tree" "$obj"
+      printf '"%s"\n' "$obj" >>"$link"
+    fi
+  done
+
+  bounded_build cc -c -O2 -I"$(lean --print-prefix)/include" -o "$tmp/OWN2-peer.o" \
+    tests/pinned-owner-lane/OWN1-peer.c >"$tmp/peer2.log" 2>&1 ||
+    setup_error "the loopback peer fixture did not compile" "$(tail -n 30 "$tmp/peer2.log")"
+
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN2-caller.c" \
+    <tests/pinned-owner-lane/OWN2-caller.lean >"$tmp/lean2.log" 2>&1 ||
+    setup_error "the OWN2 caller did not compile" "$(tail -n 60 "$tmp/lean2.log")"
+  [ -s "$tmp/OWN2-caller.c" ] || setup_error "the OWN2 caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/caller" "$tmp/OWN2-caller.c" "$tmp/OWN2-peer.o" "@$link" \
+    >"$tmp/link2.log" 2>&1 ||
+    setup_error "the OWN2 caller did not link" "$(tail -n 40 "$tmp/link2.log")"
+  [ -x "$tmp/caller" ] || setup_error "the OWN2 caller was not produced"
+}
+
+case "$scenario" in
+  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f) build_driver ;;
+  OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b) build_own2_driver ;;
+esac
 
 timeout "$watchdog" "$tmp/caller" "$scenario" >"$tmp/run.log" 2>"$tmp/run.err"
 rc=$?
@@ -616,6 +1288,14 @@ case "$scenario" in
   OWN1d) assert_own1d ;;
   OWN1e) assert_own1e ;;
   OWN1f) assert_own1f ;;
+  OWN2a) assert_own2a ;;
+  OWN2b) assert_own2b ;;
+  OWN2c) assert_own2c ;;
+  OWN3a) assert_own3a ;;
+  OWN3b) assert_own3b ;;
+  OWN3c) assert_own3c ;;
+  OWN4a) assert_own4a ;;
+  OWN4b) assert_own4b ;;
 esac
 
 printf '%s\n' "$record"

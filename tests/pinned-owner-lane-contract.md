@@ -225,3 +225,673 @@ record:pinnedOwnerLane|case=OWN1f|ownerTid=<n|none>|metric0Tid=<n|none>|closed=<
 ```
 
 **Reachability / Base observation.** `new surface` at `260dfda` — common base observation above.
+
+## Direct pinned receive contract (PinnedConn.recvWithPinned)
+
+`LeanIn.Runtime.PinnedConn.recvWithPinned (pc : PinnedConn) (clock : Clock) (controls : PinnedRecvControls := {}) :
+Pinned (Except LeanIn.Net.Error (Option (Option ByteArray)))` runs one controlled receive directly in the current
+pinned step on the connection's owner lane and returns the typed outcome as the pinned value. It adds no
+`Awaitable`/machine-op form, no `placeOn`, no compiled machine and no `awaitOp`. Its outcomes are `.ok (some (some
+bytes))` for data (including a short read, one read per call, with no hidden retry or accumulation), `.ok (some
+none)` for clean end of stream, `.ok none` for per-call deadline or stall expiry, and `.error e` for a typed
+failure: `.error .cancelled` for a ready or fired caller stop arm or for the calling step's `ctx.cancel`
+cancellation token; `.error .closed` when the connection owner's close wins the close registration; `.error
+(.io ...)` for a raw read or loop failure or an absent/foreign owner-lane refusal before any socket submission.
+
+The owner-lane check and the close registration precede socket work: an absent or foreign calling-lane identity
+refuses `.error (.io ...)` first, then a close registration the owner's stop section already took settles
+`.error .closed`, then a ready caller stop or already-set `ctx.cancel` settles `.error .cancelled` without
+submitting a read. A fired read, deadline/stall, caller stop, `ctx.cancel` or owner close is arbitrated
+first-wins; the single winner withdraws the Lean read registration exactly once where applicable, retires any
+timer or stall slot, detaches the stop and context-cancellation observers (leaving `Join.waiterCount stop.cell =
+0` where a stop cell was supplied), and settles once on the connection owner lane. Late completions and late
+stop/cancel signals are inert.
+
+When `controls.deadline = none` and `controls.stop = none`, the receive takes the lightweight owner-lane path:
+one owner-close registration and one one-shot read/close/context-cancel winner with cleanup, no fresh mutex,
+condition variable, timer or stop observer, and no timer arming. The calling context's cancellation observer is
+the only cross-thread participant on that path and is detached when another winner settles or has already been
+drained by the cancellation it observed. With `controls.deadline = none` and `controls.stop = none`,
+`PinnedConn.recvWith?` also takes that lightweight path with `ctx.cancel` unobserved and keeps its Option-shaped
+outcomes and existing behavior unchanged.
+
+### Common fixture extension, mock/fake shape, harness pattern, and record rules
+
+**Caller boundary.** A public Lean caller in a temporary executable compiled from
+`tests/pinned-owner-lane/OWN2-caller.lean` and linked with the unchanged in-process peer fixture
+`tests/pinned-owner-lane/OWN1-peer.c` (compiled from the same source into temporary scratch). It uses only public
+`LeanIn.Runtime`, `LeanIn.Sched`, `LeanIn.Task`, and `Std` operations: `Runtime.connectPinned`,
+`Runtime.PinnedConn.recvWithPinned`, `Runtime.PinnedConn.recvWith?` (only if used as an existing control; not
+needed by these scenarios), `Runtime.PinnedConn.recv`, `Runtime.PinnedConn.liftIO`, `Runtime.PinnedConn.close`,
+`Runtime.PinnedConn.acceptedLoopId?`, `Runtime.PinnedConn.awaitLeaf`, `Runtime.PinnedConn.route`,
+`Runtime.Pinned.start`/`startOn`, `Runtime.PinnedEntry.await`, `Runtime.Pinned.handle`,
+`Runtime.Pinned.placeOn`, `Runtime.PinnedRecvControls`, `Runtime.Clock`, `Runtime.HarnessClock` (`new`, `clock`,
+`pending`, `advance`), `Runtime.connectPinned`, `Runtime.loopback`, `Runtime.runFresh`,
+`Runtime.serveGroupCarriers`, `Runtime.sharedPush`, `Runtime.ownerIdentities`, `Runtime.Carriers.tids`,
+`Sched.Executor.newMetered`, `Sched.Executor.stop`, `Sched.Executor.metrics`, `Sched.Executor.ownerToken`,
+`Sched.Executor.ownerStop`, `Sched.Executor.workerId`, `Sched.Executor.OwnerStop.*`,
+`Sched.Executor.tryPushPinnedRaw`, `LeanIn.Task.Ctx.at`, `LeanIn.Task.Local`, `LeanIn.Task.Cancel.new`/`isSet`,
+`LeanIn.Task.Task.mk`/`Task.cancel`, `LeanIn.Task.Join.new`/`resolveFirst`/`resolveFirst?`/`onReady`/
+`waiterCount`, `LeanIn.Task.Async` helpers (`ofIO`, `await`), `IO.getTID`, `IO.asTask`, and one-shot
+`Std.Mutex`/`Std.Condvar` fixture events. No private queue, environment, route table, flag, closed word, or test
+hook is read; no private source is called.
+
+**Mock/fake shape and connection episode pattern.** One in-process raw loopback TCP listener on `127.0.0.1` with
+an ephemeral port from `tests/pinned-owner-lane/OWN1-peer.c` (`ol_peer_start`, accept thread into slots,
+`ol_peer_write`, `ol_peer_shutdown`, `ol_peer_abort`, `ol_peer_close`; slot index assigned in accept order, slot
+access synchronized on the fixture condvar). For `Runtime.connectPinned` scenarios the public caller dials the
+loopback listener and the accepted connection slot is named by its accept order; for the routed-handler scenario
+the public route binds an ephemeral loopback listener and the peer connects as an outbound client. Each connection
+episode uses one fresh one-worker metered executor `e` and a caller program run by `Runtime.runFresh e caller` on
+the calling thread (worker 0; no carrier threads started for worker 0), and a fresh `Runtime.HarnessClock hc`
+when a deadline is involved (never a live clock). The caller program builds a public `Task.Ctx` with
+`Task.Ctx.at` using: a fresh `Task.Cancel` token `ctxTok` as `cancel` unless the episode tests `ctx.cancel`;
+`fun _ it => Runtime.sharedPush e` for the local route table; `Runtime.sharedPush e` as shared route;
+`fun n it => Sched.Executor.tryPushPinnedRaw e n it` as owner-wake table; `Sched.Executor.ownerToken e`; `{}`
+Local; index 0; `none` resumeSharedAdmission; `some (Sched.Executor.ownerStop e (Sched.Executor.workerId e 0))`;
+and `Runtime.ownerIdentities e`. The caller program steps
+`(Runtime.connectPinned e (Runtime.loopback port) 5000 body).step cb ctx` through `Task.Async.ofIO` so it
+resumes immediately when the body parks, then performs the scenario's peer writes/shutdown/abort, stop-handle
+firing, `ctx.cancel` token cancellation (`Task.Task.cancel {cell := dummyCell, token := ctxTok}
+(Runtime.sharedPush e) ()` on a public `Task.Task` handle carrying `ctxTok`, which drains the cancellation
+observers synchronously), or `HarnessClock.advance`; it then awaits a public `Task.Join` result cell resolved by
+`cb` with `Runtime.sharedPush e` through a public `Task.Join.onReady` Async await helper, and finally records
+the scenario's fields. `cb` records the `connectPinned` outcome (`done`/`lost`/`refused`), the receive outcome
+and the continuation TID, and resolves the result cell exactly once.
+
+Body type convention: `body : PinnedConn → Pinned (Except IO.Error RecvOutcome)` with
+`RecvOutcome := Except LeanIn.Net.Error (Option (Option ByteArray))`; a body returning a single receive ends
+`pure (.ok r)` so `connectPinned` returns `.done r`; a multi-call body returns `.ok ()` and records intermediate
+outcomes through `PinnedConn.liftIO` while the owner route is live and the connection is open. Where a scenario
+must interleave a late peer write, harness advance, stop or cancel while the connection is still open after a
+first result, the caller uses one dedicated `IO.asTask` helper thread with one-shot `Std.Mutex`/`Std.Condvar`
+events: the body records its result, signals `resDone`, and waits `gate` inside one `liftIO`; the helper waits
+`resDone`, performs the late peer write/advance/stop/cancel, records any after-event fields, and signals `gate`.
+The helper never drives the executor; the calling thread remains the only driver. No live clock, elapsed sleep,
+external network, non-loopback address, language model, HTTP, or TLS is used; `timeout` in the shell only bounds
+a hang and is never a `Then`.
+
+**Record rules.** Every scenario invocation prints exactly one line starting
+`record:pinnedOwnerLane|case=<selected id>|...|done=1` on stdout; no other stdout line. The existing shell loader
+checks prefix/case/exact key order/exact key count/final `done=1`, rejects missing/repeated/extra/malformed
+records and fields as exit 2, and runs a shell subshell self-test before parsing the real record (failure exit
+2). The common grammar is extended as follows:
+
+- `*Class` is one of `data|eof|none|error` (`data` = `.ok (some (some bytes))`, `eof` = `.ok (some none)`,
+  `none` = `.ok none` deadline or stall expiry, `error` = `.error e`).
+- `*ErrKind` is one of `none|connect|dns|deadline|cancelled|busy|closed|io` (the typed `LeanIn.Net.Error`
+  constructor tag; `none` when the outcome is not `.error`).
+- `*Exit` is one of `done|lost|refused` (`done` = `connectPinned` `.ok (.done _)`, `lost` = `.ok (.lost _)`,
+  `refused` = `.error _` connect failure).
+- `*Settlement` keeps the existing `none|refused|completed|failed|cancelled|laneStopped` domain.
+- `*Tid` fields are optional observations (`none` or a non-negative decimal; assertions require a present
+  decimal and numeric equality); counters, lengths, sizes, detail lengths, and pending/waiter counts are
+  non-negative decimal; `*Hex` is lower-case hex paired with a `*Len` whose shell assertion checks
+  `hex length == 2 * len`; `*Class`/`*ErrKind`/`*Exit` are validated by their domain; every record ends
+  `done=1`.
+- The caller flattens `|` and newlines in recorded text to `/` and space and never prints any other stdout line;
+  startup failures print to stderr and exit nonzero.
+- Shell assertions check affirmative/present observations and armed controls before absence/inertness
+  assertions (`count = 1`, `pending = 0`, `waiter = 0`, after-late counts unchanged). Numeric relations use
+  `-eq`/`-gt`/`-ne`/`-lt` on parsed named fields, not string token presence.
+
+Exit 0: all selected scenario relations hold. Exit 1: the scenario's own `Then`/affirmative relation fails. Exit
+2: setup condition (usage, missing repository file or built tree, build/compile/link failure, peer/route startup
+failure, watchdog timeout, caller nonzero exit, missing/repeated/extra/malformed record or field, or loader
+self-test failure).
+
+### Common Reachability / Base observation — `new surface` at `d90ca0e`
+
+At the nominated base `d90ca0e3f1e9e9a5de3e66c8f8b666367389c473`, `PinnedConn.recvWithPinned` does not exist
+under any name. The observation was taken in an isolated throwaway archive outside the repository, with
+`tests/pinned-owner-lane/OWN2-base-probe.lean` and `tests/pinned-owner-lane/OWN2-base-control.lean` copied into
+the archive's `tests/pinned-owner-lane/`, on the same search and public-import/elaboration detectors:
+
+```bash
+git -C <repo> archive d90ca0e3f1e9e9a5de3e66c8f8b666367389c473 | tar -x -C <fresh mktemp dir>
+mkdir -p <base>/tests/pinned-owner-lane
+cp tests/pinned-owner-lane/OWN2-base-probe.lean \
+   tests/pinned-owner-lane/OWN2-base-control.lean \
+   <base>/tests/pinned-owner-lane/
+flock -x /tmp/leanin-heavy-build.lock -c 'cd <base> && nix develop -c lake build LeanIn'
+flock -x /tmp/leanin-heavy-build.lock -c 'cd <base> && nix develop -c lake build controls'
+flock -x /tmp/leanin-heavy-build.lock -c 'cd <base> && cc -shared -fPIC -o <base>/lp-atomic.so .lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export .lake/build/lib/libnetuv.a -luv'
+```
+
+`lake build LeanIn` exited `0` (`Build completed successfully (77 jobs)`); `lake build controls` exited `0`
+(`Build completed successfully (151 jobs)`); the `cc -shared` loader command exited `0`.
+
+**Absence evidence (search + public-import elaboration probe).**
+
+- `grep -rn 'recvWithPinned' LeanIn/ docs/` in the archive exited `1` with zero output lines.
+- `grep -rnE '(^|[^A-Za-z0-9_])def recvWithPinned([^A-Za-z0-9_]|$)' LeanIn/Runtime/Net.lean` in the archive
+  exited `1` with zero output lines.
+- The public-import elaboration probe `nix develop -c lake env lean
+  tests/pinned-owner-lane/OWN2-base-probe.lean` without the interpreter loader exited `1` at the import with
+  `tests/pinned-owner-lane/OWN2-base-probe.lean:1:0: error: Could not find native implementation of external
+  declaration 'LeanIn.Runtime.AtomicUInt64.new' (symbols
+  'lp_leanin_LeanIn_Runtime_AtomicUInt64_new___boxed' or
+  'lp_leanin_LeanIn_Runtime_AtomicUInt64_new').` — that is the loader prerequisite, not a name-resolution
+  result.
+- With the loader, `nix develop -c lake env lean --load-dynlib=<base>/lp-atomic.so
+  tests/pinned-owner-lane/OWN2-base-probe.lean` exited `1` with:
+
+  ```
+  tests/pinned-owner-lane/OWN2-base-probe.lean:3:27: error(lean.unknownIdentifier): Unknown constant `LeanIn.Runtime.PinnedConn.recvWithPinned`
+  ```
+
+  The probe carries only `import LeanIn.Runtime.Net` and `def probeRecvWithPinned :=
+  LeanIn.Runtime.PinnedConn.recvWithPinned`; it does not touch private state.
+
+**Detector-validity control (separate role, same detectors).** On the same base archive, with the same search
+and public-import/elaboration detectors:
+
+- `grep -rnF 'PinnedConn.recvWith?' LeanIn/` exited `0` with `LeanIn/Runtime/Net.lean:1818` (controls
+  docstring), `:2072` and `:2075` (lane-refusal messages).
+- `grep -rn 'PinnedConn\.recvAsync' LeanIn/` exited `0` with `LeanIn/Runtime/Net.lean:2288` (cleanup docstring),
+  `:2348` and `:2351` (lane-refusal messages).
+- `grep -rn 'def recv ' LeanIn/Runtime/Net.lean` exited `0` with `LeanIn/Runtime/Net.lean:1932:def recv (pc :
+  PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) :=`.
+- `nix develop -c lake env lean --load-dynlib=<base>/lp-atomic.so
+  tests/pinned-owner-lane/OWN2-base-control.lean` exited `0` and printed:
+
+  ```
+  LeanIn.Runtime.PinnedConn.recvWith? (pc : LeanIn.Runtime.PinnedConn) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls := { }) :
+    LeanIn.Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))
+  LeanIn.Runtime.PinnedConn.recvAsync (pc : LeanIn.Runtime.PinnedConn) (size : UInt64 := 65536) :
+    LeanIn.Task.EAsync LeanIn.Net.Error (Option ByteArray)
+  LeanIn.Runtime.PinnedConn.recv (pc : LeanIn.Runtime.PinnedConn) (size : UInt64 := 65536) :
+    LeanIn.Runtime.Pinned (Option ByteArray)
+  ```
+
+This control carries only the detector-validity role; it does not establish absence.
+
+**Equivalent-exposure check (no existing public direct Pinned controlled receive with typed outcomes).** On the
+same base archive, public declaration anchors in `LeanIn/Runtime/Net.lean`:
+
+- `recv?` at `:1970` (`Pinned (Option (Option ByteArray))`) is a `Pinned` monad operation with no per-call
+  deadline, stop or typed `LeanIn.Net.Error` outcome (owner-close outer `none`; read errors on the pinned
+  `IO.Error` channel).
+- `recvWith?` at `:2065` is a machine-awaitable `Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))`
+  taking `PinnedRecvControls` (`size`, `deadline`, `stop`) and observing no `ctx.cancel`; it needs
+  `awaitOp`/a compiled machine or a direct `await`/step bridge and is not a `Pinned` monad spelling.
+- `recvAsync` at `:2342` is a plain machine-awaitable `Task.EAsync LeanIn.Net.Error (Option ByteArray)` with
+  no controls, deadline, timer, clock or caller stop, and is not a `Pinned` monad spelling.
+- `recvTimeout` at `:2811` and `recvTimeoutAfterSubmit` at `:2833`
+  (`Pinned (Option (Option ByteArray))`) have no caller stop and no `ctx.cancel`.
+- `recv` at `:1932` (`Pinned (Option ByteArray)`) has neither deadline nor stop nor typed errors/close
+  settlement.
+
+No public declaration under `LeanIn.Runtime` is a `Pinned` monad controlled receive returning
+`Except LeanIn.Net.Error (Option (Option ByteArray))` with deadline, stop, `ctx.cancel` and owner-close
+settlement in one direct call. No reconstructed baseline or staged cut is used; the intended boundary is
+present on the implemented bytes and is pinned green by OWN2a–OWN4b.
+
+## OWN2a — direct default-control short data, late-data fence, one settlement, owner-lane continuation
+
+**Actor.** A public Lean caller in the temporary `OWN2-caller` executable driving one `Runtime.connectPinned`
+episode on `Runtime.runFresh` with one loopback peer connection, and one dedicated helper thread for the late
+peer write handshake.
+
+**Boundary.** Public `Runtime.connectPinned`, public `PinnedConn.recvWithPinned` with `controls := { size := 64,
+deadline := none, stop := none }` (no-controls fast path), public `PinnedConn.liftIO` for bookkeeping, public
+`Runtime.HarnessClock` passed as the `Clock` (no deadline armed), peer fixture `OWN1-peer.c`.
+
+**Given.** One fresh one-worker metered executor `e`, one fresh `HarnessClock hc`, one accepted loopback
+connection slot 0 from `ol_peer_start` listener, `dataSize = 64`; body signals `firstDone` and waits
+`lateGate` after call 1; helper thread waits `firstDone`, writes late payload `own2a-late` to the slot, signals
+`lateGate`.
+
+**When.** The body (1) records `ownerTid` via `PinnedConn.liftIO`; (2) calls `recvWithPinned pc clock controls`
+and records resume TID, outcome classification/bytes/count via liftIO; (3) signals `firstDone`, waits
+`lateGate`, then calls `recvWithPinned` a second time on the same connection as the late-data fence and records
+its resume TID, outcome/bytes/count; returns `.ok ()` to `connectPinned`; the caller writes the short payload
+`own2a-short` after the body parks and awaits completion, records `callerTid` at caller start and
+`firstCountAfterLate` from the counter after both calls.
+
+**Then.** Affirmative controls first: `ownerTid`, `callerTid`, `resumeTid1`, `resumeTid2` present and equal
+(single owner-lane continuation on the same thread); `exit = done`; `dataSize = 64`; `dataClass = data`;
+`dataLen = 11` and `dataLen < dataSize`; `dataHex = hex("own2a-short")`; `dataCount = 1`; `lateClass = data`;
+`lateLen = 10`; `lateHex = hex("own2a-late")`; `lateCount = 1`; hex lengths equal twice their lengths.
+Absence/inertness: `firstCountAfterLate = 1` (the first call settled once; late data neither retried nor
+accumulated into the first result nor produced a second settlement; the fence read the late payload only in the
+separate second call).
+
+**Why.** A default-control direct receive must return a short read exactly, settle once on the owner lane, and
+leave late bytes for a later call rather than retrying or accumulating them.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN2a|ownerTid=<n|none>|callerTid=<n|none>|resumeTid1=<n|none>|resumeTid2=<n|none>|dataClass=<data|eof|none|error>|dataHex=<hex>|dataLen=<n>|dataSize=<n>|dataCount=<n>|lateClass=<data|eof|none|error>|lateHex=<hex>|lateLen=<n>|lateCount=<n>|firstCountAfterLate=<n>|exit=<done|lost|refused>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `d90ca0e` — common base observation above.
+
+## OWN2b — direct default-control clean EOF and reset/io error, owner-lane continuation
+
+**Actor.** Same public caller/harness as OWN2a (no helper thread needed), two sequential connection episodes on
+slots 0 and 1 of the same listener.
+
+**Boundary.** Public `Runtime.connectPinned`, public `PinnedConn.recvWithPinned` with default controls
+`{ size := 64, deadline := none, stop := none }`, public `PinnedConn.liftIO`, `Runtime.HarnessClock` passed as
+`Clock` (unarmed), peer fixture `OWN1-peer.c` (`ol_peer_shutdown`, `ol_peer_abort`).
+
+**Given.** Fresh executor/`runFresh` caller per scenario; two loopback connections. Episode EOF: peer is silent
+while body parks, then caller calls `ol_peer_shutdown` on slot 0. Episode reset: peer is silent while body parks,
+then caller calls `ol_peer_abort` on slot 1 (`SO_LINGER` reset).
+
+**When.** Each body records its `ownerTid` via liftIO, calls `recvWithPinned` once, returns the outcome; the
+caller awaits completion, records the resume TID and outcome fields; `eofOwnerTid`/`resetOwnerTid` are the
+body-entry TIDs and `eofResumeTid`/`resetResumeTid` the caller-side continuation/next-step TIDs.
+
+**Then.** Affirmative controls first: all five TIDs present and equal (`callerTid = eofOwnerTid = eofResumeTid =
+resetOwnerTid = resetResumeTid`); `eofExit = done`, `resetExit = done`; `eofClass = eof`, `eofErrKind = none`,
+`eofCount = 1`; `resetClass = error`, `resetErrKind = io`, `resetErrDetailLen > 0`, `resetCount = 1`. Each
+receive settled once on the owner lane with the Option-shaped EOF outcome and typed io failure respectively.
+
+**Why.** End of stream must map to `.ok (some none)` and a transport reset to a typed `.error (.io ...)` with a
+non-empty detail, both settling once on the owner lane.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN2b|callerTid=<n|none>|eofOwnerTid=<n|none>|eofResumeTid=<n|none>|eofClass=<data|eof|none|error>|eofErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|eofCount=<n>|eofExit=<done|lost|refused>|resetOwnerTid=<n|none>|resetResumeTid=<n|none>|resetClass=<data|eof|none|error>|resetErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|resetErrDetailLen=<n>|resetCount=<n>|resetExit=<done|lost|refused>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `d90ca0e` — common base observation above.
+
+## OWN2c — foreign owner-lane refusal at the public boundary, owner bytes preserved
+
+**Actor.** Owner side: a public `Runtime.serveGroupCarriers` handler on a one-worker metered executor `e1` (one
+loopback peer client connection) holding the `PinnedConn` in a public `Std.Mutex` cell. Foreign side: a public
+Lean caller in `Runtime.runFresh` on a separate one-worker metered executor `e2`, running a
+`Runtime.Pinned.start e2` body that names the captured connection. No private lane/owner state is read.
+
+**Boundary.** Public `Runtime.serveGroupCarriers` handler with public `PinnedConn`/`PinnedConn.liftIO`/
+`PinnedConn.recvWithPinned`; public `Runtime.Pinned.start e2`, `Runtime.PinnedEntry.await`; public
+`Runtime.runFresh e2`; peer fixture `OWN1-peer.c` outbound client (`ol_peer_connect`/`ol_peer_write`/
+`ol_peer_close`); public `Runtime.HarnessClock` passed as `Clock` (unarmed).
+
+**Given.** `e1` route accepted one connection; handler stores `pc` into a public `Std.Mutex (Option PinnedConn)`
+and signals `pcReady`, then blocks inside `PinnedConn.liftIO (Event.wait foreignDone)` (the owner carrier thread
+is idle while the foreign body runs). Main caller connects the peer slot to the route, writes `own2c-keep`
+(10 bytes) to the slot (queued unread), waits `pcReady`, creates `e2` and runs the foreign caller.
+
+**When.** Foreign caller records `foreignCallerTid`, creates body:
+`let _ ← PinnedConn.liftIO (do record foreignBodyTid; pure ()); let r ← PinnedConn.recvWithPinned pc clock
+{ size := 64, deadline := none, stop := none }; liftIO (bump foreignCount 1); pure r`, calls
+`Runtime.Pinned.start e2 body`, awaits `Runtime.PinnedEntry.await`, and records `foreignSettlement` and the
+outcome (`foreignClass`/`foreignErrKind`/`foreignErrDetailLen`). After the foreign `runFresh` returns, main
+signals `foreignDone`; the owner handler unblocks and calls `recvWithPinned` with the same default controls,
+records the outcome and `ownerResumeTid`, signals `ownerDone`; main waits `ownerDone`, closes the peer slot
+(`peerSlotClosed`), stops `e1`, waits the route task, and records `metric0Tid` from `e1.metrics` worker 0.
+
+**Then.** Affirmative controls first: `ownerTid`, `metric0Tid`, `ownerResumeTid`, `foreignCallerTid`,
+`foreignBodyTid` present; `ownerTid = metric0Tid` (handler ran on the route's worker 0 carrier) and
+`ownerResumeTid = ownerTid`; `foreignBodyTid = foreignCallerTid` (foreign body ran on `e2`'s caller lane);
+`ownerTid != foreignBodyTid` (distinct lanes/executors); `foreignSettlement = completed`; `foreignCount = 1`;
+`peerSlotClosed = 1`; `ownerClass = data`; `ownerLen = 10`; `ownerHex = hex("own2c-keep")`; `ownerSize = 64`;
+`ownerCount = 1`. Refusal: `foreignClass = error`; `foreignErrKind = io`; `foreignErrDetailLen > 0`. The
+foreign-lane call refused through `.error (.io ...)` before touching the socket, and the queued owner payload
+was read unchanged by the subsequent owner-lane receive (no bytes consumed, no read retry/accumulation).
+
+**Why.** A connection is owned by one lane; a receive from another executor's lane must refuse `.error (.io ...)`
+before touching the socket, leaving the queued bytes for the owner.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN2c|ownerTid=<n|none>|metric0Tid=<n|none>|foreignCallerTid=<n|none>|foreignBodyTid=<n|none>|foreignSettlement=<none|refused|completed|failed|cancelled|laneStopped>|foreignClass=<data|eof|none|error>|foreignErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|foreignErrDetailLen=<n>|foreignCount=<n>|peerSlotClosed=<0|1>|ownerResumeTid=<n|none>|ownerClass=<data|eof|none|error>|ownerHex=<hex>|ownerLen=<n>|ownerSize=<n>|ownerCount=<n>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `d90ca0e` — common base observation above. Absent-lane
+refusal is not reachable at the public boundary (limits below); foreign-lane refusal is publicly reachable
+through the separate-executor `Pinned.start` body and is pinned here.
+
+## OWN3a — per-call deadline: swept and scheduled branches identical, no timer with deadline none
+
+**Actor.** Public Lean caller in the `OWN2-caller` executable driving direct `recvWithPinned` episodes on
+`Runtime.runFresh` with loopback peer connections and `Runtime.HarnessClock`; no machine await and no live
+clock.
+
+**Boundary.** Public `Runtime.connectPinned`, public `PinnedConn.recvWithPinned` with `controls := { size := 64,
+deadline := some d, stop := none }`, `Runtime.HarnessClock` (`swept := true` vs `swept := false` clock record;
+`pending`; `advance`), peer fixture `OWN1-peer.c`.
+
+**Given.** Three independent branch runs with fresh executor/`runFresh`/`HarnessClock` each:
+1. `sw` — `clock := { HarnessClock.clock hc with swept := true }`; before arming, body performs the harness
+   loop attachment handshake: arm a 600000 ms marker on the harness clock and immediately retire it
+   (`HarnessClock.clock hc` `scheduleCancel` with a fresh token and invoke the returned retirement action), so
+   the fresh loop's wheel has the harness clock's time base; for the stall episode schedule a 10 ms harness
+   marker (`HarnessClock.clock hc` `schedule` 10 ms) before the arm so `HarnessClock.advance` has the 10 ms
+   instant to move to.
+2. `sc` — `clock := HarnessClock.clock hc` (`swept := false`).
+3. `nd` — `controls := { size := 64, deadline := none, stop := none }` with
+   `clock := HarnessClock.clock hc` (`swept := false`), no deadline.
+For `sw` and `sc`, three sequential connections per branch: data with `deadline := some 1000ms`, EOF with
+`deadline := some 1000ms`, stall with `deadline := some 10ms`; peer writes `own3a-data` in the data episode,
+shuts its write side in the EOF episode, and stays silent in the stall episode until after expiry. For `nd`,
+one connection with peer writing `own3a-data`.
+
+**When.** Each body records the outcome of one `recvWithPinned`; the caller records `HarnessClock.pending`
+after the body parks (`*PendArmed`) and after completion (`*PendAfter`). In the stall episodes, the caller
+advances the harness clock to the 10 ms deadline (or, for `sw`, the loop sweeps its stall slot after the 10 ms
+marker moves the instant), then writes late payload `own3a-late` and advances again over a later marker while
+recording the settlement count after the late events (`*StallAfterLate`). In the `sc` data and stall episodes
+the armed pending count is the same-run affirmative control for the pending detector; in `nd` the pending count
+must be zero while parked and after completion.
+
+**Then.** Affirmative controls first: `swDataClass = scDataClass = data` with exact `own3a-data` bytes/length
+10 and each count 1; `swEofClass = scEofClass = eof` and each count 1; `swStallClass = scStallClass = none`,
+each `*StallErrKind = none`, each count 1 and each `*StallAfterLate = 1`; the swept and scheduled relations
+bind identical class/hex/len/count/after-late values on both branches. Timer/stall retirement: all of
+`swDataPendAfter`, `swEofPendAfter`, `swStallPendAfter`, `scDataPendAfter`, `scEofPendAfter`,
+`scStallPendAfter` are 0; same-run armed controls `scDataPendArmed > 0` and `scStallPendArmed > 0` (the
+pending detector saw the armed scheduled deadlines). No-deadline arm: `ndDataClass = data` with exact
+`own3a-data` bytes/length 10 and count 1; `ndDataPendArmed = 0` and `ndDataPendAfter = 0` (no timer armed with
+`deadline = none`). Expiry maps to outer `none` on both branches (never `.deadline`/error), settled once, and a
+later harness advance and late payload leave the count at one.
+
+**Why.** Per-call deadline expiry must map to outer `none` on both swept and scheduled branches, retire every
+timer or stall slot, remain inert to later advances/data, and arm no timer when `deadline = none`.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN3a|swDataClass=<data|eof|none|error>|swDataHex=<hex>|swDataLen=<n>|swDataCount=<n>|swDataPendArmed=<n>|swDataPendAfter=<n>|swEofClass=<data|eof|none|error>|swEofCount=<n>|swEofPendArmed=<n>|swEofPendAfter=<n>|swStallClass=<data|eof|none|error>|swStallErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|swStallCount=<n>|swStallPendArmed=<n>|swStallPendAfter=<n>|swStallAfterLate=<n>|scDataClass=<data|eof|none|error>|scDataHex=<hex>|scDataLen=<n>|scDataCount=<n>|scDataPendArmed=<n>|scDataPendAfter=<n>|scEofClass=<data|eof|none|error>|scEofCount=<n>|scEofPendArmed=<n>|scEofPendAfter=<n>|scStallClass=<data|eof|none|error>|scStallErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|scStallCount=<n>|scStallPendArmed=<n>|scStallPendAfter=<n>|scStallAfterLate=<n>|ndDataClass=<data|eof|none|error>|ndDataHex=<hex>|ndDataLen=<n>|ndDataCount=<n>|ndDataPendArmed=<n>|ndDataPendAfter=<n>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `d90ca0e` — common base observation above.
+
+## OWN3b — caller stop arm ready and parked (token and direct cell), read-win late stop inert
+
+**Actor.** Public Lean caller driving direct `recvWithPinned` on `Runtime.runFresh` with loopback peer
+connections, `Runtime.HarnessClock` scheduled deadlines, public `Task.Task Unit` stop handles (public
+`Task.Join Unit` cell + `Task.Cancel` token), and one dedicated helper thread per parked episode for late
+events.
+
+**Boundary.** Public `PinnedConn.recvWithPinned` with `controls := { size := 64, deadline := some 1000ms,
+stop := some stop }`; public `Task.Task.mk`, `Task.Task.cancel stop push ()`, `Task.Join.resolveFirst
+stop.cell push ()`, `Task.Cancel.isSet`, `Task.Join.waiterCount stop.cell`, `Runtime.HarnessClock.pending`;
+peer fixture `OWN1-peer.c`.
+
+**Given.** Four episodes with fresh executors/`runFresh`/`HarnessClock`:
+1. `tok` — parked token firing: body calls `recvWithPinned` with deadline 1000 ms and `stop` armed; after the
+   body parks the caller reads `tokPendArmed` and `tokWaiterArmed`, then calls `Task.Task.cancel stop
+   (Runtime.sharedPush e) ()`; immediately after it returns the caller reads `tokWaiterAfterCancel` and
+   `tokPendAfterCancel`; a helper thread waits for the body's result-record event, writes late payload
+   `own3b-late`, advances the harness clock once, and signals the body's gate.
+2. `cell` — parked direct cell resolution: same controls; caller reads `cellPendArmed`, `cellWaiterArmed`,
+   `cellWaiterBefore` while parked, then calls `Task.Join.resolveFirst stop.cell (Runtime.sharedPush e) ()`
+   without setting the token, records `cellTokenUnset`; helper writes late data and advances as above.
+3. `ready` — ready firing: the stop handle is fired by `Task.Task.cancel` before the body invokes
+   `recvWithPinned`; body controls carry deadline 1000 ms and `stop`; after `.step` returns the caller reads
+   `readyPendArmed` and `readyWaiterArmed` (no read/timer/observer should have been armed); body records the
+   ready outcome.
+4. `rw` — read-win then late stop: controls deadline 1000 ms and `stop`; caller writes `own3b-win` to the slot
+   after the body parks; helper waits for the body's result-record event, reads `rwWaiterAfterResult` and
+   `rwPendAfter`, fires the stop through both `Task.Task.cancel stop ... ()` and `Task.Join.resolveFirst
+   stop.cell ... ()`, records `rwWaiterAfterStop`, `rwPendDone` and `rwAfterStop` (settlement count), and
+   signals the gate.
+Each parked body records its result fields and count after `recvWithPinned` returns via `PinnedConn.liftIO`,
+signals the helper, waits on the gate via one `liftIO`, reads the after-late count, returns `.ok ()`; the
+caller awaits completion and reads `tokPendAfter`/`tokWaiterAfter`, `cellPendAfter`/`cellWaiterAfter`,
+`readyTokenSet`/`readyWaiterDone`/`readyPendDone`.
+
+**Then.** Affirmative controls first:
+- `tok`: `tokPendArmed > 0`, `tokWaiterArmed >= 1`, `tokClass = error`, `tokErrKind = cancelled`,
+  `tokErrDetailLen = 0`, `tokCount = 1`, `tokWaiterAfterCancel = 0`, `tokPendAfterCancel = 0`,
+  `tokPendAfter = 0`, `tokWaiterAfter = 0`, `tokAfterLate = 1`.
+- `cell`: `cellPendArmed > 0`, `cellWaiterArmed >= 1`, `cellWaiterBefore >= 1`, `cellClass = error`,
+  `cellErrKind = cancelled`, `cellErrDetailLen = 0`, `cellCount = 1`, `cellTokenUnset = 1`,
+  `cellPendAfter = 0`, `cellWaiterAfter = 0`, `cellAfterLate = 1`.
+- `ready`: `readyClass = error`, `readyErrKind = cancelled`, `readyErrDetailLen = 0`, `readyCount = 1`,
+  `readyPendArmed = 0`, `readyWaiterArmed = 0`, `readyTokenSet = 1`, `readyWaiterDone = 0`,
+  `readyPendDone = 0`.
+- `rw`: `rwPendArmed > 0`, `rwWaiterArmed >= 1`, `rwClass = data`, `rwLen = 9`, `rwSize = 64`,
+  `rwHex = hex("own3b-win")`, `rwCount = 1`, `rwPendAfter = 0`, `rwWaiterAfterResult = 0`,
+  `rwWaiterAfterStop = 0`, `rwPendDone = 0`, `rwAfterStop = 1` (the read won; the late stop is inert and did
+  not replace the data result; waiter/timer counts are zero).
+
+**Why.** A ready or fired caller stop arm must settle `.error .cancelled` once, detach both stop observers and
+retire its timer, and leave late data/stop/advance inert; a read that wins first keeps its data result.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN3b|tokPendArmed=<n>|tokWaiterArmed=<n>|tokClass=<data|eof|none|error>|tokErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|tokErrDetailLen=<n>|tokCount=<n>|tokWaiterAfterCancel=<n>|tokPendAfterCancel=<n>|tokPendAfter=<n>|tokWaiterAfter=<n>|tokAfterLate=<n>|cellPendArmed=<n>|cellWaiterArmed=<n>|cellWaiterBefore=<n>|cellClass=<data|eof|none|error>|cellErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|cellErrDetailLen=<n>|cellCount=<n>|cellTokenUnset=<0|1>|cellPendAfter=<n>|cellWaiterAfter=<n>|cellAfterLate=<n>|readyPendArmed=<n>|readyWaiterArmed=<n>|readyClass=<data|eof|none|error>|readyErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|readyErrDetailLen=<n>|readyCount=<n>|readyTokenSet=<0|1>|readyWaiterDone=<n>|readyPendDone=<n>|rwPendArmed=<n>|rwWaiterArmed=<n>|rwClass=<data|eof|none|error>|rwHex=<hex>|rwLen=<n>|rwSize=<n>|rwCount=<n>|rwPendAfter=<n>|rwWaiterAfterResult=<n>|rwWaiterAfterStop=<n>|rwPendDone=<n>|rwAfterStop=<n>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `d90ca0e` — common base observation above.
+
+## OWN3c — deadline vs stop precedence: ready no timer, stop wins before deadline, deadline wins before stop
+
+**Actor.** Public Lean caller driving direct `recvWithPinned` on `Runtime.runFresh` with loopback peer
+connections, public stop handles, scheduled `Runtime.HarnessClock`, and one helper thread for the deadline-first
+late events.
+
+**Boundary.** Public `PinnedConn.recvWithPinned` with `controls := { size := 64, deadline := some d, stop :=
+some stop }`; public `Task.Task.cancel`, `Task.Join.resolveFirst`, `Task.Join.waiterCount`,
+`Runtime.HarnessClock.pending`/`advance`; peer fixture `OWN1-peer.c`.
+
+**Given.** Three episodes with fresh executors/`runFresh`/`HarnessClock`:
+1. `ready` — stop is fired before the call (`Task.Task.cancel`), controls deadline `some 1000ms` and `stop`
+   armed. After `.step` returns the caller reads `readyPendArmed`/`readyWaiterArmed`; after completion it reads
+   `readyPendAfter`/`readyWaiterAfter` and calls `HarnessClock.advance hc` (`readyAdvanceMoved`).
+2. `stopFirst` — deadline `some 1000ms`, stop armed; body parks; caller reads `stopPendArmed`/`stopWaiterArmed`,
+   calls `Task.Task.cancel stop ... ()`, immediately reads `stopPendAfterCancel`/`stopWaiterAfterCancel`,
+   calls `HarnessClock.advance hc` (`stopAdvanceAfter`), writes late payload `own3c-late` to the still-open
+   connection before awaiting, and records the settlement count after late (`stopAfterLate`).
+3. `deadlineFirst` — deadline `some 10ms`, stop armed; body parks; caller reads
+   `deadlinePendArmed`/`deadlineWaiterArmed`, advances the harness clock to expiry (`deadlineAdvanceMoved`),
+   awaits the outcome; body records the result and count, then signals the helper and waits the gate; helper
+   writes late payload `own3c-late`, calls `HarnessClock.advance hc` (`deadlineAdvanceAfterLate`), fires the
+   stop through both token and cell, reads `deadlineWaiterAfterStop` and `deadlineStopCount`, signals gate;
+   caller reads `deadlinePendAfter`/`deadlineWaiterAfter` after completion.
+
+**Then.** Affirmative controls first:
+- `ready`: `readyPendArmed = 0`, `readyWaiterArmed = 0`, `readyClass = error`, `readyErrKind = cancelled`,
+  `readyErrDetailLen = 0`, `readyCount = 1`, `readyPendAfter = 0`, `readyWaiterAfter = 0`,
+  `readyAdvanceMoved = 0` (ready stop precedes any timer arm; no timer/stall armed or pending).
+- `stopFirst`: `stopPendArmed > 0`, `stopWaiterArmed >= 1`, `stopClass = error`, `stopErrKind = cancelled`,
+  `stopErrDetailLen = 0`, `stopCount = 1`, `stopPendAfterCancel = 0`, `stopWaiterAfterCancel = 0`,
+  `stopAdvanceAfter = 0` (stop retired the armed timer before deadline), `stopAfterLate = 1`.
+- `deadlineFirst`: `deadlinePendArmed > 0`, `deadlineWaiterArmed >= 1`, `deadlineAdvanceMoved = 1`,
+  `deadlineClass = none`, `deadlineErrKind = none`, `deadlineErrDetailLen = 0`, `deadlineCount = 1`,
+  `deadlinePendAfter = 0`, `deadlineWaiterAfter = 0`, `deadlineAfterLate = 1`,
+  `deadlineAdvanceAfterLate = 0`, `deadlineWaiterAfterStop = 0`, `deadlineStopCount = 1` (deadline won first
+  as outer `none`; stop detached/retired and later stop/late data/advance are inert).
+
+**Why.** A ready stop must arm no timer; a stop fired while parked must retire the deadline and win; an
+expiry that wins first must map to outer `none`, detach the stop, and leave late stop/data/advance inert.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN3c|readyClass=<data|eof|none|error>|readyErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|readyErrDetailLen=<n>|readyCount=<n>|readyPendArmed=<n>|readyWaiterArmed=<n>|readyPendAfter=<n>|readyWaiterAfter=<n>|readyAdvanceMoved=<0|1>|stopPendArmed=<n>|stopWaiterArmed=<n>|stopClass=<data|eof|none|error>|stopErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|stopErrDetailLen=<n>|stopCount=<n>|stopPendAfterCancel=<n>|stopWaiterAfterCancel=<n>|stopAdvanceAfter=<0|1>|stopAfterLate=<n>|deadlinePendArmed=<n>|deadlineWaiterArmed=<n>|deadlineClass=<data|eof|none|error>|deadlineErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|deadlineErrDetailLen=<n>|deadlineCount=<n>|deadlinePendAfter=<n>|deadlineWaiterAfter=<n>|deadlineAdvanceMoved=<0|1>|deadlineAfterLate=<n>|deadlineAdvanceAfterLate=<0|1>|deadlineWaiterAfterStop=<n>|deadlineStopCount=<n>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `d90ca0e` — common base observation above.
+
+## OWN4a — context cancellation (`ctx.cancel`): parked and ready, fast and general paths, read-win late cancel
+
+**Actor.** Public Lean caller driving direct `recvWithPinned` on `Runtime.runFresh` with loopback peer
+connections, public synthetic `Task.Ctx` carrying a public `Task.Cancel` token, scheduled `HarnessClock` and
+public stop handles where noted; one helper thread for the read-win episode.
+
+**Boundary.** Public `Runtime.connectPinned`, public `PinnedConn.recvWithPinned`, public `Task.Task.cancel` on a
+public handle carrying the ctx token, `Task.Cancel.isSet`, `Task.Join.waiterCount`,
+`HarnessClock.pending`/`advance`; peer fixture `OWN1-peer.c`.
+
+**Given.** Three episodes with fresh executors/`runFresh` and fresh synthetic ctx/cancel token `ctxTok`:
+1. `fast` — default controls (`deadline = none`, `stop = none`, fast path). Body records `ownerTid`, call 1
+   parks. Caller fires `ctxTok` by `Task.Task.cancel {cell := dummyCell, token := ctxTok}
+   (Runtime.sharedPush e) ()`, writes late payload `own4a-late` while the connection is open, and awaits
+   completion. Body's call 1 continuation records `fastResumeTid1`,
+   `fastParkedClass`/`ErrKind`/`ErrDetailLen`/`Count`, then calls `recvWithPinned` a second time with controls
+   `{ size := 64, deadline := some 1000ms, stop := none }` (this observes the already-set `ctxTok` on the
+   general path without arming a read or timer), records `fastResumeTid2`,
+   `fastReadyClass`/`ErrKind`/`ErrDetailLen`/`Count`, `fastReadyPend` (`HarnessClock.pending hc`), and
+   `fastAfterLate` (call-1 count after the second call/late payload), returns `.ok ()`.
+2. `gen` — general path with `controls := { size := 64, deadline := some 1000ms, stop := some stop }` and
+   scheduled `HarnessClock`. Body records `ownerTid`, call 1 parks. Caller records `genPendArmed` and
+   `genWaiterArmed`, fires `ctxTok` via `Task.Task.cancel`, immediately records
+   `genPendAfterCancel`/`genWaiterAfterCancel`, records `genStopTokenUnset` (`Task.Cancel.isSet stop.token`),
+   calls `HarnessClock.advance hc` (`genAdvanceAfterCancel`), writes late payload `own4a-late`, awaits
+   completion. Body call 1 continuation records `genResumeTid1`/`genParkedClass`/`ErrKind`/`ErrDetailLen`/
+   `Count`; call 2 with controls `{ size := 64, deadline := some 1000ms, stop := none }` records
+   `genResumeTid2`/`genReadyClass`/`ErrKind`/`ErrDetailLen`/`Count`/`genReadyPend`; caller records
+   after-completion `genPendAfter`/`genWaiterAfter` and body records `genAfterLate`.
+3. `rw` — read wins, then late context cancel (fast default controls). Peer writes payload `own4a-win`
+   (9 bytes) after body parks; body records the data result via liftIO, signals `resDone`, waits gate; helper
+   cancels `ctxTok` through a public `Task.Task` handle, records `rwTokenSet` and `rwCountAfterCancel`
+   (settlement count after cancel), signals gate; body returns `.ok ()`; cb records `rwResumeTid`, `rwExit`.
+
+**Then.** Affirmative controls first: `ownerTid`, `callerTid`, `fastResumeTid1`, `fastResumeTid2`,
+`genResumeTid1`, `genResumeTid2`, `rwResumeTid` present and all equal; `fastParkedClass = error`,
+`fastParkedErrKind = cancelled`, `fastParkedErrDetailLen = 0`, `fastParkedCount = 1`; `fastReadyClass =
+error`, `fastReadyErrKind = cancelled`, `fastReadyErrDetailLen = 0`, `fastReadyCount = 1`;
+`fastReadyPend = 0`; `fastAfterLate = 1`; `fastExit = done`; `genPendArmed > 0`; `genWaiterArmed >= 1`;
+`genPendAfterCancel = 0`; `genWaiterAfterCancel = 0`; `genStopTokenUnset = 1`; `genAdvanceAfterCancel = 0`;
+`genParkedClass = error`, `genParkedErrKind = cancelled`, `genParkedErrDetailLen = 0`, `genParkedCount = 1`;
+`genPendAfter = 0`; `genWaiterAfter = 0`; `genAfterLate = 1`; `genReadyClass = error`,
+`genReadyErrKind = cancelled`, `genReadyErrDetailLen = 0`, `genReadyCount = 1`, `genReadyPend = 0`;
+`genExit = done`; `rwClass = data`, `rwLen = 9`, `rwSize = 64`, `rwHex = hex("own4a-win")`, `rwCount = 1`,
+`rwTokenSet = 1`, `rwCountAfterCancel = 1`, `rwExit = done` (the read won; late `ctx.cancel` did not replace
+the data result or re-settle). Both parked `ctx.cancel` paths (fast one-shot claim and general mutex
+arbitration) map to `.error .cancelled` once, clean up read/timer/observers once, and the second call observes
+the already-set context token (`ready` branch) with `.error .cancelled` and zero pending timer.
+
+**Why.** The calling step's `ctx.cancel` must cancel a parked receive on both the default-control and general
+paths, settle `.error .cancelled` once, clean up and detach observers, and let a receive that already won its
+read keep its data result against a late cancellation.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN4a|ownerTid=<n|none>|callerTid=<n|none>|fastResumeTid1=<n|none>|fastResumeTid2=<n|none>|fastParkedClass=<data|eof|none|error>|fastParkedErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|fastParkedErrDetailLen=<n>|fastParkedCount=<n>|fastReadyClass=<data|eof|none|error>|fastReadyErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|fastReadyErrDetailLen=<n>|fastReadyCount=<n>|fastReadyPend=<n>|fastAfterLate=<n>|fastExit=<done|lost|refused>|genResumeTid1=<n|none>|genResumeTid2=<n|none>|genPendArmed=<n>|genWaiterArmed=<n>|genPendAfterCancel=<n>|genWaiterAfterCancel=<n>|genStopTokenUnset=<0|1>|genAdvanceAfterCancel=<0|1>|genParkedClass=<data|eof|none|error>|genParkedErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|genParkedErrDetailLen=<n>|genParkedCount=<n>|genPendAfter=<n>|genWaiterAfter=<n>|genAfterLate=<n>|genReadyClass=<data|eof|none|error>|genReadyErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|genReadyErrDetailLen=<n>|genReadyCount=<n>|genReadyPend=<n>|genExit=<done|lost|refused>|rwResumeTid=<n|none>|rwClass=<data|eof|none|error>|rwHex=<hex>|rwLen=<n>|rwSize=<n>|rwCount=<n>|rwTokenSet=<0|1>|rwCountAfterCancel=<n>|rwExit=<done|lost|refused>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `d90ca0e` — common base observation above. Ready
+`ctx.cancel` is reached deterministically as the second call in the same pinned continuation after the first
+call's parked cancellation has set the body context token; no public Pinned start route allows starting a new
+body with an already-set context token (the dial/entry would park under that token) — stated limit below.
+
+## OWN4b — owner close parked and taken, post-close admitted ready call, explicit close, read-win close
+
+**Actor.** Public Lean caller driving direct `recvWithPinned` on `Runtime.runFresh` with loopback peer
+connections, scheduled `HarnessClock`, public stop handles, and one helper thread for the read-win episode.
+
+**Boundary.** Public `Runtime.connectPinned`, public `PinnedConn.recvWithPinned`, public `PinnedConn.close`,
+public `Sched.Executor.stop e`, public `Task.Task.cancel`/`Task.Join.resolveFirst`, public `Task.Cancel.isSet`,
+`Task.Join.waiterCount`, `HarnessClock.pending`/`advance`; peer fixture `OWN1-peer.c`.
+
+**Given.** Five episodes with fresh executors/`runFresh` (and fresh `HarnessClock` where deadlines are used):
+1. `parked` — default controls (`deadline = none`, `stop = none`, fast path). Body records `ownerTid`, parks;
+   caller calls `Sched.Executor.stop e`, writes late payload `own4b-late` to the still-open peer slot
+   (`parkedLateWrite`), awaits completion, records `parkedPendAfter`; body returns the outcome value to `cb`
+   (no `liftIO` after stop).
+2. `ready` — ready owner close with retained admitted-lane registration and ready stop: a stop handle is
+   fired by `Task.Task.cancel` before the body runs; body records `ownerTid` via liftIO, calls
+   `PinnedConn.liftIO (Sched.Executor.stop e)`, then calls `recvWithPinned` with controls `{ size := 64,
+   deadline := some 1000ms, stop := some stop }` and returns the outcome to `cb`. After `.step` returns (body
+   parked on its commit) caller records `readyPendArmed` and `readyWaiterArmed`; after completion records the
+   outcome.
+3. `take` — close publication takes the parked registration before ready stop/cancel settle: controls
+   `{ size := 64, deadline := some 1000ms, stop := some stop }`, scheduled `HarnessClock`, synthetic ctx token
+   `ctxTok`. Body parks; caller records `takePendArmed`/`takeWaiterArmed`, calls `Sched.Executor.stop e`,
+   then fires the stop handle via `Task.Task.cancel stop ... ()` and `ctxTok` via `Task.Task.cancel` on a
+   public handle, immediately records `takePendAfterCancel`/`takeWaiterAfterCancel`/`takeStopTokenSet`/
+   `takeCtxTokenSet`, calls `HarnessClock.advance hc` (`takeAdvanceAfter`), writes late payload `own4b-late`
+   (`takeLateWrite`), awaits completion, records `takePendAfter`/`takeWaiterAfter`; body returns the outcome to
+   `cb`.
+4. `explicit` — explicit connection close: body records `ownerTid` via liftIO, calls public
+   `PinnedConn.close pc`, then calls `recvWithPinned` with default controls and returns the outcome to `cb`;
+   caller records `explPendAfter`.
+5. `rw` — read wins then owner close: default controls; caller writes payload `own4b-rw` (8 bytes) after body
+   parks; body records the data outcome/count via liftIO, signals `resDone`, waits gate; helper calls
+   `Sched.Executor.stop e`, records `rwAfterClose` (settlement count after close), signals gate; body returns
+   the outcome to `cb`; `cb` records `rwExit`/`rwResumeTid`; caller records `rwResumeTid`.
+
+**Then.** Affirmative controls first: `ownerTid`, `callerTid` and all `*ResumeTid` present and equal
+(`ownerTid = callerTid = parkedResumeTid = readyResumeTid = takeResumeTid = explResumeTid = rwResumeTid`);
+all `*Exit = done`; `parkedClass = error`, `parkedErrKind = closed`, `parkedErrDetailLen = 0`,
+`parkedCount = 1`, `parkedPendAfter = 0`, `parkedLateWrite = 1`; `readyClass = error`,
+`readyErrKind = cancelled`, `readyErrDetailLen = 0`, `readyCount = 1`, `readyPendArmed = 0`,
+`readyWaiterArmed = 0` (the ready stop settled `.cancelled` through the retained admitted-lane registration
+with no timer/observer armed; owner close already published does not yield `.closed` inline from an admitted
+lane — limit below); `takePendArmed > 0`, `takeWaiterArmed >= 1`, `takeClass = error`,
+`takeErrKind = closed`, `takeErrDetailLen = 0`, `takeCount = 1`, `takePendAfterCancel = 0`,
+`takeWaiterAfterCancel = 0`, `takeStopTokenSet = 1`, `takeCtxTokenSet = 1`, `takePendAfter = 0`,
+`takeWaiterAfter = 0`, `takeAdvanceAfter = 0`, `takeLateWrite = 1` (once close took the registration, ready
+stop/cancel could not replace `.closed`; timer retired); `explClass = error`, `explErrKind = io`,
+`explErrDetailLen > 0`, `explCount = 1`, `explPendAfter = 0` (explicit connection close observes the read-path
+`.error (.io detail)`, not `.closed`); `rwClass = data`, `rwLen = 8`, `rwSize = 64`,
+`rwHex = hex("own4b-rw")`, `rwCount = 1`, `rwAfterClose = 1` (read completion won; later owner close inert).
+
+**Why.** The owner's close (`Sched.Executor.stop`) must settle a parked or registration-taken receive
+`.error .closed` once and retire timers/observers; an admitted-lane post-close ready stop settles
+`.error .cancelled`; an explicit `PinnedConn.close` observes the read-path `.error (.io ...)`; and a read that
+wins keeps its data against a later owner close.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN4b|ownerTid=<n|none>|callerTid=<n|none>|parkedResumeTid=<n|none>|parkedClass=<data|eof|none|error>|parkedErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|parkedErrDetailLen=<n>|parkedCount=<n>|parkedPendAfter=<n>|parkedLateWrite=<0|1>|parkedExit=<done|lost|refused>|readyResumeTid=<n|none>|readyClass=<data|eof|none|error>|readyErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|readyErrDetailLen=<n>|readyCount=<n>|readyPendArmed=<n>|readyWaiterArmed=<n>|readyExit=<done|lost|refused>|takePendArmed=<n>|takeWaiterArmed=<n>|takeResumeTid=<n|none>|takeClass=<data|eof|none|error>|takeErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|takeErrDetailLen=<n>|takeCount=<n>|takePendAfterCancel=<n>|takeWaiterAfterCancel=<n>|takeStopTokenSet=<0|1>|takeCtxTokenSet=<0|1>|takePendAfter=<n>|takeWaiterAfter=<n>|takeAdvanceAfter=<0|1>|takeLateWrite=<0|1>|takeExit=<done|lost|refused>|explResumeTid=<n|none>|explClass=<data|eof|none|error>|explErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|explErrDetailLen=<n>|explCount=<n>|explPendAfter=<n>|explExit=<done|lost|refused>|rwResumeTid=<n|none>|rwClass=<data|eof|none|error>|rwHex=<hex>|rwLen=<n>|rwSize=<n>|rwCount=<n>|rwAfterClose=<n>|rwExit=<done|lost|refused>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `d90ca0e` — common base observation above.
+Parked/taken `.closed` and explicit-close `.io` are reachable at the public boundary; the non-admitted "ready
+close refused inline" start state is not publicly reachable for `recvWithPinned` (limit below), and the
+admitted-lane post-close ready-stop outcome is pinned as `.cancelled` (`ready`).
+
+### Direct receive scenario limits
+
+1. **Absent-lane refusal is not reachable at the public boundary.** Every public `Pinned` execution route
+   constructs a firing-lane identity for the body (`Pinned.start`/`startOn`, `serveGroupCarriers`,
+   `connectPinned`, `PinnedConn.route.run`), and the `Pinned` token has no public constructor, eliminator, or
+   run-with-env; no public entry supplies a `Pinned` computation with an absent firing lane. The absent-lane
+   branch is checked by source inspection only; OWN2c pins the reachable foreign-lane refusal (a body on
+   another executor naming a captured connection). The same condition applies to the required "absent" half of
+   the owner-lane check.
+2. **Admitted-lane post-close owner close does not settle `.closed` inline.** `Executor.onStopItem` retains a
+   post-stop registration from an admitted lane (`Executor.callerIsAdmitted` is true for every public Pinned
+   step on the owner executor's lane), so a call started after the owner executor already published its close
+   from an admitted lane gets a retained registration, not `none`; `.error .closed` is pinned when the close
+   took an already-installed registration (parked close; close published before ready stop/cancel could
+   commit) and the admitted-lane post-close ready-stop path is pinned as `.error .cancelled` (OWN4b `ready`).
+   The non-admitted "ready close refused inline" start state cannot be staged through public Pinned routes
+   (a foreign-lane body is refused `.io` by the lane check first) and is stated as a limit; no scenario claims
+   `.error .closed` for that start state. Existing `recvWith?` `PR-e` covers the non-admitted ready path
+   through its public `.step` boundary.
+3. **Ready `ctx.cancel` is reached through the same pinned continuation.** A public Pinned body cannot be
+   started with an already-cancelled context token (its dial/entry would park under the cancelled token and
+   never resume), so OWN4a/OWN4b-style ready `ctx.cancel` observations call `recvWithPinned` a second time in
+   the continuation of the first call whose parked cancellation has set the token; the second call observes
+   `ctx.cancel` already set and returns `.error .cancelled` with no read submitted and no timer armed. No claim
+   is made about starting a fresh Pinned body with a pre-set context token.
+4. **No lossless-cancelable receive promise.** Withdrawing the Lean read registration makes a later completion
+   inert and retires any timer/stall slot, but a native libuv read request already accepted by a loop cannot
+   be recalled; a later native completion is consumed into a discarded outcome. The scenarios assert late
+   events do not produce a second settlement (`count = 1`, after-late counts unchanged) and do not assert byte
+   preservation after cancellation. OWN2c's queued owner payload preservation is for a refusal that submitted
+   no read, not a cancellation promise.
+5. **One read per call; no hidden retry/accumulation.** A short read is returned as data; late bytes require a
+   separate call. OWN2a pins the short payload exactly and reads the late payload only in the separate fence
+   call with the first count unchanged; OWN3a pins blank expiry mapping to outer `none` (never `.deadline`),
+   not a retry loop.
+6. **Explicit `PinnedConn.close` vs owner close.** Explicit `PinnedConn.close` does not take owner-stop
+   registrations; a subsequent default-control receive observes `.error (.io detail)` with a non-empty carrier
+   description (read-path/close refusal), not `.error .closed`; `.error .closed` is the owner-stop-registration
+   close settlement (`Sched.Executor.stop`). OWN4b pins both; exact detail text is not asserted, only
+   `ErrKind = io` and `ErrDetailLen > 0`.
+7. **Owner-lane identity observation.** Continuation TID equalities use `IO.getTID` on the single-thread
+   `Runtime.runFresh` caller driver (and the route worker-0 carrier TID in OWN2c); they demonstrate the
+   continuation stays on the connection's owner lane for these single-lane episodes, not a general scheduling
+   or placement guarantee. No live clock, elapsed sleep, language model, HTTP, TLS, non-loopback address, or
+   private state is used.
+8. **No reader-facing docs/pin assertions.** These scenarios do not read `docs/`, `AGENTS.md`, CIG4/DM6/MD7,
+   or `tests/formal-impact-*`; documentation and pin updates are deferred. No `recvWithPinned`
+   `Awaitable`/machine-op classification is promised; it is a Pinned monad operation returning the typed
+   outcome as a value. Existing `recvWith?` observable behavior is preserved (`PR-a`–`PR-i` green); generic
+   default-control path differences are resource-only and not asserted by these behavior scenarios.
+9. **Fresh harness clock per branch/episode.** Each branch/episode that arms timers uses a fresh
+   `Runtime.HarnessClock` on a fresh `runFresh` loop; the swept branch repeats the existing controlled-receive
+   harness attachment handshake and 10 ms marker so no live clock/timer is used. `HarnessClock.pending` counts
+   the harness clock's remote/wheel markers; the same-run armed scheduled controls (`scDataPendArmed`,
+   `scStallPendArmed`, `genPendArmed`, `takePendArmed`, etc.) establish that the pending/waiter detectors are
+   non-vacuous before zero pending/waiter absence assertions.

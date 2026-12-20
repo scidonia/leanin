@@ -2003,6 +2003,154 @@ def recv? (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option (Option By
 /-- The result type of a controlled pinned receive. -/
 private abbrev RecvOutcome := Except LeanIn.Net.Error (Option (Option ByteArray))
 
+/-- The lightweight one-shot state of a no-controls controlled receive: one close registration, one
+claim on cleanup and settlement, and no mutex, condition variable, timer or stop observer. -/
+private structure FastRecvState where
+  /-- The owner-lane claim used when the operation has no off-lane cancellation observer. -/
+  laneClaim : IO.Ref Bool
+  /-- The cross-thread claim when the operation observes the calling context's cancellation token. -/
+  action : Option AtomicUInt64
+  /-- Set once the action owner has finished cleanup and its commit attempt or close delivery. -/
+  doneCell : Option AtomicUInt64
+  /-- The owner-lane cleanup: the read withdrawal action and any context-cancellation observer. -/
+  cleanup : IO.Ref (Option (IO Unit) × Option (Task.Cancel × Nat))
+
+private def FastRecvState.new (crossThread : Bool) : IO FastRecvState := do
+  let laneClaim ← IO.mkRef false
+  let action ←
+    if crossThread then
+      let cell ← AtomicUInt64.new 0
+      pure (some cell)
+    else pure (none : Option AtomicUInt64)
+  let doneCell ←
+    if crossThread then
+      let cell ← AtomicUInt64.new 0
+      pure (some cell)
+    else pure (none : Option AtomicUInt64)
+  let cleanup ← IO.mkRef ((none, none) : Option (IO Unit) × Option (Task.Cancel × Nat))
+  pure { laneClaim := laneClaim, action := action, doneCell := doneCell, cleanup := cleanup }
+
+private def FastRecvState.claim (s : FastRecvState) : IO Bool := do
+  match s.action with
+  | some cell => return (← AtomicUInt64.fetchAddRelaxed cell 1) == 0
+  | none =>
+      if ← s.laneClaim.get then
+        return false
+      else
+        s.laneClaim.set true
+        return true
+
+private def FastRecvState.finish (s : FastRecvState) : IO Unit := do
+  match s.doneCell with
+  | some cell => AtomicUInt64.storeRelease cell 1
+  | none => pure ()
+
+private def FastRecvState.waitDone (s : FastRecvState) : IO Unit := do
+  match s.doneCell with
+  | some cell =>
+      while (← AtomicUInt64.loadAcquire cell) == 0 do
+        IO.sleep 0
+  | none => pure ()
+
+private def FastRecvState.cleanupLane (s : FastRecvState) : IO Unit := do
+  let (withdraw?, cancelWatch?) ← s.cleanup.get
+  match withdraw? with
+  | some withdraw => withdraw
+  | none => pure ()
+  match cancelWatch? with
+  | some (tok, id) => Leaf.unwatchCancel tok id
+  | none => pure ()
+
+private def FastRecvState.setWithdraw (s : FastRecvState) (withdraw : IO Unit) : IO Unit := do
+  s.cleanup.set (some withdraw, none)
+
+private def FastRecvState.setCancelWatch (s : FastRecvState) (tok : Task.Cancel) (id : Nat) : IO Unit := do
+  let (withdraw?, _) ← s.cleanup.get
+  s.cleanup.set (withdraw?, some (tok, id))
+
+/-- The no-controls owner-lane receive: one owner-close registration and one first-wins read/close (and,
+when observing the calling context, context-cancellation) action, with the winning action withdrawing the Lean
+read registration and the context-cancellation observer when recorded, committing the single settlement on the
+owner lane, and leaving every later event inert. -/
+private def fastControlledRecv (pc : PinnedConn) (controls : PinnedRecvControls)
+    (watchContextCancel : Bool) (ctx : Task.Ctx)
+    (deliver : RecvOutcome → Task.Ctx → IO Unit) : IO Unit := do
+  let env := PinnedConn.envOf pc
+  let state ← FastRecvState.new watchContextCancel
+  let closedItem : Task.Item :=
+    Task.Item.ofIndexed none (fun i => do
+      if ← state.claim then
+        try
+          state.cleanupLane
+          deliver (.error .closed) (ctx.rebind i)
+          state.finish
+        catch e =>
+          state.finish
+          throw e
+      else
+        state.waitDone
+        deliver (.error .closed) (ctx.rebind i))
+  match ← env.onStopItem closedItem with
+  | none =>
+      deliver (.error .closed) ctx
+  | some stopId =>
+      let finishAction (cleanup : IO Unit) (act : IO Unit) : IO Unit := do
+        if ← state.claim then
+          try
+            cleanup
+            act
+            state.finish
+          catch e =>
+            state.finish
+            throw e
+        else
+          pure ()
+      let settleOutcome (cleanup : IO Unit) (outcome : RecvOutcome) : IO Unit :=
+        finishAction cleanup do
+          let item : Task.Item :=
+            Task.Item.ofIndexed none (fun i => deliver outcome (ctx.rebind i))
+          let _ ← env.commitStop stopId item
+          pure ()
+      let cancelReady ←
+        if watchContextCancel then ctx.cancel.isSet else pure false
+      if cancelReady then
+        settleOutcome (pure () : IO Unit) (.error .cancelled)
+      else
+        let resumeRead (r : Except IO.Error (Option ByteArray)) : IO Unit :=
+          settleOutcome state.cleanupLane (match r with
+            | .ok none => .ok (some none)
+            | .ok (some bytes) => .ok (some (some bytes))
+            | .error e => .error (.io (toString e)))
+        let armFailure : Option IO.Error ←
+          try
+            let withdraw ←
+              Io.recvWithdrawable (PinnedConn.raw pc) controls.size (fun r => resumeRead r)
+            state.setWithdraw withdraw
+            if watchContextCancel then
+              let cancelAct : IO Unit := do
+                if ← state.claim then
+                  try
+                    withdraw
+                    let item : Task.Item :=
+                      Task.Item.ofIndexed none (fun i => deliver (.error .cancelled) (ctx.rebind i))
+                    let _ ← env.commitStop stopId item
+                    state.finish
+                  catch e =>
+                    state.finish
+                    throw e
+                else
+                  state.waitDone
+              match ← Leaf.watchCancel ctx.cancel cancelAct with
+              | some id => state.setCancelWatch ctx.cancel id
+              | none => pure ()
+            else pure ()
+            pure none
+          catch e =>
+            pure (some e)
+        match armFailure with
+        | some e => settleOutcome state.cleanupLane (.error (.io (toString e)))
+        | none => pure ()
+
 /-- The mutex-guarded arbitration state of one controlled pinned receive. -/
 private structure RecvArbState where
   /-- The OS thread that is arming the receive. -/
@@ -2029,6 +2177,8 @@ private structure RecvArbState where
   stopWatch : Option (Task.Cancel × Nat) := none
   /-- The private arm token that owns the stop-cell waiter's cancellation registration. -/
   armCancel : Option Task.Cancel := none
+  /-- The operation-context cancellation token and its registered watch identity, once registered. -/
+  cancelWatch : Option (Task.Cancel × Nat) := none
 
 /-- The cleanup actions taken once from an armed receive's state. -/
 private structure RecvCleanupRefs where
@@ -2038,6 +2188,255 @@ private structure RecvCleanupRefs where
   stopWatch : Option (Task.Cancel × Nat) := none
   /-- The private arm token for the stop-cell waiter. -/
   armCancel : Option Task.Cancel := none
+  /-- The operation-context cancellation token and its registered watch identity. -/
+  cancelWatch : Option (Task.Cancel × Nat) := none
+
+/-- The general controlled owner-lane receive with per-call stop and deadline arbitration. It observes the
+calling step's context cancellation token when `watchContextCancel` is set, and otherwise keeps the
+`recvWith?` contract's caller-stop-only behavior; the read, deadline, caller-stop, context-cancel and owner
+close paths share one mutex-guarded first-wins settlement and one cleanup. -/
+private def generalControlledRecv (pc : PinnedConn) (clock : Clock)
+    (controls : PinnedRecvControls) (watchContextCancel : Bool)
+    (ctx : Task.Ctx) (deliver : RecvOutcome → Task.Ctx → IO Unit) : IO Unit := do
+  let env := PinnedConn.envOf pc
+  let armingTid := (← IO.getTID).toNat
+  let state ← Std.Mutex.new ({ armingTid := armingTid } : RecvArbState)
+  let cv ← Std.Condvar.new
+  let cleanupAll : IO Unit := do
+    -- Never take cleanup refs while the arming thread is still recording them.
+    state.atomicallyOnce cv
+      (pred := do return (← get).armed)
+      (k := pure ())
+    let claimed : Option RecvCleanupRefs ← state.atomically do
+      let s ← get
+      if s.cleanupStarted || s.cleanupDone then
+        return none
+      else
+        set { s with cleanupStarted := true,
+                     withdrawRead := none, stopWatch := none, armCancel := none,
+                     cancelWatch := none }
+        return some { withdrawRead := s.withdrawRead
+                      stopWatch := s.stopWatch
+                      armCancel := s.armCancel
+                      cancelWatch := s.cancelWatch }
+    match claimed with
+    | none =>
+        state.atomicallyOnce cv
+          (pred := do return (← get).cleanupDone)
+          (k := pure ())
+    | some refs =>
+        try
+          let mut acts : List (IO Unit) := []
+          match refs.withdrawRead with
+          | some withdraw => acts := acts ++ [withdraw]
+          | none => pure ()
+          match refs.stopWatch with
+          | some (tok, id) => acts := acts ++ [Task.Cancel.unwatch tok id]
+          | none => pure ()
+          match refs.armCancel with
+          | some ac => acts := acts ++ [Task.Cancel.cancel ac]
+          | none => pure ()
+          match refs.cancelWatch with
+          | some (tok, id) => acts := acts ++ [Leaf.unwatchCancel tok id]
+          | none => pure ()
+          let failure ← IO.mkRef (none : Option IO.Error)
+          for act in acts do
+            try act
+            catch e =>
+              match ← failure.get with
+              | none => failure.set (some e)
+              | some _ => pure ()
+          match ← failure.get with
+          | some e => throw e
+          | none => pure ()
+        finally
+          state.atomically do
+            set { (← get) with cleanupDone := true }
+            cv.notifyAll
+  let publish (outcome : RecvOutcome) (ctx' : Task.Ctx) : IO Unit := do
+    let first ← state.atomically do
+      let s ← get
+      if s.published then return false
+      set { s with published := true }
+      return true
+    if first then deliver outcome ctx' else pure ()
+  let closedItem : Task.Item :=
+    Task.Item.ofIndexed none (fun i => do
+      cleanupAll
+      publish (.error .closed) (ctx.rebind i))
+  match ← env.onStopItem closedItem with
+  | none =>
+      deliver (.error .closed) ctx
+  | some stopId =>
+      let settlePending : IO Unit := do
+        let claimed? : Option RecvOutcome ← state.atomically do
+          let s ← get
+          match s.pending with
+          | some outcome =>
+              if s.armed && !s.settling && !s.settled then
+                set { s with settling := true }
+                return some outcome
+              else
+                return none
+          | none => return none
+        match claimed? with
+        | none => pure ()
+        | some outcome =>
+            try
+              cleanupAll
+              let item : Task.Item :=
+                Task.Item.ofIndexed none (fun i => publish outcome (ctx.rebind i))
+              let _ ← env.commitStop stopId item
+              pure ()
+            finally
+              state.atomically do
+                set { (← get) with settled := true }
+                cv.notifyAll
+      let waitSettled : IO Unit := do
+        let done? ← state.atomically do return (← get).settled
+        if !done? then
+          state.atomicallyOnce cv
+            (pred := do return (← get).settled)
+            (k := pure ())
+      let recordWinner (outcome : RecvOutcome) : IO Unit := do
+        let tid := (← IO.getTID).toNat
+        let first ← state.atomically do
+          let s ← get
+          if s.pending.isSome then return false
+          set { s with pending := some outcome }
+          return true
+        if !first then return ()
+        let s ← state.atomically do return (← get)
+        if !s.armed && tid != s.armingTid then
+          state.atomicallyOnce cv
+            (pred := do return (← get).armed)
+            (k := pure ())
+        if s.armed || tid != s.armingTid then
+          settlePending
+          waitSettled
+      let recordStopWinner : IO Unit := do
+        let tid := (← IO.getTID).toNat
+        let first ← state.atomically do
+          let s ← get
+          if s.pending.isSome then return false
+          set { s with pending := some (.error .cancelled) }
+          return true
+        let s ← state.atomically do return (← get)
+        if !s.armed && tid == s.armingTid then
+          -- A stop or context cancellation observed synchronously while the arming thread is still
+          -- recording its actions: that thread settles the recorded winner before the step returns.
+          pure ()
+        else
+          if !s.armed then
+            state.atomicallyOnce cv
+              (pred := do return (← get).armed)
+              (k := pure ())
+          if first then settlePending
+          -- A stop or context-cancellation observer invoked off the arming thread returns only after
+          -- the winner's cleanup and commit attempt have completed, including when another observer
+          -- already claimed pending.
+          waitSettled
+      let stopReady ← match controls.stop with
+        | none => pure false
+        | some stop =>
+            if ← stop.token.isSet then pure true
+            else pure ((← stop.cell.value?).isSome)
+      let cancelReady ←
+        if watchContextCancel then ctx.cancel.isSet else pure false
+      if stopReady || cancelReady then
+        -- A ready stop surface or context cancellation was already fired before the call: submit no
+        -- read and install no observers, and settle .cancelled through the registered close settlement.
+        state.atomically do
+          let s ← get
+          let s :=
+            if s.pending.isNone then
+              { s with pending := some (.error .cancelled) }
+            else s
+          set { s with arming := false, armed := true }
+          cv.notifyAll
+        settlePending
+        waitSettled
+      else
+        let armCancel? ← match controls.stop with
+          | some _ =>
+              let ac ← Task.Cancel.new
+              state.atomically do
+                set { (← get) with armCancel := some ac }
+              pure (some ac)
+          | none => pure (none : Option Task.Cancel)
+        let resumeRead : Option (Except IO.Error (Option ByteArray)) → IO Unit :=
+          fun r => recordWinner (match r with
+            | none => .ok none
+            | some (.ok none) => .ok (some none)
+            | some (.ok (some bytes)) => .ok (some (some bytes))
+            | some (.error e) => .error (.io (toString e)))
+        let armFailure : Option IO.Error ←
+          try
+            let withdraw ←
+              match controls.deadline with
+              | none =>
+                  Io.recvWithdrawable (PinnedConn.raw pc) controls.size
+                    (fun r => resumeRead (some r))
+              | some d =>
+                  if clock.swept then
+                    Io.recvStallWithdrawable (PinnedConn.raw pc) d controls.size resumeRead
+                  else
+                    Io.recvTimeoutWithdrawable (PinnedConn.raw pc)
+                      clock.scheduleCancel d controls.size resumeRead
+            state.atomically do
+              set { (← get) with withdrawRead := some withdraw }
+            match controls.stop, armCancel? with
+            | some stop, some ac =>
+                let watch? ← Task.Cancel.watch stop.token recordStopWinner
+                match watch? with
+                | some id =>
+                    state.atomically do
+                      set { (← get) with stopWatch := some (stop.token, id) }
+                | none => pure ()
+                let armCtx := { ctx with cancel := ac }
+                Task.Join.onReady stop.cell armCtx (fun _ _ => recordStopWinner)
+            | _, _ => pure ()
+            if watchContextCancel then
+              match ← Leaf.watchCancel ctx.cancel recordStopWinner with
+              | some id =>
+                  state.atomically do
+                    set { (← get) with cancelWatch := some (ctx.cancel, id) }
+              | none => pure ()
+            else pure ()
+            pure none
+          catch e =>
+            pure (some e)
+        state.atomically do
+          let s ← get
+          let s :=
+            match armFailure with
+            | some e =>
+                if s.pending.isNone then
+                  { s with pending := some (.error (.io (toString e))) }
+                else s
+            | none => s
+          set { s with arming := false, armed := true }
+          cv.notifyAll
+        settlePending
+        let pendingNow ← state.atomically do return (← get).pending.isSome
+        if pendingNow then waitSettled
+
+/-- The owner-lane check and dispatch shared by `recvWith?` (which keeps its caller-stop-only contract) and
+`recvWithPinned` (which also observes the calling context's cancellation token). -/
+private def controlledRecv (pc : PinnedConn) (clock : Clock) (controls : PinnedRecvControls)
+    (what : String) (watchContextCancel : Bool) (ctx : Task.Ctx)
+    (deliver : RecvOutcome → Task.Ctx → IO Unit) : IO Unit := do
+  let env := PinnedConn.envOf pc
+  match ctx.currentOwnerLane? with
+  | none =>
+      deliver (.error (.io (toString (laneRefusal what none env.owner)))) ctx
+  | some lane =>
+      if !laneOwns (some lane) env.executorToken env.owner then
+        deliver (.error (.io (toString (laneRefusal what (some lane) env.owner)))) ctx
+      else if controls.deadline.isNone && controls.stop.isNone then
+        fastControlledRecv pc controls watchContextCancel ctx deliver
+      else
+        generalControlledRecv pc clock controls watchContextCancel ctx deliver
 
 /-- **A machine-awaitable, cancelable receive over a pinned connection.** One read is submitted through a
 withdrawable read seam chosen by `controls.deadline` and `clock.swept`: no deadline uses `Io.recvWithdrawable`, a
@@ -2057,230 +2456,61 @@ owner close: a locally claimed read, deadline or stop winner always cleans up an
 refused commit means the stop section already queued the closed settlement, which runs the same idempotent
 cleanup and publishes `.error .closed` on the owner lane.
 
+When `controls.deadline = none` and `controls.stop = none`, the operation takes the lightweight owner-lane fast
+path: one owner-close registration and one one-shot read/close winner with no fresh mutex, condition variable,
+timer or stop observer, preserving the outcomes, cleanup and late-completion inertness above. The calling task's
+operation-context cancellation token (`ctx.cancel`) is not observed by `recvWith?`; `PinnedConn.recvWithPinned`
+observes it.
+
 **Limit:** withdrawing this operation's Lean registration makes its completion inert and retires its timer or
 stall slot, but a native libuv read request already accepted by a loop cannot be recalled; a later native
-completion is consumed into a discarded outcome.
+completion is consumed into a discarded outcome. This is not a lossless-cancelable receive.
 
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recvWith? (pc : PinnedConn) (clock : Clock)
     (controls : PinnedRecvControls := {}) :
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
-  ⟨fun k ctx => do
-    let env := PinnedConn.envOf pc
-    match ctx.currentOwnerLane? with
-    | none =>
-        k (.error (.io (toString (laneRefusal "PinnedConn.recvWith?" none env.owner)))) ctx
-    | some lane =>
-        if !laneOwns (some lane) env.executorToken env.owner then
-          k (.error (.io (toString (laneRefusal "PinnedConn.recvWith?" (some lane) env.owner)))) ctx
-        else
-          let armingTid := (← IO.getTID).toNat
-          let state ← Std.Mutex.new ({ armingTid := armingTid } : RecvArbState)
-          let cv ← Std.Condvar.new
-          let cleanupAll : IO Unit := do
-            -- Never take cleanup refs while the arming thread is still recording them.
-            state.atomicallyOnce cv
-              (pred := do return (← get).armed)
-              (k := pure ())
-            let claimed : Option RecvCleanupRefs ← state.atomically do
-              let s ← get
-              if s.cleanupStarted || s.cleanupDone then
-                return none
-              else
-                set { s with cleanupStarted := true,
-                             withdrawRead := none, stopWatch := none, armCancel := none }
-                return some { withdrawRead := s.withdrawRead
-                              stopWatch := s.stopWatch
-                              armCancel := s.armCancel }
-            match claimed with
-            | none =>
-                state.atomicallyOnce cv
-                  (pred := do return (← get).cleanupDone)
-                  (k := pure ())
-            | some refs =>
-                try
-                  let mut acts : List (IO Unit) := []
-                  match refs.withdrawRead with
-                  | some withdraw => acts := acts ++ [withdraw]
-                  | none => pure ()
-                  match refs.stopWatch with
-                  | some (tok, id) => acts := acts ++ [Task.Cancel.unwatch tok id]
-                  | none => pure ()
-                  match refs.armCancel with
-                  | some ac => acts := acts ++ [Task.Cancel.cancel ac]
-                  | none => pure ()
-                  let failure ← IO.mkRef (none : Option IO.Error)
-                  for act in acts do
-                    try act
-                    catch e =>
-                      match ← failure.get with
-                      | none => failure.set (some e)
-                      | some _ => pure ()
-                  match ← failure.get with
-                  | some e => throw e
-                  | none => pure ()
-                finally
-                  state.atomically do
-                    set { (← get) with cleanupDone := true }
-                    cv.notifyAll
-          let publish (outcome : RecvOutcome) (ctx' : Task.Ctx) : IO Unit := do
-            let first ← state.atomically do
-              let s ← get
-              if s.published then return false
-              set { s with published := true }
-              return true
-            if first then k outcome ctx' else pure ()
-          let closedItem : Task.Item :=
-            Task.Item.ofIndexed none (fun i => do
-              cleanupAll
-              publish (.error .closed) (ctx.rebind i))
-          match ← env.onStopItem closedItem with
-          | none =>
-              k (.error .closed) ctx
-          | some stopId =>
-              let settlePending : IO Unit := do
-                let claimed? : Option RecvOutcome ← state.atomically do
-                  let s ← get
-                  match s.pending with
-                  | some outcome =>
-                      if s.armed && !s.settling && !s.settled then
-                        set { s with settling := true }
-                        return some outcome
-                      else
-                        return none
-                  | none => return none
-                match claimed? with
-                | none => pure ()
-                | some outcome =>
-                    try
-                      cleanupAll
-                      let item : Task.Item :=
-                        Task.Item.ofIndexed none (fun i => publish outcome (ctx.rebind i))
-                      let _ ← env.commitStop stopId item
-                      pure ()
-                    finally
-                      state.atomically do
-                        set { (← get) with settled := true }
-                        cv.notifyAll
-              let waitSettled : IO Unit := do
-                let done? ← state.atomically do return (← get).settled
-                if !done? then
-                  state.atomicallyOnce cv
-                    (pred := do return (← get).settled)
-                    (k := pure ())
-              let recordWinner (outcome : RecvOutcome) : IO Unit := do
-                let tid := (← IO.getTID).toNat
-                let first ← state.atomically do
-                  let s ← get
-                  if s.pending.isSome then return false
-                  set { s with pending := some outcome }
-                  return true
-                if !first then return ()
-                let s ← state.atomically do return (← get)
-                if !s.armed && tid != s.armingTid then
-                  state.atomicallyOnce cv
-                    (pred := do return (← get).armed)
-                    (k := pure ())
-                if s.armed || tid != s.armingTid then
-                  settlePending
-                  waitSettled
-              let recordStopWinner : IO Unit := do
-                let tid := (← IO.getTID).toNat
-                let first ← state.atomically do
-                  let s ← get
-                  if s.pending.isSome then return false
-                  set { s with pending := some (.error .cancelled) }
-                  return true
-                let s ← state.atomically do return (← get)
-                if !s.armed && tid == s.armingTid then
-                  -- A stop observed synchronously while the arming thread is still recording its
-                  -- actions: that thread settles the recorded winner before the recvWith? step returns.
-                  pure ()
-                else
-                  if !s.armed then
-                    state.atomicallyOnce cv
-                      (pred := do return (← get).armed)
-                      (k := pure ())
-                  if first then settlePending
-                  -- A stop observer invoked off the arming thread returns only after the winner's
-                  -- cleanup and commit attempt have completed, including when the other stop surface
-                  -- already claimed pending.
-                  waitSettled
-              let stopReady ← match controls.stop with
-                | none => pure false
-                | some stop =>
-                    if ← stop.token.isSet then pure true
-                    else pure ((← stop.cell.value?).isSome)
-              if stopReady then
-                -- Both stop surfaces were already fired before the call: submit no read and install
-                -- no observers, and settle .cancelled through the registered close settlement.
-                state.atomically do
-                  let s ← get
-                  let s :=
-                    if s.pending.isNone then
-                      { s with pending := some (.error .cancelled) }
-                    else s
-                  set { s with arming := false, armed := true }
-                  cv.notifyAll
-                settlePending
-                waitSettled
-              else
-                let armCancel? ← match controls.stop with
-                  | some _ =>
-                      let ac ← Task.Cancel.new
-                      state.atomically do
-                        set { (← get) with armCancel := some ac }
-                      pure (some ac)
-                  | none => pure (none : Option Task.Cancel)
-                let resumeRead : Option (Except IO.Error (Option ByteArray)) → IO Unit :=
-                  fun r => recordWinner (match r with
-                    | none => .ok none
-                    | some (.ok none) => .ok (some none)
-                    | some (.ok (some bytes)) => .ok (some (some bytes))
-                    | some (.error e) => .error (.io (toString e)))
-                let armFailure : Option IO.Error ←
-                  try
-                    let withdraw ←
-                      match controls.deadline with
-                      | none =>
-                          Io.recvWithdrawable (PinnedConn.raw pc) controls.size
-                            (fun r => resumeRead (some r))
-                      | some d =>
-                          if clock.swept then
-                            Io.recvStallWithdrawable (PinnedConn.raw pc) d controls.size resumeRead
-                          else
-                            Io.recvTimeoutWithdrawable (PinnedConn.raw pc)
-                              clock.scheduleCancel d controls.size resumeRead
-                    state.atomically do
-                      set { (← get) with withdrawRead := some withdraw }
-                    match controls.stop, armCancel? with
-                    | some stop, some ac =>
-                        let watch? ← Task.Cancel.watch stop.token recordStopWinner
-                        match watch? with
-                        | some id =>
-                            state.atomically do
-                              set { (← get) with stopWatch := some (stop.token, id) }
-                        | none => pure ()
-                        let armCtx := { ctx with cancel := ac }
-                        Task.Join.onReady stop.cell armCtx (fun _ _ => recordStopWinner)
-                    | _, _ => pure ()
-                    pure none
-                  catch e =>
-                    pure (some e)
-                state.atomically do
-                  let s ← get
-                  let s :=
-                    match armFailure with
-                    | some e =>
-                        if s.pending.isNone then
-                          { s with pending := some (.error (.io (toString e))) }
-                        else s
-                    | none => s
-                  set { s with arming := false, armed := true }
-                  cv.notifyAll
-                settlePending
-                let pendingNow ← state.atomically do return (← get).pending.isSome
-                if pendingNow then waitSettled⟩
+  ⟨fun k ctx =>
+    controlledRecv pc clock controls "PinnedConn.recvWith?" false ctx
+      (fun outcome ctx' => k outcome ctx')⟩
+
+/-- **Receive with per-call controls directly in a pinned step.** Runs inline in the current `Pinned` step on
+the connection's owner lane — no `placeOn`, no compiled machine and no `awaitOp` — and returns the typed
+outcome as a value: `.ok (some (some bytes))` is data including a short read (one read per call, no hidden retry
+or accumulation); `.ok (some none)` is clean end of stream; `.ok none` is per-call deadline or stall expiry on
+the swept and scheduled branches alike; `.error .cancelled` is a ready or fired caller stop arm or the calling
+step's `ctx.cancel` token; `.error .closed` is the connection owner's close when it wins the close registration
+(a refused registration settles inline, and a refused commit leaves the close section's closed settlement);
+`.error (.io ...)` is a raw read or loop failure or an absent/foreign owner-lane refusal before any socket
+submission.
+
+The owner-lane and registration checks precede any socket work: an absent or foreign calling-lane identity
+refuses `.error (.io ...)` first, then a close registration the owner's stop section already took settles
+`.error .closed`, then a ready caller stop or already-set `ctx.cancel` settles `.error .cancelled` without
+submitting a read. A fired read, deadline/stall, caller stop, `ctx.cancel` or owner close is arbitrated
+first-wins, and the single winner withdraws the Lean read registration exactly once where applicable, retires
+any timer/stall slot, detaches the stop and context-cancellation observers (leaving `Join.waiterCount
+stop.cell = 0` where a stop cell was supplied), and settles once on the connection owner lane; late
+completions and late stop/cancel signals are inert.
+
+With the default controls (`deadline = none`, `stop = none`) the receive takes the lightweight owner-lane fast
+path: one close registration and one one-shot read/close/context-cancel winner with cleanup, no fresh mutex,
+condition variable, timer or stop observer, and no timer arming. The calling context's cancellation observer is
+the only cross-thread participant on that path and is detached when another winner settles or has already been
+drained by the cancellation it observed.
+
+**Limit:** withdrawing this operation's Lean registration makes its completion inert and retires any timer or
+stall slot, but a native libuv read request already accepted by a loop cannot be recalled; a later native
+completion is consumed into a discarded outcome. There is no general weak-memory proof, and this operation
+makes no lossless-cancelable receive promise.
+
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def recvWithPinned (pc : PinnedConn) (clock : Clock)
+    (controls : PinnedRecvControls := {}) :
+    Pinned (Except LeanIn.Net.Error (Option (Option ByteArray))) :=
+  Pinned.ofRun fun _ => ⟨fun k ctx =>
+    controlledRecv pc clock controls "PinnedConn.recvWithPinned" true ctx
+      (fun outcome ctx' => k (.ok outcome) ctx')⟩
 
 /-- The result type of one plain machine-awaitable pinned receive. -/
 private abbrev RecvAsyncOutcome := Except LeanIn.Net.Error (Option ByteArray)
