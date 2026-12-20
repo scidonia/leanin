@@ -499,7 +499,7 @@ and `mktemp -d` control copies; pure text and git, no build.
 `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh`; the baseline files
 `leanin-core/LeanInCore/Model/RuntimeContract.lean` and `docs/design/13-runtime-contract.md` are tracked at the base
 revision. `docs/design/13-runtime-contract.md` carries a re-pinned baseline hash after the package-boundary documentation update, and the package-boundary documentation and `sync_core` package paths are exact-path allowlist entries; the hash comparator controls are unchanged. The exact path `docs/releases/0.28.0.md` is in the allowlist because it exists at
-the C285 base `9c87618` and is absent at the EL8 `base_commit` `56fa140`, a pre-existing EL8
+the base revision `9c87618` and is absent at the EL8 `base_commit` `56fa140`, a pre-existing EL8
 changed-path difference; it is an exact-path entry, not a wildcard, and the EL8 hash and path
 controls are unchanged.
 

@@ -848,7 +848,7 @@ working tree/index and untracked nonignored files.
     `.taken` → `.fallback`) fail in both git and no-git modes because these block checks run before the git
     branch.
 * **Protected file hashes.** The SHA-256 digest of each file equals its pinned digest (seven equal the
-  `c4373a6` base digest; `LeanIn/Task/Sync.lean` is pinned at the C285 Slice 2 policy-migration digest
+  `c4373a6` base digest; `LeanIn/Task/Sync.lean` is pinned at the `sync_core` package-migration digest
   `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`; `LeanIn/Async.lean` is pinned at the
   merged `release/0.28.0` W283 digest
   `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`, and L256 does not modify it;
@@ -874,7 +874,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 199-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths and the C285 core-package/sync-core migration paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 199-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git

@@ -118,7 +118,7 @@ readonly -a merged_collector_paths=(
   docs/design/18-pinned-cell-refinement.md
   docs/design/19-runtime-boundary.md
   docs/releases/0.27.1.md
-  # Exists at C285 base 9c87618 and absent at EL8 base_commit 56fa140 (pre-existing EL8 changed-path difference).
+  # Exists at base 9c87618 and absent at EL8 base_commit 56fa140 (pre-existing EL8 changed-path difference).
   docs/releases/0.28.0.md
   docs/transport.md
   lakefile.lean
