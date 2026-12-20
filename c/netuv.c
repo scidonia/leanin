@@ -1106,6 +1106,11 @@ struct loop_ctx {
      already-accepted socket into a connection nobody will serve. */
   int accepts_stopped;
   int async_up;
+  /* The loop thread's park state and the pending wake request, both guarded by `sub_lock`. `parked` is set
+     while the loop thread is inside a blocking poll; `wake_pending` records a submission or explicit wake
+     raised while it is not parked, so the loop sees it before it can enter a blocking poll. */
+  int parked;
+  int wake_pending;
   uv_mutex_t res_lock;
   int res_lock_up;
   uint64_t res_started, res_live, res_late;
@@ -1156,6 +1161,17 @@ static void sub_publish_locked(loop_ctx *ctx) {
 static void stopping_set_locked(loop_ctx *ctx, int v) {
   ctx->stopping = v;
   __atomic_store_n(&ctx->stopping_mirror, v, __ATOMIC_RELEASE);
+}
+
+/* Request that the loop thread observe a queued submission or wake. The caller holds `sub_lock`. The loop
+   thread decides parking under this same lock: while it is parked, an async send ends the blocking poll;
+   while it is not parked, the pending bit stops it from entering a blocking poll before it rechecks the
+   queue, stop and events. The loop pointer and async readiness are checked under the lock that publishes,
+   closes and clears them, so no send targets a closed handle or a freed loop. */
+static void sub_wake_locked(loop_ctx *ctx) {
+  if (ctx->loop == NULL || !ctx->async_up) return;
+  if (ctx->parked) uv_async_send(&ctx->async);
+  else ctx->wake_pending = 1;
 }
 
 /* Refresh the cancel-list mirror under `resint_lock` after any change to `res_cancel_n`. */
@@ -2591,7 +2607,7 @@ static int direct_push_writev(loop_ctx *ctx, uint32_t full_id, uint64_t ticket, 
   sv->buf = p;
   sv->n = total;
   sv->fd = -1;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   return 1;
 }
@@ -2799,6 +2815,14 @@ static void report_counts(loop_ctx *ctx) {
    `sub_lock`. */
 static int stopping_requested(loop_ctx *ctx) {
   return __atomic_load_n(&ctx->stopping_mirror, __ATOMIC_ACQUIRE);
+}
+
+/* Whether the event queue holds a record for the current loop epoch. Records from an earlier incarnation
+   are dropped by the drain and do not make the loop event-ready. Read on the loop thread. */
+static int events_ready(loop_ctx *ctx) {
+  for (int i = 0; i < ctx->ev_n; i++)
+    if (ctx->ev[i][4] == ctx->epoch) return 1;
+  return 0;
 }
 
 #define RES_CANCEL_QUEUED 1
@@ -3442,6 +3466,8 @@ static int ensure_loop(loop_ctx *ctx) {
   ctx->loop = loop;
   ctx->async_up = 1;
   ctx->wheel_timer_up = 1;
+  ctx->parked = 0;
+  ctx->wake_pending = 0;
   /* Raw and direct admission gates belong to the loop incarnation being retired: a teardown drain may close
      them while no loop exists (a stop before the first bind or a restart), so publishing a fresh loop reopens
      admission for its registrations. A live or partially destroyed loop's gates stay as teardown left them. */
@@ -3466,8 +3492,8 @@ static int push_accept_fd(loop_ctx *target, int fd) {
      `sub_lock` with the target's `close_all`: a descriptor is either queued before the async handle closes, or
      refused rather than queued into a loop whose teardown has started. A nonzero target that has already
      published its stop is refused here, before the descriptor becomes queued work; the static default context
-     keeps its legacy acceptance-and-restart behavior. A wake while the loop is already running is harmless, so
-     the unsynchronized running flag is not read here. */
+     keeps its legacy acceptance-and-restart behavior. The wake uses the parked/pending handshake under the same
+     lock, so an unparked loop records a pending wake and a parked loop is woken. */
   uv_mutex_lock(&target->sub_lock);
   if (target->loop == NULL || !submit_room(target) ||
       (target != &g_default_ctx && target->stopping)) {
@@ -3480,7 +3506,7 @@ static int push_accept_fd(loop_ctx *target, int fd) {
   s->kind = SUB_ACCEPT_FD;
   s->fd = fd;
   s->epoch = target->epoch;
-  if (!target->stopping && target->async_up) uv_async_send(&target->async);
+  if (!target->stopping) sub_wake_locked(target);
   uv_mutex_unlock(&target->sub_lock);
   return 1;
 }
@@ -3509,7 +3535,7 @@ static int push_rehome_fd(loop_ctx *target, int fd, uint64_t ticket, uint64_t so
   s->id = source_id;
   s->ticket3 = ticket3;
   s->epoch = target->epoch;
-  if (!target->stopping && target->async_up) uv_async_send(&target->async);
+  if (!target->stopping) sub_wake_locked(target);
   uv_mutex_unlock(&target->sub_lock);
   return 1;
 }
@@ -3551,7 +3577,7 @@ static int push_rehome_commit(loop_ctx *source, uint64_t source_handle, uint32_t
       s->ticket3 = ticket3;
       s->epoch = source->epoch;
       s->fd = -1;
-      if (!source->stopping && source->async_up) uv_async_send(&source->async);
+      if (!source->stopping) sub_wake_locked(source);
     }
     uv_mutex_unlock(&g_move_lock);
   }
@@ -3948,11 +3974,12 @@ static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticke
   if (conn_op && (full_id == 0 || idx >= MAX_CONN)) { free(p); return 0; }
   /* The loop's liveness, the enqueue, the stop/readiness checks and the wake are one critical section under
      the lock `close_all` takes to close the async handle. The owner's teardown therefore cannot free the loop
-     between this record's readiness decision and its `uv_async_send`, and a record is never queued into a
-     loop that is already gone or, for a nonzero context, into a loop whose stop has already been published.
-     An extra wake while the loop is running is harmless; the running flag is written outside this lock and is
-     not the authority here. The default context is the static `g_default_ctx`: it keeps its legacy acceptance
-     after a stop so it can be restarted, and only a registered context rejects a post-stop submission. */
+     between this record's readiness decision and its wake, and a record is never queued into a loop that is
+     already gone or, for a nonzero context, into a loop whose stop has already been published. The wake uses
+     the parked/pending handshake: while the loop is parked the async wake is sent under this lock, and while
+     it is not parked a pending bit stops it from entering a blocking poll past this record. The default
+     context is the static `g_default_ctx`: it keeps its legacy acceptance after a stop so it can be restarted,
+     and only a registered context rejects a post-stop submission. */
   uv_mutex_lock(&ctx->sub_lock);
   if (ctx->loop == NULL || !submit_room(ctx) || (ctx != &g_default_ctx && ctx->stopping)) {
     uv_mutex_unlock(&ctx->sub_lock);
@@ -3976,7 +4003,7 @@ static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticke
   s->epoch = ctx->epoch;
   s->p = p; s->n = n; s->want = want;
   s->family = 4; s->fd = -1;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   return 1;
 }
@@ -4039,7 +4066,7 @@ static int push_rehome(loop_ctx *ctx, uint32_t full_id, uint64_t target, uint64_
   s->source = source_handle;
   s->epoch = ctx->epoch;
   s->fd = -1;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   return 1;
 }
@@ -4063,7 +4090,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_connect_t(uint64_t handle, uint32_t addr, uin
   s->kind = SUB_CONNECT; s->n = addr; s->want = port;
   s->token = token; s->timeout = timeout_ms; s->ticket = ticket; s->epoch = ctx->epoch;
   s->family = 4; s->fd = -1;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
@@ -4088,7 +4115,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_connect6_t(uint64_t handle, lean_object *addr
   s->kind = SUB_CONNECT; s->want = port;
   s->token = token; s->timeout = timeout_ms; s->ticket = ticket; s->epoch = ctx->epoch;
   s->family = 6; memcpy(s->a6, lean_sarray_cptr(addr), 16); s->fd = -1;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
@@ -4124,7 +4151,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_pipe_connect(uint64_t handle, lean_object *pa
   s->kind = SUB_PIPE_CONNECT; s->p = copy; s->n = n;
   s->token = token; s->timeout = timeout_ms; s->ticket = ticket; s->epoch = ctx->epoch;
   s->family = 0; s->fd = -1;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
@@ -4258,9 +4285,9 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve_t(uint64_t handle, lean_object *host,
   s->kind = SUB_RESOLVE; s->p = h;
   s->token = token; s->ticket = ticket; s->epoch = ctx->epoch;
   s->family = 4; s->fd = -1;
-  /* Readiness is lock-published; an extra wake while the loop is running is harmless and avoids touching the
-     unsynchronized running flag. */
-  if (ctx->async_up) uv_async_send(&ctx->async);
+  /* The wake shares the lock with loop publication and async-handle close: a parked loop is woken directly,
+     and an unparked loop records the pending bit so it cannot park past this submission. */
+  sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
@@ -4351,11 +4378,10 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve_cancel(uint64_t handle, uint32_t toke
     /* The queue lock exists but the state lock never did, so nothing could have been claimed or active. */
     status = RES_CANCEL_NOTHING;
   }
-  /* The wake decision and the send are made while the queue lock is held: `close_all` closes the async handle
-     and clears `ctx->async_up` under that same lock, so a send cannot race the handle's teardown. A loop that is
-     merely running a non-blocking iteration may take one extra wake; that is harmless and avoids reading the
-     unsynchronized running flag here. */
-  if (wake && live && ctx->async_up) uv_async_send(&ctx->async);
+  /* The wake decision is made while the queue lock is held: the parked/pending handshake shares that lock with
+     the loop's park decision and with the async handle's close, so a parked loop is woken and an unparked loop
+     records a pending wake before parking. */
+  if (wake && live) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(status)));
 }
@@ -5691,10 +5717,14 @@ static void close_all(loop_ctx *ctx) {
      are published under the same lock its send holds. */
   if (ctx->mutex_up) {
     uv_mutex_lock(&ctx->sub_lock);
+    ctx->parked = 0;
+    ctx->wake_pending = 0;
     if (ctx->async_up) { uv_close((uv_handle_t *)&ctx->async, NULL); ctx->async_up = 0; }
     uv_mutex_unlock(&ctx->sub_lock);
-  } else if (ctx->async_up) {
-    uv_close((uv_handle_t *)&ctx->async, NULL); ctx->async_up = 0;
+  } else {
+    ctx->parked = 0;
+    ctx->wake_pending = 0;
+    if (ctx->async_up) { uv_close((uv_handle_t *)&ctx->async, NULL); ctx->async_up = 0; }
   }
   if (ctx->wheel_timer_up) { uv_close((uv_handle_t *)&ctx->wheel_timer, NULL); ctx->wheel_timer_up = 0; }
   if (ctx->signal_up) { uv_close((uv_handle_t *)&ctx->signal, on_signal_close); ctx->signal_up = 0; }
@@ -5728,9 +5758,13 @@ static int destroy_loop(loop_ctx *ctx) {
     uv_mutex_lock(&ctx->sub_lock);
     /* Every connection is retired with the loop, so no move's commit reservation can survive it. */
     ctx->sub_reserved = 0;
+    ctx->parked = 0;
+    ctx->wake_pending = 0;
     uv_mutex_unlock(&ctx->sub_lock);
   } else {
     ctx->sub_reserved = 0;
+    ctx->parked = 0;
+    ctx->wake_pending = 0;
   }
   /* The close/free, the NULL publication, and the old loop's resolver-state retirement are one critical section
      of the lifecycle lock. A submission or an `ensure_loop` either runs before it (on the old loop) or after it
@@ -6181,8 +6215,9 @@ LEAN_EXPORT lean_object *np_uv_ctx_stop_accepts(uint64_t handle) {
   if (!ctx->mutex_up) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   uv_mutex_lock(&ctx->sub_lock);
   ctx->accepts_stopped = 1;
-  /* The wake shares the close lock: `close_all` closes the async handle and clears readiness under it. */
-  if (ctx->loop != NULL && !ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  /* The wake shares the close lock with the loop's park decision: a parked loop is woken and an unparked loop
+     records a pending wake before parking. */
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
@@ -6199,6 +6234,16 @@ LEAN_EXPORT lean_object *np_uv_ctx_stop_listener(uint64_t handle) {
     (uint32_t)push_submit(ctx, SUB_LISTENER_STOP, 0, 0, NULL, 0, 0))));
 }
 
+/* One libuv iteration with the wheel timer armed for `timeout_ms` when it is nonzero: the timer ends the
+   poll at the wheel deadline and is stopped before returning. `mode` is UV_RUN_ONCE for a parked poll or
+   UV_RUN_NOWAIT for an event-ready iteration. */
+static int poll_with_wheel(loop_ctx *ctx, uint32_t timeout_ms, uv_run_mode mode) {
+  if (timeout_ms > 0) uv_timer_start(&ctx->wheel_timer, on_wheel_timer, timeout_ms, 0);
+  int active = uv_run(ctx->loop, mode);
+  if (timeout_ms > 0) uv_timer_stop(&ctx->wheel_timer);
+  return active;
+}
+
 /* One loop iteration with a park timeout, in milliseconds: the wheel timer is armed to fire after `timeout_ms`
    so the loop wakes for a deadline exactly as it wakes for a socket or a submission, and the Lean side fires the
    due timers itself when this returns. A `timeout_ms` of 0 arms no timer -- the loop parks only on I/O and
@@ -6211,36 +6256,63 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_once_timeout(uint64_t handle, uint32_t ti
   report_counts(ctx);
   apply_submits(ctx);
   drain_resolve_cancels(ctx);
-  if (stopping_requested(ctx)) {
-    /* The stopped loop is closed and drained here, never by the thread that asked for the stop: the close
-       callbacks would otherwise be run by a `uv_run` racing this one on the same loop. Everything is already
-       closed, so the poll is given a zero timeout -- what is left to do is run those callbacks, and a poll with
-       nothing to wait for must not be allowed to wait. A drained stop reports 2, not 0: 0 is "nothing armed"
-       (a timer-only loop may simply be idle and must decide by its wheel), while 2 tells the loop thread the
-       loop is gone for good so it exits rather than letting `ensure_loop` build a fresh one for a leftover
-       timer. */
-    close_all(ctx);
-    int active = 1;
-    for (int i = 0; i < 8 && active != 0; i++) active = uv_run(ctx->loop, UV_RUN_NOWAIT);
-    /* 2 means "the loop is gone for good"; report it only once the close actually succeeded. A refused close
-       leaves the loop and the stop request live, so report an active iteration and let a later call retry. */
-    if (active == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(destroy_loop(ctx) ? 2 : 1)));
-    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
+  for (;;) {
+    if (stopping_requested(ctx)) {
+      /* The stopped loop is closed and drained here, never by the thread that asked for the stop: the close
+         callbacks would otherwise be run by a `uv_run` racing this one on the same loop. Everything is already
+         closed, so the poll is given a zero timeout -- what is left to do is run those callbacks, and a poll with
+         nothing to wait for must not be allowed to wait. A drained stop reports 2, not 0: 0 is "nothing armed"
+         (a timer-only loop may simply be idle and must decide by its wheel), while 2 tells the loop thread the
+         loop is gone for good so it exits rather than letting `ensure_loop` build a fresh one for a leftover
+         timer. */
+      close_all(ctx);
+      int active = 1;
+      for (int i = 0; i < 8 && active != 0; i++) active = uv_run(ctx->loop, UV_RUN_NOWAIT);
+      /* 2 means "the loop is gone for good"; report it only once the close actually succeeded. A refused close
+         leaves the loop and the stop request live, so report an active iteration and let a later call retry. */
+      if (active == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(destroy_loop(ctx) ? 2 : 1)));
+      CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
+    }
+    /* Non-blocking iterations while submissions are queued: a submission landing during one is found by the
+       next `apply_submits` in this same call, which is what makes skipping its wake safe. The parked poll below
+       runs only after the handshake under `sub_lock` confirms there is nothing pending. */
+    while (__atomic_load_n(&ctx->sub_pending, __ATOMIC_ACQUIRE)) {
+      ctx->loop_running = 1;
+      uv_run(ctx->loop, UV_RUN_NOWAIT);
+      ctx->loop_running = 0;
+      apply_submits(ctx);
+      drain_resolve_cancels(ctx);
+    }
+    if (stopping_requested(ctx)) continue;
+    /* The loop thread decides whether to park under `sub_lock`, rechecking stop, pending submissions, pending
+       events and the pending-wake bit there. A submission or wake raised while it is not parked sets the bit
+       under the same lock and sends no async wake; one raised while it is parked sends the async wake under the
+       lock, ending the blocking poll. Submissions that recorded events return event-ready with the wheel timer
+       still armed and stopped around a nonblocking iteration, instead of entering a blocking poll that could
+       wait out the wheel deadline. */
+    uv_mutex_lock(&ctx->sub_lock);
+    int ready = 0;
+    int retry = 0;
+    if (ctx->stopping || __atomic_load_n(&ctx->sub_pending, __ATOMIC_ACQUIRE)) {
+      retry = 1;
+    } else if (events_ready(ctx) || ctx->wake_pending) {
+      ctx->wake_pending = 0;
+      ready = 1;
+    } else {
+      ctx->parked = 1;
+    }
+    uv_mutex_unlock(&ctx->sub_lock);
+    if (retry) continue;
+    if (ready) {
+      int active = poll_with_wheel(ctx, timeout_ms, UV_RUN_NOWAIT);
+      CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(active ? 1 : 0)));
+    }
+    int active = poll_with_wheel(ctx, timeout_ms, UV_RUN_ONCE);
+    uv_mutex_lock(&ctx->sub_lock);
+    ctx->parked = 0;
+    uv_mutex_unlock(&ctx->sub_lock);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(active ? 1 : 0)));
   }
-  /* Non-blocking iterations while submissions are queued: a submission landing during one is found by the next
-     `apply_submits` in this same call, which is what makes skipping its wake safe. The blocking poll below runs
-     with the flag clear, because a submission arriving while the loop is parked there must wake it. */
-  while (__atomic_load_n(&ctx->sub_pending, __ATOMIC_ACQUIRE)) {
-    ctx->loop_running = 1;
-    uv_run(ctx->loop, UV_RUN_NOWAIT);
-    ctx->loop_running = 0;
-    apply_submits(ctx);
-    drain_resolve_cancels(ctx);
-  }
-  if (timeout_ms > 0) uv_timer_start(&ctx->wheel_timer, on_wheel_timer, timeout_ms, 0);
-  int active = uv_run(ctx->loop, UV_RUN_ONCE);
-  if (timeout_ms > 0) uv_timer_stop(&ctx->wheel_timer);
-  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(active ? 1 : 0)));
 }
 
 /* Non-blocking drain and poll: apply the queued submissions, run non-blocking iterations until they are all
@@ -6274,17 +6346,18 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_nowait(uint64_t handle) {
 
 /* End the poll the loop is parked in so it re-reads the wheel, and so a cross-thread push — a stock-task
    completion, a `Handle.spawn`, an off-carrier resolution — reaches a driver that has no other reason to wake.
-   The wake is sent whenever the loop and its wake handle are live, under the lifecycle lock; it does not depend
-   on a parked flag, so a wake raised between the loop's timeout selection and its poll cannot be lost. The async
-   send is level-triggered and coalesced, so an extra wake costs nothing of consequence. */
+   The wake shares `sub_lock` with loop publication, stop and async-handle teardown: a parked loop receives the
+   async wake under that lock, while an unparked loop records a pending wake it rechecks before any blocking
+   poll. A wake raised between the park decision and the poll is therefore not lost, and an unparked loop sends
+   no async wake. */
 LEAN_EXPORT lean_object *np_uv_ctx_wheel_wake(uint64_t handle) {
   CTX_ADMIT(handle) return lean_box(0);
-  /* The loop, stop and readiness checks, and the send, share the lifecycle lock with stop/close/teardown, so a
-     wake neither targets a torn-down loop nor races the async handle's close. */
+  /* The loop, stop and readiness checks, and the wake handshake, share the lifecycle lock with
+     stop/close/teardown, so a wake neither targets a torn-down loop nor races the async handle's close. */
   ensure_ctx_locks(ctx);
   if (ctx->mutex_up) {
     uv_mutex_lock(&ctx->sub_lock);
-    if (ctx->loop != NULL && !ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+    if (!ctx->stopping) sub_wake_locked(ctx);
     uv_mutex_unlock(&ctx->sub_lock);
   }
   CTX_RETURN(lean_box(0));
@@ -6492,7 +6565,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_writev_t(uint64_t handle, uint32_t full_id, l
   sv->kind = SUB_WRITEV; sv->conn = idx; sv->id = full_id;
   sv->ticket = ticket; sv->epoch = ctx->epoch;
   sv->buf = p; sv->n = total; sv->fd = -1;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
@@ -6856,7 +6929,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_pipe_open(uint64_t handle, uint32_t fd, uint3
   sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_PIPE_OPEN; s->fd = sfd; s->token = token; s->ticket = ticket; s->epoch = ctx->epoch;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
@@ -6977,7 +7050,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_process_spawn_t(uint64_t handle, lean_object 
   s->cwd = payload.cwd;
   for (int i = 0; i < 3; i++) s->stdio_fd[i] = payload.stdio_fd[i];
   s->fd = -1;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
@@ -7039,7 +7112,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_process_kill_t(uint64_t handle, uint32_t id, 
   s->ticket = ticket;
   s->epoch = ctx->epoch;
   s->fd = -1;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
 }
@@ -7094,8 +7167,9 @@ LEAN_EXPORT lean_object *np_uv_ctx_close(uint64_t handle, uint32_t idx) {
 LEAN_EXPORT lean_object *np_uv_ctx_stop(uint64_t handle) {
   CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box(0));
   /* The stop flag is published under the same lock a resolve submission checks it under, so once a stop is
-     requested no further resolve can be queued for a loop that is about to be torn down. The wake is sent
-     under the lock too, serialized with the async handle's close. */
+     requested no further resolve can be queued for a loop that is about to be torn down. The wake is requested
+     under that lock even though stopping is set: a parked loop is woken directly, and an unparked loop records
+     a pending wake so it cannot park past the stop. */
   ensure_ctx_locks(ctx);
   if (ctx->mutex_up) {
     uv_mutex_lock(&ctx->sub_lock);
@@ -7106,7 +7180,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_stop(uint64_t handle) {
         ctx->raw_closed = 1;
         uv_mutex_unlock(&ctx->raw_lock);
       }
-      if (ctx->async_up) uv_async_send(&ctx->async);   /* end the poll the loop thread is parked in */
+      sub_wake_locked(ctx);   /* the loop checks stopping before any blocking poll */
     }
     uv_mutex_unlock(&ctx->sub_lock);
   }
@@ -7485,7 +7559,7 @@ static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t
         ctx->raw_closed = 1;
         uv_mutex_unlock(&ctx->raw_lock);
       }
-      if (ctx->async_up) uv_async_send(&ctx->async);
+      sub_wake_locked(ctx);
       uv_mutex_unlock(&ctx->sub_lock);
     }
     close_all(ctx);
@@ -8114,7 +8188,7 @@ static int udp_queue(loop_ctx *ctx, const submit_t *proto) {
   *s = *proto;
   s->epoch = ctx->epoch;
   s->fd = -1;
-  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   return 1;
 }
