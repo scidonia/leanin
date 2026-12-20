@@ -135,6 +135,13 @@ eq() { # eq <what> <got> <want>
 }
 
 nat() { case "$2" in '' | *[!0-9]*) setup_error "$1 is not a natural number: [$2]";; esac; }
+int_num() {
+  case "$2" in
+    ''|-|*[!0-9-]*) setup_error "$1 is not a decimal integer: [$2]";;
+    -*) case "${2#-}" in '' | *[!0-9]*) setup_error "$1 is not a decimal integer: [$2]";; esac;;
+    *[!0-9]*) setup_error "$1 is not a decimal integer: [$2]";;
+  esac
+}
 gt0() { nat "$1" "$2"; [ "$2" -gt 0 ] || fail "$then_text" "$1=$2, expected positive"; }
 neq() { [ "$2" != "$3" ] || fail "$then_text" "$1: got [$2], unexpected [$3]"; }
 setup_eq() { [ "$2" = "$3" ] || setup_error "$1: got [$2], want [$3]"; }
@@ -1880,6 +1887,79 @@ assert_native() {
       need w conn "$rec" 'When fail conn'; eq 'the When fail conn' "$w" "0"
       need w arg "$rec" 'When fail status'; eq 'the When fail status' "$w" "-12"
       ;;
+    NR32)
+      then_text='NR32 Then: accepted raw callbacks are marked multi-threaded and refused controls stay single-threaded'
+      rec="$(only 'event=given|' 'given')"
+      record_is "$rec" event zeroMtBefore duplicateMtBefore primaryMtBefore overflowMtBefore legacyMtBefore ||
+        setup_error "NR32 given record is not the declared field list" "record: [$rec]"
+      need v zeroMtBefore "$rec" 'zero MT before'
+      need w duplicateMtBefore "$rec" 'duplicate MT before'
+      need x primaryMtBefore "$rec" 'primary MT before'
+      need y overflowMtBefore "$rec" 'overflow MT before'
+      need z legacyMtBefore "$rec" 'legacy MT before'
+      nat 'zero MT before' "$v"; nat 'duplicate MT before' "$w"; nat 'primary MT before' "$x"
+      nat 'overflow MT before' "$y"; nat 'legacy MT before' "$z"
+      setup_eq 'the ticket-0 control was not ST before the refused call' "$v" "0"
+      setup_eq 'the duplicate control was not ST before the refused call' "$w" "0"
+      setup_eq 'the primary callback was not ST before registration' "$x" "0"
+      setup_eq 'the overflow callback was not ST before registration' "$y" "0"
+      setup_eq 'the legacy callback was not ST before registration' "$z" "0"
+      rec="$(only 'event=then|' 'then')"
+      record_is "$rec" event zeroReg zeroMtAfter duplicateReg duplicateMtAfter \
+        primaryReg primaryTake primaryMtAfter primaryFunBefore primaryFunAfter \
+        overflowReg overflowTake overflowMtAfter overflowFunBefore overflowFunAfter \
+        legacyReg legacyTake legacyMtAfter legacyFunBefore legacyFunAfter ||
+        setup_error "NR32 then record is not the declared field list" "record: [$rec]"
+      need zreg zeroReg "$rec" 'zeroReg'
+      need zmt zeroMtAfter "$rec" 'zeroMtAfter'
+      need dreg duplicateReg "$rec" 'duplicateReg'
+      need dmt duplicateMtAfter "$rec" 'duplicateMtAfter'
+      need preg primaryReg "$rec" 'primaryReg'
+      need ptake primaryTake "$rec" 'primaryTake'
+      need pmt primaryMtAfter "$rec" 'primaryMtAfter'
+      need pfb primaryFunBefore "$rec" 'primaryFunBefore'
+      need pfa primaryFunAfter "$rec" 'primaryFunAfter'
+      need oreg overflowReg "$rec" 'overflowReg'
+      need otake overflowTake "$rec" 'overflowTake'
+      need omt overflowMtAfter "$rec" 'overflowMtAfter'
+      need ofb overflowFunBefore "$rec" 'overflowFunBefore'
+      need ofa overflowFunAfter "$rec" 'overflowFunAfter'
+      need lreg legacyReg "$rec" 'legacyReg'
+      need ltake legacyTake "$rec" 'legacyTake'
+      need lmt legacyMtAfter "$rec" 'legacyMtAfter'
+      need lfb legacyFunBefore "$rec" 'legacyFunBefore'
+      need lfa legacyFunAfter "$rec" 'legacyFunAfter'
+      nat 'zeroReg' "$zreg"; nat 'zeroMtAfter' "$zmt"
+      nat 'duplicateReg' "$dreg"; nat 'duplicateMtAfter' "$dmt"
+      nat 'primaryReg' "$preg"; nat 'primaryTake' "$ptake"; nat 'primaryMtAfter' "$pmt"
+      int_num 'primaryFunBefore' "$pfb"; int_num 'primaryFunAfter' "$pfa"
+      nat 'overflowReg' "$oreg"; nat 'overflowTake' "$otake"; nat 'overflowMtAfter' "$omt"
+      int_num 'overflowFunBefore' "$ofb"; int_num 'overflowFunAfter' "$ofa"
+      nat 'legacyReg' "$lreg"; nat 'legacyTake' "$ltake"; nat 'legacyMtAfter' "$lmt"
+      int_num 'legacyFunBefore' "$lfb"; int_num 'legacyFunAfter' "$lfa"
+      setup_neq 'primaryFunBefore' "$pfb" "0"
+      setup_neq 'primaryFunAfter' "$pfa" "0"
+      setup_neq 'overflowFunBefore' "$ofb" "0"
+      setup_neq 'overflowFunAfter' "$ofa" "0"
+      setup_neq 'legacyFunBefore' "$lfb" "0"
+      setup_neq 'legacyFunAfter' "$lfa" "0"
+      setup_eq 'the accepted ticketed primary did not register' "$preg" "1"
+      setup_eq 'the accepted ticketed overflow did not register' "$oreg" "1"
+      setup_eq 'the accepted legacy callback did not register' "$lreg" "1"
+      setup_eq 'the accepted ticketed primary was not taken' "$ptake" "1"
+      setup_eq 'the accepted ticketed overflow was not taken' "$otake" "1"
+      setup_eq 'the accepted legacy callback was not taken' "$ltake" "1"
+      eq 'the ticket-0 ticketed registration was not refused' "$zreg" "0"
+      eq 'the ticket-0 refusal object was marked MT' "$zmt" "0"
+      eq 'the duplicate ticketed registration was not refused' "$dreg" "0"
+      eq 'the duplicate refusal object was marked MT' "$dmt" "0"
+      eq 'the accepted ticketed primary was not marked MT' "$pmt" "1"
+      eq 'the accepted ticketed primary took a different callback' "$pfb" "$pfa"
+      eq 'the accepted ticketed overflow was not marked MT' "$omt" "1"
+      eq 'the accepted ticketed overflow took a different callback' "$ofb" "$ofa"
+      eq 'the accepted legacy callback was not marked MT' "$lmt" "1"
+      eq 'the accepted legacy take returned a different callback' "$lfb" "$lfa"
+      ;;
     *) setup_error "no assertion for $sel" ;;
   esac
 
@@ -2306,7 +2386,7 @@ assert_lean() {
 
 # --- dispatch ------------------------------------------------------------------------------------
 case "$sel" in
-  NR2|NR3|NR4a|NR4b|NR4c|NR4d|NR10|NR12|NR13|NR14a|NR14b|NR14c|NR14d|NR14e|NR14f|NR14g|NR15a|NR15b|NR15c|NR15d|NR15e|NR15f|NR15g|NR15h|NR15i|NR16a|NR16b|NR16c|NR16d|NR16e|NR16f|NR16g|NR16h|NR16i|NR16j|NR16k|NR16l|NR17a|NR17b|NR17c|NR17d|NR17e|NR17f|NR24|NR25|NR26|NR27|NR28)
+  NR2|NR3|NR4a|NR4b|NR4c|NR4d|NR10|NR12|NR13|NR14a|NR14b|NR14c|NR14d|NR14e|NR14f|NR14g|NR15a|NR15b|NR15c|NR15d|NR15e|NR15f|NR15g|NR15h|NR15i|NR16a|NR16b|NR16c|NR16d|NR16e|NR16f|NR16g|NR16h|NR16i|NR16j|NR16k|NR16l|NR17a|NR17b|NR17c|NR17d|NR17e|NR17f|NR24|NR25|NR26|NR27|NR28|NR32)
     build_native_client
     run_native_client "$sel"
     assert_native

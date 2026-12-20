@@ -26,7 +26,9 @@
 # RV2, RV3 and RV4 run the same temporary caller against the pinned group route: RV2 exercises the raw
 # receive completion on the pinned connection across four sequential requests, RV3 the raw deadline armed
 # after the read submission is admitted, and RV4 an awaited receive overlapping generic work stolen from the
-# owning worker's ring.
+# owning worker's ring. RV7 starts two carriers and a same-process loopback listener/connection on worker 1's
+# loop, then runs eight public raw receive/send rounds whose callbacks capture fresh RawCell/IO.Ref objects
+# created on worker 0; it prints carriers, per-round and peer wire records, a summary and done.
 #
 # Exit: 0 when the selected scenario's records hold; 1 when its own assertion fails; 2 on a setup error
 # (build, run, watchdog, connection, an absent/repeated/malformed record).
@@ -44,9 +46,9 @@ readonly watchdog="${LEANIN_RAW_VM_MULTI_CARRIER_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_RAW_VM_MULTI_CARRIER_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  RV1 | RV2 | RV3 | RV4 | RV5 | RV6) ;;
+  RV1 | RV2 | RV3 | RV4 | RV5 | RV6 | RV7) ;;
   *)
-    printf 'setup error: usage: %s RV1|RV2|RV3|RV4|RV5|RV6\n' "$0" >&2
+    printf 'setup error: usage: %s RV1|RV2|RV3|RV4|RV5|RV6|RV7\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -785,6 +787,302 @@ private def runPinnedGroup (count : Nat) : IO UInt32 := do
   return if ok then 0 else 2
 LEAN
       ;;
+    RV7)
+      cat >>"$tmp/RawVmMultiCarrier.lean" <<'LEAN'
+
+private structure RV7Acc where
+  round            : Nat := 0
+  createTid        : Nat := 0
+  recvCallbackTid  : Nat := 0
+  sendCallbackTid  : Nat := 0
+  recvStatus       : String := "none"
+  recvHex          : String := ""
+  recvLen          : Nat := 0
+  sendStatus       : String := "none"
+  sendHex          : String := ""
+  sendLen          : Nat := 0
+  recvCellValue    : Nat := 0
+  recvRefValue     : Nat := 0
+  sendCellValue    : Nat := 0
+  sendRefValue     : Nat := 0
+  peerSentHex      : String := ""
+  peerSentLen      : Nat := 0
+  peerReplyHex     : String := ""
+  peerReplyLen     : Nat := 0
+  peerEof          : Nat := 0
+  recvDone         : Bool := false
+  sendDone         : Bool := false
+  peerSendDone     : Bool := false
+  peerRecvDone     : Bool := false
+deriving Inhabited
+
+private def rv7AllDone (a : RV7Acc) : Bool :=
+  a.recvDone && a.sendDone && a.peerSendDone && a.peerRecvDone
+
+private def rv7Note (acc : Std.Mutex RV7Acc) (roundDone : Event)
+    (f : RV7Acc → RV7Acc) : IO Unit := do
+  let all ← acc.atomically do
+    let a := f (← get)
+    set a
+    pure (rv7AllDone a)
+  if all then Event.signal roundDone
+
+private structure RV7Actors where
+  tid0 : Option Nat := none
+  tid1 : Option Nat := none
+deriving Inhabited
+
+private def rv7ActorNote (actors : Std.Mutex RV7Actors) (ready : Event)
+    (which : Nat) (tid : Nat) : IO Unit := do
+  let both ← actors.atomically do
+    let a ← get
+    let a' := if which == 0 then { a with tid0 := some tid } else { a with tid1 := some tid }
+    set a'
+    pure (a'.tid0.isSome && a'.tid1.isSome)
+  if both then Event.signal ready
+
+private structure RV7Setup where
+  listener : Option Runtime.Listener := none
+  server   : Option Runtime.Conn := none
+  client   : Option Runtime.Conn := none
+  error    : Option String := none
+deriving Inhabited
+
+private def rv7SetupUpdate (setup : Std.Mutex RV7Setup) (setupDone : Event)
+    (f : RV7Setup → RV7Setup) : IO Unit := do
+  let ready ← setup.atomically do
+    let s := f (← get)
+    set s
+    pure (s.error.isSome || (s.server.isSome && s.client.isSome))
+  if ready then Event.signal setupDone
+
+private def rv7DistinctCount (xs : List Nat) : Nat :=
+  let rec go (xs : List Nat) (seen : List Nat) (n : Nat) : Nat :=
+    match xs with
+    | [] => n
+    | x :: rest => if seen.contains x then go rest seen n else go rest (x :: seen) (n + 1)
+  go xs [] 0
+
+/-- **Keep carrier 1's loop owner active.** One carrier step on worker 1 drives that carrier's own native loop
+once, refreshes its LIFO allowance and, unless stopped, puts a successor in its own LIFO slot. It is built from
+public executor and loop operations only; keeping worker 1 running means the two loopback connections on its
+loop are always polled while worker 0 blocks on the round's synchronization gates, with no live clock. -/
+private partial def rv7PumpStep (e : Sched.Executor LeanIn.Task.Item 256) (stop : IO.Ref Bool)
+    (cancel : LeanIn.Task.Cancel) : LeanIn.Task.Async Unit := do
+  let _ ← LeanIn.Task.Async.ofIO (Runtime.Io.driveOnce true)
+  let _ ← LeanIn.Task.Async.ofIO (e.tickFor 1)
+  let done ← LeanIn.Task.Async.ofIO (stop.get)
+  unless done do
+    let item := LeanIn.Task.Item.ofIndexed (some cancel)
+      (Runtime.fired cancel e (rv7PumpStep e stop cancel) (fun _ _ => pure ()))
+    let _ ← LeanIn.Task.Async.ofIO (e.spawnInto 1 item)
+  pure ()
+
+private def queuePump (e : Sched.Executor LeanIn.Task.Item 256) (stop : IO.Ref Bool) : IO Unit := do
+  let cancel ← LeanIn.Task.Cancel.new
+  let item := LeanIn.Task.Item.ofIndexed (some cancel)
+    (Runtime.fired cancel e (rv7PumpStep e stop cancel) (fun _ _ => pure ()))
+  e.spawnInto 1 item
+
+/-- **One rounded raw round.** The creating step runs on carrier 0 and allocates a fresh `RawCell Nat`
+and `IO.Ref Nat` for each callback; both raw submissions target connections living on carrier 1's loop, so
+each callback runs on carrier 1's loop thread with the captured objects from carrier 0. The callbacks record
+their bytes, resolved cell/ref values and thread ids into the round cell; the creating step submits receive,
+peer receive and peer send first, waits for the receive callback, submits the echo send, then waits for every
+callback before printing the parsed round and client lines. -/
+private partial def rv7RoundsGo (serverConn clientConn : Runtime.Conn) (rounds : Nat) (i : Nat)
+    (crossRef : IO.Ref Nat) (tidsRef : IO.Ref (List Nat)) : IO Unit := do
+  if i >= rounds then pure () else do
+    let createTid := (← IO.getTID).toNat
+    let expectedVal := i + 1
+    let requestText := s!"rawstress-{i}\n"
+    let request := requestText.toUTF8
+    let recvCell ← Runtime.RawCell.new
+    let recvRef ← IO.mkRef (0 : Nat)
+    let sendCell ← Runtime.RawCell.new
+    let sendRef ← IO.mkRef (0 : Nat)
+    let acc ← Std.Mutex.new ({} : RV7Acc)
+    acc.atomically do
+      let a := (← get)
+      set { a with round := i, createTid := createTid }
+    let recvDoneEv ← Event.new
+    let roundDoneEv ← Event.new
+    let recvCb : Except IO.Error (Option ByteArray) → IO Unit := fun r => do
+      let tid := (← IO.getTID).toNat
+      let (status, data) := match r with
+        | .ok (some b) => ("ok", b)
+        | .ok none     => ("error", ByteArray.empty)
+        | .error _     => ("error", ByteArray.empty)
+      Runtime.RawCell.resolve recvCell expectedVal
+      recvRef.set expectedVal
+      Runtime.RawCell.await recvCell (fun cellV => do
+        let refV ← recvRef.get
+        rv7Note acc roundDoneEv (fun a => { a with
+          recvCallbackTid := tid, recvStatus := status,
+          recvHex := hexBytes data, recvLen := data.size,
+          recvCellValue := cellV, recvRefValue := refV, recvDone := true })
+        Event.signal recvDoneEv)
+    let sendCb : Except IO.Error Unit → IO Unit := fun r => do
+      let tid := (← IO.getTID).toNat
+      let status := match r with | .ok () => "ok" | .error _ => "error"
+      Runtime.RawCell.resolve sendCell expectedVal
+      sendRef.set expectedVal
+      Runtime.RawCell.await sendCell (fun cellV => do
+        let refV ← sendRef.get
+        rv7Note acc roundDoneEv (fun a => { a with
+          sendCallbackTid := tid, sendStatus := status,
+          sendHex := hexBytes request, sendLen := request.size,
+          sendCellValue := cellV, sendRefValue := refV, sendDone := true }))
+    let peerSendCb : Except IO.Error Unit → IO Unit := fun r => do
+      let ok := match r with | .ok () => true | .error _ => false
+      rv7Note acc roundDoneEv (fun a => { a with
+        peerSentHex := if ok then hexBytes request else "",
+        peerSentLen := if ok then request.size else 0,
+        peerSendDone := true })
+    let peerRecvCb : Except IO.Error (Option ByteArray) → IO Unit := fun r => do
+      let (eof, data) := match r with
+        | .ok (some b) => (0, b)
+        | .ok none     => (1, ByteArray.empty)
+        | .error _     => (0, ByteArray.empty)
+      rv7Note acc roundDoneEv (fun a => { a with
+        peerReplyHex := hexBytes data, peerReplyLen := data.size,
+        peerEof := eof, peerRecvDone := true })
+    Runtime.Io.recvRaw serverConn 64 recvCb
+    Runtime.Io.recvRaw clientConn 64 peerRecvCb
+    Runtime.Io.sendRaw clientConn request peerSendCb
+    Event.wait recvDoneEv
+    Runtime.Io.sendRaw serverConn request sendCb
+    Event.wait roundDoneEv
+    let a ← acc.atomically do pure (← get)
+    say (s!"rv|mode=rawstress|round={a.round}|createTid={a.createTid}" ++
+      s!"|recvCallbackTid={a.recvCallbackTid}|sendCallbackTid={a.sendCallbackTid}" ++
+      s!"|recvStatus={a.recvStatus}|recvHex={a.recvHex}|recvLen={a.recvLen}" ++
+      s!"|sendStatus={a.sendStatus}|sendHex={a.sendHex}|sendLen={a.sendLen}" ++
+      s!"|recvCellValue={a.recvCellValue}|recvRefValue={a.recvRefValue}" ++
+      s!"|sendCellValue={a.sendCellValue}|sendRefValue={a.sendRefValue}")
+    say (s!"client|i={a.round}|sentHex={a.peerSentHex}|sentLen={a.peerSentLen}" ++
+      s!"|replyHex={a.peerReplyHex}|replyLen={a.peerReplyLen}|eof={a.peerEof}")
+    let cross ← crossRef.get
+    if a.createTid != a.recvCallbackTid || a.createTid != a.sendCallbackTid then
+      crossRef.set (cross + 1)
+    let tids ← tidsRef.get
+    tidsRef.set (a.createTid :: a.recvCallbackTid :: a.sendCallbackTid :: tids)
+    rv7RoundsGo serverConn clientConn rounds (i + 1) crossRef tidsRef
+
+private def rv7Rounds (serverConn clientConn : Runtime.Conn) (rounds : Nat)
+    (allDone : Event) : IO Unit := do
+  let crossRef ← IO.mkRef (0 : Nat)
+  let tidsRef ← IO.mkRef ([] : List Nat)
+  rv7RoundsGo serverConn clientConn rounds 0 crossRef tidsRef
+  let cross ← crossRef.get
+  let tids ← tidsRef.get
+  let distinct := rv7DistinctCount tids
+  say s!"rv|mode=rawstress|summary|rounds={rounds}|crossCarrierRounds={cross}|distinctCarrierTids={distinct}"
+  Event.signal allDone
+
+/-- **The two-carrier raw recv/send stress caller.** Two carriers are started with
+`Runtime.startCarriers`; worker 1 binds a loopback listener on its own loop and connects a same-process
+loopback peer, while worker 0's creating step allocates each round's fresh `RawCell`/`IO.Ref` objects and
+submits the public raw operations against the two carrier-1 connections. No live clock is read and no
+external service or network is reached. -/
+private def runRawStress : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let actors ← Std.Mutex.new ({} : RV7Actors)
+  let actorsReady ← Event.new
+  let setup ← Std.Mutex.new ({} : RV7Setup)
+  let setupDone ← Event.new
+  let pumpStop ← IO.mkRef false
+  let setupTask : LeanIn.Task.Async Unit := do
+    let tid ← LeanIn.Task.Async.ofIO IO.getTID
+    let _ ← LeanIn.Task.Async.ofIO (rv7ActorNote actors actorsReady 1 tid.toNat)
+    let bindRes ← LeanIn.Task.Async.ofIO
+      (try
+        let l ← Runtime.Listener.bind (Runtime.loopback 0)
+        pure (Except.ok l : Except IO.Error Runtime.Listener)
+      catch err => pure (Except.error err : Except IO.Error Runtime.Listener))
+    match bindRes with
+    | .error err =>
+        LeanIn.Task.Async.ofIO (rv7SetupUpdate setup setupDone
+          (fun s => { s with error := some s!"bind: {err}" }))
+    | .ok l =>
+        let _ ← LeanIn.Task.Async.ofIO (rv7SetupUpdate setup setupDone
+          (fun s => { s with listener := some l }))
+        let addr ← LeanIn.Task.Async.ofIO (Runtime.Listener.sockName l)
+        let acceptResume : Except IO.Error Runtime.Conn → IO Unit := fun r => do
+          match r with
+          | .ok c => rv7SetupUpdate setup setupDone (fun s => { s with server := some c })
+          | .error err => rv7SetupUpdate setup setupDone (fun s => { s with error := some s!"accept: {err}" })
+        let push : LeanIn.Task.Item → BaseIO Unit := fun it => e.pushPinnedRaw 1 it
+        let acceptRes ← LeanIn.Task.Async.ofIO
+          (try
+            Runtime.Io.acceptRaw l push acceptResume
+            pure (none : Option String)
+          catch err => pure (some s!"accept-submit: {err}"))
+        match acceptRes with
+        | some msg =>
+            LeanIn.Task.Async.ofIO (rv7SetupUpdate setup setupDone
+              (fun s => { s with error := some msg }))
+        | none =>
+            let cr ← Runtime.Io.connect addr 10000
+            match cr with
+            | .ok c =>
+                LeanIn.Task.Async.ofIO (rv7SetupUpdate setup setupDone
+                  (fun s => { s with client := some c }))
+            | .error err =>
+                LeanIn.Task.Async.ofIO (rv7SetupUpdate setup setupDone
+                  (fun s => { s with error := some s!"connect: {err}" }))
+  let worker0TidTask : LeanIn.Task.Async Unit := do
+    let tid ← LeanIn.Task.Async.ofIO IO.getTID
+    let _ ← LeanIn.Task.Async.ofIO (rv7ActorNote actors actorsReady 0 tid.toNat)
+    pure ()
+  let queue (worker : Nat) (a : LeanIn.Task.Async Unit) : IO Unit := do
+    let c ← LeanIn.Task.Cancel.new
+    let item := LeanIn.Task.Item.ofIndexed (some c)
+      (Runtime.fired c e a (fun _ _ => pure ()))
+    e.spawnInto worker item
+  queue 0 worker0TidTask
+  queue 1 setupTask
+  let carriers ← Runtime.startCarriers e 2
+  Event.wait actorsReady
+  Event.wait setupDone
+  let s ← setup.atomically do pure (← get)
+  let a ← actors.atomically do pure (← get)
+  match s.error, s.server, s.client, a.tid0, a.tid1 with
+  | none, some serverConn, some clientConn, some t0, some t1 => do
+      say s!"rv|mode=rawstress|carriers|worker0Tid={t0}|worker1Tid={t1}"
+      queuePump e pumpStop
+      let finished ← Event.new
+      let errRef ← IO.mkRef (none : Option String)
+      let item := LeanIn.Task.Item.ofAction (do
+        try
+          rv7Rounds serverConn clientConn 8 finished
+        catch err =>
+          errRef.set (some (toString err))
+          Event.signal finished)
+      e.pushPinnedRaw 0 item
+      Event.wait finished
+      match ← errRef.get with
+      | some msg =>
+          IO.eprintln s!"rv7 setup: {msg}"
+          pumpStop.set true
+          carriers.stop
+          carriers.join
+          return 2
+      | none =>
+          pumpStop.set true
+          carriers.stop
+          carriers.join
+          say "rv|done=1"
+          Runtime.Io.stop
+          return 0
+  | _, _, _, _, _ => do
+      IO.eprintln "rv7 setup: listener or loopback connection was not established"
+      carriers.stop
+      carriers.join
+      return 2
+LEAN
+      ;;
   esac
   # The RV6 caller is emitted only for RV6. Its pinned-lane staging uses the public driver operations the
   # RV1 and RV5 callers do not need.
@@ -834,10 +1132,11 @@ LEAN
       RV4) printf '  | "RV4" :: _ => runStealGroup\n' ;;
       RV5) printf '  | "RV5" :: _ => runPinnedGroup 1\n' ;;
       RV6) printf '  | "RV6" :: _ => runTakeReport\n' ;;
+      RV7) printf '  | "RV7" :: _ => runRawStress\n' ;;
     esac
     cat <<'LEAN'
   | _ =>
-      say "rv|usage=RV1|RV2|RV3|RV4|RV5|RV6"
+      say "rv|usage=RV1|RV2|RV3|RV4|RV5|RV6|RV7"
       return 2
 LEAN
   } >>"$tmp/RawVmMultiCarrier.lean"
@@ -1144,6 +1443,196 @@ bind_exchange() {
   [ "$reply_len" = "$expected_len" ] ||
     assertion_failed "the reply has a different byte count than the request" \
       "expected: $expected_len" "replyLen: $reply_len" "client: $client"
+}
+
+# rv7_hex_len_ok <hex> <len> — true when <hex> decodes to exactly <len> bytes. Lower-case even-length
+# hexadecimal with no separators; an empty hex is accepted only for length zero.
+rv7_hex_len_ok() {
+  local hex="$1" len="$2"
+  is_nat "$len" || return 1
+  if [ -n "$hex" ]; then
+    is_hex "$hex" || return 1
+  else
+    [ "$len" -eq 0 ] || return 1
+  fi
+  [ $(( ${#hex} / 2 )) -eq "$len" ]
+}
+
+# rv7_round_fields <line> — parse one RV7 round record by name into RV7_* fields. The record must carry
+# exactly the declared fields in order, with numeric thread/value fields, closed statuses and hex lengths
+# consistent with their byte counts.
+rv7_round_fields() {
+  local line="$1" i key
+  local -a toks keys
+  IFS='|' read -r -a toks <<< "$line"
+  [ "${#toks[@]}" -eq 16 ] || return 1
+  [ "${toks[0]}" = "rv" ] || return 1
+  [ "${toks[1]}" = "mode=rawstress" ] || return 1
+  keys=(round createTid recvCallbackTid sendCallbackTid recvStatus recvHex recvLen \
+    sendStatus sendHex sendLen recvCellValue recvRefValue sendCellValue sendRefValue)
+  for i in "${!keys[@]}"; do
+    key="${keys[$i]}"
+    case "${toks[$((i + 2))]}" in
+      "$key="?*) : ;;
+      *) return 1 ;;
+    esac
+  done
+  RV7_ROUND="$(field "$line" round)"
+  RV7_CREATE_TID="$(field "$line" createTid)"
+  RV7_RECV_TID="$(field "$line" recvCallbackTid)"
+  RV7_SEND_TID="$(field "$line" sendCallbackTid)"
+  RV7_RECV_STATUS="$(field "$line" recvStatus)"
+  RV7_RECV_HEX="$(field "$line" recvHex)"
+  RV7_RECV_LEN="$(field "$line" recvLen)"
+  RV7_SEND_STATUS="$(field "$line" sendStatus)"
+  RV7_SEND_HEX="$(field "$line" sendHex)"
+  RV7_SEND_LEN="$(field "$line" sendLen)"
+  RV7_RECV_CELL="$(field "$line" recvCellValue)"
+  RV7_RECV_REF="$(field "$line" recvRefValue)"
+  RV7_SEND_CELL="$(field "$line" sendCellValue)"
+  RV7_SEND_REF="$(field "$line" sendRefValue)"
+  for key in "$RV7_ROUND" "$RV7_CREATE_TID" "$RV7_RECV_TID" "$RV7_SEND_TID" \
+      "$RV7_RECV_LEN" "$RV7_SEND_LEN" "$RV7_RECV_CELL" "$RV7_RECV_REF" \
+      "$RV7_SEND_CELL" "$RV7_SEND_REF"; do
+    is_nat "$key" || return 1
+  done
+  case "$RV7_RECV_STATUS" in ok | error) ;; *) return 1 ;; esac
+  case "$RV7_SEND_STATUS" in ok | error) ;; *) return 1 ;; esac
+  rv7_hex_len_ok "$RV7_RECV_HEX" "$RV7_RECV_LEN" || return 1
+  rv7_hex_len_ok "$RV7_SEND_HEX" "$RV7_SEND_LEN" || return 1
+  return 0
+}
+
+# rv7_summary_fields <line> — parse the one summary record into RV7_SUMMARY_*.
+rv7_summary_fields() {
+  local line="$1"
+  local -a toks
+  IFS='|' read -r -a toks <<< "$line"
+  [ "${#toks[@]}" -eq 6 ] || return 1
+  [ "${toks[0]}" = "rv" ] || return 1
+  [ "${toks[1]}" = "mode=rawstress" ] || return 1
+  [ "${toks[2]}" = "summary" ] || return 1
+  case "${toks[3]}" in rounds=?*) ;; *) return 1 ;; esac
+  case "${toks[4]}" in crossCarrierRounds=?*) ;; *) return 1 ;; esac
+  case "${toks[5]}" in distinctCarrierTids=?*) ;; *) return 1 ;; esac
+  RV7_SUMMARY_ROUNDS="$(field "$line" rounds)"
+  RV7_SUMMARY_CROSS="$(field "$line" crossCarrierRounds)"
+  RV7_SUMMARY_DISTINCT="$(field "$line" distinctCarrierTids)"
+  for key in "$RV7_SUMMARY_ROUNDS" "$RV7_SUMMARY_CROSS" "$RV7_SUMMARY_DISTINCT"; do
+    is_nat "$key" || return 1
+  done
+  return 0
+}
+
+# rv7_carriers_fields <line> — parse the two carrier thread ids into RV7_W0_TID/RV7_W1_TID.
+rv7_carriers_fields() {
+  local line="$1"
+  local -a toks
+  IFS='|' read -r -a toks <<< "$line"
+  [ "${#toks[@]}" -eq 5 ] || return 1
+  [ "${toks[0]}" = "rv" ] || return 1
+  [ "${toks[1]}" = "mode=rawstress" ] || return 1
+  [ "${toks[2]}" = "carriers" ] || return 1
+  case "${toks[3]}" in worker0Tid=?*) ;; *) return 1 ;; esac
+  case "${toks[4]}" in worker1Tid=?*) ;; *) return 1 ;; esac
+  RV7_W0_TID="$(field "$line" worker0Tid)"
+  RV7_W1_TID="$(field "$line" worker1Tid)"
+  is_nat "$RV7_W0_TID" || return 1
+  is_nat "$RV7_W1_TID" || return 1
+  return 0
+}
+
+# rv7_client_fields <line> — parse one client wire observation into RV7_CLIENT_*.
+rv7_client_fields() {
+  local line="$1" key
+  local -a toks
+  IFS='|' read -r -a toks <<< "$line"
+  [ "${#toks[@]}" -eq 7 ] || return 1
+  [ "${toks[0]}" = "client" ] || return 1
+  local keys=(i sentHex sentLen replyHex replyLen eof)
+  local i
+  for i in "${!keys[@]}"; do
+    key="${keys[$i]}"
+    case "${toks[$((i + 1))]}" in
+      "$key="?*) : ;;
+      *) return 1 ;;
+    esac
+  done
+  RV7_CLIENT_I="$(field "$line" i)"
+  RV7_CLIENT_SENT_HEX="$(field "$line" sentHex)"
+  RV7_CLIENT_SENT_LEN="$(field "$line" sentLen)"
+  RV7_CLIENT_REPLY_HEX="$(field "$line" replyHex)"
+  RV7_CLIENT_REPLY_LEN="$(field "$line" replyLen)"
+  RV7_CLIENT_EOF="$(field "$line" eof)"
+  is_nat "$RV7_CLIENT_I" || return 1
+  is_nat "$RV7_CLIENT_SENT_LEN" || return 1
+  is_nat "$RV7_CLIENT_REPLY_LEN" || return 1
+  case "$RV7_CLIENT_EOF" in 0 | 1) ;; *) return 1 ;; esac
+  rv7_hex_len_ok "$RV7_CLIENT_SENT_HEX" "$RV7_CLIENT_SENT_LEN" || return 1
+  rv7_hex_len_ok "$RV7_CLIENT_REPLY_HEX" "$RV7_CLIENT_REPLY_LEN" || return 1
+  return 0
+}
+
+# rv7_request_expect <round> — derive the exact request bytes from the same expression the caller uses.
+# Sets RV7_REQ_HEX and RV7_REQ_LEN.
+rv7_request_expect() {
+  RV7_REQ_HEX="$(printf 'rawstress-%s\n' "$1" | od -An -v -tx1 | tr -d ' \n')"
+  RV7_REQ_LEN="$(printf 'rawstress-%s\n' "$1" | wc -c | tr -d ' ')"
+  [ -n "$RV7_REQ_HEX" ] && is_nat "$RV7_REQ_LEN"
+}
+
+# rv7_parser_control — the RV7 shape parsers on well-formed records and near misses that must be rejected.
+rv7_parser_control() {
+  local round_valid='rv|mode=rawstress|round=0|createTid=10|recvCallbackTid=20|sendCallbackTid=20|recvStatus=ok|recvHex=7261777374726573732d300a|recvLen=12|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=12|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1'
+  local client_valid='client|i=0|sentHex=7261777374726573732d300a|sentLen=12|replyHex=7261777374726573732d300a|replyLen=12|eof=0'
+  local summary_valid='rv|mode=rawstress|summary|rounds=8|crossCarrierRounds=8|distinctCarrierTids=2'
+  local carriers_valid='rv|mode=rawstress|carriers|worker0Tid=10|worker1Tid=20'
+  rv7_round_fields "$round_valid" ||
+    setup_error "the RV7 round parser rejected a well-formed record"
+  rv7_round_fields 'rv|mode=rawstress|createTid=10|recvCallbackTid=20|sendCallbackTid=20|recvStatus=ok|recvHex=7261777374726573732d300a|recvLen=12|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=12|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1' &&
+    setup_error "the RV7 round parser accepted a record with no round number"
+  rv7_round_fields 'rv|mode=rawstress|round=0|recvCallbackTid=20|sendCallbackTid=20|recvStatus=ok|recvHex=7261777374726573732d300a|recvLen=12|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=12|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1' &&
+    setup_error "the RV7 round parser accepted a record with no creating thread id"
+  rv7_round_fields 'rv|mode=rawstress|round=0|createTid=10|recvCallbackTid=x|sendCallbackTid=20|recvStatus=ok|recvHex=7261777374726573732d300a|recvLen=12|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=12|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1' &&
+    setup_error "the RV7 round parser accepted a non-numeric receive callback thread"
+  rv7_round_fields 'rv|mode=rawstress|round=0|createTid=10|recvCallbackTid=20|sendCallbackTid=20|recvStatus=partial|recvHex=7261777374726573732d300a|recvLen=12|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=12|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1' &&
+    setup_error "the RV7 round parser accepted an unknown receive status"
+  rv7_round_fields 'rv|mode=rawstress|round=0|createTid=10|recvCallbackTid=20|sendCallbackTid=20|recvStatus=ok|recvHex=zz|recvLen=12|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=12|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1' &&
+    setup_error "the RV7 round parser accepted a non-hex received payload"
+  rv7_round_fields 'rv|mode=rawstress|round=0|createTid=10|recvCallbackTid=20|sendCallbackTid=20|recvStatus=ok|recvHex=7261777374726573732d300a|recvLen=11|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=12|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1' &&
+    setup_error "the RV7 round parser accepted an inconsistent received length"
+  rv7_round_fields 'rv|mode=rawstress|round=0|createTid=10|recvCallbackTid=20|sendCallbackTid=20|recvStatus=ok|recvHex=7261777374726573732d300a|recvLen=12|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=x|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1' &&
+    setup_error "the RV7 round parser accepted a non-numeric sent length"
+  rv7_round_fields 'rv|mode=rawstress|round=0|createTid=10|recvCallbackTid=20|sendCallbackTid=20|recvStatus=ok|recvHex=7261777374726573732d300a|recvLen=12|sendStatus=ok|sendHex=zz|sendLen=12|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1' &&
+    setup_error "the RV7 round parser accepted a non-hex sent payload"
+  rv7_round_fields 'rv|mode=rawstress|round=0|createTid=10|recvCallbackTid=20|sendCallbackTid=20|recvStatus=ok|recvHex=7261777374726573732d300a|recvLen=12|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=12|recvCellValue=x|recvRefValue=1|sendCellValue=1|sendRefValue=1' &&
+    setup_error "the RV7 round parser accepted a non-numeric cell value"
+  rv7_round_fields 'rv|mode=rawstress|round=0|createTid=10|recvCallbackTid=20|sendCallbackTid=20|recvStatus=ok|recvHex=7261777374726573732d300a|recvLen=12|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=12|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1|extra=1' &&
+    setup_error "the RV7 round parser accepted an extra field"
+  rv7_round_fields 'rv|mode=rawstress|round=0|createTid=10|recvCallbackTid=20|sendCallbackTid=20|recvStatus=ok|recvStatus=ok|recvLen=12|sendStatus=ok|sendHex=7261777374726573732d300a|sendLen=12|recvCellValue=1|recvRefValue=1|sendCellValue=1|sendRefValue=1' &&
+    setup_error "the RV7 round parser accepted a repeated field"
+  rv7_client_fields "$client_valid" ||
+    setup_error "the RV7 client parser rejected a well-formed record"
+  rv7_client_fields 'client|i=0|sentHex=zz|sentLen=12|replyHex=7261777374726573732d300a|replyLen=12|eof=0' &&
+    setup_error "the RV7 client parser accepted a non-hex sent payload"
+  rv7_client_fields 'client|i=0|sentHex=7261777374726573732d300a|sentLen=12|replyHex=7261777374726573732d300a|replyLen=11|eof=0' &&
+    setup_error "the RV7 client parser accepted an inconsistent reply length"
+  rv7_client_fields 'client|i=0|sentHex=7261777374726573732d300a|sentLen=12|replyHex=7261777374726573732d300a|replyLen=12|eof=2' &&
+    setup_error "the RV7 client parser accepted an unknown EOF value"
+  rv7_client_fields 'client|i=x|sentHex=7261777374726573732d300a|sentLen=12|replyHex=7261777374726573732d300a|replyLen=12|eof=0' &&
+    setup_error "the RV7 client parser accepted a non-numeric round"
+  rv7_summary_fields "$summary_valid" ||
+    setup_error "the RV7 summary parser rejected a well-formed record"
+  rv7_summary_fields 'rv|mode=rawstress|summary|rounds=8|crossCarrierRounds=x|distinctCarrierTids=2' &&
+    setup_error "the RV7 summary parser accepted a non-numeric cross-carrier count"
+  rv7_summary_fields 'rv|mode=rawstress|summary|rounds=8|crossCarrierRounds=8' &&
+    setup_error "the RV7 summary parser accepted a summary with no distinct carrier count"
+  rv7_carriers_fields "$carriers_valid" ||
+    setup_error "the RV7 carriers parser rejected a well-formed record"
+  rv7_carriers_fields 'rv|mode=rawstress|carriers|worker0Tid=10' &&
+    setup_error "the RV7 carriers parser accepted a record with one carrier thread id"
+  rv7_carriers_fields 'rv|mode=rawstress|carriers|worker0Tid=10|worker1Tid=x' &&
+    setup_error "the RV7 carriers parser accepted a non-numeric carrier thread id"
 }
 
 # group_parser_control — the same shape parser the scenario uses, on well-formed records and near misses.
@@ -1755,5 +2244,192 @@ RV6)
       "inputMarker: $take_marker" "returnedItem: ${take_returned:-<absent>}" "record: $take_line"
   printf 'raw-vm-multi-carrier-contract|RV6|reportInput=%s|reportReturned=%s|reportedSource=%s|takeInput=%s|takeReturned=%s\n' \
     "$report_marker" "$report_returned" "$report_source" "$take_marker" "$take_returned"
+  ;;
+RV7)
+  build_driver
+  rv7_parser_control
+  log="$tmp/rv7.log"
+  : >"$log"
+  timeout "$watchdog" "$driver" RV7 >"$log" 2>&1
+  rc=$?
+  [ "$rc" -ne 124 ] || setup_error "the caller did not finish within ${watchdog}s" "$(tail -n 20 "$log")"
+  [ "$rc" -eq 0 ] || setup_error "the caller exited $rc" "$(tail -n 20 "$log")"
+  carriers_line=""
+  summary_line=""
+  done_count=0
+  round_count=0
+  client_count=0
+  declare -A rv7_round_by_num=() rv7_client_by_i=() rv7_seen_tid=()
+  while IFS= read -r line; do
+    case "$line" in
+      "rv|done=1")
+        done_count=$((done_count + 1))
+        ;;
+      "rv|mode=rawstress|carriers|"*)
+        [ -z "$carriers_line" ] ||
+          setup_error "the caller printed more than one RV7 carriers record" "record: $line"
+        carriers_line="$line"
+        ;;
+      "rv|mode=rawstress|summary|"*)
+        [ -z "$summary_line" ] ||
+          setup_error "the caller printed more than one RV7 summary record" "record: $line"
+        summary_line="$line"
+        ;;
+      "rv|mode=rawstress|"*)
+        rv7_round_fields "$line" ||
+          setup_error "an RV7 round record is malformed" "record: $line"
+        [ -z "${rv7_round_by_num[$RV7_ROUND]+x}" ] ||
+          setup_error "the caller printed a duplicate RV7 round record" \
+            "round: $RV7_ROUND" "record: $line"
+        rv7_round_by_num[$RV7_ROUND]="$line"
+        round_count=$((round_count + 1))
+        ;;
+      "client|"*)
+        rv7_client_fields "$line" ||
+          setup_error "an RV7 client wire record is malformed" "record: $line"
+        [ -z "${rv7_client_by_i[$RV7_CLIENT_I]+x}" ] ||
+          setup_error "the caller printed a duplicate client wire record" \
+            "round: $RV7_CLIENT_I" "record: $line"
+        rv7_client_by_i[$RV7_CLIENT_I]="$line"
+        client_count=$((client_count + 1))
+        ;;
+      "rv|"*)
+        setup_error "the caller printed an unexpected RV7 record" "record: $line"
+        ;;
+    esac
+  done <"$log"
+  [ "$done_count" -eq 1 ] ||
+    setup_error "the caller did not print exactly one rv|done=1 marker" \
+      "done markers: $done_count" "$(tail -n 20 "$log")"
+  [ -n "$carriers_line" ] ||
+    setup_error "the caller printed no RV7 carriers record" "$(tail -n 20 "$log")"
+  rv7_carriers_fields "$carriers_line" ||
+    setup_error "the RV7 carriers record is malformed" "record: $carriers_line"
+  carrier0_tid="$RV7_W0_TID"
+  carrier1_tid="$RV7_W1_TID"
+  [ "$carrier0_tid" -gt 0 ] && [ "$carrier1_tid" -gt 0 ] ||
+    setup_error "an RV7 carrier thread id is not positive" "record: $carriers_line"
+  [ "$carrier0_tid" != "$carrier1_tid" ] ||
+    setup_error "the two RV7 carriers share a thread id" "record: $carriers_line"
+  [ -n "$summary_line" ] ||
+    setup_error "the caller printed no RV7 summary record" "$(tail -n 20 "$log")"
+  rv7_summary_fields "$summary_line" ||
+    setup_error "the RV7 summary record is malformed" "record: $summary_line"
+  [ "$round_count" -eq 8 ] ||
+    setup_error "expected 8 RV7 round records, found $round_count" "$(tail -n 20 "$log")"
+  [ "$client_count" -eq 8 ] ||
+    setup_error "expected 8 RV7 client wire records, found $client_count" "$(tail -n 20 "$log")"
+  # RV7-O1: exactly 8 round records with unique rounds 0..7 and their paired client wire records.
+  for i in 0 1 2 3 4 5 6 7; do
+    [ -n "${rv7_round_by_num[$i]+x}" ] ||
+      assertion_failed "the round records do not cover round $i" \
+        "rounds: ${!rv7_round_by_num[*]}"
+    [ -n "${rv7_client_by_i[$i]+x}" ] ||
+      assertion_failed "no client wire record pairs with round $i" \
+        "clients: ${!rv7_client_by_i[*]}"
+  done
+  [ "$RV7_SUMMARY_ROUNDS" = "8" ] ||
+    assertion_failed "the summary round count is not 8" "record: $summary_line"
+  actual_cross=0
+  saw_carrier0=0
+  saw_carrier1=0
+  for i in 0 1 2 3 4 5 6 7; do
+    round_line="${rv7_round_by_num[$i]}"
+    client_line="${rv7_client_by_i[$i]}"
+    rv7_round_fields "$round_line" ||
+      setup_error "an RV7 round record is malformed" "record: $round_line"
+    rv7_client_fields "$client_line" ||
+      setup_error "an RV7 client wire record is malformed" "record: $client_line"
+    [ "$RV7_ROUND" = "$i" ] ||
+      assertion_failed "the round record is not round $i" "record: $round_line"
+    [ "$RV7_CLIENT_I" = "$i" ] ||
+      assertion_failed "the client wire record is not round $i" "record: $client_line"
+    # RV7-O2: both raw callbacks completed successfully on every round.
+    [ "$RV7_RECV_STATUS" = "ok" ] ||
+      assertion_failed "round $i's raw receive callback did not complete ok" \
+        "recvStatus: $RV7_RECV_STATUS" "record: $round_line"
+    [ "$RV7_SEND_STATUS" = "ok" ] ||
+      assertion_failed "round $i's raw send callback did not complete ok" \
+        "sendStatus: $RV7_SEND_STATUS" "record: $round_line"
+    # RV7-O3: the exact request bytes rawstress-<i>\n were received and echoed, and the peer saw them.
+    rv7_request_expect "$i" ||
+      setup_error "could not encode the round $i request bytes"
+    [ "$RV7_RECV_HEX" = "$RV7_REQ_HEX" ] ||
+      assertion_failed "round $i's receive callback recorded different bytes" \
+        "expected: $RV7_REQ_HEX" "recvHex: $RV7_RECV_HEX" "record: $round_line"
+    [ "$RV7_RECV_LEN" = "$RV7_REQ_LEN" ] ||
+      assertion_failed "round $i's receive callback recorded a different byte count" \
+        "expected: $RV7_REQ_LEN" "recvLen: $RV7_RECV_LEN" "record: $round_line"
+    [ "$RV7_SEND_HEX" = "$RV7_REQ_HEX" ] ||
+      assertion_failed "round $i's send callback recorded different bytes" \
+        "expected: $RV7_REQ_HEX" "sendHex: $RV7_SEND_HEX" "record: $round_line"
+    [ "$RV7_SEND_LEN" = "$RV7_REQ_LEN" ] ||
+      assertion_failed "round $i's send callback recorded a different byte count" \
+        "expected: $RV7_REQ_LEN" "sendLen: $RV7_SEND_LEN" "record: $round_line"
+    [ "$RV7_CLIENT_SENT_HEX" = "$RV7_REQ_HEX" ] ||
+      assertion_failed "round $i's client wire record has different sent bytes" \
+        "expected: $RV7_REQ_HEX" "sentHex: $RV7_CLIENT_SENT_HEX" "record: $client_line"
+    [ "$RV7_CLIENT_SENT_LEN" = "$RV7_REQ_LEN" ] ||
+      assertion_failed "round $i's client wire record has a different sent length" \
+        "expected: $RV7_REQ_LEN" "sentLen: $RV7_CLIENT_SENT_LEN" "record: $client_line"
+    [ "$RV7_CLIENT_REPLY_HEX" = "$RV7_REQ_HEX" ] ||
+      assertion_failed "round $i's client wire record has different reply bytes" \
+        "expected: $RV7_REQ_HEX" "replyHex: $RV7_CLIENT_REPLY_HEX" "record: $client_line"
+    [ "$RV7_CLIENT_REPLY_LEN" = "$RV7_REQ_LEN" ] ||
+      assertion_failed "round $i's client wire record has a different reply length" \
+        "expected: $RV7_REQ_LEN" "replyLen: $RV7_CLIENT_REPLY_LEN" "record: $client_line"
+    [ "$RV7_CLIENT_EOF" = "0" ] ||
+      assertion_failed "round $i's loopback peer observed EOF before the exchange finished" \
+        "eof: $RV7_CLIENT_EOF" "record: $client_line"
+    # RV7-O4: every fresh captured cell/ref holds this round's value i+1.
+    expected_value=$((i + 1))
+    [ "$RV7_RECV_CELL" = "$expected_value" ] ||
+      assertion_failed "round $i's receive cell value is not its fresh captured value" \
+        "expected: $expected_value" "recvCellValue: $RV7_RECV_CELL" "record: $round_line"
+    [ "$RV7_RECV_REF" = "$expected_value" ] ||
+      assertion_failed "round $i's receive ref value is not its fresh captured value" \
+        "expected: $expected_value" "recvRefValue: $RV7_RECV_REF" "record: $round_line"
+    [ "$RV7_SEND_CELL" = "$expected_value" ] ||
+      assertion_failed "round $i's send cell value is not its fresh captured value" \
+        "expected: $expected_value" "sendCellValue: $RV7_SEND_CELL" "record: $round_line"
+    [ "$RV7_SEND_REF" = "$expected_value" ] ||
+      assertion_failed "round $i's send ref value is not its fresh captured value" \
+        "expected: $expected_value" "sendRefValue: $RV7_SEND_REF" "record: $round_line"
+    # RV7-O5: the creating and callback thread relations match the two carrier threads and the summary.
+    is_nat "$RV7_CREATE_TID" && [ "$RV7_CREATE_TID" -gt 0 ] ||
+      assertion_failed "round $i's creating thread id is not positive" \
+        "createTid: $RV7_CREATE_TID" "record: $round_line"
+    is_nat "$RV7_RECV_TID" && [ "$RV7_RECV_TID" -gt 0 ] ||
+      assertion_failed "round $i's receive callback thread id is not positive" \
+        "recvCallbackTid: $RV7_RECV_TID" "record: $round_line"
+    is_nat "$RV7_SEND_TID" && [ "$RV7_SEND_TID" -gt 0 ] ||
+      assertion_failed "round $i's send callback thread id is not positive" \
+        "sendCallbackTid: $RV7_SEND_TID" "record: $round_line"
+    if [ "$RV7_CREATE_TID" != "$RV7_RECV_TID" ] ||
+        [ "$RV7_CREATE_TID" != "$RV7_SEND_TID" ]; then
+      actual_cross=$((actual_cross + 1))
+    fi
+    for tid in "$RV7_CREATE_TID" "$RV7_RECV_TID" "$RV7_SEND_TID"; do
+      rv7_seen_tid[$tid]=1
+      [ "$tid" != "$carrier0_tid" ] || saw_carrier0=1
+      [ "$tid" != "$carrier1_tid" ] || saw_carrier1=1
+    done
+  done
+  actual_distinct="${#rv7_seen_tid[@]}"
+  [ "$actual_cross" -ge 1 ] ||
+    assertion_failed "no round established a cross-thread capture" \
+      "createTid equalled both callback thread ids on every round"
+  [ "$RV7_SUMMARY_CROSS" = "$actual_cross" ] ||
+    assertion_failed "the summary crossCarrierRounds does not match the round records" \
+      "summary: $RV7_SUMMARY_CROSS" "actual: $actual_cross"
+  [ "$RV7_SUMMARY_DISTINCT" = "$actual_distinct" ] ||
+    assertion_failed "the summary distinctCarrierTids does not match the round records" \
+      "summary: $RV7_SUMMARY_DISTINCT" "actual: $actual_distinct"
+  [ "$saw_carrier0" -eq 1 ] && [ "$saw_carrier1" -eq 1 ] ||
+    assertion_failed "both carrier thread ids did not appear in the round records" \
+      "carrier0Tid: $carrier0_tid" "carrier1Tid: $carrier1_tid" \
+      "roundTids: ${!rv7_seen_tid[*]}"
+  printf 'raw-vm-multi-carrier-contract|RV7|rounds=%s|crossCarrierRounds=%s|distinctCarrierTids=%s|worker0Tid=%s|worker1Tid=%s\n' \
+    "$round_count" "$actual_cross" "$actual_distinct" "$carrier0_tid" "$carrier1_tid"
   ;;
 esac
