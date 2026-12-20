@@ -872,7 +872,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 159-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices and the P280 LH6/evidence paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 172-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices and the P280 LH6/evidence paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git

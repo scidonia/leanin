@@ -118,6 +118,8 @@ readonly -a merged_collector_paths=(
   docs/design/18-pinned-cell-refinement.md
   docs/design/19-runtime-boundary.md
   docs/releases/0.27.1.md
+  # Exists at C285 base 9c87618 and absent at EL8 base_commit 56fa140 (pre-existing EL8 changed-path difference).
+  docs/releases/0.28.0.md
   docs/transport.md
   lakefile.lean
   tests/compiled-item-guard-contract.md
@@ -148,9 +150,24 @@ readonly -a merged_collector_paths=(
   tests/spsc-core-refinement-driver.c
   tests/stream-contract.md
   tests/sync-core-channel-trace-contract.md
+  tests/sync-core-channel-trace-contract.sh
+  tests/sync-core-channel-trace-driver.c
   tests/sync-core-semaphore-waiter-trace-contract.md
   tests/sync-core-semaphore-waiter-trace-contract.sh
   tests/sync-core-semaphore-waiter-trace-driver.c
+  lake-manifest.json
+  leanin-core/LeanInCore.lean
+  leanin-core/LeanInCore/Model/RuntimeContract.lean
+  leanin-core/lake-manifest.json
+  leanin-core/lakefile.lean
+  leanin-core/lean-toolchain
+  leanin-core-proofs/LeanInCoreProofs.lean
+  leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean
+  leanin-core-proofs/C/sync-core-channel-trace-driver.c
+  leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c
+  leanin-core-proofs/lake-manifest.json
+  leanin-core-proofs/lakefile.lean
+  leanin-core-proofs/lean-toolchain
 )
 
 scenario="${1:-}"
@@ -858,7 +875,7 @@ run_el2() {
   cat >"$work/El2Checker.lean" <<'LEAN'
 import LeanIn.Model.EventLoopSeam
 
-open LeanIn.Model.RuntimeContract
+open LeanInCore.Model.RuntimeContract
 open LeanIn.Model.EventLoopSeam
 
 namespace El2Check
@@ -987,7 +1004,7 @@ run_el3() {
   cat >"$work/El3Checker.lean" <<'LEAN'
 import LeanIn.Model.EventLoopSeam
 
-open LeanIn.Model.RuntimeContract
+open LeanInCore.Model.RuntimeContract
 open LeanIn.Model.EventLoopSeam
 
 namespace El3Check
@@ -1659,7 +1676,7 @@ run_el4() {
   cat >"$work/El4Checker.lean" <<'LEAN'
 import LeanIn.Model.EventLoopSeam
 
-open LeanIn.Model.RuntimeContract
+open LeanInCore.Model.RuntimeContract
 open LeanIn.Model.EventLoopSeam
 
 namespace El4Check
@@ -2546,7 +2563,7 @@ PHRASES
     }
   done <<'LINKS'
 ../../LeanIn/Model/EventLoopSeam.lean
-../../LeanIn/Model/RuntimeContract.lean
+../../leanin-core/LeanInCore/Model/RuntimeContract.lean
 ../../tests/event-loop-seam-contract.md
 ../../c/netuv.c
 ../../LeanIn/Runtime/Io.lean
@@ -3037,17 +3054,17 @@ run_el8() {
     printf 'model module lacks namespace LeanIn.Model.EventLoopSeam\n' >>"$log"
     failed=1
   }
-  grep -Fxq -- 'public import LeanIn.Model.RuntimeContract' "$model_rel" || {
-    printf 'model module lacks public import LeanIn.Model.RuntimeContract\n' >>"$log"
+  grep -Fxq -- 'public import LeanInCore.Model.RuntimeContract' "$model_rel" || {
+    printf 'model module lacks public import LeanInCore.Model.RuntimeContract\n' >>"$log"
     failed=1
   }
 
   # Baseline hashes against the merged 0.28 collector baseline.
-  local rt_rel="LeanIn/Model/RuntimeContract.lean"
+  local rt_rel="leanin-core/LeanInCore/Model/RuntimeContract.lean"
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
-  rt_base="e8f676e43371a186f4bddc7dd5fadb8fd80f211ec1e383a83b9c0458d77c2ea0"
-  d13_base="83195729e9454ff9ec4364e9fb74e22d08d35127d5965eacac6c609bc7cd1a40"
+  rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
+  d13_base="08cf4da2a6f3a4e34062cc08a335a337f69a5095812f59e4d9ceaf6909c5172a"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2

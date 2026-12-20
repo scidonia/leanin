@@ -237,9 +237,15 @@ if [ "$scenario" = "NL2" ]; then
   require_tool lake
 
   leanin_copy="$tmp/leanin-copy"
-  mkdir -p "$leanin_copy" || setup_error "cannot create $leanin_copy"
+  mkdir -p "$leanin_copy/leanin-core" || setup_error "cannot create $leanin_copy"
   cp -R "$repo_root/LeanIn" "$leanin_copy/LeanIn" || setup_error "cannot copy LeanIn sources"
   cp -R "$repo_root/c" "$leanin_copy/c" || setup_error "cannot copy c sources"
+  cp -R "$repo_root/leanin-core/LeanInCore" "$leanin_copy/leanin-core/LeanInCore" ||
+    setup_error "cannot copy leanin-core Lean sources"
+  cp "$repo_root/leanin-core/LeanInCore.lean" "$repo_root/leanin-core/lakefile.lean" \
+    "$repo_root/leanin-core/lean-toolchain" "$repo_root/leanin-core/lake-manifest.json" \
+    "$leanin_copy/leanin-core/" ||
+    setup_error "cannot copy leanin-core package files"
   cp "$repo_root/LeanIn.lean" "$repo_root/lakefile.lean" "$repo_root/lean-toolchain" \
     "$repo_root/lake-manifest.json" "$leanin_copy/" ||
     setup_error "cannot copy LeanIn package files"

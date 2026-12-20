@@ -12,6 +12,8 @@ package leanin where
   toolchain the library cannot build on. -/
   fixedToolchain := true
 
+require «leanin-core» from "leanin-core"
+
 /-- The package's production native archives, folded into `libleanin_LeanIn.so` so a Lean interpreter
 run needs one `--load-dynlib` entry rather than a hand-maintained library list. A new production
 `extern_lib` adds its name here (downstream scripts do not change); the benchmark-only
@@ -33,6 +35,9 @@ private def interpreterLinkArgs : Array String :=
 theory that verify them. It imports nothing from `LeanIn/Examples/` or `LeanIn/Exe/`. -/
 @[default_target] lean_lib LeanIn where
   moreLinkArgs := interpreterLinkArgs
+  /- The single root loader also carries the dependency package's exported Lean objects, so a Lean
+  interpreter run loads one library and still resolves modules that import `LeanInCore`. -/
+  moreLinkObjs := #[Target.mk (BuildKey.facet (BuildKey.packageTarget `«leanin-core» `LeanInCore) `static.export)]
   globs := #[.one `LeanIn,
              .one `LeanIn.Async, .submodules `LeanIn.Async,
              .submodules `LeanIn.Data,

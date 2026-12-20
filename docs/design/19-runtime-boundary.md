@@ -36,7 +36,7 @@ The model covers the seams at the Lean runtime ABI boundary:
 
 This page adds no public API route, executable, Lake target, CLI mode, service, network behavior
 or performance claim. The module imports only `Std` and does not import or modify the shared model
-[`LeanIn/Model/RuntimeContract.lean`](../../LeanIn/Model/RuntimeContract.lean). Its model states are
+[`LeanInCore/Model/RuntimeContract.lean`](../../leanin-core/LeanInCore/Model/RuntimeContract.lean). Its model states are
 abstract Lean data; they are not wire formats or runtime structs.
 
 ## 2. Model states, transitions and table mapping

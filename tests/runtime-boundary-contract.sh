@@ -620,7 +620,7 @@ LEAN
   emit_checked_record 'rb1|role=detector-control|case=missing-theorem|rejected=1|done=1' rb1 detector-control rejected=1
 
   cp "$model_rel" "$ctl/wrong-import.lean"
-  perl -0pi -e 's/^public import Std$/public import LeanIn.Model.RuntimeContract/m' "$ctl/wrong-import.lean"
+  perl -0pi -e 's/^public import Std$/public import LeanInCore.Model.RuntimeContract/m' "$ctl/wrong-import.lean"
   cdr=0
   source_detector "$ctl/wrong-import.lean" "$ctl/wrong-import-out" || cdr=$?
   if [ "$cdr" -eq 0 ]; then
@@ -1607,7 +1607,7 @@ document_requirements_eval() {
     "09-proofs.md"
     "../proof-strategy.md"
     "../decisions.md"
-    "../../LeanIn/Model/RuntimeContract.lean"
+    "../../leanin-core/LeanInCore/Model/RuntimeContract.lean"
   )
   local resolvedLinks=0 t
   for t in "${req_links[@]}"; do

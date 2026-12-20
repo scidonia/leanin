@@ -2,7 +2,7 @@
 
 This page fixes the checks on the backend-neutral lower-layer runtime contract in
 `docs/design/13-runtime-contract.md` and the pure Lean protocol model and trusted-base register in
-`LeanIn/Model/RuntimeContract.lean` (`LeanIn.Model.RuntimeContract`). It covers the contract's
+`leanin-core/LeanInCore/Model/RuntimeContract.lean` (`LeanInCore.Model.RuntimeContract`), with the concrete `sync_core` model in `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` (`LeanInCoreProofs.Model.SyncCoreConcrete`). It covers the contract's
 required sections and section-scoped normative wording, the backend-neutral capability seam
 (`CapabilitySeam`/`CapabilityKind`), the linked owned documents (`docs/interface.md`,
 `docs/primitive-theory.md`, `docs/proof-strategy.md`, `docs/decisions.md`), the model build,
@@ -11,8 +11,8 @@ assumption/obligation register plus non-goals.
 
 Every scenario acts on an external file, build or compile boundary. LL1, LL2, LL3, LL5 and LL6
 read tracked documentation and Lean source files through named parsers and synthetic copies; LL4
-builds `LeanIn.Model.RuntimeContract` under the pinned Lean toolchain and compiles a temporary
-Lean checker that imports the module. No scenario reaches a network service, a language model or a
+builds `LeanInCore.Model.RuntimeContract` and `LeanInCoreProofs.Model.SyncCoreConcrete` under the pinned Lean toolchain and compiles a temporary
+Lean checker that imports the modules. No scenario reaches a network service, a language model or a
 live clock.
 All temporary copies, extracted sections, checker source and logs live under a `mktemp -d`
 directory removed on exit; no tracked file is written outside this fixture and its Markdown page.
@@ -38,7 +38,9 @@ The base selector either creates an isolated archive with
 or reads the absolute directory supplied by `--base-root`. It never mutates the repository and
 stages no cut.
 
-LL4 builds `LeanIn.Model.RuntimeContract` with `lake build LeanIn.Model.RuntimeContract` under the
+LL4 builds `LeanInCore.Model.RuntimeContract` with `lake build LeanInCore.Model.RuntimeContract` from
+`leanin-core/` and `LeanInCoreProofs.Model.SyncCoreConcrete` with
+`lake build LeanInCoreProofs.Model.SyncCoreConcrete` from `leanin-core-proofs/` under the
 pinned development-shell toolchain, bounded by the build watchdog, and compiles the temporary checker
 with `lake env lean` bounded by the same watchdog. The source detector strips Lean comments and
 strings before searching the source bytes.
@@ -432,7 +434,7 @@ contradicted by old wording.
 model's abstract capabilities.
 
 **Boundary.** `docs/design/13-runtime-contract.md` §8 capability seam definitions/table and
-`LeanIn/Model/RuntimeContract.lean`'s `CapabilitySeam`/`CapabilityKind` region.
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`'s `CapabilitySeam`/`CapabilityKind` region.
 
 **Given.** The contract §8 and model capability region are present; the fixture splits §8 at its
 `What is not in the seam.` note, has an adapter-library identifier detector (`uv_*`, `libuv`) and an
@@ -528,7 +530,7 @@ documents, and runs same-run controls on temporary copies.
 
 **Then.**
 - `docs/interface.md` has the lower-layer runtime contract paragraph linking
-  `design/13-runtime-contract.md` and `../LeanIn/Model/RuntimeContract.lean`, both resolving to
+  `design/13-runtime-contract.md` and `../leanin-core/LeanInCore/Model/RuntimeContract.lean`, both resolving to
   existing files; it states design documentation, not a new public API route, that scheduler policy,
   cancellation claims, typed outcomes, route selection and lifecycle stay in Lean, and that libuv is
   only one adapter with no libuv types in the seam and no libuv replacement claim; the no-replacement
@@ -687,20 +689,22 @@ resolution and heading/register bindings establish agreement rather than token p
 **Actor.** A LeanIn maintainer/checker building the repository model and compiling a temporary Lean
 checker against it.
 
-**Boundary.** The `LeanIn.Model.RuntimeContract` module built through the pinned toolchain and a
-temporary Lean checker under `mktemp -d` importing the module and inspecting declarations, axioms
+**Boundary.** The `LeanInCore.Model.RuntimeContract` and `LeanInCoreProofs.Model.SyncCoreConcrete`
+modules built through the pinned toolchain and a
+temporary Lean checker under `mktemp -d` importing the modules and inspecting declarations, axioms
 and pure definitions.
 
-**Given.** The pure model module is present under the `LeanIn.Model` library glob; the fixture has a
+**Given.** The pure model modules are present under the `LeanInCore` and `LeanInCoreProofs` library globs; the fixture has a
 temporary checker template, an axiom-record parser and a stripped-source detector.
 
-**When.** The fixture runs `LL4`: `lake build LeanIn.Model.RuntimeContract` with the build watchdog,
+**When.** The fixture runs `LL4`: `lake build LeanInCore.Model.RuntimeContract` from `leanin-core/` and
+`lake build LeanInCoreProofs.Model.SyncCoreConcrete` from `leanin-core-proofs/` with the build watchdog,
 compiles the temporary checker with `lake env lean`, evaluates the behavior records and runs the
 source/axiom controls.
 
 **Then.** The module builds with no errors or `sorry`; the stripped-source detector finds zero
 `sorry`, zero `axiom` declarations, zero `@[extern]`/FFI, zero `IO` tokens and zero `libuv`/`uv_`
-identifiers in `RuntimeContract.lean`, with affirmative controls finding `@[extern]` in
+identifiers in the abstract and concrete model files, with affirmative controls finding `@[extern]` in
 `LeanIn/Task/Sync.lean` and `sorry` in a synthetic file. The checker confirms the declarations
 listed in the fixture's `vocab` and `theorems` arrays (not every theorem or definition in the
 module) and the required witness/invariant names for object ownership, slots, wake routing,
@@ -887,7 +891,8 @@ fields. The axiom audit confirms every theorem/witness in the `theorems` array a
 theorem in the `private_theorems` array depends only on a subset of
 `{propext, Classical.choice, Quot.sound}` and contains no `sorryAx`. Private helpers are resolved
 through the Lean environment under their internal names
-(`_private.LeanIn.Model.RuntimeContract.0.LeanIn.Model.RuntimeContract.<name>`) and their axioms
+(`_private.LeanInCore.Model.RuntimeContract.0.LeanInCore.Model.RuntimeContract.<name>` or
+`_private.LeanInCoreProofs.Model.SyncCoreConcrete.0.LeanInCoreProofs.Model.SyncCoreConcrete.<name>`) and their axioms
 are collected per declaration; a missing private declaration fails checker compilation. Same-run controls: a
 synthetic custom axiom is detected and rejected by the same auditor; a synthetic `sorry` reports
 `sorryAx` and is rejected; a nonexistent theorem probe fails compilation. Missing/failed
@@ -1514,9 +1519,9 @@ checks, records or controls. The LL4 `vocab` array appends the public declaratio
 `cSemMutex_unmatched_release_witness`, `cSemMutex_unmatched_release_two_acquires_witness`,
 `cSemGoodStates_reachable_and_inv`, `cSemGoodState_shapes`, `cSemMutants_rejected`); and the
 `private_theorems` array appends every private helper theorem from the final appended concrete
-semaphore/mutex/waiter section of `LeanIn/Model/RuntimeContract.lean` under its
+semaphore/mutex/waiter section of `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` under its
 environment-resolved internal name
-(`_private.LeanIn.Model.RuntimeContract.0.LeanIn.Model.RuntimeContract.<name>`):
+(`_private.LeanInCoreProofs.Model.SyncCoreConcrete.0.LeanInCoreProofs.Model.SyncCoreConcrete.<name>`):
 `cSemNode?_mem`, `cSemNode?_id`, `cSemNode?_unique`, `cSemFind?_map_update_ne`,
 `cSemNodeUpdate_get_same`, `cSemNodeUpdate_get_ne`, `cSemNodeUpdate_ids`,
 `cSemNodeUpdate_mem`, `cSemNodeUpdate_mem_iff`, `cWaitPush_head_eq`, `cWaitPush_tail_eq`,
@@ -1594,7 +1599,7 @@ with a negative control establishes the boundary.
 non-goals with the Lean model register and issue requirements.
 
 **Boundary.** `docs/design/13-runtime-contract.md` §9–§10 and
-`LeanIn/Model/RuntimeContract.lean`'s `AssumptionClass`/`assumptionClass`/`AssumptionId`/
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`'s `AssumptionClass`/`assumptionClass`/`AssumptionId`/
 `assumptionRegister`/`ObligationId`/`obligationRegister`/`ObligationSpec`/`obligationSpec`/
 `TraceRefinementCriterion`/`obligationDischarged` declarations and model docstring non-claims.
 
@@ -1737,7 +1742,7 @@ item-for-item.
 formal-impact map pages through the fixture's section and paragraph parsers.
 
 **Boundary.** `docs/design/13-runtime-contract.md` §9–§10, `docs/proof-strategy.md` §2,
-`tests/formal-impact-contract.md` and `LeanIn/Model/RuntimeContract.lean` on disk, plus isolated
+`tests/formal-impact-contract.md` and `leanin-core/LeanInCore/Model/RuntimeContract.lean` on disk, plus isolated
 `mktemp -d` trees holding copies of those files. No network service, model call or live clock is
 reached.
 
@@ -1772,7 +1777,7 @@ structural checks, add no native refinement, mark no obligation discharged, add 
 behavior or public route, do not replace the model build or axiom audit, all eight obligations
 remain undischarged, caller-driven behavior and no hook or CI configuration. Proof-strategy §2
 (before §3) contains its Formal-impact paragraph naming D38, the resolved map link
-`../tests/formal-impact-contract.md` and model link `../LeanIn/Model/RuntimeContract.lean`, the
+`../tests/formal-impact-contract.md` and model link `../leanin-core/LeanInCore/Model/RuntimeContract.lean`, the
 six surfaces, eight undischarged obligations, model declarations, behavior contracts, all three
 dispositions, `dispose --changed`, rejection of an unregistered native operation/primitive or a
 missing disposition, unchanged TCB rows, that it is not a proof or refinement, `adds no runtime

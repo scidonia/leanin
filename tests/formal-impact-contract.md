@@ -3,8 +3,8 @@
 This page pins a machine-checked coverage map and native primitive registry for the
 in-scope native-seam and runtime subsystems. The map links six required surface ids to
 C and Lean source paths, C218 refinement obligations declared in
-`LeanIn/Model/RuntimeContract.lean`, existing model declarations and relations from
-`LeanIn/Model/RuntimeContract.lean` and `LeanIn/Model/EventLoopSeam.lean`, and existing
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, existing model declarations and relations from
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` and `LeanIn/Model/EventLoopSeam.lean`, and existing
 behavior-contract scenarios. The registry enumerates every production native
 primitive exported from the six C seam files and every Lean `@[extern "..."]` name in
 the production Lean seam files, including a closure scan of non-`Test` and non-`Exe`
@@ -59,7 +59,7 @@ required surface ids exactly: `raw-registry-withdraw`, `wake-waiter`,
 the repository. Obligation tokens resolve against the constructors of `ObligationId`
 and agree with `obligationRegister`, and every declared constructor appears at least
 once. Model declaration tokens resolve against top-level declarations in
-`LeanIn/Model/RuntimeContract.lean` and `LeanIn/Model/EventLoopSeam.lean`. Behavior-contract
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` and `LeanIn/Model/EventLoopSeam.lean`. Behavior-contract
 tokens use the form
 `tests/<file>.md#<anchor>`, where the file exists and the anchor equals the GitHub-style
 heading slug of an ATX heading in that page: lowercase ASCII letters, digits, hyphens
@@ -425,15 +425,15 @@ which uses the same heading and table format.
 behavior-contract files.
 
 **Boundary.** The tracked files on disk: `tests/formal-impact-contract.md`,
-`LeanIn/Model/RuntimeContract.lean`, `LeanIn/Model/EventLoopSeam.lean`, the six C seam
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`, `LeanIn/Model/EventLoopSeam.lean`, the six C seam
 files, the production Lean seam files, and the referenced behavior-contract pages. No
 network service, model call or live clock is reached.
 
 **Given.** The six surface ids and primitive registry are present; the fixture parses
 the `## Coverage map`, `## Primitive registry` and `## Disposition table` tables, the
 `ObligationId` constructors and `obligationRegister` from
-`LeanIn/Model/RuntimeContract.lean`, requires `LeanIn/Model/EventLoopSeam.lean` present
-and parses top-level declarations from both model files, heading slugs of contract
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, requires `LeanIn/Model/EventLoopSeam.lean` present
+and parses top-level declarations from the abstract, concrete and event-loop model files, heading slugs of contract
 pages, guard-aware production C `LEAN_EXPORT` symbols, and Lean externs from the
 closure scan.
 
@@ -451,7 +451,7 @@ executes same-detector negative self-controls on isolated copies under `mktemp -
 unregistered synthetic C export injected into copied `c/netuv.c`, an unregistered
 synthetic Lean extern injected into a copied production Lean file, an obligation removed
 from the copied map, a mapped model declaration (`SlotInv`) removed from the copied
-`LeanIn/Model/RuntimeContract.lean`, a mapped model declaration (`LoopStep`) removed
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, a mapped model declaration (`LoopStep`) removed
 from the copied `LeanIn/Model/EventLoopSeam.lean`, a referenced contract scenario
 heading removed from its copied page, an export under
 `#ifdef F274_UNKNOWN_GUARD` injected into copied `c/netuv.c`, and an export under the

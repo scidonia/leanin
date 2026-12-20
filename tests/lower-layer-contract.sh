@@ -3,7 +3,8 @@
 # Lower-layer runtime contract checks. See tests/lower-layer-contract.md.
 #
 # The selected scenario reads the contract/model/documentation bytes or builds and
-# compiles a temporary Lean checker against LeanIn.Model.RuntimeContract.  Every
+# compiles a temporary Lean checker against LeanInCore.Model.RuntimeContract and
+# LeanInCoreProofs.Model.SyncCoreConcrete.  Every
 # temporary copy, synthetic control, extracted section and log lives under `mktemp -d`;
 # no tracked file is written outside this fixture and its Markdown page.  Exit 0:
 # every relation of the selected scenario holds; exit 1: the selected scenario's own
@@ -39,7 +40,9 @@ readonly watchdog="${LEANIN_LOWER_LAYER_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_LOWER_LAYER_BUILD_WATCHDOG:-1800}"
 
 readonly contract_rel="docs/design/13-runtime-contract.md"
-readonly model_rel="LeanIn/Model/RuntimeContract.lean"
+readonly model_rel="leanin-core/LeanInCore/Model/RuntimeContract.lean"
+readonly proof_model_rel="leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean"
+readonly base_model_rel="LeanIn/Model/RuntimeContract.lean"
 readonly interface_rel="docs/interface.md"
 readonly primitive_rel="docs/primitive-theory.md"
 readonly proof_rel="docs/proof-strategy.md"
@@ -1439,7 +1442,7 @@ run_ll3() {
     { printf 'interface lower-layer paragraph is absent\n' >>"$real_log"; failed=1; }
   if [ -s "$work/interface-block" ]; then
     check_block_links "$work/interface-block" "$repo_root/docs" "$real_log" \
-      "design/13-runtime-contract.md" "../LeanIn/Model/RuntimeContract.lean" || failed=1
+      "design/13-runtime-contract.md" "../leanin-core/LeanInCore/Model/RuntimeContract.lean" || failed=1
     check_fixed_terms "$work/interface-block" "$real_log" \
       "design documentation" "not a new public API route" \
       "scheduler policy" "cancellation claims" "typed outcomes" "route selection" "lifecycle" \
@@ -1454,7 +1457,7 @@ run_ll3() {
     { printf 'primitive-theory lower-layer section is absent\n' >>"$real_log"; failed=1; }
   if [ -s "$work/primitive-section" ]; then
     check_block_links "$work/primitive-section" "$repo_root/docs" "$real_log" \
-      "design/13-runtime-contract.md" "../LeanIn/Model/RuntimeContract.lean" "decisions.md" || failed=1
+      "design/13-runtime-contract.md" "../leanin-core/LeanInCore/Model/RuntimeContract.lean" "decisions.md" || failed=1
     check_fixed_terms "$work/primitive-section" "$real_log" \
       "assumptionRegister" "obligationRegister" \
       "assumptionRegister_nodup" "assumptionRegister_complete" \
@@ -1588,7 +1591,7 @@ run_ll3() {
     { printf 'proof-strategy D38 paragraph is absent\n' >>"$real_log"; failed=1; }
   if [ -s "$work/proof-block" ]; then
     check_block_links "$work/proof-block" "$repo_root/docs" "$real_log" \
-      "design/13-runtime-contract.md" "../LeanIn/Model/RuntimeContract.lean" || failed=1
+      "design/13-runtime-contract.md" "../leanin-core/LeanInCore/Model/RuntimeContract.lean" || failed=1
     check_fixed_terms "$work/proof-block" "$real_log" \
       "object ownership" "atomic publication" "waiter protocol" "bounded primitives" \
       "close/drain vocabulary" "callback boundary" "I/O capability seam" "Lean policy boundary" \
@@ -1711,7 +1714,7 @@ run_ll3() {
   ' "$decisions_rel" >"$work/d38-block"
   if [ -s "$work/d38-block" ]; then
     check_block_links "$work/d38-block" "$repo_root/docs" "$real_log" \
-      "design/13-runtime-contract.md" "../LeanIn/Model/RuntimeContract.lean" || failed=1
+      "design/13-runtime-contract.md" "../leanin-core/LeanInCore/Model/RuntimeContract.lean" || failed=1
     check_fixed_terms "$work/d38-block" "$real_log" \
       "Sealean/zigolean" "no scheduler policy" "cancellation claims" "typed outcomes" \
       "route selection" "lifecycle" "no libuv replacement" \
@@ -1828,7 +1831,7 @@ run_ll3() {
   extract_paragraph "$work/valid-interface.md" "**Lower-layer runtime contract.**" "$work/valid-block" ||
     setup_error "LL3 valid control paragraph extraction failed"
   if ! check_block_links "$work/valid-block" "$repo_root/docs" "$work/control.log" \
-    "design/13-runtime-contract.md" "../LeanIn/Model/RuntimeContract.lean"; then
+    "design/13-runtime-contract.md" "../leanin-core/LeanInCore/Model/RuntimeContract.lean"; then
     setup_error "LL3 valid link control was not accepted" "$(cat "$work/control.log")"
   fi
   printf 'll3|role=detector-control|case=valid-copy|accepted=1|done=1\n'
@@ -2198,24 +2201,35 @@ audit_allowed() {
 
 run_ll4() {
   require_file "$model_rel" "$model_rel"
+  require_file "$proof_model_rel" "$proof_model_rel"
   local work="$tmp/ll4"
   mkdir -p "$work" || setup_error "cannot create LL4 scratch directory"
 
-  # Focused build of the pure model module under the pinned toolchain.
+  # Focused builds of the abstract and concrete model modules under the pinned toolchain.
   local build_rc=0
-  timeout "$build_watchdog" lake build LeanIn.Model.RuntimeContract >"$work/build.log" 2>&1
+  (cd leanin-core && timeout "$build_watchdog" lake build LeanInCore.Model.RuntimeContract) >"$work/build.log" 2>&1
   build_rc=$?
   if [ "$build_rc" -eq 124 ]; then
-    setup_error "lake build LeanIn.Model.RuntimeContract exceeded its watchdog ($build_watchdog s)"
+    setup_error "lake build LeanInCore.Model.RuntimeContract exceeded its watchdog ($build_watchdog s)"
   fi
   [ "$build_rc" -eq 0 ] ||
-    setup_error "lake build LeanIn.Model.RuntimeContract failed (exit $build_rc)" "$(tail -n 40 "$work/build.log")"
-  printf 'll4|role=build|target=LeanIn.Model.RuntimeContract|exit=%s|done=1\n' "$build_rc"
+    setup_error "lake build LeanInCore.Model.RuntimeContract failed (exit $build_rc)" "$(tail -n 40 "$work/build.log")"
+  printf 'll4|role=build|target=LeanInCore.Model.RuntimeContract|exit=%s|done=1\n' "$build_rc"
+  local proof_build_rc=0
+  (cd leanin-core-proofs && timeout "$build_watchdog" lake build LeanInCoreProofs.Model.SyncCoreConcrete) >"$work/proof-build.log" 2>&1
+  proof_build_rc=$?
+  if [ "$proof_build_rc" -eq 124 ]; then
+    setup_error "lake build LeanInCoreProofs.Model.SyncCoreConcrete exceeded its watchdog ($build_watchdog s)"
+  fi
+  [ "$proof_build_rc" -eq 0 ] ||
+    setup_error "lake build LeanInCoreProofs.Model.SyncCoreConcrete failed (exit $proof_build_rc)" "$(tail -n 40 "$work/proof-build.log")"
+  printf 'll4|role=build|target=LeanInCoreProofs.Model.SyncCoreConcrete|exit=%s|done=1\n' "$proof_build_rc"
 
   # Source detector over stripped Lean code.
   strip_lean_comments "$model_rel" "$work/model.stripped"
+  strip_lean_comments "$proof_model_rel" "$work/proof-model.stripped"
   local sorry_ax_ffi_io_libuv
-  sorry_ax_ffi_io_libuv="$(grep -En '(^|[^[:alnum:]_])sorry([^[:alnum:]_]|$)|(^|[^[:alnum:]_])axiom[[:space:]]+[[:alnum:]_]|@\[extern|(^|[^[:alnum:]_])FFI([^[:alnum:]_]|$)|(^|[^[:alnum:]_])IO([^[:alnum:]_]|$)|libuv|(^|[^[:alnum:]_])uv_[[:alnum:]_]+' "$work/model.stripped" || true)"
+  sorry_ax_ffi_io_libuv="$(grep -En '(^|[^[:alnum:]_])sorry([^[:alnum:]_]|$)|(^|[^[:alnum:]_])axiom[[:space:]]+[[:alnum:]_]|@\[extern|(^|[^[:alnum:]_])FFI([^[:alnum:]_]|$)|(^|[^[:alnum:]_])IO([^[:alnum:]_]|$)|libuv|(^|[^[:alnum:]_])uv_[[:alnum:]_]+' "$work/model.stripped" "$work/proof-model.stripped" || true)"
   if [ -n "$sorry_ax_ffi_io_libuv" ]; then
     assertion_failed "model source contains a forbidden token (sorry/axiom/@[extern]/FFI/IO/libuv/uv_)" "$sorry_ax_ffi_io_libuv"
   fi
@@ -3132,13 +3146,13 @@ run_ll4() {
   local sem_marker="Concrete semaphore, one-permit mutex and waiter-node model"
   local sem_private_names="" sem_private_name sem_private_count=0 sem_private_missing=""
   local -A sem_private_members=()
-  grep -Fq -- "$sem_marker" "$model_rel" ||
-    setup_error "concrete semaphore section marker absent from $model_rel"
+  grep -Fq -- "$sem_marker" "$proof_model_rel" ||
+    setup_error "concrete semaphore section marker absent from $proof_model_rel"
   sem_private_names="$(awk -v m="$sem_marker" '
     index($0, m) { show = 1 }
     show && /^private theorem / { print }
-    show && /^end LeanIn\.Model\.RuntimeContract$/ { exit }
-  ' "$model_rel" | grep -E "^private theorem [A-Za-z0-9_?']+" |
+    show && /^end LeanInCoreProofs\.Model\.SyncCoreConcrete$/ { exit }
+  ' "$proof_model_rel" | grep -E "^private theorem [A-Za-z0-9_?']+" |
     sed -E "s/^private theorem ([A-Za-z0-9_?']+).*/\\1/")"
   for sem_private_name in "${private_theorems[@]}"; do
     sem_private_members["$sem_private_name"]=1
@@ -3157,7 +3171,7 @@ run_ll4() {
   printf 'll4|role=private-completeness|extracted=%s|missing=0|done=1\n' "$sem_private_count"
 
   {
-    printf 'import Lean\nimport LeanIn.Model.RuntimeContract\n\nopen LeanIn.Model.RuntimeContract\n\n'
+    printf 'import Lean\nimport LeanInCore.Model.RuntimeContract\nimport LeanInCoreProofs.Model.SyncCoreConcrete\n\nopen LeanInCore.Model.RuntimeContract\nopen LeanInCoreProofs.Model.SyncCoreConcrete\n\n'
     local name
     for name in "${vocab[@]}" "${theorems[@]}"; do
       printf '#check %s\n' "$name"
@@ -5785,7 +5799,9 @@ LEAN
     printf 'open Lean in\n'
     printf '#eval show CoreM Unit from do\n'
     printf '  let env ← getEnv\n'
-    printf '  let privatePrefix := "_private.LeanIn.Model.RuntimeContract.0.LeanIn.Model.RuntimeContract."\n'
+    printf '  let privatePrefixes : List String := [\n'
+    printf '    "_private.LeanInCore.Model.RuntimeContract.0.LeanInCore.Model.RuntimeContract.",\n'
+    printf '    "_private.LeanInCoreProofs.Model.SyncCoreConcrete.0.LeanInCoreProofs.Model.SyncCoreConcrete."]\n'
     printf '  let names : List String := [\n'
     for name in "${private_theorems[@]}"; do
       printf '    "%s",\n' "$name"
@@ -5793,19 +5809,23 @@ LEAN
     printf '  ]\n'
     printf '%s\n' \
       '  for short in names do' \
-      '    let full := String.toName (privatePrefix ++ short)' \
-      '    unless env.contains full do' \
-      '      throwError "missing private declaration {full}"' \
-      '    let axioms ← Lean.collectAxioms full' \
-      '    let rendered := String.intercalate ", " (axioms.toList.map toString)' \
-      '    if axioms.isEmpty then' \
-      "      IO.println s!\"'{full}' does not depend on any axioms\"" \
-      '    else' \
-      "      IO.println s!\"'{full}' depends on axioms: [{rendered}]\""
+      '    let candidates := privatePrefixes.map (fun p => String.toName (p ++ short))' \
+      '    let found := candidates.filter (fun n => env.contains n)' \
+      '    match found with' \
+      '    | [] => throwError "missing private declaration {short}"' \
+      '    | [full] =>' \
+      '      let axioms ← Lean.collectAxioms full' \
+      '      let rendered := String.intercalate ", " (axioms.toList.map toString)' \
+      '      if axioms.isEmpty then' \
+      "        IO.println s!\"'{full}' does not depend on any axioms\"" \
+      '      else' \
+      "        IO.println s!\"'{full}' depends on axioms: [{rendered}]\"" \
+      '    | _ => throwError "ambiguous private declaration {short}"'
   } >"$work/LL4Checker.lean"
 
   local checker_rc=0
-  timeout "$build_watchdog" lake env lean "$work/LL4Checker.lean" >"$work/checker.log" 2>&1
+  (cd leanin-core-proofs && LEAN_PATH="$repo_root/leanin-core-proofs/.lake/build/lib/lean:$repo_root/leanin-core/.lake/build/lib/lean" \
+    timeout "$build_watchdog" lake env lean "$work/LL4Checker.lean") >"$work/checker.log" 2>&1
   checker_rc=$?
   if [ "$checker_rc" -eq 124 ]; then
     setup_error "the temporary LL4 checker exceeded its watchdog ($build_watchdog s)"
@@ -6489,11 +6509,34 @@ LEAN
   # theorems under their environment-resolved internal names.
   local theorem printed_name axioms_file bad_file audit_rc killed=0
   local -a audited_names=()
+  local model_ns="LeanInCore.Model.RuntimeContract"
+  local proof_ns="LeanInCoreProofs.Model.SyncCoreConcrete"
+  local core_prefix="_private.LeanInCore.Model.RuntimeContract.0.LeanInCore.Model.RuntimeContract."
+  local proof_prefix="_private.LeanInCoreProofs.Model.SyncCoreConcrete.0.LeanInCoreProofs.Model.SyncCoreConcrete."
+  local candidate_name matched
   for theorem in "${theorems[@]}"; do
-    audited_names+=("LeanIn.Model.RuntimeContract.$theorem")
+    matched=""
+    for candidate_name in "$model_ns.$theorem" "$proof_ns.$theorem"; do
+      if grep -Fq -- "'$candidate_name'" "$work/checker.log"; then
+        [ -z "$matched" ] || setup_error "axiom audit record matches multiple namespaces for $theorem"
+        matched="$candidate_name"
+      fi
+    done
+    [ -n "$matched" ] ||
+      setup_error "axiom audit record absent or malformed for $theorem" "$(tail -n 20 "$work/checker.log")"
+    audited_names+=("$matched")
   done
   for theorem in "${private_theorems[@]}"; do
-    audited_names+=("_private.LeanIn.Model.RuntimeContract.0.LeanIn.Model.RuntimeContract.$theorem")
+    matched=""
+    for candidate_name in "${core_prefix}${theorem}" "${proof_prefix}${theorem}"; do
+      if grep -Fq -- "'$candidate_name'" "$work/checker.log"; then
+        [ -z "$matched" ] || setup_error "axiom audit record matches multiple namespaces for private $theorem"
+        matched="$candidate_name"
+      fi
+    done
+    [ -n "$matched" ] ||
+      setup_error "axiom audit record absent or malformed for private $theorem" "$(tail -n 20 "$work/checker.log")"
+    audited_names+=("$matched")
   done
   for printed_name in "${audited_names[@]}"; do
     axioms_file="$work/ax-$printed_name"
@@ -6551,8 +6594,8 @@ LEAN
 
   # Control: a nonexistent theorem-name probe must fail compilation.
   cat >"$work/missing-probe.lean" <<'LEAN'
-import LeanIn.Model.RuntimeContract
-#check LeanIn.Model.RuntimeContract.noSuchTheoremForLL4
+import LeanInCore.Model.RuntimeContract
+#check LeanInCore.Model.RuntimeContract.noSuchTheoremForLL4
 LEAN
   ctl_rc=0
   timeout "$watchdog" lake env lean "$work/missing-probe.lean" >"$work/missing-probe.log" 2>&1
@@ -7179,7 +7222,7 @@ check_ll6() {
   local contract="$root/docs/design/13-runtime-contract.md"
   local proof="$root/docs/proof-strategy.md"
   local map="$root/tests/formal-impact-contract.md"
-  local model="$root/LeanIn/Model/RuntimeContract.lean"
+  local model="$root/leanin-core/LeanInCore/Model/RuntimeContract.lean"
 
   local f rel
   for f in "$contract" "$proof" "$map" "$model"; do
@@ -7321,7 +7364,7 @@ check_ll6() {
   fi
   if [ -f "$work/proof-block.norm" ]; then
     ll6_need_link "proof-strategy map" "$work/proof-block.norm" "$proof" "../tests/formal-impact-contract.md"
-    ll6_need_link "proof-strategy model" "$work/proof-block.norm" "$proof" "../LeanIn/Model/RuntimeContract.lean"
+    ll6_need_link "proof-strategy model" "$work/proof-block.norm" "$proof" "../leanin-core/LeanInCore/Model/RuntimeContract.lean"
     for lit in \
       "D38" "raw registry/withdraw" "wake/waiter" "owner-stop/close/drain" \
       "object ownership/refcounting" "handoff" "loop/FFI" \
@@ -7357,7 +7400,7 @@ run_ll6() {
 
   build_ll6_tree() {
     local dest="$1"
-    mkdir -p "$dest/docs/design" "$dest/tests" "$dest/LeanIn/Model" ||
+    mkdir -p "$dest/docs/design" "$dest/tests" "$dest/leanin-core/LeanInCore/Model" ||
       setup_error "cannot create isolated LL6 tree"
     cp "$repo_root/$contract_rel" "$dest/$contract_rel" ||
       setup_error "cannot copy contract document into isolated LL6 tree"
@@ -7523,11 +7566,11 @@ run_base() {
 
   local contract_present model_present fixture_md fixture_sh
   contract_present="$(file_present "$root/$contract_rel")"
-  model_present="$(file_present "$root/$model_rel")"
+  model_present="$(file_present "$root/$base_model_rel")"
   fixture_md="$(file_present "$root/tests/lower-layer-contract.md")"
   fixture_sh="$(file_present "$root/tests/lower-layer-contract.sh")"
   [ "$contract_present" -eq 0 ] || setup_error "base archive contains $contract_rel; it is not the absent base"
-  [ "$model_present" -eq 0 ] || setup_error "base archive contains $model_rel; it is not the absent base"
+  [ "$model_present" -eq 0 ] || setup_error "base archive contains $base_model_rel; it is not the absent base"
   [ "$fixture_md" -eq 0 ] || setup_error "base archive contains tests/lower-layer-contract.md; it is not the absent base"
   [ "$fixture_sh" -eq 0 ] || setup_error "base archive contains tests/lower-layer-contract.sh; it is not the absent base"
 
@@ -7570,7 +7613,7 @@ run_base() {
   # Role 2: detector-validity control on the same file/section/literal/identifier detectors.
   [ -f "$root/docs/design/12-machine-spec.md" ] ||
     setup_error "base detector-validity control lacks docs/design/12-machine-spec.md"
-  [ -f "$root/$model_rel" ] && setup_error "base model path unexpectedly present"
+  [ -f "$root/$base_model_rel" ] && setup_error "base model path unexpectedly present"
   [ -f "$root/LeanIn/Model/Ordering.lean" ] ||
     setup_error "base detector-validity control lacks LeanIn/Model/Ordering.lean"
   local machine_present ordering_present machine_heading machine_literal

@@ -6,7 +6,7 @@ itself. It is a design and prerequisite document: it introduces no public API ro
 implementation, and no benchmark claim.
 
 The contract is paired with the pure Lean model and assumption register in
-[`LeanIn/Model/RuntimeContract.lean`](../../LeanIn/Model/RuntimeContract.lean) (`LeanIn.Model.RuntimeContract`).
+[`leanin-core/LeanInCore/Model/RuntimeContract.lean`](../../leanin-core/LeanInCore/Model/RuntimeContract.lean) (`LeanInCore.Model.RuntimeContract`).
 The model is an abstract protocol model with checkable invariants, reachability witnesses and
 breaking controls. It is **not** a proof of the current C implementation
 (`c/sync_core.c`, `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`,
@@ -1227,7 +1227,7 @@ cancellable-read ordered replay `ReadOp`, `ReadTarget`, `ReadCallResult`, `ReadC
 
 The lower layer trusts a small named substrate and owes explicit implementation duties. The register
 is both the tables below and the Lean data `AssumptionClass`, `AssumptionId`, `assumptionRegister`
-and `assumptionClass` in `LeanIn/Model/RuntimeContract.lean` (12 entries: 5 platform guarantees,
+and `assumptionClass` in `leanin-core/LeanInCore/Model/RuntimeContract.lean` (12 entries: 5 platform guarantees,
 4 implementation duties and 3 optional adapter choices; `assumptionRegister_nodup`,
 `assumptionRegister_complete`, `assumptionClass_counts`). A `platformGuarantee` is a substrate
 property trusted for every implementation; an `implementationDuty` is something the implementation
@@ -1877,7 +1877,7 @@ are additive: [`docs/interface.md`](../interface.md), [`docs/primitive-theory.md
 [`docs/proof-strategy.md`](../proof-strategy.md), and [`docs/decisions.md`](../decisions.md) D38.
 
 **Concrete channel model (issue #264).** The pure Lean model now includes a concrete state machine
-for the `sync_core` channel family in `LeanIn/Model/RuntimeContract.lean` (`CNodeState`, `NodeId`,
+for the `sync_core` channel family in `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` (`CNodeState`, `NodeId`,
 `CListKind`, `CWaitDesc`, `CNode`, `CWaiterList`, `CChanWakeKind`, `CChanState`, `CChanInv`),
 covering creation (`cChanNew`, `cChanInitial1`), ring send and take (`cChanTrySend`,
 `cChanTryRecv`), park/attach/cancel (`cChanParkSend`, `cChanParkRecv`, `cChanAttach`,
@@ -1978,7 +1978,7 @@ lane-handoff SPSC ring's fields and 13 exported operations (`SpscState`, `SpscIn
 preservation, ownership precedence, arm/doorbell, cut/drain, attach and quiescent-release
 obligations, eight reachable witnesses and five mutation controls under explicit single-threaded
 operation-order and ordered-atomic assumptions. It has no import edge to
-[`LeanIn/Model/RuntimeContract.lean`](../../LeanIn/Model/RuntimeContract.lean) and claims no projection
+[`leanin-core/LeanInCore/Model/RuntimeContract.lean`](../../leanin-core/LeanInCore/Model/RuntimeContract.lean) and claims no projection
 or refinement relation to the abstract `SpscArmState`/`RingState` protocol models. The standalone
 design page is [17 — Lane-handoff SPSC concrete refinement](17-spsc-refinement.md), and the issue
 #268 test-only C trace driver and temporary Lean differential harness in
@@ -2014,7 +2014,8 @@ invocation. The caller-driven command `tests/formal-impact-contract.sh dispose -
 - **No libuv replacement and no libuv types in the backend seam.** Libuv is one adapter of the
   backend-neutral capability seam, not part of the contract. Epoll/io_uring/kqueue backends remain
   future options.
-- **No runtime implementation edits** beyond the pure model `LeanIn/Model/RuntimeContract.lean`;
+- **No runtime implementation edits** beyond the pure models `leanin-core/LeanInCore/Model/RuntimeContract.lean`
+  and `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`;
   no changes to `c/`, `LeanIn/Runtime`, `LeanIn/Sched`, `LeanIn/Task`, `LeanIn/Net`, or
   benchmarks; the later issue #264, #265 and #266 formal/conformance work changes only its named
   owned test and documentation paths (including `tests/lower-layer-contract.*` and the trace

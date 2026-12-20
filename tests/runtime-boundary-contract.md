@@ -369,7 +369,7 @@ Verification pointers and shared updates. The five required limit terms are "no 
 "no native implementation proof", "no Lean runtime/compiler/FFI semantics proof", "no weak-memory
 proof" and "no obligation discharge". The eight required links are the model, contract text and
 fixture, adjacent `13-runtime-contract.md`, `09-proofs.md`, `../proof-strategy.md`,
-`../decisions.md`, and the shared `RuntimeContract.lean` surface, each resolved from `docs/design/`
+`../decisions.md`, and the shared `leanin-core/LeanInCore/Model/RuntimeContract.lean` surface, each resolved from `docs/design/`
 to an existing tracked path. The detector also requires the explicit no-claim statement and the
 absence of contradictory proof, discharge or public-API claims in the page body.
 

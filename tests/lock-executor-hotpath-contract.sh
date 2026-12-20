@@ -27,7 +27,7 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 159-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 172-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 55 baseline branch paths already changed at base eece636, the 14 E276
 # evidence paths and the 14 P280 evidence paths); without `.git`
@@ -1484,6 +1484,19 @@ IODIRECTCALLERS
     scope_allow[tests/spsc-core-refinement-contract.md]=1
     scope_allow[tests/spsc-core-refinement-contract.sh]=1
     scope_allow[tests/spsc-core-refinement-driver.c]=1
+    scope_allow[lake-manifest.json]=1
+    scope_allow[leanin-core/LeanInCore.lean]=1
+    scope_allow[leanin-core/LeanInCore/Model/RuntimeContract.lean]=1
+    scope_allow[leanin-core/lake-manifest.json]=1
+    scope_allow[leanin-core/lakefile.lean]=1
+    scope_allow[leanin-core/lean-toolchain]=1
+    scope_allow[leanin-core-proofs/LeanInCoreProofs.lean]=1
+    scope_allow[leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean]=1
+    scope_allow[leanin-core-proofs/C/sync-core-channel-trace-driver.c]=1
+    scope_allow[leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c]=1
+    scope_allow[leanin-core-proofs/lake-manifest.json]=1
+    scope_allow[leanin-core-proofs/lakefile.lean]=1
+    scope_allow[leanin-core-proofs/lean-toolchain]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

@@ -1024,7 +1024,7 @@ The external worker is a target-local Lean queue, not a nonblocking lock-free ad
 **Lower-layer runtime contract.** The backend-neutral contract beneath these primitives and the
 event-loop seam is [`docs/design/13-runtime-contract.md`](design/13-runtime-contract.md), paired
 with the pure protocol model and trusted-base/refinement-obligation register in
-[`LeanIn/Model/RuntimeContract.lean`](../LeanIn/Model/RuntimeContract.lean). It covers Lean
+[`leanin-core/LeanInCore/Model/RuntimeContract.lean`](../leanin-core/LeanInCore/Model/RuntimeContract.lean). It covers Lean
 object ownership/marking/refcounting/destroy, atomic publication/slot reuse, waiter park/unpark and
 targeted wake/no-lost-wake, bounded queue/mutex/semaphore/channel accounting, the close/drain/
 backpressure/refusal/result vocabulary, callback/threading and no-allocation fast paths, and a

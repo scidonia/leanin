@@ -101,8 +101,9 @@ requiring LeanIn from a copied source tree at an arbitrary temporary path.
 `lake env lean --load-dynlib=<copied LeanIn>/.lake/build/lib/libleanin_LeanIn.so --run <probe>` from each
 package's own directory.
 
-**Given.** A copy of `LeanIn/`, `c/`, `LeanIn.lean`, `lakefile.lean`, `lean-toolchain` and
-`lake-manifest.json` in a temporary directory outside the repository; two downstream packages whose lakefiles
+**Given.** A copy of `LeanIn/`, `c/`, `leanin-core/` source package files (excluding `.lake`),
+`LeanIn.lean`, `lakefile.lean`, `lean-toolchain` and `lake-manifest.json` in a temporary
+directory outside the repository; two downstream packages whose lakefiles
 `require leanin from` that copy; the NL1 probe in each package directory.
 
 **When.** The fixture builds `@leanin/LeanIn:shared` from the downstream package directory and runs the probe

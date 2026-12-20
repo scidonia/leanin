@@ -2,7 +2,7 @@
 
 `c/sync_core.c` implements the native `sync_core` channel ring, closed/destroyed flags, parked
 waiter-node lists and wake batch construction. The pure-Lean concrete channel state machine in
-`LeanIn/Model/RuntimeContract.lean` (`CChanState`, `CChanInv`, `cChanNew`, `cChanTrySend`,
+`leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` (`CChanState`, `CChanInv`, `cChanNew`, `cChanTrySend`,
 `cChanTryRecv`, `cChanClose`, `cChanDestroy`, `cChanNodeNew`, `cChanNodeDestroy`, `cChanParkSend`,
 `cChanParkRecv`, `cChanAttach`, `cChanCancel`, `cChanFinishWake`, `cChanProject`) models the same
 operation family under a single-mutex serialization premise.
@@ -30,8 +30,8 @@ development shell.
 
 **External boundary.** The shell fixture invocation, its exit status and its `|`-separated
 `key=value` records. The fixture builds a temporary `-DNATIVE_SYNC_TEST` object of `c/sync_core.c`,
-compiles the test-only driver (`tests/sync-core-channel-trace-driver.c`) and a temporary Lean harness
-importing `LeanIn.Model.RuntimeContract`, links them with the Lean toolchain, and runs the harness.
+compiles the test-only driver (`leanin-core-proofs/C/sync-core-channel-trace-driver.c`) and a temporary Lean harness
+importing `LeanInCoreProofs.Model.SyncCoreConcrete`, links them with the Lean toolchain, and runs the harness.
 The driver executes the real exported C operations in-process; the harness executes the concrete
 model in-process from the built module. No assertion reads a private Lean field, a private C
 structure, a network service, a language model, a live clock or system entropy.
@@ -249,7 +249,7 @@ formal-impact C-export extraction by the existing `np_sync_test_` rule.
   ordering beyond mutual exclusion and serial execution is not tested.
 - **Lean C ABI and scalar values.** The temporary test-native object is compiled
   `-DNATIVE_SYNC_TEST` against the pinned Lean toolchain headers and linked with a temporary Lean
-  harness importing the built `LeanIn.Model.RuntimeContract`. Payloads and waiter descriptors are
+  harness importing the built `LeanInCoreProofs.Model.SyncCoreConcrete`. Payloads and waiter descriptors are
   scalar Lean `Nat` values bounded by `LEAN_MAX_SMALL_NAT`; IO error class checking reads the
   pinned `IO.Error.userError` constructor tag. Ownership/marking/refcount/finalizer/GC behavior is
   covered by existing NS1/NS2 boxed-sentinel checks, not by this scalar driver. Tested platform:

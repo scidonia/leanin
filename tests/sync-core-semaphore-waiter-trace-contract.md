@@ -3,7 +3,7 @@
 `c/sync_core.c` implements the native `sync_core` concrete semaphore: a full-width Lean `Nat`
 permit count held as one 64-bit fast word plus little-endian base-2^32 cold limbs above it, a
 `destroyed` flag, a `.waiters` list and the shared waiter-node shells. The pure-Lean concrete
-semaphore state machine in `LeanIn/Model/RuntimeContract.lean` (`CSemState`, `CSemInv`,
+semaphore state machine in `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` (`CSemState`, `CSemInv`,
 `cSemNew`, `cSemTryAcquire`, `cSemTryAcquireLocked`, `cSemRelease`, `cSemPark`, `cSemAttach`,
 `cSemCancel`, `cSemNodeNew`, `cSemNodeDestroy`, `cSemDestroy`, `cSemPermitRepr`, `cSemGood*`,
 `cSemMutexSlice`) models the same operation family under a single-mutex serialization premise.
@@ -30,8 +30,8 @@ the pinned development shell.
 **External boundary.** The shell fixture invocation, its exit status and its `|`-separated
 `key=value` records. The fixture creates a temporary directory outside tracked paths and removes it
 on exit; compiles `c/sync_core.c` with `-DNATIVE_SYNC_TEST` into a temporary object; compiles the
-test-only driver (`tests/sync-core-semaphore-waiter-trace-driver.c`) and a temporary Lean harness
-importing `LeanIn.Model.RuntimeContract`; links the driver, test-native `sync_core.o`, Lean harness
+test-only driver (`leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c`) and a temporary Lean harness
+importing `LeanInCoreProofs.Model.SyncCoreConcrete`; links the driver, test-native `sync_core.o`, Lean harness
 and Lean runtime/toolchain objects into a temporary executable; runs one selected scenario under
 bounded watchdog/memory/timeout controls; and compares parsed C and model trace fields. The C
 driver executes the real exported `np_sync_sem_*` / `np_sync_node_*` operations in-process and
@@ -251,7 +251,7 @@ carries no owner/route/generation/policy metadata.
   ordering beyond mutual exclusion and serial execution is not tested.
 - **Lean C ABI and scalar values.** The temporary test-native object is compiled
   `-DNATIVE_SYNC_TEST` against the pinned Lean toolchain headers and linked with a temporary Lean
-  harness importing the built `LeanIn.Model.RuntimeContract`. Waiter descriptors are scalar Lean
+  harness importing the built `LeanInCoreProofs.Model.SyncCoreConcrete`. Waiter descriptors are scalar Lean
   `Nat` values bounded by `LEAN_MAX_SMALL_NAT`; permit counts are full-width Lean `Nat` values
   constructed through the pinned Lean C API and observed through existing permit probes.
   Ownership, marking, refcount, finalizer and GC behavior is covered by existing native-sync
