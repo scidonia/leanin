@@ -189,6 +189,54 @@ Initial scope is the next unblocked native-verification/conformance slices: sync
         "lake build, focused contract, axiom/census/doc pin checks green; docs state exact limits and public surface"
       ],
       "commit": "runtime: add owner-lane wait-any-of arms for UDP receive, timer and control mailbox"
+    },
+    {
+      "id": "F284",
+      "title": "ConnectedStream/BufferedWriter directional finish (write half-close) capability (#284)",
+      "outcome": "Expose an optional idempotent finish/shutdownWrite capability on the ConnectedStream (and matching pinned stream) seam and a BufferedWriter finish path that drains, flushes and half-closes the write side while keeping the read side usable; keep close as full release, type unsupported/terminated refusals, document carrier semantics (TCP/TLS/QUIC/pipes/process), and add focused half-close contracts without changing existing stream/close behavior.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Net/Transport.lean",
+        "LeanIn/Net/BufWriter.lean",
+        "LeanIn/Net/BufReader.lean",
+        "LeanIn/Net/Tcp.lean",
+        "LeanIn/Net/Pipe.lean",
+        "LeanIn/Net/SelfStdio.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/connected-stream-finish-contract.md",
+        "tests/connected-stream-finish-contract.sh",
+        "tests/connected-stream-finish-contract.lean",
+        "tests/stream-contract.md",
+        "tests/stream-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/transport.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/design/13-runtime-contract.md",
+        "docs/decisions.md",
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "overlap": "advisory",
+      "order": 7,
+      "overlapNote": "Stream/net seam and docs; shares awaitability/pin files with other tracks; conductor integrates shared docs/pins.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "focused half-close contract: finish drains/flushes/write-half-closes and read side remains usable, idempotent repeat, finish-then-close, unsupported/terminated typed refusal, no hidden full close, existing stream/BufWriter contracts green",
+        "TCP and pinned TCP/UDP/pipe carrier implementations and docs identify finish support honestly; QUIC-facing directional views can use the seam without adding QUIC-specific APIs",
+        "lake build, focused contract, census/doc pin checks green; docs state limits and exact finish vs close semantics"
+      ],
+      "commit": "net: add directional finish capability to ConnectedStream and BufferedWriter"
     }
   ]
 }
