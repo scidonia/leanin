@@ -6,7 +6,7 @@ The purpose of this series is to give a reader who has never seen LeanIn a way i
 
 ## Two doors
 
-If you come from systems, you will recognize the shape: per-carrier loops, work stealing, and pinned lanes ([Io:28–32](../LeanIn/Runtime/Io.lean#L28-L32), [Executor:731–740](../LeanIn/Sched/Executor.lean#L731-L740), [Executor:524–558](../LeanIn/Sched/Executor.lean#L524-L558)).
+If you come from systems, you will recognize the shape: per-carrier loops, work stealing, and pinned lanes ([Io:28–32](../LeanIn/Runtime/Io.lean#L28-L32), [Executor:832–841](../LeanIn/Sched/Executor.lean#L832-L841), [Executor:625–659](../LeanIn/Sched/Executor.lean#L625-L659)).
 
 If you come from Lean, you will recognize the material: LeanIn's `Task` and `Async` are data, and the laws they answer to are stated at the interface ([Task/Basic:982–1000](../LeanIn/Task/Basic.lean#L982-L1000), [1037–1042](../LeanIn/Task/Basic.lean#L1037-L1042), [interface:172–208](interface.md#L172-L208)).
 

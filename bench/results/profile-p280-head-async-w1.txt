@@ -1,0 +1,194 @@
+# label: head-perf-async-w1
+# target: defuncEcho async --workers 1 (64 connections x 8000 rounds x 1024 bytes; 512000 requests)
+# measured on: head commit de2c552881bf11df27de983cfa6626356fb74a2c (de2c552); head binary sha256 3edfce3b73989caf0d1c3f5187a1039370d35aa29a4ca356be5b6c5bd7735898
+#   base binary sha256 329a860d461845467e4d74c0f6706ae4f2fbe9bd13ac96c33850243c2d0551e4; head binary sha256 3edfce3b73989caf0d1c3f5187a1039370d35aa29a4ca356be5b6c5bd7735898
+#   base source sha256:
+#     LeanIn/Runtime/Basic.lean 3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+#     LeanIn/Runtime/Io.lean 805baafa93fb66cf8334aca69ffb90f4f61219bd27dc406725d0d1f8aeaf6c1e
+#     LeanIn/Sched/Executor.lean be4a92f3e6b07254d79567a212fdbe3d09532256150eec2ab51f0e7aaacdf5c7
+#     LeanIn/Test/Control.lean f79fe8c2bd6cdf696932c41d91cc2f5476f3620bb5b75c34f7a8a61f7d5964fb
+#     LeanIn/Exe/Controls.lean b34cf6caef6db5c2b4a949cfb0d372368b5fdbc524612a3fbcbea7cce22af547
+#   head source sha256:
+#     LeanIn/Runtime/Basic.lean 3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+#     LeanIn/Runtime/Io.lean 805baafa93fb66cf8334aca69ffb90f4f61219bd27dc406725d0d1f8aeaf6c1e
+#     LeanIn/Sched/Executor.lean 5e1ffca5b03088e672adf0a8bafa56ff8b94622e849858a999acd2d28fde253f
+#     LeanIn/Test/Control.lean 90a34a468dcc96986b0f956c53817c1768a165347694856e29d9f824b416dcb8
+#     LeanIn/Exe/Controls.lean b7a3c3c7c5140deb26353fa19fa4255c315630bdc3a9049155f8cca22ba69825
+#   (Test/Control.lean is test-only and Exe/Controls.lean is documentation-only; neither affects the defuncEcho binary.)
+#   client binary sha256 f3acef582dedf49b1c1903e9a59cf8d85e4929967c39102a5ff9b08c33a3dd62; client source bench/echo-client.rs sha256 35d2ccab3641976d118a780a939d8c93cc6ecf54a0da0321e235f1e957e2d118
+# date: 2026-12-20 UTC; start 2026-12-20T01:17:51Z end 2026-12-20T01:17:56Z; host guanyin (shared host)
+# host shape: shared host guanyin; kernel 6.18.68; NixOS 27.05 (Axolotl); AMD Ryzen 9 7950X3D 16-Core Processor;
+#   32 online logical CPUs; 124.9 GiB RAM (MemTotal 130,977,068 kB); loopback 127.0.0.1; no CPU pinning; no cloud worker created, reused or deleted.
+# tools: rustc /nix/store/y5xlpz5g3vvg6xm0brsp7s0h7hjld4zp-rust-default-1.103.0-nightly-2026-12-19/bin/rustc (rustc 1.103.0-nightly (f80689d74 2026-12-18)); perf /nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9nyv0w5-perf-linux-7.3.9/bin/perf (perf version 7.3.9, perf_event_paranoid=2); valgrind 3.27.1 /nix/store/px7wv2vfgzjagdqx2709qx5v9167gyj1-valgrind-3.27.1/bin/valgrind; callgrind_annotate 3.27.1; Lean 4.35.0 (leanprover/lean4:v4.35.0; commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc); nix 2.35.6; Python 3.13.18. No Node or Tokio measurement was run for P280.
+# build state: base clean archive of f6d09da (no .git or .lake before build; nix develop -c lake build defuncEcho controls -> Build completed successfully (149 jobs), exit 0; base defuncEcho sha256 329a860d461845467e4d74c0f6706ae4f2fbe9bd13ac96c33850243c2d0551e4);
+#   head clean archive of de2c552 (no .git or .lake before build; nix develop -c lake build defuncEcho controls -> Build completed successfully (149 jobs), exit 0; head defuncEcho sha256 3edfce3b73989caf0d1c3f5187a1039370d35aa29a4ca356be5b6c5bd7735898);
+#   compiled client built from base bench/echo-client.rs with the pinned rustc (sha256 f3acef582dedf49b1c1903e9a59cf8d85e4929967c39102a5ff9b08c33a3dd62; source sha256 35d2ccab3641976d118a780a939d8c93cc6ecf54a0da0321e235f1e957e2d118); no warmed .lake was cited.
+# task/perf command (clean binary/client and output directory):
+#   bench/results/c275-profile-harness-3bd6967.sh perf head-perf-async-w1 29205 64 8000 1 async /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client "/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9nyv0w5-perf-linux-7.3.9/bin/perf" /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/perf
+# perf record command shape:
+#   "/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9nyv0w5-perf-linux-7.3.9/bin/perf" record -e cpu-clock -F 999 -o /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/perf/head-perf-async-w1.data -- /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho 29205 async --workers 1 ; /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client 127.0.0.1 29205 64 8000 1024
+# ready: 1 client-rc: 0 perf-record-rc: 143
+# loadBefore: 22.13 15.72 14.43 loadAfter: 21.32 15.66 14.42
+# event: software cpu-clock:u -F 999; # Samples: 794 of event 'cpu-clock:u'; # Event count (approx.): 794794794
+# client record: client|rounds=512000|elapsedUs=4335329|rps=118099.4
+# bucket shares (c275-buckets.py perf; user-space self-time percentages of the listed symbol rows):
+#   SAMPLES=# Samples: 794  of event 'cpu-clock:u'
+#   EVENT=# Event count (approx.): 794794794
+#   LISTED_PCT=100.15
+#   BUCKET|heap/refcount/GC|pct=19.91%|listed_share=19.88%|symbols=20
+#   BUCKET|locks/syscalls|pct=37.29%|listed_share=37.23%|symbols=13
+#   BUCKET|scheduler/executor|pct=0.64%|listed_share=0.64%|symbols=4
+#   BUCKET|loop/libuv/FFI|pct=30.82%|listed_share=30.77%|symbols=56
+#   BUCKET|other|pct=11.49%|listed_share=11.47%|symbols=19
+# top bucket rows (first 12):
+#   SYMBOL|locks/syscalls|28.46%|__syscall_cancel_arch_end
+#   SYMBOL|other|4.91%|__memmove_avx512_unaligned_erms
+#   SYMBOL|heap/refcount/GC|3.53%|mi_free
+#   SYMBOL|loop/libuv/FFI|3.40%|apply_submits
+#   SYMBOL|heap/refcount/GC|2.64%|lean_free_object
+#   SYMBOL|locks/syscalls|2.52%|pthread_mutex_lock@@GLIBC_2.2.5
+#   SYMBOL|heap/refcount/GC|2.02%|lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)
+#   SYMBOL|heap/refcount/GC|2.02%|lean_alloc_small_object_core
+#   SYMBOL|loop/libuv/FFI|2.02%|np_uv_ctx_writev_t
+#   SYMBOL|heap/refcount/GC|1.89%|mi_malloc
+#   SYMBOL|locks/syscalls|1.76%|read
+#   SYMBOL|heap/refcount/GC|1.64%|lean_dec_ref_cold
+# scope/limits: perf_event_paranoid=2; user-space cpu-clock with -F 999, no callgraph, no kernel stacks, server process only;
+#   full symbol report from `perf report --stdio --no-children --percent-limit 0 --sort symbol -i <data>` below;
+#   perf self-time shares are not paired ratios; shared host load noted above; loopback only; no cloud worker;
+#   sampled shares are indicative and are not used as a timing threshold; no Node/Tokio sweep was run.
+[ perf record: Woken up 1 times to write data ]
+[ perf record: Captured and wrote 0.034 MB /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/perf/head-perf-async-w1.data (794 samples) ]
+client|rounds=512000|elapsedUs=4335329|rps=118099.4
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 794  of event 'cpu-clock:u'
+# Event count (approx.): 794794794
+#
+# Overhead  Symbol                                                                                                                                                                     IPC   [IPC Coverage]
+# ........  .........................................................................................................................................................................  ....................
+#
+    28.46%  [.] __syscall_cancel_arch_end                                                                                                                                              -      -            
+     4.91%  [.] __memmove_avx512_unaligned_erms                                                                                                                                        -      -            
+     3.53%  [.] mi_free                                                                                                                                                                -      -            
+     3.40%  [.] apply_submits                                                                                                                                                          -      -            
+     2.64%  [.] lean_free_object                                                                                                                                                       -      -            
+     2.52%  [.] pthread_mutex_lock@@GLIBC_2.2.5                                                                                                                                        -      -            
+     2.02%  [.] lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)                                                                                                   -      -            
+     2.02%  [.] lean_alloc_small_object_core                                                                                                                                           -      -            
+     2.02%  [.] np_uv_ctx_writev_t                                                                                                                                                     -      -            
+     1.89%  [.] mi_malloc                                                                                                                                                              -      -            
+     1.76%  [.] read                                                                                                                                                                   -      -            
+     1.64%  [.] lean_dec_ref_cold                                                                                                                                                      -      -            
+     1.51%  [.] __GI___libc_write                                                                                                                                                      -      -            
+     1.51%  [.] lean_apply_1                                                                                                                                                           -      -            
+     1.51%  [.] np_ctx_raw_take_t                                                                                                                                                      -      -            
+     1.39%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Conn_deliverOn                                                                                                 -      -            
+     1.39%  [.] uv__io_poll                                                                                                                                                            -      -            
+     1.39%  [.] uv__write                                                                                                                                                              -      -            
+     1.13%  [.] cfree@GLIBC_2.2.5                                                                                                                                                      -      -            
+     1.13%  [.] lean_alloc_object                                                                                                                                                      -      -            
+     1.13%  [.] syscall                                                                                                                                                                -      -            
+     1.01%  [.] uv__try_write.isra.6                                                                                                                                                   -      -            
+     0.88%  [.] malloc                                                                                                                                                                 -      -            
+     0.88%  [.] uv__io_feed                                                                                                                                                            -      -            
+     0.76%  [.] _mi_malloc_generic(mi_theap_s*, unsigned long, unsigned long, mi_page_s**)                                                                                             -      -            
+     0.76%  [.] lp_leanin_LeanIn_Runtime_Io_sendAllRaw                                                                                                                                 -      -            
+     0.76%  [.] lp_leanin___private_Init_While_0__repeatM_erased___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_dispatch_spec__0___redArg                                   -      -            
+     0.76%  [.] np_ctx_raw_register_t                                                                                                                                                  -      -            
+     0.76%  [.] np_route_cell_acquire                                                                                                                                                  -      -            
+     0.76%  [.] push_submit                                                                                                                                                            -      -            
+     0.76%  [.] uv__stream_io                                                                                                                                                          -      -            
+     0.76%  [.] uv_is_closing                                                                                                                                                          -      -            
+     0.63%  [.] __GI___pthread_mutex_unlock_usercnt                                                                                                                                    -      -            
+     0.63%  [.] lean_apply_2                                                                                                                                                           -      -            
+     0.63%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone___lam__0                                                                                           -      -            
+     0.63%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_recvRawGeneral                                                                                              -      -            
+     0.63%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_registerRawCtx                                                                                              -      -            
+     0.63%  [.] on_write                                                                                                                                                               -      -            
+     0.63%  [.] uv__epoll_ctl_prep                                                                                                                                                     -      -            
+     0.63%  [.] uv__read                                                                                                                                                               -      -            
+     0.50%  [.] __libc_malloc2                                                                                                                                                         -      -            
+     0.50%  [.] _int_malloc                                                                                                                                                            -      -            
+     0.50%  [.] _mi_page_retire(mi_page_s*)                                                                                                                                            -      -            
+     0.50%  [.] drain_events                                                                                                                                                           -      -            
+     0.50%  [.] lean::fix_args(lean_object*, unsigned int, lean_object* const*)                                                                                                        -      -            
+     0.50%  [.] lean_array_push                                                                                                                                                        -      -            
+     0.50%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_opDone                                                                                                      -      -            
+     0.50%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone                                                                                                    -      -            
+     0.50%  [.] uv__epoll_ctl_flush                                                                                                                                                    -      -            
+     0.50%  [.] uv__hrtime                                                                                                                                                             -      -            
+     0.38%  [.] _int_free_chunk                                                                                                                                                        -      -            
+     0.38%  [.] epoll_pwait                                                                                                                                                            -      -            
+     0.38%  [.] lean_io_result_mk_ok                                                                                                                                                   -      -            
+     0.38%  [.] lean_st_ref_get                                                                                                                                                        -      -            
+     0.38%  [.] lp_leanin___private_LeanIn_Exe_DefuncEcho_0__amEcho_____stateStep__s1___at___00amEcho_step___at___00amEcho_run___at___00acceptLoop_spec__7_spec__14_spec__34           -      -            
+     0.38%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume                                                                                                   -      -            
+     0.38%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_recvRawTicket___lam__0                                                                                      -      -            
+     0.38%  [.] on_read                                                                                                                                                                -      -            
+     0.38%  [.] uv__write_callbacks                                                                                                                                                    -      -            
+     0.38%  [.] uv_write2                                                                                                                                                              -      -            
+     0.25%  [.] _int_free_create_chunk                                                                                                                                                 -      -            
+     0.25%  [.] _int_free_merge_chunk                                                                                                                                                  -      -            
+     0.25%  [.] alloc_cb                                                                                                                                                               -      -            
+     0.25%  [.] ctx_owner_check                                                                                                                                                        -      -            
+     0.25%  [.] l_Int_toNat                                                                                                                                                            -      -            
+     0.25%  [.] lp_leanin_LeanIn_Sched_Executor_takeOwnerPoll___redArg                                                                                                                 -      -            
+     0.25%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome                                                                                     -      -            
+     0.25%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_recvRawTicket                                                                                               -      -            
+     0.25%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx                                                                                           -      -            
+     0.25%  [.] mi_bin(unsigned long)                                                                                                                                                  -      -            
+     0.25%  [.] push_ev                                                                                                                                                                -      -            
+     0.25%  [.] uv__async_io                                                                                                                                                           -      -            
+     0.25%  [.] uv__check_before_write                                                                                                                                                 -      -            
+     0.25%  [.] uv_async_send                                                                                                                                                          -      -            
+     0.25%  [.] uv_mutex_lock                                                                                                                                                          -      -            
+     0.13%  [.] __vdso_clock_gettime                                                                                                                                                   -      -            
+     0.13%  [.] _dl_relocate_object_no_relro                                                                                                                                           -      -            
+     0.13%  [.] _init_l_Lean_PersistentHashMap_empty___at___00Lean_Meta_Grind_EMatch_instInhabitedState_default_spec__1___redArg___closed__0                                           -      -            
+     0.13%  [.] l_ByteArray_findIdx_x3f_loop___at___00__private_Lean_Data_Trie_0__Lean_Data_Trie_upsert_loop_spec__0                                                                   -      -            
+     0.13%  [.] l_Lean_Parser_epsilonInfo___lam__0___boxed                                                                                                                             -      -            
+     0.13%  [.] l___private_Lean_Elab_Print_0__Lean_Elab_Command_elabPrintSig___regBuiltin_Lean_Elab_Command_elabPrintSig__1                                                           -      -            
+     0.13%  [.] lean_copy_expand_array                                                                                                                                                 -      -            
+     0.13%  [.] lean_dec_ref_known                                                                                                                                                     -      -            
+     0.13%  [.] lean_io_mono_nanos_now                                                                                                                                                 -      -            
+     0.13%  [.] lean_mark_mt                                                                                                                                                           -      -            
+     0.13%  [.] lp_leanin_LeanIn_Runtime_Io_recvRaw                                                                                                                                    -      -            
+     0.13%  [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg                                           -      -            
+     0.13%  [.] lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg                                                             -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Exe_DefuncEcho_0__amEcho_____stateStep__s0___at___00amEcho_step___at___00amEcho_run___at___00acceptLoop_spec__7_spec__14_spec__35___lam__0  -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ConnImpl_joinPush___lam__1___boxed                                                                             -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Conn_specImpl___lam__0___boxed                                                                                 -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_currentCarrierLoop_x3f                                                                                      -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_dispatch                                                                                                    -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_freshTicket                                                                                                 -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_TableRef_atomically___redArg___lam__0                                                                          -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_defaultLoopMirrors                                                                                             -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease                                                                                            -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg                                                                                      -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg                                                                              -      -            
+     0.13%  [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg                                                                               -      -            
+     0.13%  [.] np_atomic_u64_increment_checked                                                                                                                                        -      -            
+     0.13%  [.] np_atomic_u64_load_acquire                                                                                                                                             -      -            
+     0.13%  [.] np_uv_ctx_run_once_timeout                                                                                                                                             -      -            
+     0.13%  [.] np_uv_ctx_take_t                                                                                                                                                       -      -            
+     0.13%  [.] pthread_mutex_unlock@@GLIBC_2.2.5                                                                                                                                      -      -            
+     0.13%  [.] pthread_mutex_unlock@plt                                                                                                                                               -      -            
+     0.13%  [.] read@plt                                                                                                                                                               -      -            
+     0.13%  [.] unlink_chunk.isra.0                                                                                                                                                    -      -            
+     0.13%  [.] uv__metrics_update_idle_time                                                                                                                                           -      -            
+     0.13%  [.] uv__run_check                                                                                                                                                          -      -            
+     0.13%  [.] uv__write_req_finish                                                                                                                                                   -      -            
+     0.13%  [.] uv_timer_stop                                                                                                                                                          -      -            
+
+
+#
+# (Tip: To collect Processor Trace with samples use perf record -e '{intel_pt//,cycles}' ; perf script --call-trace or --insn-trace --xed -F +ipc (remove --xed if no xed))
+#
+
+# Raw scratch paths (external to the repository; not committed): /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/perf/head-perf-async-w1.data,
+#   /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/perf/head-perf-async-w1.report.txt, /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/perf/head-perf-async-w1.buckets.txt, /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/perf/head-perf-async-w1.server.log, /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/perf/perf-records.txt
+#   clean archive roots: /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da, /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552.

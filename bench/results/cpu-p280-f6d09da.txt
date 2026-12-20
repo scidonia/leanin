@@ -1,0 +1,60 @@
+# CPU-time probe raw stream for P280 (shared-executor inject-cell hot/cold split) — clean-build measurements
+# measured base: f6d09dae536d347972850f9231f586212bb702a4 (f6d09da); base binary sha256 329a860d461845467e4d74c0f6706ae4f2fbe9bd13ac96c33850243c2d0551e4
+# measured head: de2c552881bf11df27de983cfa6626356fb74a2c (de2c552); head binary sha256 3edfce3b73989caf0d1c3f5187a1039370d35aa29a4ca356be5b6c5bd7735898
+# base source sha256:
+#     LeanIn/Runtime/Basic.lean 3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+#     LeanIn/Runtime/Io.lean 805baafa93fb66cf8334aca69ffb90f4f61219bd27dc406725d0d1f8aeaf6c1e
+#     LeanIn/Sched/Executor.lean be4a92f3e6b07254d79567a212fdbe3d09532256150eec2ab51f0e7aaacdf5c7
+#     LeanIn/Test/Control.lean f79fe8c2bd6cdf696932c41d91cc2f5476f3620bb5b75c34f7a8a61f7d5964fb
+#     LeanIn/Exe/Controls.lean b34cf6caef6db5c2b4a949cfb0d372368b5fdbc524612a3fbcbea7cce22af547
+# head source sha256:
+#     LeanIn/Runtime/Basic.lean 3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+#     LeanIn/Runtime/Io.lean 805baafa93fb66cf8334aca69ffb90f4f61219bd27dc406725d0d1f8aeaf6c1e
+#     LeanIn/Sched/Executor.lean 5e1ffca5b03088e672adf0a8bafa56ff8b94622e849858a999acd2d28fde253f
+#     LeanIn/Test/Control.lean 90a34a468dcc96986b0f956c53817c1768a165347694856e29d9f824b416dcb8
+#     LeanIn/Exe/Controls.lean b7a3c3c7c5140deb26353fa19fa4255c315630bdc3a9049155f8cca22ba69825
+#   (Test/Control.lean is test-only and Exe/Controls.lean is documentation-only; neither affects the defuncEcho binary.)
+# client binary sha256 f3acef582dedf49b1c1903e9a59cf8d85e4929967c39102a5ff9b08c33a3dd62; client source bench/echo-client.rs sha256 35d2ccab3641976d118a780a939d8c93cc6ecf54a0da0321e235f1e957e2d118
+# date: 2026-12-20 UTC; CPU-time probe window 01:18:29Z-01:18:44Z; host guanyin (shared host)
+# host shape: shared host guanyin; kernel 6.18.68; NixOS 27.05 (Axolotl); AMD Ryzen 9 7950X3D 16-Core Processor;
+#   32 online logical CPUs; 124.9 GiB RAM (MemTotal 130,977,068 kB); loopback 127.0.0.1; no CPU pinning; no cloud worker created, reused or deleted.
+# tools: rustc /nix/store/y5xlpz5g3vvg6xm0brsp7s0h7hjld4zp-rust-default-1.103.0-nightly-2026-12-19/bin/rustc (rustc 1.103.0-nightly (f80689d74 2026-12-18)); perf /nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9nyv0w5-perf-linux-7.3.9/bin/perf (perf version 7.3.9, perf_event_paranoid=2); valgrind 3.27.1 /nix/store/px7wv2vfgzjagdqx2709qx5v9167gyj1-valgrind-3.27.1/bin/valgrind; callgrind_annotate 3.27.1; Lean 4.35.0 (leanprover/lean4:v4.35.0; commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc); nix 2.35.6; Python 3.13.18. No Node or Tokio measurement was run for P280.
+# build state: base clean archive of f6d09da (no .git or .lake before build; nix develop -c lake build defuncEcho controls -> Build completed successfully (149 jobs), exit 0; base defuncEcho sha256 329a860d461845467e4d74c0f6706ae4f2fbe9bd13ac96c33850243c2d0551e4);
+#   head clean archive of de2c552 (no .git or .lake before build; nix develop -c lake build defuncEcho controls -> Build completed successfully (149 jobs), exit 0; head defuncEcho sha256 3edfce3b73989caf0d1c3f5187a1039370d35aa29a4ca356be5b6c5bd7735898);
+#   compiled client built from base bench/echo-client.rs with the pinned rustc (sha256 f3acef582dedf49b1c1903e9a59cf8d85e4929967c39102a5ff9b08c33a3dd62; source sha256 35d2ccab3641976d118a780a939d8c93cc6ecf54a0da0321e235f1e957e2d118); no warmed .lake was cited.
+# workload: 64 connections x 2000 rounds per connection = 128000 requests x 1024 bytes, compiled client.
+# probe: server CPU read from /proc/<pid>/task/*/stat before and after the client phase; client CPU from
+#   resource.getrusage(RUSAGE_CHILDREN) delta; one CPU| row per worker count with wall, server/client CPU,
+#   client record, load before/after and rcs.
+# exact commands (clean binaries/client; recorded runs used the same arguments and ports):
+#   python3 bench/results/c275-cpu-probe.py base-cpu-async-w1 29301 64 2000 1024 1 async /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+#   python3 bench/results/c275-cpu-probe.py base-cpu-async-w2 29302 64 2000 1024 2 async /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+#   python3 bench/results/c275-cpu-probe.py base-cpu-async-w4 29303 64 2000 1024 4 async /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+#   python3 bench/results/c275-cpu-probe.py base-cpu-async-w8 29304 64 2000 1024 8 async /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+#   python3 bench/results/c275-cpu-probe.py head-cpu-async-w1 29305 64 2000 1024 1 async /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+#   python3 bench/results/c275-cpu-probe.py head-cpu-async-w2 29306 64 2000 1024 2 async /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+#   python3 bench/results/c275-cpu-probe.py head-cpu-async-w4 29307 64 2000 1024 4 async /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+#   python3 bench/results/c275-cpu-probe.py head-cpu-async-w8 29308 64 2000 1024 8 async /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+# load ranges (1/5/15-minute from recorded loadBefore/loadAfter): base 16.06-16.68 / 15.06-15.16 / 14.27-14.30; head 14.98-16.06 / 14.86-15.06 / 14.21-14.27.
+# limits: shared host with other jobs active; single-session CPU probe readings, not paired ratios and not
+#   a timing threshold; throughput is not claimed from a single session; loopback only; no cloud worker;
+#   no Node/Tokio sweep was run.
+#
+# raw rows exactly as captured:
+# --- base ---
+CPU|label=base-cpu-async-w1|port=29301|conns=64|rounds=2000|payload=1024|workers=1|mode=async|server=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho|client=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client|loadBefore=16.68 15.16 14.30|loadAfter=16.68 15.16 14.30|wall_s=0.880|server_cpu_s=0.570|client_cpu_s=0.733|client_rc=0|client=client|rounds=128000|elapsedUs=879308|rps=145569.1
+CPU|label=base-cpu-async-w2|port=29302|conns=64|rounds=2000|payload=1024|workers=2|mode=async|server=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho|client=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client|loadBefore=16.68 15.16 14.30|loadAfter=16.68 15.16 14.30|wall_s=1.370|server_cpu_s=1.470|client_cpu_s=0.765|client_rc=0|client=client|rounds=128000|elapsedUs=1369293|rps=93478.9
+CPU|label=base-cpu-async-w4|port=29303|conns=64|rounds=2000|payload=1024|workers=4|mode=async|server=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho|client=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client|loadBefore=16.68 15.16 14.30|loadAfter=16.06 15.06 14.27|wall_s=1.581|server_cpu_s=2.570|client_cpu_s=0.801|client_rc=0|client=client|rounds=128000|elapsedUs=1580507|rps=80986.7
+CPU|label=base-cpu-async-w8|port=29304|conns=64|rounds=2000|payload=1024|workers=8|mode=async|server=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho|client=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client|loadBefore=16.06 15.06 14.27|loadAfter=16.06 15.06 14.27|wall_s=1.988|server_cpu_s=4.780|client_cpu_s=0.802|client_rc=0|client=client|rounds=128000|elapsedUs=1986662|rps=64429.7
+# --- head ---
+CPU|label=head-cpu-async-w1|port=29305|conns=64|rounds=2000|payload=1024|workers=1|mode=async|server=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho|client=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client|loadBefore=16.06 15.06 14.27|loadAfter=16.06 15.06 14.27|wall_s=0.822|server_cpu_s=0.540|client_cpu_s=0.694|client_rc=0|client=client|rounds=128000|elapsedUs=821178|rps=155873.7
+CPU|label=head-cpu-async-w2|port=29306|conns=64|rounds=2000|payload=1024|workers=2|mode=async|server=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho|client=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client|loadBefore=16.06 15.06 14.27|loadAfter=15.50 14.96 14.24|wall_s=1.309|server_cpu_s=1.320|client_cpu_s=0.795|client_rc=0|client=client|rounds=128000|elapsedUs=1308061|rps=97854.7
+CPU|label=head-cpu-async-w4|port=29307|conns=64|rounds=2000|payload=1024|workers=4|mode=async|server=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho|client=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client|loadBefore=15.50 14.96 14.24|loadAfter=15.50 14.96 14.24|wall_s=1.463|server_cpu_s=2.390|client_cpu_s=0.775|client_rc=0|client=client|rounds=128000|elapsedUs=1462363|rps=87529.6
+CPU|label=head-cpu-async-w8|port=29308|conns=64|rounds=2000|payload=1024|workers=8|mode=async|server=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho|client=/home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client|loadBefore=15.50 14.96 14.24|loadAfter=14.98 14.86 14.21|wall_s=2.246|server_cpu_s=5.160|client_cpu_s=0.925|client_rc=0|client=client|rounds=128000|elapsedUs=2245398|rps=57005.5
+# --- derived server CPU per request (server_cpu_s / 128000 * 1e6, us/request) ---
+#   w1: base 4.45, head 4.22
+#   w2: base 11.48, head 10.31
+#   w4: base 20.08, head 18.67
+#   w8: base 37.34, head 40.31
+# (derived from the raw CPU| rows above; single-session values, not paired and not asserted against a threshold)
+# Raw scratch paths (external to the repository; not committed): /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/cpu/cpu-records.txt; clean archive roots /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da, /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552.
