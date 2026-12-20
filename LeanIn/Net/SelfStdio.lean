@@ -10,7 +10,10 @@ public section
 
 The process's own standard streams, adopted through `Runtime.selfStdout`/`Runtime.selfStdin`, driven as a
 line protocol over the shared `ConnectedStream` dictionary (`Pipe.connectedStream`) and the buffered line read
-(`BufReader.readLine`).
+(`BufReader.readLine`). Because that dictionary is `Pipe.connectedStream`, its optional write-side finish (`ConnectedStream.finish?`/`ConnectedStream.finish`) is present on adopted
+self-stdio ends, but every adopted self-stdio `Conn` end (`selfStdout`/`selfStdin`/`selfStderr`) is finish-incapable by construction regardless of descriptor kind: `Runtime.Io.shutdown` returns the typed capability refusal
+`connFinishUnsupportedError` (`Io: the connection does not support a write-side finish`, matched by `isConnFinishUnsupported`) before any lifecycle-state change or native `uv_shutdown` submission, and through
+`ConnectedStream.finish` it surfaces as `FinishError.stream` carrying that typed `IO.Error`. The refusal leaves the connection unchanged, so ordinary I/O remains subject to each adopted descriptor's own direction (per adopted descriptor), and `close` completes full release; finish never reaches a native `ENOTSOCK` error or the shim's `SUB_CLOSE` drain path.
 
 **Whole-send write.** `sendWhole` is one `stream.write` of the whole buffer over any `ConnectedStream IO.Error α`.
 A carrier that accepts fewer bytes than the buffer's length is refused with the typed voice built by

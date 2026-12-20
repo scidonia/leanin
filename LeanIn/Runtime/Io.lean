@@ -911,6 +911,33 @@ private def LiveProcess.needsCleanupKill (p : LiveProcess) : Bool :=
         (p.cleanup.attempts == 0 || p.cleanup.retryWanted)
   | _ => false
 
+/-- The write-side shutdown state of one connection's lifecycle: no shutdown has been submitted, one shared
+completion cell is pending or retained for its attempt generation, or a native shutdown failure is stored for
+later callers. -/
+private inductive ShutdownPhase where
+  /-- No shutdown has been submitted yet; a caller may submit one. -/
+  | open
+  /-- A shutdown submission is in flight, or already completed and retained on its shared cell; `gen` is the
+  attempt generation whose completion or refusal may change this phase. -/
+  | inFlight (gen : Nat) (cell : Task.Join (Except IO.Error Result))
+  /-- A shutdown failed natively; later callers report the stored failure. -/
+  | failed (error : IO.Error)
+
+/-- One connection's lifecycle state, shared by every view of that connection. -/
+private structure ConnLifeState where
+  /-- A close submission has been accepted for this connection. -/
+  closed : Bool := false
+  /-- The write-side shutdown phase. -/
+  shutdown : ShutdownPhase := .open
+  /-- The last shutdown attempt generation; monotone so a stale waiter cannot match a later attempt. -/
+  shutdownGen : Nat := 0
+
+/-- **The per-connection lifecycle cell.** A connection allocates one in `connOf`; a rehomed connection and
+every view of the same connection share it, so all of them observe the same closed bit and the same retained
+shutdown outcome. -/
+private structure ConnLife where
+  state : Std.Mutex ConnLifeState
+
 /-- The loop's table: the operations parked for it, and the connections it accepted with no accept parked to
 receive them. One lock, because the loop thread and the carriers both touch it — and the `stopped` flag lives
 here rather than in a second `IO.Ref` so that the check a registration makes and the sweep a stop makes cannot
@@ -939,6 +966,9 @@ private structure Table where
   /-- Spawn submissions whose result has not arrived yet. Release refuses while one is in flight for the same
   reason it refuses a live child: the submission may already have started a child on the loop thread. -/
   pendingSpawns : List PendingSpawn := []
+  /-- Lifecycle cells of the connections registered on this loop, keyed by full connection id. A completion's
+  cleanup close marks the connection closed through this table, and a rehome moves its entry to the target. -/
+  connLives : List (UInt32 × ConnLife) := []
 
 /-- **A loop table and the lock-free activity mirror over it.** The authoritative table stays under its mutex;
 the mirror word is rewritten from the authoritative state at the end of every locked transaction. Bit 0 says
@@ -1173,6 +1203,118 @@ rather than replacing what is there: a connection installs its route exactly onc
 @[extern "np_route_cell_acquire"] private opaque routeCellAcquire (cell : @& RouteCell) :
   IO (Option Delivery)
 
+/-- **The stable message a closed connection reports.** Connections closed through an accepted close
+submission refuse later finish and awaited send operations with this voice. -/
+def connClosedMessage : String := "Io: the connection is closed"
+
+/-- **The stable closed-connection refusal.** A `userError` carrying `connClosedMessage`, so callers can
+match the stable voice with `isConnClosed`. -/
+def connClosedError : IO.Error := .userError connClosedMessage
+
+/-- Whether `error` is the stable closed-connection refusal reported by `connClosedError`. -/
+def isConnClosed (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => message == connClosedMessage
+  | _ => false
+
+/-- **The stable message a connection with a shut-down write side reports.** A public awaited send refuses
+after shutdown with this voice when no stored native failure is known. -/
+def connWriteClosedMessage : String := "Io: the connection's write side is shut down"
+
+/-- **The stable write-shut-down refusal.** A `userError` carrying `connWriteClosedMessage`, so callers can
+match the stable voice with `isConnWriteClosed`. -/
+def connWriteClosedError : IO.Error := .userError connWriteClosedMessage
+
+/-- Whether `error` is the stable write-shut-down refusal reported by `connWriteClosedError`. -/
+def isConnWriteClosed (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => message == connWriteClosedMessage
+  | _ => false
+
+/-- **The stable message a finish-incapable connection reports.** `Io.shutdown` refuses with this voice for ends
+withheld by explicit capability policy — managed process stdio ends and all adopted self-stdio ends, any kind —
+before native shutdown: close-after-finish on write-only/non-socket ends can hang in `c/netuv.c` SUB_CLOSE, so early refusal keeps close full release. -/
+def connFinishUnsupportedMessage : String :=
+  "Io: the connection does not support a write-side finish"
+
+/-- **The stable finish-incapable refusal.** A `userError` carrying `connFinishUnsupportedMessage`, so callers
+can match the stable voice with `isConnFinishUnsupported`. -/
+def connFinishUnsupportedError : IO.Error := .userError connFinishUnsupportedMessage
+
+/-- Whether `error` is the stable finish-incapable refusal reported by `connFinishUnsupportedError`. -/
+def isConnFinishUnsupported (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => message == connFinishUnsupportedMessage
+  | _ => false
+
+private def ConnLife.new : IO ConnLife := do
+  pure { state := ← Std.Mutex.new ({} : ConnLifeState) }
+
+/-- Record that a close submission was accepted for this connection. -/
+private def ConnLife.noteClosed (life : ConnLife) : IO Unit :=
+  life.state.atomically do
+    let s ← get
+    if s.closed then pure () else set { s with closed := true }
+
+/-- Record the terminal native shutdown failure for later callers. The first failure is kept, and only the
+in-flight attempt with the matching generation can transition to failed. -/
+private def ConnLife.noteShutdownFailed (life : ConnLife) (gen : Nat) (error : IO.Error) : IO Unit :=
+  life.state.atomically do
+    let s ← get
+    match s.shutdown with
+    | .inFlight current _ =>
+        if current == gen then set { s with shutdown := .failed error } else pure ()
+    | _ => pure ()
+
+/-- Withdraw the in-flight shutdown entry after a pre-submission refusal, restoring the open phase so a
+retry can submit. Only the attempt with the matching generation is withdrawn. -/
+private def ConnLife.clearShutdown (life : ConnLife) (gen : Nat) : IO Unit :=
+  life.state.atomically do
+    let s ← get
+    match s.shutdown with
+    | .inFlight current _ =>
+        if current == gen then set { s with shutdown := .open } else pure ()
+    | _ => pure ()
+
+/-- The refusal a public awaited send reports before submitting: a closed connection refuses with the stable
+closed error; a connection whose write side is shut down reports a stored native failure when one is known and
+otherwise the stable write-closed error. -/
+private def ConnLife.writeRefusal (life : ConnLife) : IO (Option IO.Error) :=
+  life.state.atomically do
+    let s ← get
+    if s.closed then return some connClosedError
+    else
+      match s.shutdown with
+      | .open => return none
+      | .failed error => return some error
+      | .inFlight _ cell =>
+          match ← liftM (Task.Join.value? cell) with
+          | some (.error error) => return some error
+          | _ => return some connWriteClosedError
+
+/-- Register `life` for the full connection `id` under the loop table lock, replacing any entry for that id. -/
+private def TableRef.registerConnLife (loop : TableRef) (id : UInt32) (life : ConnLife) : IO Unit :=
+  loop.atomically do
+    let t ← get
+    set { t with connLives := (id, life) :: t.connLives.filter (fun p => p.1 != id) }
+
+/-- Take the lifecycle registered for connection `id` from the loop table, if any. -/
+private def TableRef.takeConnLife (loop : TableRef) (id : UInt32) : IO (Option ConnLife) :=
+  loop.atomically do
+    let t ← get
+    match t.connLives.find? (fun p => p.1 == id) with
+    | none => return none
+    | some (_, life) =>
+        set { t with connLives := t.connLives.filter (fun p => p.1 != id) }
+        return some life
+
+/-- Note a cleanup close accepted for connection `id`: take its registered lifecycle under the loop table lock,
+then mark it closed after the lock is released. -/
+private def markConnClosedById (loop : TableRef) (id : UInt32) : IO Unit := do
+  match ← loop.takeConnLife id with
+  | some life => life.noteClosed
+  | none => pure ()
+
 /-- A connection from this file's listener. Private: the public `Conn` below is the only type a caller
 sees. -/
 private structure ConnImpl where
@@ -1215,6 +1357,8 @@ private structure ConnImpl where
   only by the pinned spawn path on the three stdio ends; `none` for every other connection, whose behavior is
   unchanged. -/
   owner : Option (Sched.Executor.OwnerToken × Nat) := none
+  /-- The lifecycle shared by every view of this connection: accepted closes and the write-side shutdown state. -/
+  life : ConnLife
   /-- Whether this connection is a direct single-owner view: its raw reads and writes on the owning loop thread
   use the owner-only native direct slot table instead of ticketed general registrations. Private to the view
   `Runtime.serveSingleOwner` hands its body and to `Runtime.serveShared`'s qualified ordinary body; `connOfRehomed`
@@ -1231,6 +1375,10 @@ private structure ConnImpl where
   registration/submission. Set only on a qualified direct view; every other connection leaves the loop unarmed
   so `driveOnce` skips the direct poll entirely. -/
   directArm : Option (BaseIO Unit) := none
+  /-- Whether this connection supports write-side finish (`Io.shutdown`). Managed process stdio ends and all
+  adopted self-stdio ends are withheld by explicit capability policy regardless of descriptor kind; refusing
+  with `connFinishUnsupportedError` before native shutdown keeps close full release where `c/netuv.c` SUB_CLOSE can hang. -/
+  finishCapable : Bool := true
 
 /-- The route an awaited connection completion uses to resume its waiter. The connection-shape condition: only
 a born-pinned carrier-context connection with a published route cell carrying a stop capability takes the
@@ -1422,27 +1570,32 @@ accepted it, and `pinned` whether its completions follow a recorded owner route 
 connection, or a pinned outbound connect). -/
 private def connOf (id : UInt32) (loop : TableRef) (ctx : UInt64 := 0)
     (acceptedLoop : Option Nat := none) (pinned : Bool := false)
-    (owner : Option (Sched.Executor.OwnerToken × Nat) := none) : IO Conn := do
+    (owner : Option (Sched.Executor.OwnerToken × Nat) := none)
+    (finishCapable : Bool := true) : IO Conn := do
   let route ← routeCellNew
-  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop, pinned, owner,
-    false, none, none, none⟩
+  let life ← ConnLife.new
+  loop.registerConnLife id life
+  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop, pinned, owner, life,
+    false, none, none, none, finishCapable⟩
 
 /-- Build a stdio slot's connection from its spawn result word. `0` is the shim's no-connection sentinel for a
 caller-owned inherited descriptor, so no `Conn` is built for that slot. -/
 private def connOfSlot (id : UInt32) (loop : TableRef) (ctx : UInt64 := 0)
-    (acceptedLoop : Option Nat := none) : IO (Option Conn) := do
-  if id == 0 then pure none else pure (some (← connOf id loop ctx acceptedLoop))
+    (acceptedLoop : Option Nat := none) (finishCapable : Bool := true) : IO (Option Conn) := do
+  if id == 0 then pure none else pure (some (← connOf id loop ctx acceptedLoop (finishCapable := finishCapable)))
 
 /-- Build the connection a completed move hands back: it keeps the source connection's published delivery
 route and pinned marker (the original acceptor's owner route), while its slot, loop and accepted-loop owner id
 become the target's. Sharing the route cell is the point: `Conn.deliverOnOwner` on the moved connection must
 still reach the owner that registered the route, not the retargeted loop. -/
 private def connOfRehomed (source : ConnImpl) (id : UInt32) (loop : TableRef)
-    (ctx : UInt64) (acceptedLoop : Option Nat) : Conn :=
+    (ctx : UInt64) (acceptedLoop : Option Nat) : IO Conn := do
   -- A moved connection is never a direct view: it carries the source's published route and pinned marker only,
   -- while the new slot gets a plain non-direct connection for the general path.
-  Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, source.route, acceptedLoop, source.pinned, source.owner,
-    false, none, none, none⟩
+  let _ ← source.loop.takeConnLife source.id
+  loop.registerConnLife id source.life
+  pure (Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, source.route, acceptedLoop, source.pinned, source.owner,
+    source.life, false, none, none, none, source.finishCapable⟩)
 
 /-- **Build a direct single-owner view of an accepted connection.** Private: the view shares the accepted
 connection's slot, identity, loop, context and route cell, and adds the loop owner's thread id and the body's
@@ -1451,6 +1604,12 @@ through `directViewPlan`. -/
 private def connDirectView (source : ConnImpl) (ownerTid : Option Nat)
     (onThrow : IO.Error → IO Unit) (arm : BaseIO Unit) : Conn :=
   Conn.ofImpl { source with direct := true, directOwnerTid := ownerTid, directOnThrow := some onThrow, directArm := some arm }
+
+/-- Record an accepted close for this view's connection: mark its shared lifecycle closed and drop the
+connection's id entry from its loop's table. -/
+private def ConnImpl.noteClosed (ci : ConnImpl) : IO Unit := do
+  ci.life.noteClosed
+  let _ ← ci.loop.takeConnLife ci.id
 
 /-- **Deliver an asynchronous completion to the connection.** When a route is installed, the continuation is
 enqueued through it; otherwise it runs inline on the delivering thread.
@@ -4356,6 +4515,8 @@ private def readDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UI
     (n : Int) : IO Unit := do
   if isDirectTicket ticket then
     directReadDone ctx id ticket n
+    if n < 0 then
+      markConnClosedById loop id
     return
   let taken? ←
     if !(← TableRef.hasReadParked loop) then
@@ -4373,6 +4534,7 @@ private def readDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UI
     | none   => rawResume ctx id .read ticket (.error e)
     if (← npUvCtxCloseT ctx id 0) == 0 then
       throw (IO.userError "Io: the shim refused to close a read-broken connection")
+    markConnClosedById loop id
   else
     -- A delivery with no consumer leaves its bytes in the shim's buffer for the next read, whatever the ticket:
     -- the stream owns the bytes, not the registration that timed out or was withdrawn. Take only when a consumer
@@ -4900,7 +5062,10 @@ private def opDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UInt
   if isDirectTicket ticket then
     -- Direct stamps are used only for writes; a high-bit shutdown completion has no direct slot and is dropped
     -- rather than consulted against the general raw registry.
-    if op == .write then directWriteDone ctx id ticket status
+    if op == .write then
+      directWriteDone ctx id ticket status
+      if status != 0 then
+        markConnClosedById loop id
     return
   let taken? ←
     if (op == .write || op == .shutdown) && !(← TableRef.hasWriteOrShutdownParked loop) then
@@ -4924,6 +5089,7 @@ private def opDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UInt
     if op == .write then
       unless (← npUvCtxCloseT ctx id 0) == 1 do
         throw (IO.userError "Io: the shim refused to close a write-broken connection")
+      markConnClosedById loop id
 
 /-- A signal watch's result: decode the `EV_SIGNAL` record and settle the waiter registered on `waiter` with the
 typed outcome. The waiter's route was stored when it was registered, so the resumed step takes it exactly as a
@@ -7043,7 +7209,8 @@ loop registered by another carrier is woken and applies the adoption itself. A l
 carrier-state is refused before any native work, because nothing would apply the submission; a refused native
 submission is reported, and the shim has released the descriptor by then, raising that release's own failure
 when it could not. Private: `LeanIn.Net.Pipe.End.adopt` is its only caller. -/
-private def adoptPipe (fd : UInt32) (loop : CarrierLoop) : Task.EAsync IO.Error Conn :=
+private def adoptPipe (fd : UInt32) (loop : CarrierLoop) (finishCapable : Bool := true) :
+    Task.EAsync IO.Error Conn :=
   ⟨fun k ctx => do
     -- Until the native submission below, the descriptor is still this caller's, so every pre-submit refusal
     -- closes it exactly once. Closing is itself fallible and the wait must still be settled, so a failed close
@@ -7103,7 +7270,8 @@ private def adoptPipe (fd : UInt32) (loop : CarrierLoop) : Task.EAsync IO.Error 
           (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
             (fun r ctx' => do
               let out ← match r with
-                | .ok (.accepted id) => pure (.ok (← connOf id table loop.nativeHandle))
+                | .ok (.accepted id) =>
+                    pure (.ok (← connOf id table loop.nativeHandle (finishCapable := finishCapable)))
                 | .ok _              =>
                     pure (.error (.userError "Io.adoptPipe: the loop delivered a mismatched completion"))
                 | .error e           => pure (.error e)
@@ -8064,16 +8232,18 @@ route with `Conn.setDelivery` before the body's first step, so polling a group l
 directly is unsupported when the body's continuations must stay on the accepting loop's owner. An ordinary
 `.exclusive` listener keeps the shared route.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
-def tryAccept (l : Listener) : IO (Option Conn) :=
+def tryAccept (l : Listener) : IO (Option Conn) := do
   let li := l.toImpl
-  li.loop.atomically do
+  let id? ← li.loop.atomically do
     let t ← get
     match t.arrived with
     | id :: rest => do
-        let c ← connOf id li.loop li.ctx li.loopId li.route.pinsOwner
         set { t with arrived := rest }
-        return (some c)
+        return (some id)
     | []          => return none
+  match id? with
+  | some id => pure (some (← connOf id li.loop li.ctx li.loopId li.route.pinsOwner))
+  | none    => pure none
 
 /-- A one-shot gate used by the move's cancellation cleanup: the cleanup must not ask the source for the
 rollback/commit answer until the native submission exists (or is known refused), and registration necessarily
@@ -8551,7 +8721,7 @@ def rehome (c : Conn) (target : CarrierLoop) : Task.EAsync IO.Error Conn :=
                                     -- The moved connection keeps the source's published route and pinned marker
                                     -- while its loop and accepted-loop owner id become the target's: a pinned
                                     -- completion still resumes on the original owner lane.
-                                    let moved := connOfRehomed ci id ttable target.handle tid
+                                    let moved ← connOfRehomed ci id ttable target.handle tid
                                     accountRehomeCleanup cleanupId (.ok moved)
                                       { ctx''' with cancel := taskCancel } finalK
                                   else
@@ -8696,7 +8866,9 @@ def recvOnRegistered (c : Conn) (size : UInt64) (onRegistered : IO Unit) :
 completion will arrive — so the primitive closes the connection here, and a shim that refuses the close too is
 raised: the alternative is a connection left open with a step that has ended. -/
 private def closeOnRefusal (c : ConnImpl) (what : String) : IO Unit := do
-  unless (← npUvCtxCloseT c.ctx c.id 0) == 1 do
+  if (← npUvCtxCloseT c.ctx c.id 0) == 1 then
+    c.noteClosed
+  else
     throw (IO.userError s!"Io: the shim refused the cleanup close of connection {c.idx} after {what}")
 
 /-- The outcome of attempting a raw leaf on a direct-view connection. `.taken` means the operation registered
@@ -9218,9 +9390,12 @@ def sleepRaw (schedule : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit
 the shim accepted the submission, `false` when it refused -- a caller that reports a clean close must read it,
 because a refused close left the handle's end unreported.
 **Awaitability:** machine-direct — recognized in-step by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
-def closeRaw (c : Conn) : IO Bool :=
+def closeRaw (c : Conn) : IO Bool := do
   let ci := c.toImpl
-  return (← npUvCtxCloseT ci.ctx ci.id 0) == 1
+  if (← npUvCtxCloseT ci.ctx ci.id 0) == 1 then
+    ci.noteClosed
+    pure true
+  else pure false
 
 /-- **Close a connection a step is done with, loudly.** The cleanup a failed write or an end of stream owes:
 `closeRaw` answers `false` when the loop refuses the submission (the loop is stopped, or its submission queue
@@ -9493,6 +9668,11 @@ def send (c : Conn) (data : ByteArray) : Task.EAsync IO.Error Unit :=
         k (.error e) ctx
         return
     | none => pure ()
+    match ← ci.life.writeRefusal with
+    | some e =>
+        k (.error e) ctx
+        return
+    | none => pure ()
     let ticket ← match ← freshTicket with
       | some t => pure t
       | none =>
@@ -9536,6 +9716,11 @@ def sendAllWithRefusal (c : Conn) (chunks : Array ByteArray) (refusal : IO.Error
         k (.error e) ctx
         return
     | none => pure ()
+    match ← ci.life.writeRefusal with
+    | some e =>
+        k (.error e) ctx
+        return
+    | none => pure ()
     let ticket ← match ← freshTicket with
       | some t => pure t
       | none =>
@@ -9571,8 +9756,39 @@ a caller that reports its own closed identity uses `sendAllWithRefusal`.
 def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
   sendAllWithRefusal c chunks stoppedLoopError
 
+/-- What the lifecycle lock answered to a shutdown request: already closed, a stored failure, an existing
+shared completion cell with its attempt generation to join, or a fresh attempt and cell this caller must
+submit. -/
+private inductive ShutdownPlan where
+  | closed
+  | failed (error : IO.Error)
+  | joinCell (gen : Nat) (cell : Task.Join (Except IO.Error Result))
+  | submit (gen : Nat) (cell : Task.Join (Except IO.Error Result))
+
+/-- **Await the shared shutdown cell.** Every waiter registers on the same cell; the native completion settles
+it once through the loop table. A native failure is stored as the lifecycle's terminal failure only when the
+current in-flight attempt has this waiter's generation. -/
+private def awaitShutdown (life : ConnLife) (gen : Nat) (cell : Task.Join (Except IO.Error Result))
+    (k : Except IO.Error Unit → Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit :=
+  (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+    (fun r ctx' => do
+      match r with
+      | .ok .done => k (.ok ()) ctx'
+      | .ok _ =>
+          life.noteShutdownFailed gen (.userError "Io.Conn.shutdown: the loop delivered a mismatched completion")
+          k (.error (.userError "Io.Conn.shutdown: the loop delivered a mismatched completion")) ctx'
+      | .error error =>
+          life.noteShutdownFailed gen error
+          k (.error error) ctx') ctx
+
 /-- **Shut the write side down.** The shim reports the shutdown's completion; the handle stays open until a
-separate close, so the peer can still send and this end can still receive until that close.
+separate close, so the peer can still send and this end can still receive until that close. The operation is
+idempotent after success: a repeated call joins the retained completion cell without a second native
+submission. A connection closed through an accepted close submission refuses with `connClosedError`, and a
+native failure is stored for later callers. Pre-submission refusals leave the shutdown retryable. A managed
+process stdio connection and an adopted self-stdio connection are finish-incapable: `shutdown` refuses them with
+`connFinishUnsupportedError` before any lifecycle-state change or native submission, so no native shutdown is
+submitted and `Io.close`/`Io.closeWait` afterwards remains full release.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
@@ -9582,31 +9798,53 @@ def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
         k (.error e) ctx
         return
     | none => pure ()
-    let ticket ← match ← freshTicket with
-      | some t => pure t
-      | none =>
-          k (.error (.userError "Io.Conn.shutdown: the registration-ticket space is exhausted")) ctx
-          return
-    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    let route ← ci.awaitedRoute ctx
-    match ← ci.joinPush ctx (resolveItem route cell (.error loopGoneError)) with
-    | none => k (.error loopGoneError) ctx
-    | some jp =>
-      match ← register ci.loop ci.id .shutdown ticket cell jp.push (deferred := jp.deferred) (route := route) with
-      | .error e =>
-          jp.cancel
-          k (.error e) ctx
-      | .ok () =>
-        if (← npUvCtxShutdownT ci.ctx ci.id ticket) == 0 then
-          withdraw ci.loop ci.id .shutdown ticket
-          jp.cancel
-          k (.error (.userError "Io.Conn.shutdown: the loop refused a shutdown submission")) ctx
-        else
-          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
-            (fun r ctx' => k (match r with
-              | .ok .done => .ok ()
-              | .ok _     => .error (.userError "Io.Conn.shutdown: the loop delivered a mismatched completion")
-              | .error e  => .error e) ctx') ctx⟩
+    if !ci.finishCapable then
+      k (.error connFinishUnsupportedError) ctx
+      return
+    let plan ← ci.life.state.atomically do
+      let s ← get
+      if s.closed then return ShutdownPlan.closed
+      else
+        match s.shutdown with
+        | .failed error => return ShutdownPlan.failed error
+        | .inFlight gen cell => return ShutdownPlan.joinCell gen cell
+        | .open =>
+            let cell ← liftM (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+            let gen := s.shutdownGen + 1
+            set { s with shutdown := .inFlight gen cell, shutdownGen := gen }
+            return ShutdownPlan.submit gen cell
+    match plan with
+    | .closed => k (.error connClosedError) ctx
+    | .failed error => k (.error error) ctx
+    | .joinCell gen cell => awaitShutdown ci.life gen cell k ctx
+    | .submit gen cell =>
+        let refuse : IO.Error → IO Unit := fun error => do
+          ci.life.clearShutdown gen
+          let _ ← Task.Join.resolveFirst? cell ctx.resumeShared (.error error)
+          k (.error error) ctx
+        let ticket ← match ← freshTicket with
+          | some t => pure t
+          | none =>
+              refuse (.userError "Io.Conn.shutdown: the registration-ticket space is exhausted")
+              return
+        let route ← ci.awaitedRoute ctx
+        match ← ci.joinPush ctx (resolveItem route cell (.error loopGoneError)) with
+        | none =>
+            refuse loopGoneError
+            return
+        | some jp =>
+          match ← register ci.loop ci.id .shutdown ticket cell jp.push (deferred := jp.deferred) (route := route) with
+          | .error e =>
+              jp.cancel
+              refuse e
+              return
+          | .ok () =>
+            if (← npUvCtxShutdownT ci.ctx ci.id ticket) == 0 then
+              withdraw ci.loop ci.id .shutdown ticket
+              jp.cancel
+              refuse (.userError "Io.Conn.shutdown: the loop refused a shutdown submission")
+              return
+            awaitShutdown ci.life gen cell k ctx⟩
 
 /-- **Close and await the native close acknowledgement.** The shim's close callback is the point at which the
 slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close.
@@ -9643,6 +9881,7 @@ def closeWaitWithRefusal (c : Conn) (refusal : IO.Error) :
           jp.cancel
           k (.error (.userError "Io.Conn.closeWait: the loop refused a close submission")) ctx
         else
+          ci.noteClosed
           (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
             (fun r ctx' => k (match r with
               | .ok .done => .ok ()
@@ -9674,6 +9913,7 @@ def close (c : Conn) : IO Unit := do
   let ci := c.toImpl
   if (← npUvCtxCloseT ci.ctx ci.id 0) == 0 then
     throw (IO.userError "Io.close: the shim refused to close the connection")
+  ci.noteClosed
 
 /-- **Apply the calling thread's loop's queued submissions and run one non-blocking iteration.** A single-carrier
 `Runtime.run` makes the caller the owner of a carrier loop, so an explicit driver inside its program must reach
@@ -9792,9 +10032,9 @@ def processSpawn (file : String) (args : Array String) (cwd : String)
                 else
                   let built : Except IO.Error ProcessHandle ←
                     try
-                      let stdinC ← connOfSlot stdinId table loopCtx acceptedLoop
-                      let stdoutC ← connOfSlot stdoutId table loopCtx acceptedLoop
-                      let stderrC ← connOfSlot stderrId table loopCtx acceptedLoop
+                      let stdinC ← connOfSlot stdinId table loopCtx acceptedLoop (finishCapable := false)
+                      let stdoutC ← connOfSlot stdoutId table loopCtx acceptedLoop (finishCapable := false)
+                      let stderrC ← connOfSlot stderrId table loopCtx acceptedLoop (finishCapable := false)
                       let handle := ProcessHandle.ofImpl
                         { id := id, pid := pid, ctx := loopCtx, table := table, waits := waits,
                           stdinC := stdinC, stdoutC := stdoutC, stderrC := stderrC }
@@ -9967,11 +10207,11 @@ def processSpawnPinned (file : String) (args : Array String) (cwd : String)
                   let built : Except IO.Error ProcessHandle ←
                     try
                       let stdinC ← connOf stdinId table loopCtx (pinned := true)
-                        (owner := some (execToken, ownerIdx))
+                        (owner := some (execToken, ownerIdx)) (finishCapable := false)
                       let stdoutC ← connOf stdoutId table loopCtx (pinned := true)
-                        (owner := some (execToken, ownerIdx))
+                        (owner := some (execToken, ownerIdx)) (finishCapable := false)
                       let stderrC ← connOf stderrId table loopCtx (pinned := true)
-                        (owner := some (execToken, ownerIdx))
+                        (owner := some (execToken, ownerIdx)) (finishCapable := false)
                       let route := discardAdmission wake
                       let ownerRoute := ownerLegRoute wake (ctx.routeAt ownerIdx)
                       let stopPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission := fun it => do
@@ -10091,7 +10331,7 @@ private def adoptSelfStdio (fd : UInt32) (cell : Std.Mutex (Option Conn)) :
         | .error e =>
             k (.error (.userError (selfStdioDuplicateMessage fd.toNat (toString e)))) ctx
         | .ok dup =>
-            (adoptPipe dup loop).step (fun r ctx' => do
+            (adoptPipe dup loop (finishCapable := false)).step (fun r ctx' => do
               match r with
               | .error e =>
                   -- The duplicate is already released: adoptPipe closes it on every pre-submit refusal and the

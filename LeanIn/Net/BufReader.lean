@@ -20,6 +20,10 @@ synchronized.
 `none` means the stream ended with no bytes left to return, including no retained suffix. A read that reaches
 end of stream after collecting some bytes returns those bytes rather than reporting `none`.
 
+A reader over a carrier whose write side was finished by `BufferedWriter.finish` stays readable: finish is a
+write-side half-close that leaves the carrier handle open and never calls `close`, so the retained suffix and
+later reads behave unchanged until the carrier is closed.
+
 A carrier that answers a positive-size read with an empty `some` chunk makes no progress. Rather than spin on
 it, the reader stops there with the bytes it has collected, reporting `none` if it has none. The
 connected-stream contract calls for `none` at end of stream, so this describes only a carrier that violates its

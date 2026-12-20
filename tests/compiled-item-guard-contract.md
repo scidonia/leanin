@@ -213,8 +213,8 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   bracket guarantee, the unchanged limits, and the `withSpawnPinned` unguarded hand-written
   `Async.finallyWith` / raw IO-lift step-`throw` boundary.
 - The `docs/interface.md` awaitability table block (same extraction as `direct-machine-fast-path-contract.sh`
-  `DM6`) has exactly `591` table rows and sha256
-  `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`; its refusal table has exactly `82`
+  `DM6`) has exactly `598` table rows and sha256
+  `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9`; its refusal table has exactly `82`
   rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`. The machine-awaitable
   pinned send addition added the two `LeanIn.Runtime.PinnedConn.sendAsync`/`sendAllAsync` `machine-op` rows
   beside the retained `recvAsync`/`recvWith?` rows and the C225 `LeanIn.Task.Async.finallyWith` row note,
@@ -237,13 +237,20 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   addition adds the one `io` row `LeanIn.Runtime.servePinned`, moving the extraction from the withdrawn
   590-row / `ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f` value to the 591-row /
   `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1` value; the 10 class headings,
-  21 machine-direct rows and 82-row refusal table/hash remain unchanged. CIG4 asserts only
-  the awaitability table count/hash (591 rows,
-  `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`) and the unchanged refusal table
-  (82 rows, `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), measured on 2026-12-18 with
+  21 machine-direct rows and 82-row refusal table/hash remain unchanged. The owner-lane wait-any-of arms
+  addition adds the four awaitability rows `LeanIn.Runtime.Submitted.start` and
+  `LeanIn.Runtime.selectOwner` (`task-op`) and `LeanIn.Runtime.Submitted.take?` and
+  `LeanIn.Runtime.Submitted.waiterCount` (`io`) plus the §4 owner-lane arms prose, moving the extraction
+  from the withdrawn 591-row / `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1` value to
+  the 598-row / `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9` value; the 10 class
+  headings, 21 machine-direct rows and 82-row refusal table/hash remain unchanged. CIG4 asserts only
+  the awaitability table count/hash (598 rows,
+  `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9`) and the unchanged refusal table
+  (82 rows, `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), measured on 2026-12-20 with
   the unchanged extraction command
   `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
-  after the prior 582-row / `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8`,
+  after the withdrawn 591-row / `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`,
+  582-row / `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8`,
   578-row / `0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf`,
   580-row / `51ffd998c7221c760bcf5ebc04aca8963e5b3fd512e68fef59a2b4dc1e7702f4` and
   580-row / `a655a3cd4f5abbbf92310af316b7f8968a4c202d227bb7e1affee3da871d9aaa` pins and the earlier
@@ -308,15 +315,16 @@ setup error, timeout or hang. The external watchdog bounds only unintended hangs
 `git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
 accept the canonical set and reject every near miss, and the retained PR-g row prefix together with the
 interface refusal (`82` rows) table control hold. The interface awaitability table control now pins the
-current 591-row table (`79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`), while that
+current 598-row table (`b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9`), while that
 pre-C224 base carries the historical 573-row table
 (`92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`), so that control also fails there.
 The prior 582-row pin `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8` remains recorded as
 the pre-placement-entry table value, and the prior 576-row pin
 `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d` remains recorded as the
 pre-UDP-control table value; the 2026-12-18 re-pin added the two controlled UDP receive rows, the
-two worker/owner-lane observation rows and the two F246 single-owner direct-path `io` rows, and the
-pinned-lane placement entry re-pin added the eight pinned placement entry rows.
+two worker/owner-lane observation rows and the two F246 single-owner direct-path `io` rows, the
+pinned-lane placement entry re-pin added the eight pinned placement entry rows, and the owner-lane arms
+re-pin added the four submitted/deadline/owner-select rows.
 The scenario's own Then fails with exit 1 because the S2 documentation claims (guard scope, route/cancel-less
 coverage, limits, trusted-base qualification and `Process.lean` bracket qualification) are absent from the
 five owned files, listing each missing claim and file. This is an assertion red, not a skip, setup error,

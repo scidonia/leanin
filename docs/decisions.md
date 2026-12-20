@@ -281,7 +281,7 @@ ______________________________________________________________________
 
 **The register and the TCB are unchanged.** Checked by inspecting calls and import edges rather than by text search. `select`/`join` use `Join.new`/`Join.onReady`/`Join.resolveFirst`/`Join.value?` (a `Std.Mutex` inside `Join`, A1) and `ctx.resume`; `Task/Basic.lean`'s imports are unchanged (`Std`, `LeanIn.Sched.Executor`). `race` uses `Runtime.Leaf.cancel` → `Task.cancel` (`Join.resolveFirst`) + `Hooks.retire`, with no new promise call. `spawn`'s priority uses `Executor.spawnBase`/`submitBase` (a `Std.Mutex` and a `Std.Condvar`), both shipped. No new `IO.Promise` construction, no new `_root_.Task` call path, no new extern, no new import edge into `Std.Async`. D7's register and [`proof-strategy.md`](proof-strategy.md)'s trusted-base table are therefore unchanged, and [`primitive-theory.md`](primitive-theory.md) gains nothing.
 
-**Deferred at this milestone (superseded): heterogeneous `select` and the deadline arm, with their triggers.** The `Sum`-nested/`HList` shape was then deferred until a caller needed to select across handle types (the deferred trigger is W8's multi-carrier surface and a server racing a request against a *typed* deadline). The deadline arm — `select` given a handle a timer resolves — was **W13's**: it needed the clock W13 builds, and a deadline parameter here would have been a clock this milestone did not have. `interface.md` §5 then recorded both as the residual absences. **Superseded:** heterogeneous selection and the timer arm now exist at the task layer: `LeanIn.Runtime.select` over `SelectArm.cell`/`SelectArm.timer` selects heterogeneous `Task.Join` cells and one-shot timer arms mapped into one result type, `LeanIn.Task.Join.waiterCount` exposes retained cell waiters ([VM:251–262](../LeanIn/Runtime/VM.lean#L251-L262), [Basic:1863](../LeanIn/Task/Basic.lean#L1863)), and the persistent-read probe pins the replacement API's bounded-waiter behavior ([tests/persistent-read-probe.md](../tests/persistent-read-probe.md), PR1–PR2); `interface.md` §5 records the current status.
+**Deferred at this milestone (superseded): heterogeneous `select` and the deadline arm, with their triggers.** The `Sum`-nested/`HList` shape was then deferred until a caller needed to select across handle types (the deferred trigger is W8's multi-carrier surface and a server racing a request against a *typed* deadline). The deadline arm — `select` given a handle a timer resolves — was **W13's**: it needed the clock W13 builds, and a deadline parameter here would have been a clock this milestone did not have. `interface.md` §5 then recorded both as the residual absences. **Superseded:** heterogeneous selection and the timer/deadline arms now exist at the task layer: `LeanIn.Runtime.select` over `SelectArm.cell`/`SelectArm.timer`/`SelectArm.submitted`/`SelectArm.deadline` selects heterogeneous `Task.Join` cells, retained `Submitted` operation results, one-shot timer arms and absolute `Clock.now` deadlines mapped into one result type, with the owner-lane `selectOwner` entry returning typed `OwnerArmRefusal` values and one shared atomic consumption claim across `Submitted.take?` and select winners (a submitted ready-barrier arm claims atomically before committing a claimed winner, so a committed submitted winner cannot lose later; a parked callback claims only under `pending`; a lost claim in plain `select` leaves the outcome pending and keeps already-registered or later arms eligible without dropping a ready arm or delivering a duplicate, while a competing `selectOwner` withdraws all its other arms/timers and settles `.spentSubmitted "selectOwner"`; cancelled or losing selectors never consume); `LeanIn.Task.Join.waiterCount` exposes retained cell waiters ([VM:460–464,771–822](../LeanIn/Runtime/VM.lean#L460-L464), [Basic:1955](../LeanIn/Task/Basic.lean#L1955)), the persistent-read probe pins the cell/timer replacement API's bounded-waiter behavior ([tests/persistent-read-probe.md](../tests/persistent-read-probe.md), PR1–PR2), and the owner-lane arms contract pins retained-submission, deadline, refusal and no-loss behavior ([tests/owner-lane-arms-contract.md](../tests/owner-lane-arms-contract.md), OA1–OA9); `interface.md` §5 records the current status.
 
 ______________________________________________________________________
 
@@ -461,6 +461,8 @@ On a ping, the WebSocket layer now starts one pong writer as a spawned child, re
 
 **Later history.** The `LeanIn.Net.WebSocket` client and its `wsClient`/`wsCheck` executables were removed from LeanIn, not ported; `sc-http-lean` independently provides a WebSocket layer. The WebSocket-specific parts of this entry — `WebSocket.connectOver`'s `readSize`, the retained pong and suspended read lease, and the `controls --websocket-pong-stop` evidence — describe that client's design history; the `recvSized?`/`normalizeReadSize` capability and its TCP portion remain LeanIn behavior, while its TLS portion was retired with the TLS client. This entry is kept as design history, not as a description of a current LeanIn surface.
 
+**Later additive optional-capability note: directional finish (issue #284).** This note adds a separate optional write-side half-close capability alongside D26's sized-read and pong decision; it does not rewrite the historical `recvSized?`/WebSocket wording above. `ConnectedStream.finish? : Option (α → Task.EAsync ε Unit) := none` and `PinnedStream.finish? : Option (α → Pinned Unit) := none` are optional trailing fields defaulting to `none`, so existing stream literals stay unchanged. `FinishError ε` is `unsupported | stream (error : ε) | noProgress | closed | busy`; `ConnectedStream.finish : ConnectedStream ε α → α → Task.EAsync (FinishError ε) Unit` maps `none` to `.unsupported` and a carrier error to `.stream`; `PinnedStream.finish : PinnedStream α → α → Pinned (Except (FinishError IO.Error) Unit)` returns `.error .unsupported`, `.error (.stream e)` or `.ok ()` without throwing; `BufferedWriter.finish : BufferedWriter ε α → Task.EAsync (FinishError ε) Unit` admits `.closed`, `.unsupported`, an idempotent `.ok ()`, `.busy` or a stored `.stream`, then drains the buffer through the existing bounded retry (zero acceptance restores the exact unsent suffix and yields `.noProgress`), flushes the carrier and invokes the carrier's `finish?` in that order. An admitted `finish` is write-side half-close only: it never calls `close`, leaves the read side and `BufReader` usable, completes on native/carrier/engine acceptance rather than peer acknowledgement, and is idempotent after success; `close` remains unchanged full release, `write`/`flush` after finish report `WriterError.closed`, and `close` after finish calls the carrier's `close` once with existing failure precedence. The stable helpers `LeanIn.Runtime.connClosedMessage`/`connClosedError`/`isConnClosed` (`Io: the connection is closed`) and `connWriteClosedMessage`/`connWriteClosedError`/`isConnWriteClosed` (`Io: the connection's write side is shut down`) carry the closed and write-shut-down refusals; the finish-capability helpers `connFinishUnsupportedMessage`/`connFinishUnsupportedError`/`isConnFinishUnsupported` carry `Io: the connection does not support a write-side finish`, and a finish-incapable connection refuses `Io.shutdown`/`ConnectedStream.finish` with that voice before any lifecycle-state change or native shutdown, leaving the connection unchanged, so ordinary I/O remains subject to that descriptor's direction (Process managed stdio: parent writes on `Process.stdin`, parent reads on `Process.stdout`/`Process.stderr`; self-stdio: per adopted descriptor), and `close` full release, with no awaitability or §9 MT row. TCP and `Tcp.PinnedClient` (owner-gated first) are finish-capable and report typed `.closed`/`.busy`/`.io`; `PinnedConn` TCP is finish-capable through the owner-gated `PinnedConn.shutdown` with its `IO.Error` outcomes; `Pipe.connectedStream` wires `Runtime.Io.shutdown`, so the Pipe socketpair and Unix endpoints are finish-capable, while Process managed stdio ends (stdin/stdout/stderr, unpinned and pinned spawn) and all self-stdio adopted `Conn` ends are finish-incapable by construction and refuse finish with the typed capability error before any native shutdown, surfacing through `ConnectedStream.finish` as `FinishError.stream`; the refusal leaves them unchanged, so ordinary I/O remains subject to each descriptor's direction, and `close` completes full release. QUIC and TLS are downstream optional-field compositions only, with no reset, `STOP_SENDING`, QUIC or TLS API in LeanIn. The `c/netuv.c` shim is unchanged and its `SUB_CLOSE` drain/read-armed limitation remains documented for finish-capable carriers (a capable peer holding the end open, or a read-armed close racing peer EOF, can miss the close acknowledgement; `close` remains full release everywhere); Process/self-stdio finish is refused before any native shutdown and cannot reach that drain. Evidence is [`tests/connected-stream-finish-contract.md`](../tests/connected-stream-finish-contract.md) `CF1`–`CF13`, with the capable-carrier race staged around at `CF5`/`CF9`/`CF12`, `CF10`/`CF11` pinning the capability refusal and full-release close, and `CF13` pinning a released carrier loop's failed finish and retained `Tcp.shutdown` stopped-loop failure; the three new verbs add only three awaitability rows (`machine-op`, `machine-op`, `pinned`) and no compiler, classifier, `Awaitable` instance or awaitability class (the capability helpers are pure and add no row).
+
 ### D27 — The HTTP server lives in `leanin`'s optional `LeanIn.Http` target, not in `sc-http-lean`'s client package.
 
 **What it is.** The per-connection HTTP/1.1 driver and the handler adapters under `LeanIn/Http/` belong to the `leanin` package. They are built through the optional `LeanIn.Http` Lake library target, which is separate from the default `LeanIn` library because the server layer pulls in the socket stack. The server is not part of `sc-http-lean`'s client package, and no source moves there.
@@ -628,11 +630,11 @@ ______________________________________________________________________
 
 **What it decides.** The 0.20.0 cutover migrates the machine-expressible unpinned programs of the outbound TCP client executable surface — `LeanIn/Exe/TcpClient.lean` and `LeanIn/Exe/StreamContract.lean` — to compiled `async def` machines and retires the transitional `Pinned.race2` combinator with its `tcpClient pinnedrace2` mode and `PRS2` scenario ([tests/tcp-client-contract.md:471–473](../tests/tcp-client-contract.md#L471-L473)). The library `LeanIn/Net/Tcp.lean` and its public signatures and typed error channels are unchanged; the bounded executable surface is the migration target ([tests/dogfood-census-contract.md:371–390](../tests/dogfood-census-contract.md#L371-L390)).
 
-**Raise-family decision.** The machine raise family stays `IO.Error`: `LeanIn.Runtime.VM` defines `IntoRaise`/`OutOfRaise` only for `IO.Error` (`LeanIn/Runtime/VM.lean:429,438`), and `LeanIn.Async.awaitOp` preserves an `EAsync`'s `Except ε α` as the awaited value with a synthesized context that carries no owner-stop capability (`LeanIn/Async.lean:226,240`). Migrated programs therefore declare `IO.Error` families and carry `LeanIn.Net.Error` as a value in `Except LeanIn.Net.Error` results rather than widening the compiler instances for a second raise type.
+**Raise-family decision.** The machine raise family stays `IO.Error`: `LeanIn.Runtime.VM` defines `IntoRaise`/`OutOfRaise` only for `IO.Error` (`LeanIn/Runtime/VM.lean:849,858`), and `LeanIn.Async.awaitOp` preserves an `EAsync`'s `Except ε α` as the awaited value with a synthesized context that carries no owner-stop capability (`LeanIn/Async.lean:226,240`). Migrated programs therefore declare `IO.Error` families and carry `LeanIn.Net.Error` as a value in `Except LeanIn.Net.Error` results rather than widening the compiler instances for a second raise type.
 
 **Pinned, raw and generic residue stays CPS.** Programs needing `PinnedClient`/`connectPinned` owner-stop capability remain CPS under N-PIN; raw stop/cancellation choreography remains under N-CTX/N-CANCEL; generic raise-family consumers and dictionary field implementations remain under N-HET; adapters and harness forms remain under N-API/N-CTX. Every remaining marker line and deliberately resident program in `TcpClient.lean` and `StreamContract.lean` is recorded with its anchors and reason class in the census ([tests/dogfood-census-contract.md:425–496](../tests/dogfood-census-contract.md#L425-L496)); the migrated declarations are the compiled machines named at `LeanIn/Exe/TcpClient.lean:215,238,252,272,290,300,1489` and `LeanIn/Exe/StreamContract.lean:240,256,326`.
 
-**Race2 retirement and replacement.** `Pinned.race2` is deleted, not replaced by a new pinned combinator. The replacement selection API is `LeanIn.Runtime.select` over `SelectArm` cell and timer arms, pinned by [tests/select-contract.md](../tests/select-contract.md) SL1–SL5 and [tests/persistent-read-probe.md](../tests/persistent-read-probe.md) PR1–PR2; the retirement reason is recorded in [tests/tcp-client-contract.md](../tests/tcp-client-contract.md) and the machine spec's race2 section. The absence is pinned by `tests/dogfood-census-contract.sh` DC2 with same-run affirmative and synthetic detector-validity controls.
+**Race2 retirement and replacement.** `Pinned.race2` is deleted, not replaced by a new pinned combinator. The replacement selection API is `LeanIn.Runtime.select` over `SelectArm` cell, timer, retained submitted-operation and absolute-deadline arms (with the owner-lane `selectOwner` entry and one claim-before-pendingWin shared atomic consumption claim across `Submitted.take?` and select winners, so a committed submitted winner cannot lose later and a plain-select lost claim leaves the outcome pending for already-registered or later arms), pinned by [tests/select-contract.md](../tests/select-contract.md) SL1–SL5, [tests/persistent-read-probe.md](../tests/persistent-read-probe.md) PR1–PR2 and [tests/owner-lane-arms-contract.md](../tests/owner-lane-arms-contract.md) OA1–OA9; the retirement reason is recorded in [tests/tcp-client-contract.md](../tests/tcp-client-contract.md) and the machine spec's race2 section. The absence is pinned by `tests/dogfood-census-contract.sh` DC2 with same-run affirmative and synthetic detector-validity controls.
 
 **Census re-pinning.** The census is read over the migrated-surface subset with per-file arms `LeanIn/Exe/TcpClient.lean` 7/5/8/4 and `LeanIn/Exe/StreamContract.lean` 3/3/13/1 (M1/M2/M3a/M3b), totals M1 = 142, M2 = 134, M3a = 518, M3b = 261, sum 1055 ([tests/dogfood-census-contract.md:371–390](../tests/dogfood-census-contract.md#L371-L390)). The two arms are pinned by `DC3` and `DC4`, and the combined subset check is the migrated-surface arm scenario (`DC5`); the total count is pinned by `DC1` with the four same-run affirmative needles and known non-source M2 lines unchanged.
 
@@ -750,15 +752,106 @@ serialized `pthread_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (
 other-platform/ABI claim; scalar Lean Nat payloads and waiter descriptors,
 `-DNATIVE_SYNC_TEST` probe-only build), which is not a C-source proof, not a refinement, not a
 weak-memory proof, not a linearizability or progress/fairness proof, not a concurrent-schedule
-proof, not a Lean/native ABI or compiler/FFI proof and not semaphore or mutex model coverage, and
-discharges none of the eight obligations. Beyond that bounded empirical evidence the model adds
-no C-source proof, no weak-memory or linearizability proof, no semaphore or mutex model and no
-Lean/native ABI or compiler/FFI correspondence; refinement is
+proof, not a Lean/native ABI or compiler/FFI proof; the issue #265 channel trace evidence is
+channel-scoped and is not semaphore or mutex model coverage, while the issue #266 concrete
+semaphore/mutex/waiter model and SWT trace evidence are separate, and the channel trace evidence
+discharges none of the eight obligations. Beyond that bounded empirical evidence the channel model
+adds no C-source proof, no weak-memory or linearizability proof, no semaphore or mutex model of its
+own and no Lean/native ABI or compiler/FFI correspondence; refinement is
 restricted to the capacity-one slice, `CChanStep .destroy` requires an empty wake chain and destroy
 is outside the accepted abstract transition vocabulary, `cChanDestroy` drains only sender/receiver
 list nodes while unlinked nodes remain under cancel/node-destroy/finalizer lifecycle, owner-route
 stopping/per-entry strict cleanup stays outside native `ChanCore`, and all eight obligations remain
 undischarged (`obligationDischarged` remains false).
+
+**Concrete pinned-cell model (issue #270).** The D38 model now also contains a pure-Lean concrete
+sequential model for the private pinned cell's owner/foreign queues in
+`LeanIn/Model/PinnedCellCore.lean` (`State`, `View`, `spec`, `Step`, `apply`, `Trace`, `Inv`),
+covering the owner-only FIFO, inbound foreign FIFO guarded by the submission mutex, owner-only
+foreign backlog, readiness word, depth/taken/prefer counters, closed/destroyed flags and ghost
+ownership ledgers. Its kernel-checked results include `init_inv`, `step_preserves_inv`,
+`trace_preserves_inv`, `step_apply`, `step_refines_spec`, the ownership and lifecycle theorems,
+three reachable witnesses and seven mutation controls; the model assumes single-threaded serialized
+operation as an explicit premise, not an axiom. The standalone design page is
+[18 — Pinned-cell concrete refinement](design/18-pinned-cell-refinement.md), and the issue #270
+test-only C trace driver and temporary Lean differential harness in
+`tests/pinned-cell-core-refinement-contract.md` supply empirical C-to-concrete-model trace
+conformance evidence only on bounded scripted, exhaustive and seeded schedules under single-threaded
+serialized `uv_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (no other-platform/ABI
+claim; `-DPINNED_CELL_TEST` probe-only build). That evidence is not a C-source proof, not a
+refinement, not a weak-memory proof, not a linearizability or progress/fairness proof, not a
+concurrent-schedule proof, not a Lean/native ABI or compiler/FFI proof and not a proof of
+`c/pinned_cell.c`. The D38 assumption and obligation registers are unchanged, and all eight
+obligations remain undischarged (`obligationDischarged` remains false).
+
+**Concrete SPSC model (issue #268).** The D38 model also has a standalone pure-Lean concrete
+sequential model for the lane-handoff SPSC arm/doorbell ring in
+`LeanIn/Model/LaneHandoffSpsc.lean` (`SpscState`, `SpscInv`, `SpscReach`, `spscNew`,
+`spscAttachProducer`, `spscAttachConsumer`, `spscOffer`, `spscCut`/`spscClose`/`spscCancel`,
+`spscTake`, `spscArm`, `spscDrainWake`, `spscReleaseShell`), covering owner precedence, packed
+tail/armed publication and coalesced doorbell wake, close/cancel admission cuts and drain
+settlement, and shell release with kernel-checked invariant preservation, eight reachable witnesses
+and five mutation controls under explicit single-threaded operation-order and ordered-atomic
+assumptions. It has no import edge to `LeanIn.Model.RuntimeContract` and claims no projection or
+refinement relation to the abstract `SpscArmState`/`RingState` models; the D38 assumption and
+obligation registers are unchanged. The standalone design page is
+[17 — Lane-handoff SPSC concrete refinement](design/17-spsc-refinement.md), and the issue #268
+test-only C trace driver and temporary Lean differential harness in
+`tests/spsc-core-refinement-contract.md` supply empirical C-to-concrete-model trace conformance
+evidence only on bounded scripted and deterministic exhaustive/seeded schedules under
+single-threaded ordered-atomic and pinned Lean C ABI assumptions on Linux x86_64 (no
+other-platform/ABI claim; `-DNATIVE_SYNC_TEST` probe-only build). That evidence is not a C-source
+proof, not a refinement, not a weak-memory proof, not a linearizability or progress/fairness proof,
+not a concurrent-schedule proof and not a Lean/native ABI or compiler/FFI proof; all eight
+obligations remain undischarged (`obligationDischarged` remains false).
+**Concrete event-loop seam model (issue #272).** The D38 lower-layer contract also has a standalone
+pure-Lean concrete event-loop capability-seam model in
+[`LeanIn/Model/EventLoopSeam.lean`](../LeanIn/Model/EventLoopSeam.lean), with the design page
+[`docs/design/20-event-loop-seam.md`](design/20-event-loop-seam.md) and the focused fixture
+`tests/event-loop-seam-contract.md`/`tests/event-loop-seam-contract.sh`. It models explicit loop
+phases and iteration, the backend lock, callback record-only under the lock and drain-phase
+settlement, timers over an explicit clock, non-consuming readiness, coalesced cross-thread wake,
+handle close and generation reuse, and a capability mapping/projection into
+`RuntimeContract.CapabilityKind`/`IoSeamState`. Its own closed 12-entry
+`EventLoopAssumptionId`/`seamAssumptionRegister` register is 2 platform guarantees / 7
+implementation duties / 2 adapter assumptions / 1 empirical adaptation cue (2/7/2/1), every entry
+unverified with `no_seam_assumption_discharged`; it is separate from the shared
+`AssumptionId`/`assumptionRegister` 5/4/3 register. Reachable witnesses, refusal theorems and
+mutation controls are kernel-checked with only `propext`, `Classical.choice` and `Quot.sound`;
+the focused fixture's base observation finds the concrete model, register, page and fixture absent
+at `56fa1406853bf388fa41d2b491af3c15d4578075` while recording the pre-existing abstract
+`IoSeamStep` overlap. The design page's bounded decision note retains libuv as one adapter behind
+the backend-neutral capability seam with explicit revisit triggers. Limits: no libuv, OS, backend,
+C-source, Lean/native ABI, compiler/FFI, refinement, weak-memory, linearizability, progress,
+liveness or timing proof claim is made, no seam assumption or shared D38 assumption or obligation
+is discharged, and the 12 trusted-base assumptions, 8 refinement obligations, trusted rows and
+D38 baseline model and contract remain unchanged.
+**Issue #266 concrete semaphore, mutex and waiter model.** The pure Lean concrete model now also
+covers the `sync_core` semaphore, one-permit mutex and waiter-node family (`CSemState`, `CSemInv`,
+`CSemStep`, `CSemReachable`, `cSemProject`): a full-width permit count with base-2^32 cold-limb
+representation (`cSemPermitRepr`, `cSemPermitRepr_roundtrip`, `cSemFullWidth_carry_borrow_witness`),
+a `.waiters` list and node lifecycle with invariant, live-state projection to `SemState`
+(`cSem_initial_project`, `cSemProject_inv`, `cSem_step_refines`, `cSem_reachable_refines`), a
+one-permit mutex slice (`cSemMutexSlice`) with net-count bound and matched/unmatched-release
+witnesses (`cSemMutex_net_count_bound`, `cSemMutex_matched_witness`,
+`cSemMutex_unmatched_release_witness`, `cSemMutex_unmatched_release_two_acquires_witness`), and
+reachable witnesses with nine mutation controls rejected by the same
+`CSemInv`/`CSemModelWellFormed` predicate (`cSemGoodStates_reachable_and_inv`,
+`cSemGoodState_shapes`, `cSemMutants_rejected`) under the explicit single-mutex serialization
+premise. The native one-permit mutex has no owner check or matched-right exclusion and no
+projection to abstract `MutexState` is claimed. The LL4 checker compiles the declarations and
+examples, audits the added public and private theorem axiom dependencies against the allowed
+built-in set with no `sorry` or custom axiom, and asserts a computed concrete-semaphore behavior
+record. The issue #266 test-only C trace driver and temporary Lean differential harness
+([`tests/sync-core-semaphore-waiter-trace-contract.md`](../tests/sync-core-semaphore-waiter-trace-contract.md),
+SWT1–SWT6) add empirical C-to-concrete-model conformance evidence only on bounded scripted and
+deterministic generated traces under single-threaded, serialized `pthread_mutex_t` and pinned Lean
+C ABI assumptions on Linux x86_64 (scalar Lean Nat waiter descriptors, `-DNATIVE_SYNC_TEST`
+probe-only build). It is not a C-source proof, not a refinement, not a weak-memory proof, not a
+global ABI or compiler/FFI correspondence claim, and not a linearizability, progress or fairness
+proof; both the model and trace evidence discharge no obligation, and all eight obligations remain
+undischarged. Related issues: #125, #188, #214, #215, #216, #241, #250, #253, #258, #260, #264,
+#265 and #266.
 
 ______________________________________________________________________
 

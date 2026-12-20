@@ -788,7 +788,7 @@ working tree/index and untracked nonignored files.
   `direct_entry_t` in `c/netuv.c`, `npCtxDirectPoll` in `LeanIn/Runtime/Io.lean`, and `setDelivery` in
   `LeanIn/Runtime/Io.lean` (absent in `c/netuv.c`), plus full-function block hashes for all direct-route
   helper declarations and their caller/dispatch/completion blocks. `A255` codegen/allocation: the protected
-  hashes of `LeanIn/Async.lean` (the merged release/0.26.0 A255 value; the other eight protected files are at
+  hashes of `LeanIn/Async.lean` (the merged release/0.28.0 W283 value; the other eight protected files are at
   their `c4373a6` base hashes, and `LeanIn/Runtime/Basic.lean` is at the E276 digest),
   `LeanIn/Task/Basic.lean`, `LeanIn/Exe/DefuncEcho.lean` (and the remaining protected library/core files). Submission wakes: `uv_async_send` line set in `c/netuv.c`, zero occurrences in
   `LeanIn/Runtime/Io.lean`, and complete function-block hashes for `push_submit` and `np_uv_ctx_writev_t` in
@@ -797,7 +797,7 @@ working tree/index and untracked nonignored files.
   - `c/netuv.c` `uv_async_send`: 23 lines, `1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
   - `c/netuv.c` `direct`: 236 lines, `4fff32526942face3d642c4d142517c3040641840876b8c8bd2cc09a27d36b2f`;
-    `LeanIn/Runtime/Io.lean` `direct`: 212 lines, `9635e425ae4e45172841f16a3be07e71456ddb01c2e68d85119cfff9781e0019`
+    `LeanIn/Runtime/Io.lean` `direct`: 212 lines, `3f584e0f2c5c8af2bb125c1450995310b20d23afcf9f705406a93d57f3085ada`
     (includes the merged D254 doc-comment lines; direct function bodies stay byte-identical).
   - `LeanIn/Runtime/Io.lean` `setDelivery`: 15 lines,
     `bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed`; `c/netuv.c` `setDelivery`: 0 lines.
@@ -848,8 +848,8 @@ working tree/index and untracked nonignored files.
     `.taken` → `.fallback`) fail in both git and no-git modes because these block checks run before the git
     branch.
 * **Protected file hashes.** The SHA-256 digest of each file equals its pinned digest (eight equal the
-  `c4373a6` base digest; `LeanIn/Async.lean` is pinned at the merged `release/0.26.0` A255 digest
-  `8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7`, and L256 does not modify it;
+  `c4373a6` base digest; `LeanIn/Async.lean` is pinned at the merged `release/0.28.0` W283 digest
+  `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`, and L256 does not modify it;
   `LeanIn/Runtime/Basic.lean` is pinned at the E276 digest
   `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`):
   `LeanIn/Runtime/Basic.lean` `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`;
@@ -857,10 +857,10 @@ working tree/index and untracked nonignored files.
   `LeanIn/Sched/OwnerCell.lean` `cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5`;
   `LeanIn/Sched/Pool.lean` `739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804`;
   `LeanIn/Runtime/Driver.lean` `b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc`;
-  `LeanIn/Async.lean` `8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7`;
+  `LeanIn/Async.lean` `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`;
   `LeanIn/Task/Basic.lean` `b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388`;
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;
-  `c/pinned_cell.c` `3e26dd2b34e1e2cfceed2d3cb544b78820ea98f93c4e297c3692164ae5466d2f`;
+  `c/pinned_cell.c` `3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60`;
   `c/sync_core.c` `9554fd11dcbd4822415ca3079977486c532d3911db5b858c8507af2573de8025`.
 * **Submission wakes and removed hooks.** `grep -c uv_async_send c/netuv.c` is exactly `23`; the same
   fixed-string detector finds `uv_async_send` nonempty as its positive control and, when git metadata is present,
@@ -872,66 +872,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 115-path `scope_allow` map:
-  * the 11 original L256 paths plus `LeanIn/Runtime/Basic.lean` (E276 shared-push wake code), 12 paths:
-    `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Basic.lean`, `LeanIn/Runtime/Io.lean`,
-    `LeanIn/Sched/Executor.lean`, `LeanIn/Test/Control.lean`, `c/netuv.c`, `docs/PERFORMANCE.md`,
-    `tests/lock-executor-hotpath-contract.md`, `tests/lock-executor-hotpath-contract.sh`,
-    `bench/results/campaign-lock-hotpath-14a0ea4.md`, `bench/results/lock-hotpath-14a0ea4.txt`,
-    `bench/results/lock-hotpath-harness-14a0ea4.sh`;
-  * the 14 E276 evidence paths: `bench/results/callgrind-e276-eece6363.txt`,
-    `bench/results/profile-e276-base-async-w1.txt`, `bench/results/profile-e276-base-async-w2.txt`,
-    `bench/results/profile-e276-base-async-w4.txt`, `bench/results/profile-e276-base-async-w8.txt`,
-    `bench/results/profile-e276-head-async-w1.txt`, `bench/results/profile-e276-head-async-w2.txt`,
-    `bench/results/profile-e276-head-async-w4.txt`, `bench/results/profile-e276-head-async-w8.txt`,
-    `bench/results/cpu-e276-eece6363.txt`, `bench/results/echo-e276-paired.txt`,
-    `bench/results/campaign-e276-eece6363.md`, `bench/results/e276-formal-impact.md`,
-    `bench/results/e276-clean-verify.txt`;
-  * the 14 P280 shared-executor optimization evidence paths: `bench/results/callgrind-p280-f6d09da.txt`,
-    `bench/results/profile-p280-base-async-w1.txt`, `bench/results/profile-p280-base-async-w2.txt`,
-    `bench/results/profile-p280-base-async-w4.txt`, `bench/results/profile-p280-base-async-w8.txt`,
-    `bench/results/profile-p280-head-async-w1.txt`, `bench/results/profile-p280-head-async-w2.txt`,
-    `bench/results/profile-p280-head-async-w4.txt`, `bench/results/profile-p280-head-async-w8.txt`,
-    `bench/results/cpu-p280-f6d09da.txt`, `bench/results/echo-p280-paired.txt`,
-    `bench/results/campaign-p280-f6d09da.md`, `bench/results/p280-formal-impact.md`,
-    `bench/results/p280-clean-verify.txt`;
-  * the 16 additional merged `release/0.26.0` and authorized integration paths:
-    `LeanIn/Async.lean`, `LeanIn/Runtime/Net.lean`, `ROADMAP.md`, `docs/async-guide.md`,
-    `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md`, `docs/interface.md`,
-    `docs/design/02-sharing.md`, `tests/direct-machine-fast-path-contract.md`,
-    `tests/direct-machine-fast-path-contract.sh`, `tests/dogfood-census-contract.md`,
-    `tests/dogfood-census-contract.sh`, `tests/echo-allocation-contract.md`,
-    `tests/echo-allocation-contract.sh`, `tests/machine-direct-connection-contract.md`,
-    `tests/machine-direct-connection-contract.sh`;
-  * the 4 stop-drain-owned paths: `tests/stop-drain-contract.md`, `tests/stop-drain-contract.sh`,
-    `docs/design/05-cancellation.md`, `docs/design/06-io-and-timers.md`;
-  * the 55 baseline branch paths already changed at base `eece636`:
-    `LeanIn/Model/RuntimeContract.lean`, `README.md`, `bench/results/c275-buckets.py`,
-    `bench/results/c275-cpu-probe.py`, `bench/results/c275-profile-harness-3bd6967.sh`,
-    `bench/results/callgrind-c275-3bd6967.txt`, `bench/results/campaign-c275-3bd6967.md`,
-    `bench/results/cpu-c275-3bd6967.txt`, `bench/results/echo-c275-3bd6967-w1.txt`,
-    `bench/results/echo-c275-3bd6967-w2.txt`, `bench/results/echo-c275-3bd6967-w4.txt`,
-    `bench/results/echo-c275-3bd6967-w8.txt`, `bench/results/profile-c275-async-w1.txt`,
-    `bench/results/profile-c275-async-w2.txt`, `bench/results/profile-c275-async-w4.txt`,
-    `bench/results/profile-c275-async-w8.txt`, `bench/results/profile-c275-ceiling-server.txt`,
-    `bench/results/profile-c275-client-async-w8.txt`, `bench/results/profile-c275-client-ceiling.txt`,
-    `bench/results/profile-c275-cps-w1.txt`, `bench/results/profile-c275-cps-w8.txt`,
-    `bench/results/profile-c275-vm-w1.txt`, `docs/decisions.md`, `docs/design/00-glossary.md`,
-    `docs/design/04-pinning.md`, `docs/design/13-runtime-contract.md`,
-    `docs/design/15-native-verification-spike.md`, `docs/design/16-machine-entry-spike.md`,
-    `docs/design/09-proofs.md`, `docs/introduction.md`, `docs/releases/0.27.0.md`,
-    `AGENTS.md`, `c/sync_core.c`, `docs/design/03-synchronization.md`,
-    `tests/sync-core-channel-trace-contract.md`, `tests/sync-core-channel-trace-contract.sh`,
-    `tests/sync-core-channel-trace-driver.c`, `docs/notes/LeanIn_RawRegistry_Theory.md`,
-    `docs/pinned-conn.md`, `docs/primitive-theory.md`, `docs/proof-strategy.md`,
-    `docs/releases/0.26.0.md`, `docs/releases/0.26.1.md`, `lakefile.lean`,
-    `tests/compiled-item-guard-contract.md`, `tests/compiled-item-guard-contract.sh`,
-    `tests/formal-impact-contract.md`, `tests/formal-impact-contract.sh`,
-    `tests/lower-layer-contract.md`, `tests/lower-layer-contract.sh`,
-    `tests/native-registration-contract.md`, `tests/native-registration-contract.sh`,
-    `tests/native-registration-driver.c`, `tests/pinned-caller-owned-serve-contract.md`,
-    `tests/pinned-caller-owned-serve-contract.sh`.
-  Any path outside it fails the Then (`exit 1`).
+  the script's exact 159-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices and the P280 LH6/evidence paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git

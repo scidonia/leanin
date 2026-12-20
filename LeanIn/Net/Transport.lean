@@ -134,8 +134,8 @@ structure Transport (α : Type) where
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))) := none
 
 /-- **A connected byte stream**, parameterized by the carrier's own error type `ε` and its handle type `α`.
-This is the connected-stream interface: a carrier implements `read`, `write`, `flush` and `close`, and every
-operation reports on that carrier's own error channel rather than on one fixed channel.
+This is the connected-stream interface: a carrier implements `read`, `write`, `flush`, `close` and optionally
+`finish?`; every operation reports on that carrier's own error channel rather than on one fixed channel.
 
 `read` returns at most the requested number of bytes, or `none` at end of stream, so a caller loops. `write`
 returns how many bytes the carrier accepted, which may be fewer than the buffer's length; a caller that must
@@ -143,7 +143,13 @@ send the whole buffer advances by that count and retries. A `write` error is ter
 accepted count of the failed call is unspecified (the TCP adapter accepts zero and reports all-or-error), and
 the caller must abandon the stream rather than retry or flush it. `flush` pushes whatever the carrier holds; an
 unbuffered carrier such as native TCP completes without native work. `close` releases the stream and reports a
-refusal rather than reporting success for a stream that is still open. -/
+refusal rather than reporting success for a stream that is still open.
+
+The optional `finish?` field adds a write-side half-close: when present it is idempotent after success, orders
+after already-accepted writes, completes on carrier acceptance rather than peer acknowledgement, leaves the
+read side and the handle open, refuses after termination with its typed carrier error, and never closes the
+carrier. `ConnectedStream.finish` reports `.unsupported` for a carrier that omits the field. `close` remains
+the full release. -/
 structure ConnectedStream (ε : Type) (α : Type) where
   /-- Read up to the given number of bytes, or `none` at end of stream. -/
   read : α → UInt64 → Task.EAsync ε (Option ByteArray)
@@ -178,6 +184,47 @@ structure ConnectedStream (ε : Type) (α : Type) where
   recvUntil? : Option (Runtime.Hooks → Runtime.Clock → α → ByteArray → UInt64 →
     Task.Task Unit → Option Std.Time.Millisecond.Offset →
     Task.EAsync ε (Option (Option RecvUntilResult))) := none
+  /-- **The optional write-side half-close.** `none` means the carrier has no finish capability and
+  `ConnectedStream.finish` reports `.unsupported`. When present, the operation submits or completes the
+  carrier's write-side FIN after already-accepted writes in order, leaves the read side and the handle open,
+  and completes when the carrier or engine accepts the shutdown rather than when the peer acknowledges it. It
+  refuses after termination (reset, STOP_SENDING, close or idle timeout) with the carrier's own typed error on
+  `ε`, and it is idempotent after success: repeating it performs no second carrier operation. It never calls
+  `close` and never closes the carrier. -/
+  finish? : Option (α → Task.EAsync ε Unit) := none
+
+/-- **What a directional finish (write-side half-close) fails with.** `unsupported` is a seam without a
+`finish?` field; `stream` preserves the carrier's own failure; `noProgress` is a carrier write that accepted no
+bytes while draining; `closed` is a finish after close; `busy` is another writer operation already in flight.
+-/
+inductive FinishError (ε : Type) where
+  /-- The carrier provides no finish capability (`ConnectedStream.finish? = none`). -/
+  | unsupported
+  /-- The carrier failed; the value is the carrier's own error, unchanged. -/
+  | stream (error : ε)
+  /-- A carrier write accepted no bytes from a submission that still has bytes to send. -/
+  | noProgress
+  /-- The stream has been closed; finish is refused. -/
+  | closed
+  /-- Another operation holds the stream; finish is refused without touching the carrier. -/
+  | busy
+deriving Repr
+
+/-- **Typed seam-level finish (write-side half-close).** With no `finish?` field it reports `.unsupported`;
+otherwise it calls the carrier's finish and maps a carrier failure to `.stream`, preserving the carrier's own
+error unchanged. It never calls `close` and never closes the carrier. The helper holds no carrier state:
+idempotence after success, ordering after accepted writes and read-side preservation are the carrier's
+obligations, and `noProgress`, `closed` and `busy` are writer-level outcomes reported on the same typed
+channel.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def ConnectedStream.finish {ε α : Type} (s : ConnectedStream ε α) (carrier : α) :
+    Task.EAsync (FinishError ε) Unit :=
+  match s.finish? with
+  | none => throw .unsupported
+  | some finish =>
+      ⟨fun k ctx => (finish carrier).step (fun r ctx' => k (match r with
+        | .ok v => .ok v
+        | .error error => .error (.stream error)) ctx') ctx⟩
 
 /-- **A parked computation's wake cell, and the shared route that can wake it from plain `IO`.**
 

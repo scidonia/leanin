@@ -24,7 +24,7 @@ The one explicit hypothesis this section names is `Rep.NonAliasing`: the bridge'
 
 ## Reading path
 
-This introduction opens a seventeen-page series. The chapters build on each other, but each one explains the terms it introduces in its own prose — you do not need to have memorized the glossary first. Chapter 00 is a lookup table: skim it if you like, or skip it and come back when a chapter uses a name you want the exact declaration for.
+This introduction opens a twenty-one-page series. The chapters build on each other, but each one explains the terms it introduces in its own prose — you do not need to have memorized the glossary first. Chapter 00 is a lookup table: skim it if you like, or skip it and come back when a chapter uses a name you want the exact declaration for.
 
 1. [00 — Glossary](design/00-glossary.md): a lookup table, not required reading — come back to it when you want a term's exact declaration.
 1. [01 — Mental model](design/01-mental-model.md): the executor and the task layer.
@@ -44,6 +44,10 @@ This introduction opens a seventeen-page series. The chapters build on each othe
 1. [14 — Direct-machine fast path](design/14-direct-machine-fast-path.md): the synchronous spawn/select/channel/timer lowering design, M227 measurement and limits.
 1. [15 — Native verification spike](design/15-native-verification-spike.md): the Sealean C-source proof-route evaluation, observed gaps and bounded no-go.
 1. [16 — Machine-entry spike](design/16-machine-entry-spike.md): the machine-entry/native-driver feasibility report, cost and boundary analysis and bounded no-go.
+1. [17 — Lane-handoff SPSC concrete refinement](design/17-spsc-refinement.md): the concrete sequential model of the lane-handoff SPSC arm/doorbell ring, its kernel-checked obligations, reachable witnesses and mutation controls, and the bounded empirical C trace conformance harness with explicit single-thread and ordered-atomic assumptions and non-proof limits.
+1. [18 — Pinned-cell concrete refinement](design/18-pinned-cell-refinement.md): the concrete sequential model of the owner, foreign inbound and owner-only backlog queues, its kernel-checked refinement, ownership and mutation controls, and the bounded empirical C trace conformance harness with explicit assumptions and non-proof limits.
+1. [19 — The Lean runtime ABI boundary](design/19-runtime-boundary.md): the bounded concrete/contract model for borrowed/owned reference handoff, reference counting, mark-MT before publication, external-class registration, `foreach` child-root reporting, destroy/finalizer quiescence and GC-root discipline, with its named assumption and limit registers and stated non-proof limits.
+1. [20 — Event-loop capability seam](design/20-event-loop-seam.md): the concrete Lean loop model, twelve-entry event-loop assumption register, focused conformance fixture and bounded retain-libuv decision note, with explicit no-libuv/OS-proof limits.
 
 ## Where the detail lives
 

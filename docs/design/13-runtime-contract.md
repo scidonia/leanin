@@ -27,8 +27,10 @@ issues [#125](https://github.com/scidonia/leanin/issues/125),
 [#250](https://github.com/scidonia/leanin/issues/250),
 [#253](https://github.com/scidonia/leanin/issues/253),
 [#258](https://github.com/scidonia/leanin/issues/258),
-[#260](https://github.com/scidonia/leanin/issues/260) and
-[#264](https://github.com/scidonia/leanin/issues/264).
+[#260](https://github.com/scidonia/leanin/issues/260),
+[#264](https://github.com/scidonia/leanin/issues/264),
+[#265](https://github.com/scidonia/leanin/issues/265) and
+[#266](https://github.com/scidonia/leanin/issues/266).
 
 **Status pointer (issue #273 spike).** The time-boxed C-source proof-route spike documented in
 [`15-native-verification-spike.md`](15-native-verification-spike.md) evaluates Sealean as a possible C-source proof
@@ -68,6 +70,8 @@ park timing), cancellation claims and cleanup choreography, typed outcomes (`.se
 handling and the public API all stay in Lean. This contract does not move any of them into native
 code. The native layer owns storage, atomic publication, mutual exclusion, waiter node storage,
 bounded rings and the event-loop backend, and it exposes those through the seams stated here.
+
+**Task-layer wait-any-of arms stay in Lean.** The owner-lane select surface (`Submitted.start`/`take?`/`waiterCount`, `SelectArm.submitted`/`deadline`, and `selectOwner` returning typed `OwnerArmRefusal` values) is Lean task-layer code over the existing executor/loop seams: a retained submission uses a one-shot `Task.Join` cell and captured owner-route admission, `selectOwner` checks owner capability/identity/route and submitted-arm affinity before any registration with no shared fallback, and losing-arm withdrawal removes only Lean waiter/timer registrations. `Submitted.take?` and select winners share one atomic consumption claim over the slot, so exactly one consumer receives a retained value and a second gets `none` or refuses, never a duplicate; a submitted ready-barrier arm claims atomically under the select state mutex before committing a claimed pending winner, so a committed submitted winner cannot lose later and cancellation after that claim cannot flip it back to cancelled; a parked ready callback claims only while the outcome is `pending`; cancelled or losing selectors never consume; a lost claim in plain `select` leaves the outcome pending — skipping that arm and continuing list order at the barrier or keeping already-registered arms eligible if parked — so no ready registered arm is dropped and no duplicate is delivered (if no other arm becomes ready it never does), while a `selectOwner` whose claim loses withdraws all its other arms/timers and settles `.error (.spentSubmitted "selectOwner")`. A spent `Submitted` slot is skipped by plain `select` and refused by `selectOwner` (`.spentSubmitted`); a losing arm or cancelling selecting task never cancels an accepted native read or submitted operation or consumes a losing result; `stop` and a receive `deadline` remain the underlying operation's teardown controls with `recvFromWith?`'s existing non-consumption behavior; and no public lossless-cancelable receive promise, C-source/weak-memory/FFI claim, native ABI change, compiler form, classifier-recognized name, `Awaitable` instance or `select!` behavior is added; the four new public verbs carry awaitability-table rows, and the shared atomic claim is a private helper adding no public declaration, awaitability row or effect verb. Arbitrary `Task.Async`/`Task.EAsync` operations are retained through `Submitted` only, with no arity-indexed arbitrary-awaitable form. The contract is [`tests/owner-lane-arms-contract.md`](../../tests/owner-lane-arms-contract.md) OA1–OA9; the 12 assumptions and 8 obligations in section 9 remain unchanged and undischarged.
 
 **Existing evidence, cited not prescribed.** LeanIn's current implementations are recorded for
 orientation: the sync core in `c/sync_core.c` behind `LeanIn/Task/Sync.lean`, the lane-handoff
@@ -1868,7 +1872,7 @@ capacity-one channel slice's translation to native code are explicitly undischar
 capacity-one slice is an abstract model acceptance only. Progress premises apply only to liveness
 claims and never to safety. Related design history and follow-ups are in `docs/primitive-theory.md` (native
 sync core, lane-handoff cores), `docs/proof-strategy.md` §2 and §4 (TCB and P8 refinement), and
-issues #125, #188, #214, #215, #216, #241, #250, #253, #258, #260 and #264. The linked-doc updates
+issues #125, #188, #214, #215, #216, #241, #250, #253, #258, #260, #264, #265 and #266. The linked-doc updates
 are additive: [`docs/interface.md`](../interface.md), [`docs/primitive-theory.md`](../primitive-theory.md),
 [`docs/proof-strategy.md`](../proof-strategy.md), and [`docs/decisions.md`](../decisions.md) D38.
 
@@ -1912,12 +1916,81 @@ and pinned Lean C ABI assumptions on Linux x86_64 (no other-platform/ABI claim),
 Nat payloads and waiter descriptors and a `-DNATIVE_SYNC_TEST` probe-only build; wake batches are
 normalized as a sorted multiset, park
 result `1` collapses the observable refusal and model ghost/shell fields are excluded. That
-evidence is empirical trace conformance only: it is not a C-source proof, not a refinement, not a
-weak-memory proof, not a linearizability or progress/fairness proof, not a concurrent-schedule
-proof and not semaphore or mutex model coverage; there remains no C-source proof, no native
-refinement, Lean/native ABI or compiler/FFI correspondence, no weak-memory or linearizability proof
-and no discharge of the eight obligations, whose `obligationDischarged` markers remain false; all
-eight obligations remain undischarged.
+evidence is empirical trace conformance only: the issue #265 channel trace evidence is
+channel-scoped and is not semaphore or mutex model coverage, while the issue #266 concrete
+semaphore/mutex/waiter model and SWT trace evidence are separate; that evidence is not a C-source
+proof, not a refinement, not a weak-memory proof, not a linearizability or progress/fairness proof
+and not a concurrent-schedule proof; there remains no C-source proof, no native refinement,
+Lean/native ABI or compiler/FFI correspondence, no weak-memory or linearizability proof and no
+discharge of the eight obligations, whose `obligationDischarged` markers remain false; all eight
+obligations remain undischarged.
+
+**Issue #266 concrete semaphore, mutex and waiter model.** The pure Lean concrete model now also
+covers the `sync_core` semaphore, one-permit mutex and waiter-node family (`CSemState`, `CSemInv`,
+`CSemStep`, `CSemReachable`, `cSemProject`): a full-width permit count with base-2^32 cold-limb
+representation (`cSemPermitRepr`, `cSemPermitRepr_roundtrip`, `cSemFullWidth_carry_borrow_witness`),
+a `.waiters` list and node lifecycle with invariant, live-state projection to `SemState`
+(`cSem_initial_project`, `cSemProject_inv`, `cSem_step_refines`, `cSem_reachable_refines`), a
+one-permit mutex slice (`cSemMutexSlice`) with net-count bound and matched/unmatched-release
+witnesses (`cSemMutex_net_count_bound`, `cSemMutex_matched_witness`,
+`cSemMutex_unmatched_release_witness`, `cSemMutex_unmatched_release_two_acquires_witness`), and
+reachable witnesses with nine mutation controls rejected by the same
+`CSemInv`/`CSemModelWellFormed` predicate (`cSemGoodStates_reachable_and_inv`,
+`cSemGoodState_shapes`, `cSemMutants_rejected`) under the explicit single-mutex serialization
+premise. The native one-permit mutex has no owner check or matched-right exclusion and no
+projection to abstract `MutexState` is claimed. The LL4 checker compiles the declarations and
+examples, audits the added public and private theorem axiom dependencies against the allowed
+built-in set with no `sorry` or custom axiom, and asserts a computed concrete-semaphore behavior
+record. The issue #266 test-only C trace driver and temporary Lean differential harness
+([`tests/sync-core-semaphore-waiter-trace-contract.md`](../../tests/sync-core-semaphore-waiter-trace-contract.md),
+SWT1–SWT6) add empirical C-to-concrete-model conformance evidence only on bounded scripted and
+deterministic generated traces under single-threaded, serialized `pthread_mutex_t` and pinned Lean
+C ABI assumptions on Linux x86_64 (scalar Lean Nat waiter descriptors, `-DNATIVE_SYNC_TEST`
+probe-only build). It is not a C-source proof, not a refinement, not a weak-memory proof, not a
+global ABI or compiler/FFI correspondence claim, and not a linearizability, progress or fairness
+proof; both the model and trace evidence discharge no obligation, and all eight obligations remain
+undischarged.
+
+**Concrete pinned-cell model (issue #270).** The pure Lean concrete model in
+[`LeanIn/Model/PinnedCellCore.lean`](../../LeanIn/Model/PinnedCellCore.lean) covers the private
+pinned cell's owner-only FIFO, foreign inbound FIFO guarded by the submission mutex, owner-only
+foreign backlog, readiness word, counters, admission/tombstone flags and ghost ownership ledgers
+(`State`, `View`, `spec`, `Step`, `apply`, `Trace`, `Inv`), with kernel-checked invariant
+preservation, view refinement, ownership and lifecycle theorems, three reachable witnesses and
+seven mutation controls under an explicit single-threaded serialized operation premise. The
+standalone design page is [18 — Pinned-cell concrete refinement](18-pinned-cell-refinement.md), and
+the issue #270 test-only C trace driver and temporary Lean differential harness in
+[`tests/pinned-cell-core-refinement-contract.md`](../../tests/pinned-cell-core-refinement-contract.md)
+(PCC1–PCC7 plus the `new surface` base observation) supply empirical C-to-concrete-model trace
+conformance evidence only on bounded scripted, exhaustive and seeded schedules under
+single-threaded serialized `uv_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (no
+other-platform/ABI claim), with a `-DPINNED_CELL_TEST` probe-only build and counted external
+payloads. That evidence is not a C-source proof, not a refinement, not a weak-memory proof, not a
+linearizability or progress/fairness proof, not a concurrent-schedule proof and not a Lean/native
+ABI or compiler/FFI proof; it discharges none of the eight obligations, whose
+`obligationDischarged` markers remain false, and all eight obligations remain undischarged.
+
+**Concrete SPSC model (issue #268).** The standalone pure-Lean concrete model in
+[`LeanIn/Model/LaneHandoffSpsc.lean`](../../LeanIn/Model/LaneHandoffSpsc.lean) covers the
+lane-handoff SPSC ring's fields and 13 exported operations (`SpscState`, `SpscInv`, `SpscReach`,
+`spscNew`, `spscAttachProducer`, `spscAttachConsumer`, `spscOffer`, `spscCut`/`spscClose`/`spscCancel`,
+`spscTake`, `spscArm`, `spscDrainWake`, `spscReleaseShell`), with kernel-checked invariant
+preservation, ownership precedence, arm/doorbell, cut/drain, attach and quiescent-release
+obligations, eight reachable witnesses and five mutation controls under explicit single-threaded
+operation-order and ordered-atomic assumptions. It has no import edge to
+[`LeanIn/Model/RuntimeContract.lean`](../../LeanIn/Model/RuntimeContract.lean) and claims no projection
+or refinement relation to the abstract `SpscArmState`/`RingState` protocol models. The standalone
+design page is [17 — Lane-handoff SPSC concrete refinement](17-spsc-refinement.md), and the issue
+#268 test-only C trace driver and temporary Lean differential harness in
+[`tests/spsc-core-refinement-contract.md`](../../tests/spsc-core-refinement-contract.md)
+(SPR1–SPR6 plus the `new surface` base observation) supply empirical C-to-concrete-model trace
+conformance evidence only on bounded scripted and deterministic exhaustive/seeded schedules under
+single-threaded ordered-atomic and pinned Lean C ABI assumptions on Linux x86_64, with scalar Lean
+Nat payload ids and `-DNATIVE_SYNC_TEST` probes. That evidence is not a C-source proof, not a
+refinement, not a weak-memory proof, not a linearizability or progress/fairness proof, not a
+concurrent-schedule proof and not a Lean/native ABI or compiler/FFI proof; it discharges none of the
+eight obligations, whose `obligationDischarged` markers remain false, and all eight obligations
+remain undischarged.
 
 **Formal-impact coverage map (issue #274).** The checked formal-impact coverage map in
 [`tests/formal-impact-contract.md`](../../tests/formal-impact-contract.md) links the
@@ -1942,12 +2015,16 @@ invocation. The caller-driven command `tests/formal-impact-contract.sh dispose -
   backend-neutral capability seam, not part of the contract. Epoll/io_uring/kqueue backends remain
   future options.
 - **No runtime implementation edits** beyond the pure model `LeanIn/Model/RuntimeContract.lean`;
-  no changes to `c/`, `LeanIn/Runtime`, `LeanIn/Sched`, `LeanIn/Task`, `LeanIn/Net`, existing
-  tests, or benchmarks.
+  no changes to `c/`, `LeanIn/Runtime`, `LeanIn/Sched`, `LeanIn/Task`, `LeanIn/Net`, or
+  benchmarks; the later issue #264, #265 and #266 formal/conformance work changes only its named
+  owned test and documentation paths (including `tests/lower-layer-contract.*` and the trace
+  conformance contracts), not runtime implementation code.
 - **No new Lean axioms** beyond Lean built-ins (`propext`, `Classical.choice`, `Quot.sound`); no
-  `sorry`, no `@[extern]`, no FFI/IO side effects, and no weak-memory or refinement proof claimed.
-  The model proves abstract protocol invariants, positive reachable witnesses and breaking
-  controls only.
+  `sorry`, no `@[extern]`, no FFI/IO side effects, and no weak-memory or refinement proof of the C
+  implementation is claimed. The pure models prove abstract protocol invariants,
+  concrete-to-abstract projection refinement steps (capacity-one channel and live
+  semaphore/mutex) under the stated single-mutex serialization premise, positive reachable
+  witnesses and breaking controls only.
 - **No obligation discharge or semantic evidence from enumeration.** No obligation is marked
   discharged; `no_obligation_discharged` remains false, `obligationRegister_complete` enumerates
   declared constructors only, and progress/fairness premises apply only to liveness claims, never

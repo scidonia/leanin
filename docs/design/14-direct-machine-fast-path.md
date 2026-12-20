@@ -72,36 +72,54 @@ paths still pay the wrappers recorded here.
 
 ### Runtime primitives behind the compiled leaves
 
-- **Raw completion cell** ([`LeanIn/Runtime/VM.lean:63-134`](../../LeanIn/Runtime/VM.lean#L63-L134)):
+- **Raw completion cell** ([`LeanIn/Runtime/VM.lean:74-146`](../../LeanIn/Runtime/VM.lean#L74-L146)):
   `RawCellState` holds `result : Option α` and `waiters : List (α → IO Unit)`; `RawCellImpl` guards
   them with one `Std.Mutex`. `RawCell.new` allocates that mutex and cell; `resolve` is first-wins and
   takes the waiter list under the lock, running waiters after release; `await` either resumes inline
   from the stored value or appends the continuation to the waiter list, where an abandoned waiter
   stays until resolution and then runs as a no-op closure.
-- **`selectRaw`** ([`LeanIn/Runtime/VM.lean:142-155`](../../LeanIn/Runtime/VM.lean#L142-L155)): two
+- **`selectRaw`** ([`LeanIn/Runtime/VM.lean:148-165`](../../LeanIn/Runtime/VM.lean#L148-L165)): two
   same-typed `RawCell`s plus a fresh `Std.Mutex Bool` first-wins claim. It registers an `once i`
   closure on both cells; the losing waiter remains registered and ignores its later fire. It has no
   withdrawal of a losing cell registration and no heterogeneous arm or timer support.
-- **`timerRaw`** ([`LeanIn/Runtime/VM.lean:171-176`](../../LeanIn/Runtime/VM.lean#L171-L176)): arms
+- **`timerRaw`** ([`LeanIn/Runtime/VM.lean:166-188`](../../LeanIn/Runtime/VM.lean#L166-L188)): arms
   one shot on a caller-supplied `Task.Cancel` and a caller-owned `RawCell`, returning the wheel
   retirement action. The fire is executor-delivered: the clock callback pushes
   `Task.Item.ofAction (RawCell.resolve cell v)` through `push`; retirement removes the wheel entry
   exactly once and leaves the cell unresolved when the timer is cancelled. The cell, its waiter
   list and the `resolve` item are per-arm wrapper state around the timer wheel.
-- **`deadlineCell`** ([`LeanIn/Runtime/VM.lean:204-222`](../../LeanIn/Runtime/VM.lean#L204-L222)):
+- **`deadlineCell`** ([`LeanIn/Runtime/VM.lean:190-234`](../../LeanIn/Runtime/VM.lean#L190-L234)):
   allocates a `RawCell (Option α)` and its own `Task.Cancel`, arms `clock.scheduleCancel`, and wraps
   both body completion and deadline fire as `Task.Item.ofAction` pushes that set the timer token,
   retire the entry and resolve the first-wins cell. The timeout lowering then parks on that cell with
   `RawCell.await`.
-- **`SelectArm`/`Runtime.select`** ([`LeanIn/Runtime/VM.lean:251-411`](../../LeanIn/Runtime/VM.lean#L251-L411)):
-  first-ready selection over heterogeneous cell and one-shot timer arms, with no child task. The
-  current implementation allocates a `Task.Join ρ` result, a `Std.Mutex SelectState`, a
-  `Std.Mutex (Option Nat)` watch-id cell, one `Task.Cancel` and one wrapper `Task.Ctx` per cell arm,
-  a second `Task.Cancel` per timer arm, `Task.Join.onReady` registrations, a
-  `Task.Cancel.watch ctx.cancel cancelAct` watch, and per-arm withdrawal closures. Timer arms push
-  `Task.Item.ofAction fireItem` through `ctx.resumeShared`. Settlement unwatches, runs losing
-  withdrawals synchronously, then calls `Task.Join.resolveFirst?`; delivery reads the result cell or
-  parks on it.
+- **`SelectArm`/`Runtime.select`/`selectOwner`** ([`LeanIn/Runtime/VM.lean:238,367,402,409,460-464,482,771-775,810-822`](../../LeanIn/Runtime/VM.lean#L238)):
+  first-ready selection over heterogeneous cell, one-shot timer, retained submitted-operation
+  (`SelectArm.submitted` over opaque `Submitted`) and absolute clock deadline (`SelectArm.deadline`)
+  arms, with no child task; `Runtime.select` returns `Task.Async ρ` and the owner-lane `selectOwner`
+  entry returns `Task.EAsync OwnerArmRefusal ρ` after preflight owner-stop/current-identity/owner-route
+  and submitted-lane validation with typed refusals and no shared-route fallback. The current
+  implementation allocates a `Task.Join (Except OwnerArmRefusal ρ)` result (plain `select` unwraps
+  `.ok`), a `Std.Mutex SelectState`, a `Std.Mutex (Option Nat)` watch-id cell, and per-arm state only
+  for arms that register: `.cell` and unspent `.submitted` arms get one `Task.Cancel` and one wrapper
+  `Task.Ctx` each, while `.timer` and scheduled future `.deadline` arms get one `Task.Cancel` each (a
+  future deadline creates its timer token only when armed, `LeanIn/Runtime/VM.lean:546`); already-spent
+  submitted slots are skipped during the scan with no waiter wrapper or token allocation
+  (`LeanIn/Runtime/VM.lean:618`), and already-due deadlines are immediately ready and bypass the `Clock`
+  timer setup and token (`LeanIn/Runtime/VM.lean:699`). The implementation also holds
+  `Task.Join.onReady` registrations for the registered cell and unspent-submitted arms, a
+  `Task.Cancel.watch ctx.cancel cancelAct` watch, and withdrawal closures for those registered arms.
+  A submitted arm claims its slot atomically once under the select state mutex
+  (a ready-barrier arm before/with its pending winner, so a committed winner cannot lose; plain loss
+  leaves other arms eligible, owner loss settles `.spentSubmitted "selectOwner"`); timer and deadline
+  fire items push `Task.Item.ofAction fireItem` through `ctx.resumeShared` (`selectOwner` uses its
+  captured owner route). Settlement unwatches, runs losing withdrawals synchronously, then calls
+  `Task.Join.resolveFirst?`; delivery reads the result cell or parks on it. A winning submitted
+  arm's shared atomic claim delivers its value once (a second consumer gets `none` or refuses), and a
+  losing arm or winner withdraws only Lean registrations without cancelling the submitted operation;
+  no public lossless-cancelable receive promise is made, no C-source, weak-memory, FFI or source-level
+  end-to-end IO proof is claimed, and no compiler form, classifier-recognized name, `Awaitable`
+  instance or awaitability class is added.
 - **Sleep, raw** ([`LeanIn/Runtime/Io.lean:8211-8216`](../../LeanIn/Runtime/Io.lean#L8211-L8216)):
   `sleepRaw` allocates one `Task.Cancel` per wait and calls the injected clock's `schedule` with the
   raw resume as its callback. The resume is invoked on the clock's fire thread; there is no cell, but
@@ -219,15 +237,17 @@ generated `step` bodies; the generated declaration family is unchanged.
   `Task.Join.value?` on each `.cell cell onValue` arm. The first ready cell arm maps its value through
   `onValue` and continues directly in-step. `.timer` arms are skipped by the synchronous scan: a
   timer becomes ready only through its executor-delivered fire, so an earlier timer does not beat an
-  already-resolved later cell.
+  already-resolved later cell; `.submitted` and `.deadline` arms are likewise skipped by the
+  synchronous scan because it does not probe retained submissions or deadlines.
 - **Wrapped fallback.** When no `.cell` arm is ready, the generated step calls the existing
   `Runtime.select` wrapper on the same bound `arm`/`arms` through `Machine.awaitOp` (non-pinned) or
   `(LeanIn.Runtime.PinnedConn.route c).awaitOp` (pinned body). The ready scan registers, withdraws
   and claims nothing; the fallback carries the existing first-completion claim, loser withdrawal,
-  producer retention, cancellation, timer retirement and owner-lane commit unchanged.
+  producer retention, cancellation, timer/deadline retirement and owner-lane commit unchanged.
 - **Scope limits.** `selectRaw` is unchanged because `RawCell` exposes no public readiness probe.
   Standalone timer lowering is not implemented (#220 `NO-GO`); a timer arm exists only inside the
-  `Runtime.select` fallback, and timer arms are not synchronously ready-scanned.
+  `Runtime.select` fallback, and timer arms are not synchronously ready-scanned; `.submitted` and
+  `.deadline` arms are handled only inside that fallback too and are not synchronously ready-scanned.
 
 ### Immediate single-use spawn+join collapse
 

@@ -2502,6 +2502,22 @@ run_ll4() {
     cChanGoodCloseNoticeState cChanGoodNodeDoneState cChanMutWrongWake
     cChanMutLostClose cChanMutOverwrite cChanMutPrematureCredit
     cChanMutDoubleShellRelease cChanMutStoreAfterPreparing
+    CSemGhost CSemState
+    "cSemNode?" cSemNodeUpdate cSemNew cSemProject cSemLive
+    cSemLimbSum CSemPermitRepr cSemPermitLow cSemPermitLimbsGo cSemPermitLimbs
+    cSemPermitRepr cSemPermitToNat CSemParkOutcome CSemAcquireResult CSemReleaseResult
+    CSemParkResult CSemAttachResult CSemCancelResult CSemInv
+    cSemInvPartA cSemInvPartB cSemInvPartC cSemInvPartD CSemModelWellFormed
+    cSemTryAcquire cSemTryAcquireLocked cSemDetachWaiterNode cSemReleaseWakes
+    cSemRelease cSemPark cSemAttach cSemCancel cSemNodeNew cSemNodeDestroy cSemDestroy
+    CSemOp cSemApplyOp cSemRun CSemStep CSemReachable cSemMutexSlice cSemOutstanding
+    cSemDesc cSemGoodEmpty cSemGoodAcquired cSemGoodParked cSemGoodServedPark
+    cSemGoodReleasedWake cSemGoodDestroyed cSemGoodFullWidth cSemGoodMutexIdle
+    cSemGoodMutexHeld cSemGoodMutexMatched cSemGoodMutexUnmatchedRelease
+    cSemGoodMutexUnmatchedTwoAcquires cSemMutTruncatePermits cSemMutAccounting
+    cSemMutDestroyedPermits cSemMutDestroyedWaiters cSemMutDropWaiters
+    cSemMutReleaseKeepsWaiters cSemMutDoubleShellRelease cSemMutWaiterOnDone
+    cSemMutBothDescriptors
   )
   local -a theorems=(
     destroy_idempotent finalize_idempotent publish_unmarked_refused obj_reachable_inv
@@ -2976,6 +2992,15 @@ run_ll4() {
     cChanDestroy_quiescent_refines cChan_reachNoDestroy_refines
     cChanGoodTerminal_reachable cChanMutantBaseStates_reachable
     cChanMutants_rejected
+    cSemInitial_inv cSemReachable_inv cSemReachable_wellFormed
+    cSemTryAcquire_accounting cSemTryAcquireLocked_accounting cSemRelease_accounting
+    cSemPark_accounting cSemAttach_accounting cSemCancel_accounting
+    cSemNodeDestroy_preserves cSemDestroy_idempotent_drains_once
+    cSemPermitRepr_roundtrip cSemFullWidth_carry_borrow_witness
+    cSem_initial_project cSemProject_inv cSem_step_refines cSem_reachable_refines
+    cSemMutex_net_count_bound cSemMutex_matched_witness
+    cSemMutex_unmatched_release_witness cSemMutex_unmatched_release_two_acquires_witness
+    cSemGoodStates_reachable_and_inv cSemGoodState_shapes cSemMutants_rejected
   )
   local -a private_theorems=(
     commonChannelOccurrence_filterMap_eq not_activity_channel_missing_cut
@@ -3080,7 +3105,56 @@ run_ll4() {
     cChanGoodFullState_reachable cChanGoodCloseNoticeState_reachable
     cChanGoodTerminal_reachable_aux cChanGoodParkedReceiverState_reachable
     cChanGoodNodeDoneState_reachable cChanGoodSendWakeState_reachable
+    "cSemNode?_mem" "cSemNode?_id" "cSemNode?_unique" cSemFind?_map_update_ne
+    cSemNodeUpdate_get_same cSemNodeUpdate_get_ne cSemNodeUpdate_ids
+    cSemNodeUpdate_mem cSemNodeUpdate_mem_iff cWaitPush_head_eq cWaitPush_tail_eq
+    cWaitPush_len_eq cWaitPush_nodup cSemNew_inv cSemInv_update_blocked
+    cSemInv_after_acquire cSemTryAcquire_inv cSemTryAcquireLocked_inv
+    cSemNotLinked_of_not_parked cSemNotWaiters_of_preparing cSemParked_props
+    cSemNodeNew_inv cSemNodeUpdate_drops_inv cSemAttach_inv cSemPark_inv
+    cSemRelease_inv cSemLimbSum_limbsGo cSemPermitRepr_roundtrip_aux cSemCancel_inv
+    cSemNotWaiters_of_not_parked cSemNodeDestroy_unchanging_waiters_inv
+    cSemNodeDestroy_inv cSemMapUpdate_same_const "cSemNode?_const_update"
+    cNode_update_state_own_eq cSemNodeDestroy_idempotent_node cSemNodeDestroy_idem
+    cSemDestroy_inv cSemWakes_map_waiter cSemPark_parked_eq cSemPark_served_eq
+    cSemDestroy_always_destroyed cSemStep_eq_apply
+    cSemApplyOp_destroyed_of_ne_destroy cSemStep_live_prev
+    cSemGoodEmpty_reachable cSemGoodAcquired_reachable cSemGoodParked_reachable
+    cSemGoodServedPark_reachable cSemGoodReleasedWake_reachable
+    cSemGoodDestroyed_reachable cSemGoodFullWidth_reachable
+    cSemGoodMutexIdle_reachable cSemGoodMutexHeld_reachable
+    cSemGoodMutexMatched_reachable cSemGoodMutexUnmatchedRelease_reachable
+    cSemGoodMutexUnmatchedTwoAcquires_reachable
   )
+
+  # Completeness check: every private theorem in the appended concrete semaphore/mutex/waiter
+  # section must be present in private_theorems so the axiom audit covers it.
+  local sem_marker="Concrete semaphore, one-permit mutex and waiter-node model"
+  local sem_private_names="" sem_private_name sem_private_count=0 sem_private_missing=""
+  local -A sem_private_members=()
+  grep -Fq -- "$sem_marker" "$model_rel" ||
+    setup_error "concrete semaphore section marker absent from $model_rel"
+  sem_private_names="$(awk -v m="$sem_marker" '
+    index($0, m) { show = 1 }
+    show && /^private theorem / { print }
+    show && /^end LeanIn\.Model\.RuntimeContract$/ { exit }
+  ' "$model_rel" | grep -E "^private theorem [A-Za-z0-9_?']+" |
+    sed -E "s/^private theorem ([A-Za-z0-9_?']+).*/\\1/")"
+  for sem_private_name in "${private_theorems[@]}"; do
+    sem_private_members["$sem_private_name"]=1
+  done
+  while IFS= read -r sem_private_name; do
+    [ -n "$sem_private_name" ] || continue
+    sem_private_count=$((sem_private_count + 1))
+    if [ -z "${sem_private_members[$sem_private_name]:-}" ]; then
+      sem_private_missing+="$sem_private_name "
+    fi
+  done <<<"$sem_private_names"
+  [ "$sem_private_count" -gt 0 ] ||
+    setup_error "no private theorems extracted from appended concrete semaphore section"
+  [ -z "$sem_private_missing" ] ||
+    setup_error "private_theorems is missing appended concrete-semaphore private theorem name(s)" "$sem_private_missing"
+  printf 'll4|role=private-completeness|extracted=%s|missing=0|done=1\n' "$sem_private_count"
 
   {
     printf 'import Lean\nimport LeanIn.Model.RuntimeContract\n\nopen LeanIn.Model.RuntimeContract\n\n'
@@ -5531,6 +5605,177 @@ def rcConcreteChannelRecord : String :=
 
 #eval IO.println rcConcreteChannelRecord
 
+-- Concrete semaphore, one-permit mutex and waiter-node model (issue #266).
+example : CSemInv (cSemNew 0) := cSemInitial_inv 0
+example : CSemInv (cSemNew (2 ^ 64)) := cSemInitial_inv (2 ^ 64)
+example : CSemInv (cSemNew 2) := cSemReachable_inv (CSemReachable.init 2)
+example : CSemModelWellFormed (cSemNew 2) := cSemReachable_wellFormed (CSemReachable.init 2)
+
+example : (cSemTryAcquire (cSemNew 1)).ok = true := by decide
+example : (cSemTryAcquire (cSemNew 1)).state.permits = 0 := by decide
+example : (cSemTryAcquire (cSemNew 0)).ok = false := by decide
+example : (cSemTryAcquire (cSemNew 0)).state.ghost.blocked = 1 := by decide
+example : (cSemTryAcquire cSemGoodDestroyed).state = cSemGoodDestroyed := by decide
+example : (cSemTryAcquire cSemGoodDestroyed).ok = false := by decide
+example : (cSemTryAcquireLocked (cSemNew 1)).ok = true := by decide
+example : (cSemTryAcquireLocked (cSemNew 1)).state.permits = 0 := by decide
+example : (cSemTryAcquireLocked cSemGoodDestroyed).state = cSemGoodDestroyed := by decide
+example : (cSemTryAcquireLocked cSemGoodDestroyed).ok = false := by decide
+example := @cSemTryAcquire_accounting
+example := @cSemTryAcquireLocked_accounting
+
+example : (cSemRelease cSemGoodParked).wakes = [cSemDesc 0] := by decide
+example : cSemGoodReleasedWake.permits = 1 := by decide
+example : (cSemRelease cSemGoodDestroyed).state = cSemGoodDestroyed := by decide
+example : (cSemRelease cSemGoodDestroyed).wakes = [] := by decide
+example := @cSemRelease_accounting
+
+example : (cSemPark cSemGoodParked (NodeId.mk 0)).outcome = .refused := by decide
+example : (cSemPark (cSemRun (cSemNew 0) [.nodeNew (NodeId.mk 0)]) (NodeId.mk 0)).outcome =
+    .parked := by decide
+example : (cSemPark (cSemRun (cSemNew 1) [.nodeNew (NodeId.mk 0)]) (NodeId.mk 0)).outcome =
+    .served := by decide
+example := @cSemPark_accounting
+
+example : (cSemAttach (cSemRun (cSemNew 0) [.nodeNew (NodeId.mk 0)]) (NodeId.mk 0)
+    (cSemDesc 0)).stored = true := by decide
+example : (cSemAttach cSemGoodDestroyed (NodeId.mk 0) (cSemDesc 1)).stored = false := by decide
+example : (cSemNode? (cSemAttach cSemGoodDestroyed (NodeId.mk 0) (cSemDesc 1)).state
+    (NodeId.mk 0)).map CNode.descriptorDrops = some 2 := by decide
+example := @cSemAttach_accounting
+
+example : (cSemCancel cSemGoodParked (NodeId.mk 0)).returned = some (cSemDesc 0) := by decide
+example : (cSemNode? (cSemCancel cSemGoodParked (NodeId.mk 0)).state (NodeId.mk 0)).map
+    (fun n => (n.state, n.waiter, n.linked)) = some (.cancelled, none, false) := by decide
+example := @cSemCancel_accounting
+example := @cSemNodeDestroy_preserves
+example : cSemNodeDestroy (cSemNodeDestroy cSemGoodParked (NodeId.mk 0)) (NodeId.mk 0) =
+    cSemNodeDestroy cSemGoodParked (NodeId.mk 0) := by decide
+example : cSemDestroy (cSemDestroy cSemGoodParked) = cSemDestroy cSemGoodParked := by decide
+example : cSemDestroy cSemGoodParked = cSemGoodDestroyed := by decide
+example : (cSemNode? (cSemDestroy cSemGoodParked) (NodeId.mk 0)).map
+    (fun n => (n.state, n.waiter, n.linked, n.shellRefs, n.descriptorDrops)) =
+    some (.done, none, false, 1, 1) := by decide
+example := @cSemDestroy_idempotent_drains_once
+
+example := @cSemPermitRepr_roundtrip
+example : cSemPermitToNat (cSemPermitRepr (2 ^ 128)) = 2 ^ 128 := by decide
+example : cSemPermitRepr (2 ^ 64) = { fast := 0, limbs := [1] } := by decide
+example : cSemPermitRepr (2 ^ 128) = { fast := 0, limbs := [0, 0, 1] } := by decide
+example : cSemPermitRepr (2 ^ 64 + 1) = { fast := 1, limbs := [1] } := by decide
+example : (cSemPermitRepr (2 ^ 256 - 1)).limbs.length = 6 := by decide
+example := @cSemFullWidth_carry_borrow_witness
+
+example : cSemProject (cSemNew 2) = SemState.initial 2 := cSem_initial_project 2
+example : (cSemProject (cSemNew 2)).permits = 2 := by decide
+example : SemInv (cSemProject cSemGoodFullWidth) :=
+  cSemProject_inv
+    (cSemReachable_inv cSemGoodStates_reachable_and_inv.2.2.2.2.2.2.2.2.2.2.2.2.1)
+    (by decide)
+example : SemInv (cSemProject (cSemRun (cSemNew 1) [.tryAcquire])) :=
+  cSemProject_inv
+    (cSemReachable_inv (CSemReachable.step (CSemReachable.init 1)
+      (CSemStep.tryAcquire (ok := true) (by decide))))
+    (by decide)
+example := @cSemProject_inv
+example := @cSem_step_refines
+example {c c' : CSemState} (hinv : CSemInv c) (hlive : cSemLive c)
+    (hstep : CSemStep (.park (NodeId.mk 0)) c c')
+    (hout : (cSemPark c (NodeId.mk 0)).outcome = .served) :
+    cSemProject c' = (SemState.acquire (cSemProject c)).1 ∧
+      (SemState.acquire (cSemProject c)).2 = true := by
+  have h := (cSem_step_refines hinv hlive
+    (by decide : (.park (NodeId.mk 0) : CSemOp) ≠ .destroy) hstep).2
+  simpa [hout] using h
+example : SemReachable (cSemProject (cSemNew 2)) :=
+  cSem_reachable_refines (CSemReachable.init 2) (by decide)
+example := @cSem_reachable_refines
+example := @cSemMutex_net_count_bound
+example := @cSemMutex_matched_witness
+example := @cSemMutex_unmatched_release_witness
+example := @cSemMutex_unmatched_release_two_acquires_witness
+example : cSemGoodMutexUnmatchedRelease.permits = 2 := by decide
+example : cSemOutstanding cSemGoodMutexUnmatchedTwoAcquires = 1 := by decide
+example : cSemOutstanding cSemGoodMutexMatched = 0 := by decide
+
+example := @cSemGoodStates_reachable_and_inv
+example : CSemReachable cSemGoodEmpty := cSemGoodStates_reachable_and_inv.1
+example := @cSemGoodState_shapes
+example : cSemGoodParked.waiters.nodes = [NodeId.mk 0] := by decide
+example : cSemGoodFullWidth.permits = 2 ^ 64 := by decide
+
+example := @cSemMutants_rejected
+example : ¬ CSemInv (cSemMutTruncatePermits cSemGoodFullWidth) :=
+  cSemMutants_rejected.1
+example : ¬ CSemInv (cSemMutAccounting cSemGoodAcquired) :=
+  cSemMutants_rejected.2.1
+example : ¬ CSemInv (cSemMutDestroyedPermits cSemGoodDestroyed) :=
+  cSemMutants_rejected.2.2.1
+example : ¬ CSemInv (cSemMutDestroyedWaiters cSemGoodParked) :=
+  cSemMutants_rejected.2.2.2.1
+example : ¬ CSemInv (cSemMutDropWaiters cSemGoodParked) :=
+  cSemMutants_rejected.2.2.2.2.1
+example : ¬ CSemInv (cSemMutReleaseKeepsWaiters cSemGoodParked) :=
+  cSemMutants_rejected.2.2.2.2.2.1
+example : ¬ CSemInv (cSemMutDoubleShellRelease cSemGoodParked) :=
+  cSemMutants_rejected.2.2.2.2.2.2.1
+example : ¬ CSemInv (cSemMutWaiterOnDone cSemGoodDestroyed) :=
+  cSemMutants_rejected.2.2.2.2.2.2.2.1
+example : ¬ CSemInv (cSemMutBothDescriptors cSemGoodParked) :=
+  cSemMutants_rejected.2.2.2.2.2.2.2.2.1
+example : CSemInv cSemGoodFullWidth := cSemMutants_rejected.2.2.2.2.2.2.2.2.2.1
+example : CSemInv cSemGoodAcquired := cSemMutants_rejected.2.2.2.2.2.2.2.2.2.2.1
+example : CSemInv cSemGoodDestroyed := cSemMutants_rejected.2.2.2.2.2.2.2.2.2.2.2.1
+example : CSemInv cSemGoodParked := cSemMutants_rejected.2.2.2.2.2.2.2.2.2.2.2.2
+
+def rcConcreteSemaphoreRecord : String :=
+  let node0Id : NodeId := NodeId.mk 0
+  let node0 (c : CSemState) : CNode := (cSemNode? c node0Id).getD { id := node0Id }
+  let parkedNode := node0 cSemGoodParked
+  let servedNode := node0 cSemGoodServedPark
+  let releasedNode := node0 cSemGoodReleasedWake
+  let destroyedNode := node0 cSemGoodDestroyed
+  let fullWidthRepr := cSemPermitRepr cSemGoodFullWidth.permits
+  let acquireFull := cSemTryAcquire cSemGoodFullWidth
+  let fullWidthBorrow :=
+    decide (acquireFull.ok = true) &&
+    decide (acquireFull.state.permits = 2 ^ 64 - 1) &&
+    decide (cSemPermitRepr acquireFull.state.permits = { fast := 2 ^ 64 - 1, limbs := [] })
+  let mutantChecks : List Bool := [
+    decide (¬ CSemInv (cSemMutTruncatePermits cSemGoodFullWidth)),
+    decide (¬ CSemInv (cSemMutAccounting cSemGoodAcquired)),
+    decide (¬ CSemInv (cSemMutDestroyedPermits cSemGoodDestroyed)),
+    decide (¬ CSemInv (cSemMutDestroyedWaiters cSemGoodParked)),
+    decide (¬ CSemInv (cSemMutDropWaiters cSemGoodParked)),
+    decide (¬ CSemInv (cSemMutReleaseKeepsWaiters cSemGoodParked)),
+    decide (¬ CSemInv (cSemMutDoubleShellRelease cSemGoodParked)),
+    decide (¬ CSemInv (cSemMutWaiterOnDone cSemGoodDestroyed)),
+    decide (¬ CSemInv (cSemMutBothDescriptors cSemGoodParked))]
+  let mutantsRejected := (mutantChecks.filter (fun b => b)).length
+  let proj := cSemProject cSemGoodFullWidth
+  let projectionGood :=
+    decide (proj.permits = 2 ^ 64) &&
+    decide (proj.acquired = 0) &&
+    decide (proj.released = 1) &&
+    decide (proj.initialPermits = 2 ^ 64 - 1)
+  let destroyedAttach := cSemAttach cSemGoodDestroyed node0Id (cSemDesc 1)
+  let goodInvariants :=
+    decide (CSemInv cSemGoodEmpty) &&
+    decide (CSemInv cSemGoodAcquired) &&
+    decide (CSemInv cSemGoodParked) &&
+    decide (CSemInv cSemGoodServedPark) &&
+    decide (CSemInv cSemGoodReleasedWake) &&
+    decide (CSemInv cSemGoodDestroyed) &&
+    decide (CSemInv cSemGoodFullWidth) &&
+    decide (CSemInv cSemGoodMutexIdle) &&
+    decide (CSemInv cSemGoodMutexHeld) &&
+    decide (CSemInv cSemGoodMutexMatched) &&
+    decide (CSemInv cSemGoodMutexUnmatchedRelease) &&
+    decide (CSemInv cSemGoodMutexUnmatchedTwoAcquires)
+  s!"rc|role=model-behavior|case=concrete-semaphore|emptyPermits={cSemGoodEmpty.permits}|acquiredPermits={cSemGoodAcquired.permits}|acquiredCount={cSemGoodAcquired.ghost.acquired}|parkedWaiters={cSemGoodParked.waiters.nodes.length}|parkedShellRefs={parkedNode.shellRefs}|parkedLinked={parkedNode.linked}|servedPermits={cSemGoodServedPark.permits}|servedPreparing={decide (servedNode.state = .preparing)}|releasePermits={cSemGoodReleasedWake.permits}|releaseWakes={(cSemRelease cSemGoodParked).wakes.length}|releaseTaken={decide (releasedNode.state = .taken)}|destroyDestroyed={cSemGoodDestroyed.destroyed}|destroyWaiters={cSemGoodDestroyed.waiters.nodes.length}|destroyDrops={destroyedNode.descriptorDrops}|destroyIdempotent={decide (cSemDestroy (cSemDestroy cSemGoodParked) = cSemDestroy cSemGoodParked)}|fullWidthPermits={cSemGoodFullWidth.permits}|fullWidthFast={fullWidthRepr.fast}|fullWidthLimbCount={fullWidthRepr.limbs.length}|fullWidthLimb0={fullWidthRepr.limbs.getD 0 0}|fullWidthBorrow={fullWidthBorrow}|mutexUnmatchedPermits={cSemGoodMutexUnmatchedRelease.permits}|mutexUnmatchedOutstanding={cSemOutstanding cSemGoodMutexUnmatchedTwoAcquires}|mutexMatchedOutstanding={cSemOutstanding cSemGoodMutexMatched}|mutantsRejected={mutantsRejected}|projectionInitial={decide (cSemProject (cSemNew 2) = SemState.initial 2)}|projectionGood={projectionGood}|destroyedAttachStored={destroyedAttach.stored}|destroyedAttachDrops={(node0 destroyedAttach.state).descriptorDrops}|destroyedParkRefused={decide ((cSemPark cSemGoodDestroyed node0Id).outcome = .refused)}|goodInvariants={goodInvariants}|done=1"
+
+#eval IO.println rcConcreteSemaphoreRecord
+
 LEAN
     for name in "${theorems[@]}"; do
       printf '#print axioms %s\n' "$name"
@@ -5578,7 +5823,7 @@ LEAN
   local ring_rec wake_proto_rec arm_rec slot_rec guards_rec
   local credit_rec effect_rec channel_rec concrete_channel_rec io_seam_rec
   local mailbox_public_rec queue_rec mutex_rec refusal_rec trusted_base_rec new_evidence_rec
-  local read_replay_rec issue253_rec issue258_rec
+  local read_replay_rec issue253_rec issue258_rec concrete_semaphore_rec
   sem_rec="$(grep -F 'rc|role=model-behavior|case=sem|' "$work/checker.log" || true)"
   mailbox_rec="$(grep -F 'rc|role=model-behavior|case=mailbox-closing|' "$work/checker.log" || true)"
   breaking_rec="$(grep -F 'rc|role=model-behavior|case=wake-breaking|' "$work/checker.log" || true)"
@@ -5592,6 +5837,7 @@ LEAN
   effect_rec="$(grep -F 'rc|role=model-behavior|case=effects-fastpath|' "$work/checker.log" || true)"
   channel_rec="$(grep -F 'rc|role=model-behavior|case=channel-slice|' "$work/checker.log" || true)"
   concrete_channel_rec="$(grep -F 'rc|role=model-behavior|case=concrete-channel|' "$work/checker.log" || true)"
+  concrete_semaphore_rec="$(grep -F 'rc|role=model-behavior|case=concrete-semaphore|' "$work/checker.log" || true)"
   io_seam_rec="$(grep -F 'rc|role=model-behavior|case=io-seam|' "$work/checker.log" || true)"
   read_replay_rec="$(grep -F 'rc|role=model-behavior|case=read-replay|' "$work/checker.log" || true)"
   issue253_rec="$(grep -F 'rc|role=model-behavior|case=issue-253|' "$work/checker.log" || true)"
@@ -5606,7 +5852,7 @@ LEAN
   for n in "sem:$sem_rec" "mailbox:$mailbox_rec" "wake:$breaking_rec" "handoff:$handoff_rec" \
     "ring:$ring_rec" "wake-protocol:$wake_proto_rec" "spsc-arm:$arm_rec" \
     "slot:$slot_rec" "guards:$guards_rec" "credit:$credit_rec" "effect:$effect_rec" \
-    "channel:$channel_rec" "concrete-channel:$concrete_channel_rec" "io-seam:$io_seam_rec" "read-replay:$read_replay_rec" \
+    "channel:$channel_rec" "concrete-channel:$concrete_channel_rec" "concrete-semaphore:$concrete_semaphore_rec" "io-seam:$io_seam_rec" "read-replay:$read_replay_rec" \
     "issue-253:$issue253_rec" \
     "issue-258:$issue258_rec" \
     "mailbox-public:$mailbox_public_rec" \
@@ -5831,6 +6077,38 @@ LEAN
   assert_field "$concrete_channel_rec" refinesGood true
   assert_field "$concrete_channel_rec" done 1
   printf 'll4|role=model-behavior|case=concrete-channel|capacity=1|sendAccepted=true|sendRetained=1|recvValue=1|recvDelivered=true|closeBuffered=1|closeSticky=true|destroyIdempotent=true|waiterStored=true|waiterDropped=1|wrongWakeRejected=true|lostCloseRejected=true|overwriteRejected=true|prematureCreditRejected=true|doubleShellRejected=true|storeAfterPreparingRejected=true|refinesGood=true|done=1\n'
+  assert_field "$concrete_semaphore_rec" emptyPermits 0
+  assert_field "$concrete_semaphore_rec" acquiredPermits 0
+  assert_field "$concrete_semaphore_rec" acquiredCount 1
+  assert_field "$concrete_semaphore_rec" parkedWaiters 1
+  assert_field "$concrete_semaphore_rec" parkedShellRefs 2
+  assert_field "$concrete_semaphore_rec" parkedLinked true
+  assert_field "$concrete_semaphore_rec" servedPermits 0
+  assert_field "$concrete_semaphore_rec" servedPreparing true
+  assert_field "$concrete_semaphore_rec" releasePermits 1
+  assert_field "$concrete_semaphore_rec" releaseWakes 1
+  assert_field "$concrete_semaphore_rec" releaseTaken true
+  assert_field "$concrete_semaphore_rec" destroyDestroyed true
+  assert_field "$concrete_semaphore_rec" destroyWaiters 0
+  assert_field "$concrete_semaphore_rec" destroyDrops 1
+  assert_field "$concrete_semaphore_rec" destroyIdempotent true
+  assert_field "$concrete_semaphore_rec" fullWidthPermits 18446744073709551616
+  assert_field "$concrete_semaphore_rec" fullWidthFast 0
+  assert_field "$concrete_semaphore_rec" fullWidthLimbCount 1
+  assert_field "$concrete_semaphore_rec" fullWidthLimb0 1
+  assert_field "$concrete_semaphore_rec" fullWidthBorrow true
+  assert_field "$concrete_semaphore_rec" mutexUnmatchedPermits 2
+  assert_field "$concrete_semaphore_rec" mutexUnmatchedOutstanding 1
+  assert_field "$concrete_semaphore_rec" mutexMatchedOutstanding 0
+  assert_field "$concrete_semaphore_rec" mutantsRejected 9
+  assert_field "$concrete_semaphore_rec" projectionInitial true
+  assert_field "$concrete_semaphore_rec" projectionGood true
+  assert_field "$concrete_semaphore_rec" destroyedAttachStored false
+  assert_field "$concrete_semaphore_rec" destroyedAttachDrops 2
+  assert_field "$concrete_semaphore_rec" destroyedParkRefused true
+  assert_field "$concrete_semaphore_rec" goodInvariants true
+  assert_field "$concrete_semaphore_rec" done 1
+  printf 'll4|role=model-behavior|case=concrete-semaphore|emptyPermits=0|acquiredPermits=0|acquiredCount=1|parkedWaiters=1|parkedShellRefs=2|parkedLinked=true|servedPermits=0|servedPreparing=true|releasePermits=1|releaseWakes=1|releaseTaken=true|destroyDestroyed=true|destroyWaiters=0|destroyDrops=1|destroyIdempotent=true|fullWidthPermits=18446744073709551616|fullWidthFast=0|fullWidthLimbCount=1|fullWidthLimb0=1|fullWidthBorrow=true|mutexUnmatchedPermits=2|mutexUnmatchedOutstanding=1|mutexMatchedOutstanding=0|mutantsRejected=9|projectionInitial=true|projectionGood=true|destroyedAttachStored=false|destroyedAttachDrops=2|destroyedParkRefused=true|goodInvariants=true|done=1\n'
   assert_field "$io_seam_rec" submitted 2
   assert_field "$io_seam_rec" pending 1
   assert_field "$io_seam_rec" cancelRequested 0

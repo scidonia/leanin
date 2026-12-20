@@ -145,13 +145,78 @@ evidence on bounded scripted and deterministic generated traces under single-thr
 `pthread_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (no other-platform/ABI
 claim), with scalar Lean Nat payload/waiter values and a `-DNATIVE_SYNC_TEST` probe-only build.
 That empirical trace conformance is not a C-source proof,
+not a refinement, not a weak-memory proof, not a linearizability or progress/fairness proof and not
+a concurrent-schedule proof; the issue #265 channel trace evidence is channel-scoped and is not
+semaphore or mutex model coverage, while the issue #266 concrete semaphore/mutex/waiter model and
+SWT trace evidence are separate. The channel concrete model is not a proof of `c/sync_core.c`;
+beyond the bounded empirical #265 trace conformance evidence, the channel model adds no C-source
+proof, no semaphore or mutex model of its own, no native refinement, Lean/native ABI or
+compiler/FFI correspondence, no weak-memory or linearizability proof and no obligation discharge;
+all eight obligations remain undischarged and P8 remains open. Related issues: #125, #188, #214,
+#215, #216, #241, #250, #253, #258, #260, #264, #265 and #266.
+
+**Issue #266 concrete semaphore, mutex and waiter model.** The pure Lean concrete model now also
+covers the `sync_core` semaphore, one-permit mutex and waiter-node family (`CSemState`, `CSemInv`,
+`CSemStep`, `CSemReachable`, `cSemProject`): a full-width permit count with base-2^32 cold-limb
+representation (`cSemPermitRepr`, `cSemPermitRepr_roundtrip`, `cSemFullWidth_carry_borrow_witness`),
+a `.waiters` list and node lifecycle with invariant, live-state projection to `SemState`
+(`cSem_initial_project`, `cSemProject_inv`, `cSem_step_refines`, `cSem_reachable_refines`), a
+one-permit mutex slice (`cSemMutexSlice`) with net-count bound and matched/unmatched-release
+witnesses (`cSemMutex_net_count_bound`, `cSemMutex_matched_witness`,
+`cSemMutex_unmatched_release_witness`, `cSemMutex_unmatched_release_two_acquires_witness`), and
+reachable witnesses with nine mutation controls rejected by the same
+`CSemInv`/`CSemModelWellFormed` predicate (`cSemGoodStates_reachable_and_inv`,
+`cSemGoodState_shapes`, `cSemMutants_rejected`) under the explicit single-mutex serialization
+premise. The native one-permit mutex has no owner check or matched-right exclusion and no
+projection to abstract `MutexState` is claimed. The LL4 checker compiles the declarations and
+examples, audits the added public and private theorem axiom dependencies against the allowed
+built-in set with no `sorry` or custom axiom, and asserts a computed concrete-semaphore behavior
+record. The issue #266 test-only C trace driver and temporary Lean differential harness
+([`tests/sync-core-semaphore-waiter-trace-contract.md`](../tests/sync-core-semaphore-waiter-trace-contract.md),
+SWT1–SWT6) add empirical C-to-concrete-model conformance evidence only on bounded scripted and
+deterministic generated traces under single-threaded, serialized `pthread_mutex_t` and pinned Lean
+C ABI assumptions on Linux x86_64 (scalar Lean Nat waiter descriptors, `-DNATIVE_SYNC_TEST`
+probe-only build). It is not a C-source proof, not a refinement, not a weak-memory proof, not a
+global ABI or compiler/FFI correspondence claim, and not a linearizability, progress or fairness
+proof; both the model and trace evidence discharge no obligation, and all eight obligations remain
+undischarged.
+
+**Concrete pinned-cell model (issue #270).** The pure-Lean concrete model in
+`LeanIn/Model/PinnedCellCore.lean` (`State`, `View`, `spec`, `Step`, `apply`, `Trace`, `Inv`) covers
+the pinned cell's owner-only FIFO, foreign inbound FIFO, owner-only backlog, readiness word,
+counters, admission/tombstone flags and ghost ownership ledgers, with kernel-checked invariant
+preservation, view refinement, ownership/lifecycle theorems, three reachable witnesses and seven
+mutation controls under an explicit single-threaded serialized operation premise (not an axiom).
+The issue #270 test-only C trace driver and temporary Lean differential harness
+(`tests/pinned-cell-core-refinement-contract.md`, PCC1–PCC7 plus the `new surface` base observation)
+supply empirical C-to-concrete-model conformance evidence only on bounded scripted, exhaustive and
+seeded schedules under single-threaded serialized `uv_mutex_t` and pinned Lean C ABI assumptions on
+Linux x86_64 (no other-platform/ABI claim; `-DPINNED_CELL_TEST` probe-only build). That empirical
+trace conformance is not a C-source proof, not a refinement, not a weak-memory proof, not a
+linearizability or progress/fairness proof, not a concurrent-schedule proof and not a Lean/native
+ABI or compiler/FFI proof; the concrete model is not a proof of `c/pinned_cell.c`, it adds no
+weak-memory or refinement proof and discharges none of the eight obligations; all eight obligations
+remain undischarged and P8 remains open. The TCB rows, the 12 trusted-base assumptions and the 8
+refinement obligations are unchanged.
+
+**Concrete SPSC model (issue #268).** The standalone pure-Lean concrete model in
+`LeanIn/Model/LaneHandoffSpsc.lean` (`SpscState`, `SpscInv`, `SpscReach`) covers the lane-handoff
+SPSC ring's owner-checked endpoints, packed tail/armed publication, coalesced eventfd doorbell,
+close/cancel cuts, take/drain settlement and shell release, with kernel-checked invariant
+preservation, ownership/arm-doorbell/cut-drain/release obligations, eight reachable witnesses and
+five mutation controls under explicit single-threaded operation-order and ordered-atomic
+assumptions. It has no import edge to `LeanIn.Model.RuntimeContract` and claims no refinement
+relation to its abstract `SpscArmState`/`RingState` models. The issue #268 test-only C trace driver
+and temporary Lean differential harness (`tests/spsc-core-refinement-contract.md`, SPR1–SPR6 plus
+the `new surface` base observation) supply empirical C-to-concrete-model trace conformance only on
+bounded scripted and deterministic exhaustive/seeded schedules under single-threaded ordered-atomic
+and pinned Lean C ABI assumptions on Linux x86_64 (no other-platform/ABI claim;
+`-DNATIVE_SYNC_TEST` probe-only build). That empirical trace conformance is not a C-source proof,
 not a refinement, not a weak-memory proof, not a linearizability or progress/fairness proof, not a
-concurrent-schedule proof and not semaphore or mutex model coverage. The concrete model is not a
-proof of `c/sync_core.c`; beyond the bounded empirical #265 trace conformance evidence, it adds no
-C-source proof, no semaphore or mutex model, no native refinement, Lean/native ABI or compiler/FFI
-correspondence, no weak-memory or linearizability proof and no obligation discharge; all eight
-obligations remain undischarged and P8 remains open. Related issues: #125, #188, #214, #215, #216,
-#241, #250, #253, #258, #260, #264 and #265.
+concurrent-schedule proof and not a Lean/native ABI or compiler/FFI proof; the concrete model is
+not a proof of `c/lane_handoff_spsc.c`, it adds no weak-memory or refinement proof and discharges
+none of the eight obligations; all eight obligations remain undischarged and P8 remains open. The
+TCB rows, the 12 trusted-base assumptions and the 8 refinement obligations are unchanged.
 
 **C-source proof-route spike (issue #273).** The time-boxed spike documented in
 [`docs/design/15-native-verification-spike.md`](design/15-native-verification-spike.md) evaluates Sealean at public
@@ -303,3 +368,19 @@ ______________________________________________________________________
 | anything not provable yet | **deterministic replay + stress**                                                                                                                                                                                                                                                                               | a scripted interleaving that must reproduce                                                    |
 
 The user's environment already has the local Rocq 9 switch with `rocq-prover 9.0.0`, `coq-iris 4.4.0`, `rocq-iris dev 2026-06-04`, `rocq-iris-heap-lang`, `coq-stdpp 1.12.0`, `coq-itree 5.2.1` and `coq-lsp` **[S]** — so the Rocq fallback is installed and ready, not aspirational. Use it for liveness (T2) and weak memory (T3) if Lean cannot host them.
+
+**Concrete event-loop seam model (issue #272).** [`docs/design/20-event-loop-seam.md`](design/20-event-loop-seam.md)
+and [`LeanIn/Model/EventLoopSeam.lean`](../LeanIn/Model/EventLoopSeam.lean) add a standalone
+pure-Lean concrete event-loop capability-seam model, a separate 12-entry
+`EventLoopAssumptionId`/`seamAssumptionRegister` register (2 platform guarantees / 7
+implementation duties / 2 adapter assumptions / 1 empirical adaptation cue, all unverified with
+`no_seam_assumption_discharged`) and focused controls in `tests/event-loop-seam-contract.md`/
+`tests/event-loop-seam-contract.sh`. The model states loop-phase, backend-lock, callback
+record/drain, timer, readiness, wake, handle close/reuse and projection properties over the
+existing capability seam. No TCB row, trusted-base assumption, refinement obligation or D38 model
+baseline changes, no assumption or obligation is discharged, no public runtime API route or runtime
+behavior changes (the new `LeanIn.Model.EventLoopSeam` module is a public Lean model surface under
+the existing library glob), and the bounded design-page decision retains libuv as one adapter with
+no own-backend replacement now and explicit revisit triggers. It makes no libuv, OS, backend,
+C-source, Lean/native ABI, compiler/FFI, refinement, weak-memory, linearizability, progress,
+liveness or timing proof claim; all eight D38 obligations remain undischarged.

@@ -3,8 +3,9 @@
 This page pins a machine-checked coverage map and native primitive registry for the
 in-scope native-seam and runtime subsystems. The map links six required surface ids to
 C and Lean source paths, C218 refinement obligations declared in
-`LeanIn/Model/RuntimeContract.lean`, existing model declarations and relations, and
-existing behavior-contract scenarios. The registry enumerates every production native
+`LeanIn/Model/RuntimeContract.lean`, existing model declarations and relations from
+`LeanIn/Model/RuntimeContract.lean` and `LeanIn/Model/EventLoopSeam.lean`, and existing
+behavior-contract scenarios. The registry enumerates every production native
 primitive exported from the six C seam files and every Lean `@[extern "..."]` name in
 the production Lean seam files, including a closure scan of non-`Test` and non-`Exe`
 `LeanIn` extern files so a new extern file cannot escape the registry.
@@ -58,7 +59,8 @@ required surface ids exactly: `raw-registry-withdraw`, `wake-waiter`,
 the repository. Obligation tokens resolve against the constructors of `ObligationId`
 and agree with `obligationRegister`, and every declared constructor appears at least
 once. Model declaration tokens resolve against top-level declarations in
-`LeanIn/Model/RuntimeContract.lean`. Behavior-contract tokens use the form
+`LeanIn/Model/RuntimeContract.lean` and `LeanIn/Model/EventLoopSeam.lean`. Behavior-contract
+tokens use the form
 `tests/<file>.md#<anchor>`, where the file exists and the anchor equals the GitHub-style
 heading slug of an ATX heading in that page: lowercase ASCII letters, digits, hyphens
 and underscores, with spaces converted to hyphens and other punctuation removed.
@@ -134,7 +136,7 @@ contract](lane-handoff-core-contract.md) and the [pinned receive contract](pinne
 | `owner-stop-close-drain` | owner stop, close, cancel, shutdown, teardown, drain settlement and post-close refusal | `c/netuv.c`, `c/sync_core.c`, `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `c/pinned_cell.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Leaf.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Task/Sync.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Runtime/PinnedCell.lean` | `closeDrainVocabulary`, `boundedPrimitives`, `leanPolicyBoundary`, `objectOwnership` | `ClosePhase`, `MailboxState`, `MailboxOp`, `MailboxStep`, `MailboxInv`, `MailboxReachable`, `ResourceState`, `ResourceReachable`, `RefusalClass`, `Outcome`, `PolicyBoundaryState`, `PolicyBoundaryInv`, `PolicyBoundaryReachable` | `tests/stop-drain-contract.md#sd18--the-owner-stop-capability-arbitrates-one-settlement-per-registration`, `tests/stop-drain-contract.md#sd9--the-drain-owned-sink-stays-open-after-the-close`, `tests/lane-handoff-core-contract.md#c4--close-and-destroy-tombstones-refuse-publication-drain-ready-slots-and-drop-residual-references-once-at-quiescence`, `tests/mpsc-control-contract.md#mc3--drain-settled-predicate-and-control-priority-shutdown-arbitration` |
 | `ownership` | reference ownership, marking, retain and release, cell publication, atomic counters and owner binding | `c/netuv.c`, `c/pinned_cell.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/PinnedCell.lean`, `LeanIn/Runtime/AtomicUInt64.lean`, `LeanIn/Runtime/VM.lean`, `LeanIn/Task/Basic.lean` | `objectOwnership`, `callbackBoundary` | `ObjState`, `ObjOp`, `ObjStep`, `ObjInv`, `ObjReachable`, `HandoffOutcome`, `HandoffResult`, `HandoffStep`, `HandoffInv`, `ComposedOwnership`, `ComposedOp`, `ComposedStep`, `ComposedInv`, `ComposedReachable`, `CreditLedger`, `CreditLedgerInv`, `SlotCreditBound` | `tests/lane-handoff-core-contract.md#c3--native-slot-publication-retains-and-marks-before-publication-moves-on-take-and-hands-back-owned-refusals`, `tests/mpsc-handoff-contract.md#mh5--native-ownership-mt-marking-refusal-take-tombstone-and-finalizer`, `tests/native-sync-contract.md#ns1--native-channel-abi-ownership-marking-capacity-growth-and-teardown`, `tests/pinned-recv-contract.md#pr-a--swept-stall-read-withdrawal-and-refusal-on-an-owner-carrier-loop`, `tests/spsc-handoff-contract.md#h3--borrowed-publication-marking-reference-ownership-take-movement-and-capacity-one-reuse` |
 | `handoff` | lane handoff slot publication and take, bounded SPSC and MPSC FIFO queues, bounded channel, semaphore and mutex accounting | `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `c/sync_core.c`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Runtime/LaneHandoff/MpscControl.lean`, `LeanIn/Task/Sync.lean` | `boundedPrimitives`, `atomicPublication`, `waiterProtocol`, `objectOwnership` | `SlotState`, `SlotTable`, `SlotOp`, `SlotStep`, `SlotInv`, `SlotReachable`, `QueueState`, `QueueInv`, `QueueReachable`, `SemState`, `SemInv`, `MutexState`, `MutexInv`, `SpscArmState`, `ChannelState`, `ChannelOp`, `ChannelStep`, `ChannelInv`, `ChannelReachable` | `tests/spsc-handoff-contract.md#h1--endpoint-ownership-and-misuse-refusal-on-every-endpoint-operation`, `tests/spsc-handoff-contract.md#h2--capacity-validation-bounded-fullness-and-refill-preservation`, `tests/mpsc-handoff-contract.md#mh1--multi-producer-per-producer-fifo-and-ticketless-hot-path`, `tests/lane-handoff-core-contract.md#c2--common-offertakeclosebackpressure-conventions-classify-every-value-as-stated`, `tests/mpsc-control-contract.md#mc1--independent-capacities-bounded-control-prefix-before-data-fifo-and-flood-resistance` |
-| `loop-ffi` | event-loop context lifecycle, sockets, listeners, resolver, processes, UDP, pipes, signals, timers and FFI completion cells | `c/netuv.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Leaf.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Runtime/VM.lean`, `LeanIn/Runtime/AtomicUInt64.lean`, `LeanIn/Task/Basic.lean` | `ioCapabilitySeam`, `callbackBoundary`, `leanPolicyBoundary`, `closeDrainVocabulary` | `IoSeamState`, `IoSeamStep`, `IoSeamInv`, `IoSeamReachable`, `CapabilityKind`, `CapabilitySeam`, `CapabilityLaw`, `IoHandleState`, `IoOp`, `IoStep`, `IoInv`, `IoReachable`, `ThreadingState`, `ThreadOp`, `ThreadStep`, `ThreadingInv`, `ThreadReachable`, `HistoryState`, `HistoryStep`, `HistoryMatches`, `HistoryAccepted`, `Implementation`, `ImplementationRefines`, `RefusalCauseValid`, `OutcomeAgrees`, `PolicyBoundaryState`, `PolicyBoundaryInv`, `PolicyBoundaryReachable` | `tests/awaitable-contract.md#aa1--a-foreign-threads-serve-completes-a-parked-awaited-receive-on-the-carrier-thread`, `tests/resolver-contract.md#r1--an-injected-resolver-replaces-the-native-lookup-and-supplies-the-connected-address`, `tests/signal-contract.md#sg1--a-delivery-resolves-a-parked-watcher-exactly-once`, `tests/udp-contract.md#ud1--a-datagram-submitted-by-a-bound-client-arrives-at-its-loopback-peer-intact-and-with-the-senders-endpoint`, `tests/raw-vm-multi-carrier-contract.md#rv1--a-raw-cell-a-fake-clock-sleep-and-a-cancellation-token-cross-two-carriers`, `tests/caller-loop-serve-contract.md#cl4--an-accepted-foreign-pinned-push-runs-the-installed-carrier-wake` |
+| `loop-ffi` | event-loop context lifecycle, sockets, listeners, resolver, processes, UDP, pipes, signals, timers and FFI completion cells | `c/netuv.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Leaf.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Runtime/VM.lean`, `LeanIn/Runtime/AtomicUInt64.lean`, `LeanIn/Task/Basic.lean`, `LeanIn/Model/EventLoopSeam.lean` | `ioCapabilitySeam`, `callbackBoundary`, `leanPolicyBoundary`, `closeDrainVocabulary` | `IoSeamState`, `IoSeamStep`, `IoSeamInv`, `IoSeamReachable`, `CapabilityKind`, `CapabilitySeam`, `CapabilityLaw`, `IoHandleState`, `IoOp`, `IoStep`, `IoInv`, `IoReachable`, `ThreadingState`, `ThreadOp`, `ThreadStep`, `ThreadingInv`, `ThreadReachable`, `HistoryState`, `HistoryStep`, `HistoryMatches`, `HistoryAccepted`, `Implementation`, `ImplementationRefines`, `RefusalCauseValid`, `OutcomeAgrees`, `PolicyBoundaryState`, `PolicyBoundaryInv`, `PolicyBoundaryReachable`, `LoopPhase`, `LoopState`, `LoopOp`, `LoopStep`, `LoopReachable`, `LoopInv`, `loopInvB`, `loopInitial`, `loop_step_inv`, `loop_reachable_inv`, `projectLoopState`, `projectLoopState_fields`, `mapped_capability_member`, `SeamAssumptionClass`, `EventLoopAssumptionId`, `SeamAssumptionEntry`, `seamAssumptionRegister`, `seamAssumptionClass_counts`, `no_seam_assumption_discharged`, `handle_reuse_invalidates_readiness`, `LoopHandle`, `TimerEntry`, `ReadinessEntry`, `RequestEntry`, `CallbackRecord`, `seamAssumptionClass` | `tests/awaitable-contract.md#aa1--a-foreign-threads-serve-completes-a-parked-awaited-receive-on-the-carrier-thread`, `tests/resolver-contract.md#r1--an-injected-resolver-replaces-the-native-lookup-and-supplies-the-connected-address`, `tests/signal-contract.md#sg1--a-delivery-resolves-a-parked-watcher-exactly-once`, `tests/udp-contract.md#ud1--a-datagram-submitted-by-a-bound-client-arrives-at-its-loopback-peer-intact-and-with-the-senders-endpoint`, `tests/raw-vm-multi-carrier-contract.md#rv1--a-raw-cell-a-fake-clock-sleep-and-a-cancellation-token-cross-two-carriers`, `tests/caller-loop-serve-contract.md#cl4--an-accepted-foreign-pinned-push-runs-the-installed-carrier-wake` |
 
 ## Primitive registry
 
@@ -423,15 +425,17 @@ which uses the same heading and table format.
 behavior-contract files.
 
 **Boundary.** The tracked files on disk: `tests/formal-impact-contract.md`,
-`LeanIn/Model/RuntimeContract.lean`, the six C seam files, the production Lean seam
-files, and the referenced behavior-contract pages. No network service, model call or
-live clock is reached.
+`LeanIn/Model/RuntimeContract.lean`, `LeanIn/Model/EventLoopSeam.lean`, the six C seam
+files, the production Lean seam files, and the referenced behavior-contract pages. No
+network service, model call or live clock is reached.
 
 **Given.** The six surface ids and primitive registry are present; the fixture parses
 the `## Coverage map`, `## Primitive registry` and `## Disposition table` tables, the
-`ObligationId` constructors and `obligationRegister`, top-level declarations in the
-model file, heading slugs of contract pages, guard-aware production C `LEAN_EXPORT`
-symbols, and Lean externs from the closure scan.
+`ObligationId` constructors and `obligationRegister` from
+`LeanIn/Model/RuntimeContract.lean`, requires `LeanIn/Model/EventLoopSeam.lean` present
+and parses top-level declarations from both model files, heading slugs of contract
+pages, guard-aware production C `LEAN_EXPORT` symbols, and Lean externs from the
+closure scan.
 
 **When.** The fixture executes `FI1`: it evaluates the coverage-map, obligation,
 declaration, path, link, contract-anchor and primitive-registry closure relations;
@@ -446,8 +450,10 @@ acceptance control on an isolated copy injecting a test-guarded export under
 executes same-detector negative self-controls on isolated copies under `mktemp -d`: an
 unregistered synthetic C export injected into copied `c/netuv.c`, an unregistered
 synthetic Lean extern injected into a copied production Lean file, an obligation removed
-from the copied map, a mapped model declaration removed from the copied model, a
-referenced contract scenario heading removed from its copied page, an export under
+from the copied map, a mapped model declaration (`SlotInv`) removed from the copied
+`LeanIn/Model/RuntimeContract.lean`, a mapped model declaration (`LoopStep`) removed
+from the copied `LeanIn/Model/EventLoopSeam.lean`, a referenced contract scenario
+heading removed from its copied page, an export under
 `#ifdef F274_UNKNOWN_GUARD` injected into copied `c/netuv.c`, and an export under the
 unmodeled platform/compiler guard `#if defined(__GNUC__)` injected into copied
 `c/netuv.c` (both setup failures exit 2 with an unknown-preprocessor-guard message).
