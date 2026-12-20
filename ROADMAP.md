@@ -173,6 +173,46 @@ Initial scope is the next unblocked native-verification/conformance slices: sync
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#user",
+      "reason": "P270 conductor integration: SCOPE pin/allowlist and shared design index/contract doc updates",
+      "changes": [
+        {
+          "item": "P270",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Model/PinnedCellCore.lean",
+            "c/pinned_cell.c",
+            "tests/pinned-cell-core-refinement-contract.md",
+            "tests/pinned-cell-core-refinement-contract.sh",
+            "tests/pinned-cell-core-refinement-driver.c",
+            "docs/design/18-pinned-cell-refinement.md"
+          ],
+          "to": [
+            "LeanIn/Model/PinnedCellCore.lean",
+            "c/pinned_cell.c",
+            "tests/pinned-cell-core-refinement-contract.md",
+            "tests/pinned-cell-core-refinement-contract.sh",
+            "tests/pinned-cell-core-refinement-driver.c",
+            "docs/design/18-pinned-cell-refinement.md",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "README.md",
+            "docs/introduction.md",
+            "docs/design/00-glossary.md",
+            "AGENTS.md",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/decisions.md",
+            "docs/interface.md",
+            "docs/design/04-pinning.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.28",
@@ -258,7 +298,18 @@ Initial scope is the next unblocked native-verification/conformance slices: sync
         "tests/pinned-cell-core-refinement-contract.md",
         "tests/pinned-cell-core-refinement-contract.sh",
         "tests/pinned-cell-core-refinement-driver.c",
-        "docs/design/18-pinned-cell-refinement.md"
+        "docs/design/18-pinned-cell-refinement.md",
+        "tests/lock-executor-hotpath-contract.md",
+        "tests/lock-executor-hotpath-contract.sh",
+        "README.md",
+        "docs/introduction.md",
+        "docs/design/00-glossary.md",
+        "AGENTS.md",
+        "docs/design/13-runtime-contract.md",
+        "docs/proof-strategy.md",
+        "docs/decisions.md",
+        "docs/interface.md",
+        "docs/design/04-pinning.md"
       ],
       "overlap": "advisory",
       "order": 3,
