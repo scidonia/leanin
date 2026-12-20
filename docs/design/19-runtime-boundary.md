@@ -36,7 +36,7 @@ The model covers the seams at the Lean runtime ABI boundary:
 
 This page adds no public API route, executable, Lake target, CLI mode, service, network behavior
 or performance claim. The module imports only `Std` and does not import or modify the shared model
-[`LeanInCore/Model/RuntimeContract.lean`](../../leanin-core/LeanInCore/Model/RuntimeContract.lean). Its model states are
+[`leanin-core/LeanInCore/Model/RuntimeContract.lean`](../../leanin-core/LeanInCore/Model/RuntimeContract.lean). Its model states are
 abstract Lean data; they are not wire formats or runtime structs. Under the package split (D40), the native seam and abstract contract live in `«leanin-core»`, the concrete models and C trace harnesses live in `«leanin-core-proofs»`, and an ordinary LeanIn build does not resolve or build the proof package or Sealean; the boundary does not isolate Lean ABI, GC, reference counting or `lean_mark_mt`.
 
 ## 2. Model states, transitions and table mapping

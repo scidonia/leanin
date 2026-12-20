@@ -891,7 +891,7 @@ ______________________________________________________________________
 
 **Route target.** The #263 trust-boundary work and the #278 sequential `sync_core` helper formal/proof route now target `leanin-core-proofs` (with the runtime seam in `leanin-core`); the #279 stable single-loader behavior is preserved.
 
-**Evidence.** CP1–CP8, NL1–NL4, NS1–NS4/NS6/stress, CCT1–CCT6, SWT1–SWT6, LL1–LL6, EL1–EL8, RB1–RB5, FI1–FI2, DC1–DC5, DM6 and LI8.
+**Evidence.** CP1–CP10 (CP1–CP3 and CP6 `new surface` with the `base` and `base-native-seam` absence role records; CP4, CP5, CP7–CP10 own-assertion base reds), NL1–NL4, NS1–NS4/NS6/stress, CCT1–CCT6, SWT1–SWT6, LL1–LL6, EL1–EL8, RB1–RB5, FI1–FI2, DC1–DC5, DM1–DM6, LI1–LI5/LI8, and the updated path-pin contracts SCOPE, MB1, CO1, OC1, MH1/MHB1, OA1, LB6, EN1/EN2, VE1, SPR4 and MA17.
 
 ______________________________________________________________________
 

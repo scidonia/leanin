@@ -36,13 +36,13 @@ nix develop -c bash tests/core-package-contract.sh CP9
 nix develop -c bash tests/core-package-contract.sh CP10
 nix develop -c bash tests/core-package-contract.sh base
 nix develop -c bash tests/core-package-contract.sh base --base-root /absolute/path/to/isolated/base/archive
-nix develop -c bash tests/core-package-contract.sh base-slice2
-nix develop -c bash tests/core-package-contract.sh base-slice2 --base-root /absolute/path/to/isolated/base/archive
+nix develop -c bash tests/core-package-contract.sh base-native-seam
+nix develop -c bash tests/core-package-contract.sh base-native-seam --base-root /absolute/path/to/isolated/base/archive
 ```
 
 CP1–CP3 and CP6–CP8 build in clean scratch copies with `lake build` bounded by
 `LEANIN_CORE_PACKAGE_BUILD_WATCHDOG` (default `1800` seconds). CP4, CP5, CP7, CP9 and CP10 are pure
-filesystem/Markdown/source checks (`base` and `base-slice2` additionally read git objects for the
+filesystem/Markdown/source checks (`base` and `base-native-seam` additionally read git objects for the
 pinned archive comparison) and run their whole path under `LEANIN_CORE_PACKAGE_WATCHDOG` (default
 `300` seconds); CP6 and CP8 run their source/control/probe steps under that watchdog while a build
 is bounded only by the larger build watchdog. A watchdog expiry is a setup failure (exit `2`),
@@ -57,19 +57,19 @@ the repository. No tracked file is written.
 | `0` | every relation of the selected scenario holds and all same-invocation controls behaved |
 | `1` | the selected scenario's own observable relation failed on the real tracked files or real build artifacts |
 | `2` | a setup, build, malformed/missing/repeated record, watchdog or same-invocation detector or self-control failure |
-| `3` | the base or `base-slice2` absence observation completed on the isolated base archive and the three separately named role records were printed and verified; not a scenario failure and not a setup failure |
+| `3` | the base or `base-native-seam` absence observation completed on the isolated base archive and the three separately named role records were printed and verified; not a scenario failure and not a setup failure |
 
 **Records and parsing.** Each passing scenario prints exactly one `cp1|...`/`cp2|...`/`cp3|...`/
 `cp4|...`/`cp5|...`/`cp6|...`/`cp7|...`/`cp8|...`/`cp9|...`/`cp10|...` record on stdout: a single
 line of `|`-separated `key=value` members where each key appears once with a nonempty value and the
-line ends `|done=1`. The CP9 and CP10 records carry `controls=ok` and `slice3Base=19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`.
+line ends `|done=1`. The CP9 and CP10 records carry `controls=ok` and `docsBaseCommit=19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`.
 When a scenario's own relation fails, it exits `1` with `core-package-contract: <selector>
 assertion failed: ...` diagnostics and the collected facts on stderr and prints no record on stdout.
 The base selectors print exactly three `core-package-contract|role=...|...|done=1` records and one
 non-record diagnostic line: `base` carries `baseCommit=9c87618209d35921148e57cb36ec710165b488b9`
 with `core-package-contract: base absence observation complete (not a scenario red)`, and
-`base-slice2` carries `baseCommit=5b3506461a787b28b23e7356db11b8e7c6e02bc6` with
-`core-package-contract: base-slice2 absence observation complete (not a scenario red)`. Malformed or
+`base-native-seam` carries `baseCommit=5b3506461a787b28b23e7356db11b8e7c6e02bc6` with
+`core-package-contract: base-native-seam absence observation complete (not a scenario red)`. Malformed or
 repeated records are setup failures (exit `2`). Diagnostic detail goes to stderr only.
 
 Relations bind compared values to named fields or parsed structures rather than checking token
@@ -165,12 +165,12 @@ Each role record is a single `|`-separated line of unique nonempty `key=value` m
   proof separation stays below threshold (`equivalentBoundary=0`); a control behaving opposite its
   required result exits `2`.
 
-A base root containing an owned path or exposing the intended package split, or differing from the
+A base root containing an extra path outside the pinned archive or exposing the intended package split, or differing from the
 pinned base archive in any path, type, regular-file byte or symlink target, is a precondition
 failure (exit `2`) with no role record printed, never exit `1` or `3`. The same contract bytes run
 green on the final files.
 
-## base-slice2 — Core native seam and callback-contract base absence observation roles
+## base-native-seam — Core native seam and callback-contract base absence observation roles
 
 At base revision `5b3506461a787b28b23e7356db11b8e7c6e02bc6`, the intended core-package native
 seam, generic extern binding module, operation/callback contract and core native-archive ownership
@@ -192,7 +192,7 @@ Each role record is a single `|`-separated line of unique nonempty `key=value` m
 `|done=1`, carrying `role=<role>`, `baseRoot=<absolute resolved archive path>`,
 `baseRootVerified=1` and `baseCommit=5b3506461a787b28b23e7356db11b8e7c6e02bc6`, followed by the
 non-record diagnostic line
-`core-package-contract: base-slice2 absence observation complete (not a scenario red)`.
+`core-package-contract: base-native-seam absence observation complete (not a scenario red)`.
 
 - **`role=absence-evidence`.** On the verified base archive the file-presence detector returns
   absent for `leanin-core/LeanInCore/Native/SyncCore.lean`,
@@ -601,7 +601,7 @@ synthetic image is accepted; any control behaving opposite exits `2`.
 **Base observation.** At `5b3506461a787b28b23e7356db11b8e7c6e02bc6` no core-package native seam,
 opaque handle export, generic extern binding module, `CancelPort`/`ParkOutcome`/`watchOr`
 operation/callback contract or core native-archive ownership exists under any name; the
-`base-slice2` role records establish the absence, detector validity and no equivalent exposure. No
+`base-native-seam` role records establish the absence, detector validity and no equivalent exposure. No
 cut is staged; CP6 exits `0` on the current tree.
 
 **Limits.** CP6 observes the core package definition, public module declarations, stripped code
@@ -832,7 +832,7 @@ same-invocation synthetic-doc controls under `mktemp -d`.
    documented `cd <dir> && lake build` command in the scoped pages binds `<dir>` to an existing
    directory whose `lakefile.lean` declares the expected quoted package name, with the proof package
    requiring core; no documented command places the proof package in the root/default build.
-3. **`sync_core` slice placement and module↔path bindings.** `leanin-core/c/sync_core.c` is the only
+3. **`sync_core` source, contract and model placement and module↔path bindings.** `leanin-core/c/sync_core.c` is the only
    `sync_core.c` path, and core `leanin-core/lakefile.lean` declares `extern_lib sync_core` sourcing
    package-relative `c/sync_core.c` into `libsync_core.a`. Module↔path pairs and their parsed
    namespaces are bound: `LeanInCore.Model.RuntimeContract` ↔
@@ -883,7 +883,7 @@ same-invocation synthetic-doc controls under `mktemp -d`.
    old-path records, design/17's `### Base-revision absence check` retains its base revision and old
    paths, and D14's historical note retains its marker and current-path pointer.
 
-**Reachability.** `red`. The documentation boundary and all owned pages exist at
+**Reachability.** `red`. The documentation boundary and all required documentation pages exist at
 `19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`, but they lack the package-boundary/build-separation/
 limits/route-target/loader-closure statements, the D40 decision, the dated spike pointers and the
 current path forms; the scenario's own relations fail at base.
@@ -894,7 +894,7 @@ and `leanin-core-proofs/C/`; README lacks the `### Packages and build separation
 separate core/proof commands and the `(not the proof package)` comment; `docs/decisions.md` has
 D0–D39 with no D40; design 15/16 lack the dated package note; the package split/no-Sealean/
 no-proof-claim/single-loader statements are absent. On an isolated `git archive` of `19c39dd` with
-the drafted contract files copied into its `tests/`, CP9 exits `1` at its own README
+the contract fixture files copied into its `tests/`, CP9 exits `1` at its own README
 package/build-separation relation with `core-package-contract: CP9 assertion failed: ...` and facts
 on stderr only, no stdout record; the same bytes exit `0` on the final tree.
 
@@ -919,8 +919,8 @@ positive claim sentences; any control behaving opposite exits `2`. Real-tree det
 confirms an existing required statement/path pair is parsed.
 
 **Focused command.** `nix develop -c bash tests/core-package-contract.sh CP9` from the repository
-root (under `flock -x /tmp/leanin-heavy-build.lock` on the shared host). Base run: extract
-`19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`, copy the drafted contract files into that archive's
+root. Base run: extract
+`19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`, copy the contract fixture files into that archive's
 `tests/`, run the same selector from that archive root and expect exit `1`.
 
 **Limits.** CP9 is a pure filesystem/Markdown/source detector; it builds nothing and claims no
@@ -935,8 +935,8 @@ documentation references to source paths, deleted paths and namespaces.
 **Boundary.** Tracked `README.md`, `AGENTS.md` and `docs/**/*.md`, parsed as Markdown; excluded
 surfaces are historical `docs/releases/**`, `docs/PERFORMANCE.md`,
 `docs/design/15-native-verification-spike.md`, `docs/design/16-machine-entry-spike.md`,
-pre-existing planning page `docs/PLAN.md` (old 0.12 plan/roadmap page untouched by Slice 3, outside
-its owned paths, with zero deleted-path/old-namespace tokens and 12 pre-existing root-prefixed
+pre-existing planning page `docs/PLAN.md` (old 0.12 plan/roadmap page left unchanged by the package-split documentation update, with zero
+deleted-path/old-namespace tokens and 12 pre-existing root-prefixed
 relative links that resolve under `docs/docs/...`; ignored by the relative-link check), and the
 `### Base-revision absence check` section of `docs/design/17-spsc-refinement.md` (from that heading
 to the next `## ` heading). Referenced tree paths are read-only existence checks; no build, import
@@ -983,7 +983,7 @@ same-invocation synthetic-doc controls under `mktemp -d`.
    detector that finds present paths.
 
 **Reachability.** `red`. At `19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb` the documentation boundary
-and pages exist and the deleted paths/files already moved at Slice 2, so current normative docs
+and pages exist and the deleted paths/files were already moved by the package split before `19c39dd`, so current normative docs
 carry stale references under the same boundary; assertion-level red is required.
 
 **Base observation.** In scoped current docs at base `c/sync_core.c` occurs 33 times as a current
@@ -992,7 +992,7 @@ reference at `README.md:137` (design/17:358 is in the excluded base-revision sec
 namespace `LeanIn.Model.RuntimeContract` occurs at `AGENTS.md:62` and design/17:46,150,398.
 Historical pages/sections also carry old tokens but are excluded. The stale references are
 scenario own-relation facts (exit `1`), not setup errors; subject files already exist at base. On
-an isolated `git archive` of `19c39dd` with the drafted contract files copied into its `tests/`,
+an isolated `git archive` of `19c39dd` with the contract fixture files copied into its `tests/`,
 CP10 exits `1` at its own stale-reference assertion with `core-package-contract: CP10 assertion
 failed: ...` and file:line stale-reference facts on stderr only, no stdout record; the same bytes
 exit `0` on the final tree.
@@ -1008,8 +1008,8 @@ accepted and a synthetic missing current path rejected; excluded `docs/PLAN.md` 
 relative-link check; opposite control exits `2`.
 
 **Focused command.** `nix develop -c bash tests/core-package-contract.sh CP10` from the repository
-root (under `flock -x /tmp/leanin-heavy-build.lock` on the shared host). Base run: extract
-`19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`, copy the drafted contract files into that archive's
+root. Base run: extract
+`19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`, copy the contract fixture files into that archive's
 `tests/`, run the same selector from that archive root and expect exit `1`.
 
 **Limits.** CP10 is a pure filesystem/Markdown/regex detector; it builds nothing, checks only the

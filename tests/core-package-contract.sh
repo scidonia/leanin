@@ -16,8 +16,8 @@
 #   nix develop -c bash tests/core-package-contract.sh CP10
 #   nix develop -c bash tests/core-package-contract.sh base
 #   nix develop -c bash tests/core-package-contract.sh base --base-root /absolute/path/to/isolated/base/archive
-#   nix develop -c bash tests/core-package-contract.sh base-slice2
-#   nix develop -c bash tests/core-package-contract.sh base-slice2 --base-root /absolute/path/to/isolated/base/archive
+#   nix develop -c bash tests/core-package-contract.sh base-native-seam
+#   nix develop -c bash tests/core-package-contract.sh base-native-seam --base-root /absolute/path/to/isolated/base/archive
 #
 # CP1 checks the root require/manifest graph and clean-copy root builds. CP2 checks the standalone
 # dependency-light leanin-core package and its build. CP3 checks the separate leanin-core-proofs
@@ -31,14 +31,14 @@
 # and historical-pointer documentation. CP10 checks current-tree documentation references for stale
 # deleted paths/namespaces, unresolved relative links and missing current source paths.
 # `base` reports the absence observation on an isolated archive of
-# 9c87618209d35921148e57cb36ec710165b488b9. `base-slice2` reports the Slice 2 base absence
+# 9c87618209d35921148e57cb36ec710165b488b9. `base-native-seam` reports the native-seam base absence
 # observation on an isolated archive of 5b3506461a787b28b23e7356db11b8e7c6e02bc6.
 #
 # Every scratch file lives under `mktemp -d` outside the repository and is removed on exit. No
 # tracked file is written; no network service, language model, live clock or entropy is reached.
 # Exit 0: every relation of the selected scenario holds; exit 1: the selected scenario's own
 # relation failed on real files/artifacts; exit 2: setup, build, malformed/missing/repeated record,
-# watchdog or same-invocation control failure; exit 3: base or base-slice2 absence observation
+# watchdog or same-invocation control failure; exit 3: base or base-native-seam absence observation
 # complete with the three named role records.
 
 set -uo pipefail
@@ -64,8 +64,8 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" ||
 cd "$repo_root" || setup_error "cannot enter $repo_root"
 
 readonly base_commit="9c87618209d35921148e57cb36ec710165b488b9"
-readonly slice2_base_commit="5b3506461a787b28b23e7356db11b8e7c6e02bc6"
-readonly slice3_base_commit="19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb"
+readonly native_seam_base_commit="5b3506461a787b28b23e7356db11b8e7c6e02bc6"
+readonly docs_base_commit="19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb"
 readonly watchdog="${LEANIN_CORE_PACKAGE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_CORE_PACKAGE_BUILD_WATCHDOG:-1800}"
 
@@ -106,15 +106,15 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$scenario" in
-CP1 | CP2 | CP3 | CP4 | CP5 | CP6 | CP7 | CP8 | CP9 | CP10 | base | base-slice2) ;;
-*) setup_error "usage: nix develop -c bash tests/core-package-contract.sh CP1|CP2|CP3|CP4|CP5|CP6|CP7|CP8|CP9|CP10|base|base-slice2 [--base-root <absolute path>]" ;;
+CP1 | CP2 | CP3 | CP4 | CP5 | CP6 | CP7 | CP8 | CP9 | CP10 | base | base-native-seam) ;;
+*) setup_error "usage: nix develop -c bash tests/core-package-contract.sh CP1|CP2|CP3|CP4|CP5|CP6|CP7|CP8|CP9|CP10|base|base-native-seam [--base-root <absolute path>]" ;;
 esac
 
 case "$scenario" in
-base | base-slice2) ;;
+base | base-native-seam) ;;
 *)
   if [ -n "$base_root" ]; then
-    setup_error "--base-root is accepted only with the base and base-slice2 selectors"
+    setup_error "--base-root is accepted only with the base and base-native-seam selectors"
   fi
   ;;
 esac
@@ -124,11 +124,11 @@ esac
 if [ "${LEANIN_CORE_PACKAGE_WATCHDOG_INNER:-0}" != "1" ]; then
   watchdog_path=0
   case "$scenario" in
-  CP4 | CP5 | CP7 | CP9 | CP10 | base | base-slice2) watchdog_path=1 ;;
+  CP4 | CP5 | CP7 | CP9 | CP10 | base | base-native-seam) watchdog_path=1 ;;
   esac
   if [ "$watchdog_path" -eq 1 ]; then
     case "$scenario" in
-    base | base-slice2)
+    base | base-native-seam)
       if [ -n "$base_root" ]; then
         LEANIN_CORE_PACKAGE_WATCHDOG_INNER=1 timeout "$watchdog" bash "$script_abs" \
           "$scenario" --base-root "$base_root"
@@ -463,10 +463,10 @@ control_sealean_artifacts() {
     setup_error "sealean-artifact detector accepted a control image containing a sealean-named artifact"
 }
 
-slice2_detect() {
-  # slice2_detect <detector-command> <root> <tag> — run one Slice 2 base detector; print its exit status.
+native_seam_base_detect() {
+  # native_seam_base_detect <detector-command> <root> <tag> — run one native-seam base detector; print its exit status.
   local cmd="$1" root="$2" tag="$3" rc=0
-  python3 "$detector_py" "$cmd" "$root" >"$tmp/slice2-$tag.facts" 2>"$tmp/slice2-$tag.err" || rc=$?
+  python3 "$detector_py" "$cmd" "$root" >"$tmp/native-seam-base-$tag.facts" 2>"$tmp/native-seam-base-$tag.err" || rc=$?
   printf '%s' "$rc"
 }
 
@@ -519,7 +519,7 @@ CHANNEL_DRIVER_NEW = "leanin-core-proofs/C/sync-core-channel-trace-driver.c"
 SEMAPHORE_DRIVER_NEW = "leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c"
 PRUNE_DIRS = {".git", ".lake", ".direnv", "node_modules", "target", "result"}
 
-SLICE2_BASE_COMMIT = "5b3506461a787b28b23e7356db11b8e7c6e02bc6"
+NATIVE_SEAM_BASE_COMMIT = "5b3506461a787b28b23e7356db11b8e7c6e02bc6"
 CORE_NATIVE = "leanin-core/LeanInCore/Native/SyncCore.lean"
 CORE_OPS = "leanin-core/LeanInCore/Sync/Ops.lean"
 CORE_SYNC_C = "leanin-core/c/sync_core.c"
@@ -553,12 +553,12 @@ PINNED_NP_SYNC_EXTERNS = sorted([
     "np_sync_sem_try_acquire_locked",
     "np_sync_sem_unlock",
 ])
-ROOT_EXTERN_LIBS_SLICE2 = sorted([
+ROOT_EXTERN_LIBS_NATIVE_SEAM = sorted([
     "netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc",
     "lane_handoff_spsc", "pinned_cell_bench",
 ])
-CORE_EXTERN_LIBS_SLICE2 = ["sync_core"]
-CORE_PUBLIC_IMPORTS_SLICE2 = [
+CORE_EXTERN_LIBS_NATIVE_SEAM = ["sync_core"]
+CORE_PUBLIC_IMPORTS_NATIVE_SEAM = [
     "LeanInCore.Model.RuntimeContract",
     "LeanInCore.Native.SyncCore",
     "LeanInCore.Sync.Ops",
@@ -2191,9 +2191,9 @@ def check_cp6_source(root):
         i["token"] for i in imports_in_text(core_root_stripped) if i["public"]
     ]
     core_root_public_exact = 1 if (
-        len(public_imports) == len(CORE_PUBLIC_IMPORTS_SLICE2)
-        and sorted(public_imports) == sorted(CORE_PUBLIC_IMPORTS_SLICE2)
-        and all(public_imports.count(t) == 1 for t in CORE_PUBLIC_IMPORTS_SLICE2)
+        len(public_imports) == len(CORE_PUBLIC_IMPORTS_NATIVE_SEAM)
+        and sorted(public_imports) == sorted(CORE_PUBLIC_IMPORTS_NATIVE_SEAM)
+        and all(public_imports.count(t) == 1 for t in CORE_PUBLIC_IMPORTS_NATIVE_SEAM)
     ) else 0
 
     native_present = 1 if (rootp / CORE_NATIVE).is_file() else 0
@@ -2496,7 +2496,7 @@ def check_cp7(root, expected_sha=SYNC_C_SHA256, expected_lines=SYNC_C_LINES):
     core_counts, core_blocks = lakefile_extern_lib_blocks(core_lake["stripped"])
     root_counts, _root_blocks = lakefile_extern_lib_blocks(root_lake["stripped"])
     core_extern_exact = 1 if core_counts == {"sync_core": 1} else 0
-    expected_root_counts = {name: 1 for name in ROOT_EXTERN_LIBS_SLICE2}
+    expected_root_counts = {name: 1 for name in ROOT_EXTERN_LIBS_NATIVE_SEAM}
     root_extern_exact = 1 if root_counts == expected_root_counts else 0
     block_facts = sync_core_block_facts(core_blocks.get("sync_core", ""))
     core_block_ok = 1 if all(block_facts[k] == 1 for k in (
@@ -2836,11 +2836,11 @@ def check_cp8_closure(root):
 
 
 # ---------------------------------------------------------------------------------------------------
-# Slice 2 base role detectors
+# Native-seam base role detectors
 # ---------------------------------------------------------------------------------------------------
 
-SLICE2_ABSENCE_PATHS = [CORE_NATIVE, CORE_OPS, CORE_SYNC_C, "leanin-core/c"]
-SLICE2_SEAM_NAMES = {
+NATIVE_SEAM_ABSENCE_PATHS = [CORE_NATIVE, CORE_OPS, CORE_SYNC_C, "leanin-core/c"]
+NATIVE_SEAM_NAMES = {
     "ChanCore", "SemCore", "WaitNode", "ChanSendFast", "ChanRecvFast",
     "CancelPort", "ParkOutcome", "watchOr",
 }
@@ -2885,14 +2885,14 @@ def old_model_namespace_count(root):
     return count
 
 
-def check_slice2_base_absence(root):
+def check_native_seam_base_absence(root):
     rootp = Path(root)
     required = ["lakefile.lean", "LeanIn/Task/Sync.lean", OLD_SYNC_C, CORE_LAKEFILE, CORE_ROOT, CORE_MODEL]
     for rel in required:
         if not (rootp / rel).is_file():
-            fail_setup(f"Slice 2 base archive lacks required file {rel}: {root}")
+            fail_setup(f"native-seam base archive lacks required file {rel}: {root}")
     if not (rootp / CORE_DIR).is_dir():
-        fail_setup(f"Slice 2 base archive lacks required directory {CORE_DIR}: {root}")
+        fail_setup(f"native-seam base archive lacks required directory {CORE_DIR}: {root}")
 
     path_fact_names = [
         (CORE_NATIVE, "coreNativeSyncCorePresent"),
@@ -2901,7 +2901,7 @@ def check_slice2_base_absence(root):
         ("leanin-core/c", "coreCDirPresent"),
     ]
     path_facts = [(key, file_present(rootp, rel)) for rel, key in path_fact_names]
-    all_absent = all(file_present(rootp, rel) == 0 for rel in SLICE2_ABSENCE_PATHS)
+    all_absent = all(file_present(rootp, rel) == 0 for rel in NATIVE_SEAM_ABSENCE_PATHS)
 
     core_lean_paths = sorted(
         rel_posix(p, rootp)
@@ -2931,12 +2931,12 @@ def check_slice2_base_absence(root):
         stripped = strip_lean_comments_only(read_text(p))
         for e in top_level_decl_entries(stripped):
             parts = e["name"].split(".")
-            if parts[0] in SLICE2_SEAM_NAMES or parts[-1] in SLICE2_SEAM_NAMES:
+            if parts[0] in NATIVE_SEAM_NAMES or parts[-1] in NATIVE_SEAM_NAMES:
                 core_seam_decls += 1
 
     root_lake = parse_lakefile(rootp / "lakefile.lean")
     root_counts, root_blocks = lakefile_extern_lib_blocks(root_lake["stripped"])
-    expected_root = {name: 1 for name in sorted(ROOT_EXTERN_LIBS_SLICE2 + ["sync_core"])}
+    expected_root = {name: 1 for name in sorted(ROOT_EXTERN_LIBS_NATIVE_SEAM + ["sync_core"])}
     root_extern_set_exact = 1 if root_counts == expected_root else 0
     root_sync_block = sync_core_block_facts(root_blocks.get("sync_core", ""))
     prod_libs = parse_production_native_libs(root_lake["stripped"])
@@ -3016,12 +3016,12 @@ def check_slice2_base_absence(root):
     return status, facts
 
 
-def check_slice2_base_validity(root):
+def check_native_seam_base_validity(root):
     rootp = Path(root)
     required = [CORE_LAKEFILE, CORE_ROOT, CORE_MODEL, "LeanIn/Task/Sync.lean", OLD_SYNC_C, "lakefile.lean"]
     for rel in required:
         if not (rootp / rel).is_file():
-            fail_setup(f"Slice 2 base detector-validity control lacks {rel}: {root}")
+            fail_setup(f"native-seam base detector-validity control lacks {rel}: {root}")
 
     model_stripped = strip_lean_comments_only(read_text(rootp / CORE_MODEL))
     model_ns_lines = [
@@ -3078,12 +3078,12 @@ def check_slice2_base_validity(root):
     return status, facts
 
 
-def check_slice2_base_equivalent(root):
+def check_native_seam_base_equivalent(root):
     rootp = Path(root)
     required = [CORE_LAKEFILE, CORE_ROOT, CORE_MODEL, "LeanIn/Task/Sync.lean", OLD_SYNC_C, "lakefile.lean"]
     for rel in required:
         if not (rootp / rel).is_file():
-            fail_setup(f"Slice 2 base equivalent-exposure check lacks {rel}: {root}")
+            fail_setup(f"native-seam base equivalent-exposure check lacks {rel}: {root}")
 
     core_lean_paths = sorted(
         rel_posix(p, rootp)
@@ -3107,7 +3107,7 @@ def check_slice2_base_equivalent(root):
         stripped = strip_lean_comments_only(read_text(rootp / rel))
         for e in top_level_decl_entries(stripped):
             parts = e["name"].split(".")
-            if parts[0] in SLICE2_SEAM_NAMES or parts[-1] in SLICE2_SEAM_NAMES:
+            if parts[0] in NATIVE_SEAM_NAMES or parts[-1] in NATIVE_SEAM_NAMES:
                 core_seam_decls += 1
 
     exposure_reasons = []
@@ -4210,10 +4210,10 @@ package «leanin-core» where
 
 
 # ---------------------------------------------------------------------------------------------------
-# Slice 3 documentation detectors (CP9/CP10)
+# Reader-facing documentation detectors (CP9/CP10)
 # ---------------------------------------------------------------------------------------------------
 
-SLICE3_BASE_COMMIT = "19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb"
+DOCS_BASE_COMMIT = "19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb"
 CP9_REQUIRED_DOCS = [
     "README.md",
     "AGENTS.md",
@@ -5204,7 +5204,7 @@ def cp9_check(root):
     record("buildSeparationPages", not build_fail, "; ".join(build_fail))
     record("documentedCommands", not command_fail, "; ".join(command_fail))
 
-    # CP9 relation 3: sync_core slice placement and module/path bindings.
+    # CP9 relation 3: sync_core source and model placement and module/path bindings.
     pair_errs = cp9_module_pair_errors(rootp, CP9_MODULE_PAIRS)
     sync_paths = sorted(
         rel_posix(p, rootp) for p in walk_files(rootp, pruned=True)
@@ -6376,16 +6376,16 @@ def main():
             status, facts = cp8_root_sync_archive_absent(args[0])
             emit(facts)
             sys.exit(status)
-        if cmd == "slice2-base-absence":
-            status, facts = check_slice2_base_absence(args[0])
+        if cmd == "native-seam-base-absence":
+            status, facts = check_native_seam_base_absence(args[0])
             emit(facts)
             sys.exit(status)
-        if cmd == "slice2-base-validity":
-            status, facts = check_slice2_base_validity(args[0])
+        if cmd == "native-seam-base-validity":
+            status, facts = check_native_seam_base_validity(args[0])
             emit(facts)
             sys.exit(status)
-        if cmd == "slice2-base-equivalent":
-            status, facts = check_slice2_base_equivalent(args[0])
+        if cmd == "native-seam-base-equivalent":
+            status, facts = check_native_seam_base_equivalent(args[0])
             emit(facts)
             sys.exit(status)
         if cmd == "controls-cp1":
@@ -7034,7 +7034,7 @@ run_cp9() {
     setup_error "CP9 detector failed" "$(cat "$log")"
   fi
 
-  emit_record_from_facts "cp9" "$facts" "controls=ok" "slice3Base=$slice3_base_commit"
+  emit_record_from_facts "cp9" "$facts" "controls=ok" "docsBaseCommit=$docs_base_commit"
   printf 'core-package-contract: CP9 relations hold\n' >&2
 }
 
@@ -7059,7 +7059,7 @@ run_cp10() {
     setup_error "CP10 detector failed" "$(cat "$log")"
   fi
 
-  emit_record_from_facts "cp10" "$facts" "controls=ok" "slice3Base=$slice3_base_commit"
+  emit_record_from_facts "cp10" "$facts" "controls=ok" "docsBaseCommit=$docs_base_commit"
   printf 'core-package-contract: CP10 relations hold\n' >&2
 }
 
@@ -7304,19 +7304,19 @@ run_base() {
   exit 3
 }
 
-run_base_slice2() {
+run_base_native_seam() {
   command -v git >/dev/null 2>&1 ||
-    setup_error "git is unavailable; base-slice2 mode requires git and tar for the pinned reference extraction"
+    setup_error "git is unavailable; base-native-seam mode requires git and tar for the pinned reference extraction"
   command -v tar >/dev/null 2>&1 ||
-    setup_error "tar is unavailable; base-slice2 mode requires git and tar for the pinned reference extraction"
+    setup_error "tar is unavailable; base-native-seam mode requires git and tar for the pinned reference extraction"
 
   local root
   if [ -z "$base_root" ]; then
-    root="$tmp/base-slice2-archive"
-    mkdir -p "$root" || setup_error "cannot create the isolated base-slice2 archive directory"
-    if ! git archive "$slice2_base_commit" 2>"$tmp/base-slice2-archive.err" | tar -x -C "$root"; then
-      setup_error "could not extract the isolated base-slice2 archive for $slice2_base_commit" \
-        "$(cat "$tmp/base-slice2-archive.err")"
+    root="$tmp/base-native-seam-archive"
+    mkdir -p "$root" || setup_error "cannot create the isolated base-native-seam archive directory"
+    if ! git archive "$native_seam_base_commit" 2>"$tmp/base-native-seam-archive.err" | tar -x -C "$root"; then
+      setup_error "could not extract the isolated base-native-seam archive for $native_seam_base_commit" \
+        "$(cat "$tmp/base-native-seam-archive.err")"
     fi
   else
     root="$base_root"
@@ -7326,101 +7326,101 @@ run_base_slice2() {
     esac
     [ -d "$root" ] || setup_error "base archive directory is missing: $root"
   fi
-  root="$(cd "$root" && pwd -P)" || setup_error "cannot resolve the base-slice2 archive directory"
+  root="$(cd "$root" && pwd -P)" || setup_error "cannot resolve the base-native-seam archive directory"
   case "$root" in
   "$repo_real" | "$repo_real"/*) setup_error "base archive directory lies inside the repository: $root" ;;
   esac
 
-  local reference="$tmp/base-slice2-reference"
-  mkdir -p "$reference" || setup_error "cannot create the isolated base-slice2 reference archive directory"
-  if ! git archive "$slice2_base_commit" 2>"$tmp/base-slice2-reference.err" | tar -x -C "$reference"; then
-    setup_error "could not extract the pinned base-slice2 reference archive for $slice2_base_commit" \
-      "$(cat "$tmp/base-slice2-reference.err")"
+  local reference="$tmp/base-native-seam-reference"
+  mkdir -p "$reference" || setup_error "cannot create the isolated base-native-seam reference archive directory"
+  if ! git archive "$native_seam_base_commit" 2>"$tmp/base-native-seam-reference.err" | tar -x -C "$reference"; then
+    setup_error "could not extract the pinned base-native-seam reference archive for $native_seam_base_commit" \
+      "$(cat "$tmp/base-native-seam-reference.err")"
   fi
-  reference="$(cd "$reference" && pwd -P)" || setup_error "cannot resolve the base-slice2 reference archive directory"
+  reference="$(cd "$reference" && pwd -P)" || setup_error "cannot resolve the base-native-seam reference archive directory"
 
   local root_diff
-  if ! root_diff="$(verify_base_root "$root" "$reference" "$tmp/verify-slice2-root")"; then
-    setup_error "base root differs from the pinned archive of $slice2_base_commit: $root" "$root_diff"
+  if ! root_diff="$(verify_base_root "$root" "$reference" "$tmp/verify-native-seam-root")"; then
+    setup_error "base root differs from the pinned archive of $native_seam_base_commit: $root" "$root_diff"
   fi
 
   # Same-invocation root-verification controls.
-  local clean="$tmp/slice2-root-control-clean"
-  cp -a "$reference" "$clean" || setup_error "cannot copy reference archive for base-slice2 clean control"
-  if ! verify_base_root "$clean" "$reference" "$tmp/verify-slice2-clean" >"$tmp/verify-slice2-clean.log" 2>&1; then
-    setup_error "base-root verification control rejected a clean archive copy" "$(cat "$tmp/verify-slice2-clean.log")"
+  local clean="$tmp/native-seam-root-control-clean"
+  cp -a "$reference" "$clean" || setup_error "cannot copy reference archive for base-native-seam clean control"
+  if ! verify_base_root "$clean" "$reference" "$tmp/verify-native-seam-clean" >"$tmp/verify-native-seam-clean.log" 2>&1; then
+    setup_error "base-root verification control rejected a clean archive copy" "$(cat "$tmp/verify-native-seam-clean.log")"
   fi
-  local mutated="$tmp/slice2-root-control-mutated-readme"
-  cp -a "$reference" "$mutated" || setup_error "cannot copy reference archive for base-slice2 mutated control"
-  [ -f "$mutated/README.md" ] || setup_error "base-slice2 reference archive lacks README.md for the mutated control"
-  printf 'x' >>"$mutated/README.md" || setup_error "cannot mutate README.md base-slice2 control copy"
-  if verify_base_root "$mutated" "$reference" "$tmp/verify-slice2-mutated" >"$tmp/verify-slice2-mutated.log" 2>&1; then
+  local mutated="$tmp/native-seam-root-control-mutated-readme"
+  cp -a "$reference" "$mutated" || setup_error "cannot copy reference archive for base-native-seam mutated control"
+  [ -f "$mutated/README.md" ] || setup_error "base-native-seam reference archive lacks README.md for the mutated control"
+  printf 'x' >>"$mutated/README.md" || setup_error "cannot mutate README.md base-native-seam control copy"
+  if verify_base_root "$mutated" "$reference" "$tmp/verify-native-seam-mutated" >"$tmp/verify-native-seam-mutated.log" 2>&1; then
     setup_error "base-root verification control accepted a copy with mutated README.md"
   fi
-  local added="$tmp/slice2-root-control-added"
-  cp -a "$reference" "$added" || setup_error "cannot copy reference archive for base-slice2 added-file control"
-  printf 'x\n' >"$added/added-control-file.txt" || setup_error "cannot create added-file base-slice2 control copy"
-  if verify_base_root "$added" "$reference" "$tmp/verify-slice2-added" >"$tmp/verify-slice2-added.log" 2>&1; then
+  local added="$tmp/native-seam-root-control-added"
+  cp -a "$reference" "$added" || setup_error "cannot copy reference archive for base-native-seam added-file control"
+  printf 'x\n' >"$added/added-control-file.txt" || setup_error "cannot create added-file base-native-seam control copy"
+  if verify_base_root "$added" "$reference" "$tmp/verify-native-seam-added" >"$tmp/verify-native-seam-added.log" 2>&1; then
     setup_error "base-root verification control accepted a copy with an added file"
   fi
 
   # Same-invocation absence controls on synthetic core seam/callback additions.
   local rc
-  rc="$(slice2_detect slice2-base-absence "$clean" ctrl-absence-clean)"
+  rc="$(native_seam_base_detect native-seam-base-absence "$clean" ctrl-absence-clean)"
   [ "$rc" -eq 0 ] ||
-    setup_error "Slice 2 base absence detector rejected a clean base copy" \
-      "$(cat "$tmp/slice2-ctrl-absence-clean.err")" "$(cat "$tmp/slice2-ctrl-absence-clean.facts")"
+    setup_error "native-seam base absence detector rejected a clean base copy" \
+      "$(cat "$tmp/native-seam-base-ctrl-absence-clean.err")" "$(cat "$tmp/native-seam-base-ctrl-absence-clean.facts")"
 
-  local ctrl_native="$tmp/slice2-control-core-native"
-  cp -a "$reference" "$ctrl_native" || setup_error "cannot copy reference for base-slice2 core-native control"
+  local ctrl_native="$tmp/native-seam-control-core-native"
+  cp -a "$reference" "$ctrl_native" || setup_error "cannot copy reference for base-native-seam core-native control"
   mkdir -p "$ctrl_native/leanin-core/LeanInCore/Native" ||
     setup_error "cannot create synthetic core Native directory for absence control"
   printf 'module\npublic import Std\nnamespace LeanInCore.Native.SyncCore\nopaque ChanCore : Type\nend LeanInCore.Native.SyncCore\n' \
     >"$ctrl_native/leanin-core/LeanInCore/Native/SyncCore.lean" ||
     setup_error "cannot write synthetic core Native module for absence control"
-  rc="$(slice2_detect slice2-base-absence "$ctrl_native" ctrl-absence-native)"
+  rc="$(native_seam_base_detect native-seam-base-absence "$ctrl_native" ctrl-absence-native)"
   [ "$rc" -eq 1 ] ||
-    setup_error "Slice 2 base absence detector behaved opposite on synthetic core Native module control (exit $rc)"
+    setup_error "native-seam base absence detector behaved opposite on synthetic core Native module control (exit $rc)"
 
-  local ctrl_ops="$tmp/slice2-control-core-ops"
-  cp -a "$reference" "$ctrl_ops" || setup_error "cannot copy reference for base-slice2 core-ops control"
+  local ctrl_ops="$tmp/native-seam-control-core-ops"
+  cp -a "$reference" "$ctrl_ops" || setup_error "cannot copy reference for base-native-seam core-ops control"
   mkdir -p "$ctrl_ops/leanin-core/LeanInCore/Sync" ||
     setup_error "cannot create synthetic core Sync directory for absence control"
   printf 'module\npublic import Std\nnamespace LeanInCore.Sync\nstructure CancelPort where\n  isSet : BaseIO Bool\nend LeanInCore.Sync\n' \
     >"$ctrl_ops/leanin-core/LeanInCore/Sync/Ops.lean" ||
     setup_error "cannot write synthetic core Sync Ops module for absence control"
-  rc="$(slice2_detect slice2-base-absence "$ctrl_ops" ctrl-absence-ops)"
+  rc="$(native_seam_base_detect native-seam-base-absence "$ctrl_ops" ctrl-absence-ops)"
   [ "$rc" -eq 1 ] ||
-    setup_error "Slice 2 base absence detector behaved opposite on synthetic core Ops module control (exit $rc)"
+    setup_error "native-seam base absence detector behaved opposite on synthetic core Ops module control (exit $rc)"
 
-  local ctrl_syncc="$tmp/slice2-control-core-sync-c"
-  cp -a "$reference" "$ctrl_syncc" || setup_error "cannot copy reference for base-slice2 core-sync-c control"
+  local ctrl_syncc="$tmp/native-seam-control-core-sync-c"
+  cp -a "$reference" "$ctrl_syncc" || setup_error "cannot copy reference for base-native-seam core-sync-c control"
   mkdir -p "$ctrl_syncc/leanin-core/c" ||
     setup_error "cannot create synthetic core c directory for absence control"
   printf 'int np_sync_synthetic(void) { return 0; }\n' >"$ctrl_syncc/leanin-core/c/sync_core.c" ||
     setup_error "cannot write synthetic core sync_core.c for absence control"
-  rc="$(slice2_detect slice2-base-absence "$ctrl_syncc" ctrl-absence-syncc)"
+  rc="$(native_seam_base_detect native-seam-base-absence "$ctrl_syncc" ctrl-absence-syncc)"
   [ "$rc" -eq 1 ] ||
-    setup_error "Slice 2 base absence detector behaved opposite on synthetic core c/sync_core.c control (exit $rc)"
+    setup_error "native-seam base absence detector behaved opposite on synthetic core c/sync_core.c control (exit $rc)"
 
-  local ctrl_coreextern="$tmp/slice2-control-core-extern"
-  cp -a "$reference" "$ctrl_coreextern" || setup_error "cannot copy reference for base-slice2 core-extern control"
+  local ctrl_coreextern="$tmp/native-seam-control-core-extern"
+  cp -a "$reference" "$ctrl_coreextern" || setup_error "cannot copy reference for base-native-seam core-extern control"
   printf '\nextern_lib sync_core pkg := do\n  let srcJob ← inputFile (pkg.dir / "c" / "sync_core.c") true\n  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "sync_core") #[srcJob]\n' \
     >>"$ctrl_coreextern/leanin-core/lakefile.lean" ||
     setup_error "cannot append synthetic core extern_lib block for absence control"
-  rc="$(slice2_detect slice2-base-absence "$ctrl_coreextern" ctrl-absence-coreextern)"
+  rc="$(native_seam_base_detect native-seam-base-absence "$ctrl_coreextern" ctrl-absence-coreextern)"
   [ "$rc" -eq 1 ] ||
-    setup_error "Slice 2 base absence detector behaved opposite on synthetic core extern_lib control (exit $rc)"
+    setup_error "native-seam base absence detector behaved opposite on synthetic core extern_lib control (exit $rc)"
 
   # Validator-validity controls: removing base root extern_lib sync_core or adding CancelPort to base Task/Sync.
-  rc="$(slice2_detect slice2-base-validity "$clean" ctrl-validity-clean)"
+  rc="$(native_seam_base_detect native-seam-base-validity "$clean" ctrl-validity-clean)"
   [ "$rc" -eq 0 ] ||
-    setup_error "Slice 2 base detector-validity expectation rejected a clean base copy" \
-      "$(cat "$tmp/slice2-ctrl-validity-clean.err")" "$(cat "$tmp/slice2-ctrl-validity-clean.facts")"
+    setup_error "native-seam base detector-validity expectation rejected a clean base copy" \
+      "$(cat "$tmp/native-seam-base-ctrl-validity-clean.err")" "$(cat "$tmp/native-seam-base-ctrl-validity-clean.facts")"
 
-  local ctrl_remove_rootsync="$tmp/slice2-control-remove-root-sync"
+  local ctrl_remove_rootsync="$tmp/native-seam-control-remove-root-sync"
   cp -a "$reference" "$ctrl_remove_rootsync" ||
-    setup_error "cannot copy reference for base-slice2 remove-root-sync control"
+    setup_error "cannot copy reference for base-native-seam remove-root-sync control"
   if ! python3 - "$ctrl_remove_rootsync/lakefile.lean" <<'PY'
 import re
 import sys
@@ -7446,25 +7446,25 @@ PY
   then
     setup_error "cannot remove base root extern_lib sync_core for validity control"
   fi
-  rc="$(slice2_detect slice2-base-validity "$ctrl_remove_rootsync" ctrl-validity-remove-rootsync)"
+  rc="$(native_seam_base_detect native-seam-base-validity "$ctrl_remove_rootsync" ctrl-validity-remove-rootsync)"
   [ "$rc" -eq 1 ] ||
-    setup_error "Slice 2 base detector-validity expectation behaved opposite on removed root extern_lib sync_core (exit $rc)"
+    setup_error "native-seam base detector-validity expectation behaved opposite on removed root extern_lib sync_core (exit $rc)"
 
-  local ctrl_add_cancelport="$tmp/slice2-control-add-cancelport"
+  local ctrl_add_cancelport="$tmp/native-seam-control-add-cancelport"
   cp -a "$reference" "$ctrl_add_cancelport" ||
-    setup_error "cannot copy reference for base-slice2 add-cancelport control"
+    setup_error "cannot copy reference for base-native-seam add-cancelport control"
   printf '\nprivate structure CancelPort where\n  isSet : BaseIO Bool\n' \
     >>"$ctrl_add_cancelport/LeanIn/Task/Sync.lean" ||
     setup_error "cannot append synthetic CancelPort to base Task/Sync control"
-  rc="$(slice2_detect slice2-base-validity "$ctrl_add_cancelport" ctrl-validity-add-cancelport)"
+  rc="$(native_seam_base_detect native-seam-base-validity "$ctrl_add_cancelport" ctrl-validity-add-cancelport)"
   [ "$rc" -eq 1 ] ||
-    setup_error "Slice 2 base detector-validity expectation behaved opposite on added CancelPort (exit $rc)"
+    setup_error "native-seam base detector-validity expectation behaved opposite on added CancelPort (exit $rc)"
 
   # Equivalent-exposure near-miss controls.
-  rc="$(slice2_detect slice2-base-equivalent "$clean" ctrl-equiv-clean)"
-  [ "$rc" -eq 0 ] || setup_error "Slice 2 base equivalent-exposure detector failed on clean copy" \
-    "$(cat "$tmp/slice2-ctrl-equiv-clean.err")"
-  expect_fact "slice2 equiv clean control" "$tmp/slice2-ctrl-equiv-clean.facts" "equivalentBoundary" "0"
+  rc="$(native_seam_base_detect native-seam-base-equivalent "$clean" ctrl-equiv-clean)"
+  [ "$rc" -eq 0 ] || setup_error "native-seam base equivalent-exposure detector failed on clean copy" \
+    "$(cat "$tmp/native-seam-base-ctrl-equiv-clean.err")"
+  expect_fact "native-seam equiv clean control" "$tmp/native-seam-base-ctrl-equiv-clean.facts" "equivalentBoundary" "0"
 
   local pair_rel pair_tag
   for pair in \
@@ -7473,30 +7473,30 @@ PY
     "ctrl_coreextern|ctrl-equiv-coreextern"; do
     pair_rel="${pair%%|*}"
     pair_tag="${pair#*|}"
-    rc="$(slice2_detect slice2-base-equivalent "${!pair_rel}" "$pair_tag")"
-    [ "$rc" -eq 0 ] || setup_error "Slice 2 base equivalent-exposure detector failed on $pair_rel" \
-      "$(cat "$tmp/slice2-$pair_tag.err")"
-    expect_fact "slice2 equiv $pair_rel" "$tmp/slice2-$pair_tag.facts" "equivalentBoundary" "1"
+    rc="$(native_seam_base_detect native-seam-base-equivalent "${!pair_rel}" "$pair_tag")"
+    [ "$rc" -eq 0 ] || setup_error "native-seam base equivalent-exposure detector failed on $pair_rel" \
+      "$(cat "$tmp/native-seam-base-$pair_tag.err")"
+    expect_fact "native-seam equiv $pair_rel" "$tmp/native-seam-base-$pair_tag.facts" "equivalentBoundary" "1"
   done
 
-  local ctrl_partial="$tmp/slice2-control-partial"
-  cp -a "$reference" "$ctrl_partial" || setup_error "cannot copy reference for base-slice2 partial control"
+  local ctrl_partial="$tmp/native-seam-control-partial"
+  cp -a "$reference" "$ctrl_partial" || setup_error "cannot copy reference for base-native-seam partial control"
   mkdir -p "$ctrl_partial/leanin-core/LeanInCore" ||
     setup_error "cannot create synthetic partial core directory"
   printf 'module\npublic import Std\n' >"$ctrl_partial/leanin-core/LeanInCore/Notes.lean" ||
     setup_error "cannot write synthetic partial core notes module"
-  rc="$(slice2_detect slice2-base-equivalent "$ctrl_partial" ctrl-equiv-partial)"
-  [ "$rc" -eq 0 ] || setup_error "Slice 2 base equivalent-exposure detector failed on partial copy" \
-    "$(cat "$tmp/slice2-ctrl-equiv-partial.err")"
-  expect_fact "slice2 equiv partial control" "$tmp/slice2-ctrl-equiv-partial.facts" "equivalentBoundary" "0"
+  rc="$(native_seam_base_detect native-seam-base-equivalent "$ctrl_partial" ctrl-equiv-partial)"
+  [ "$rc" -eq 0 ] || setup_error "native-seam base equivalent-exposure detector failed on partial copy" \
+    "$(cat "$tmp/native-seam-base-ctrl-equiv-partial.err")"
+  expect_fact "native-seam equiv partial control" "$tmp/native-seam-base-ctrl-equiv-partial.facts" "equivalentBoundary" "0"
 
-  # Role 1: absence-evidence on the verified base-slice2 root.
-  rc="$(slice2_detect slice2-base-absence "$root" role-absence)"
+  # Role 1: absence-evidence on the verified base-native-seam root.
+  rc="$(native_seam_base_detect native-seam-base-absence "$root" role-absence)"
   if [ "$rc" -eq 1 ]; then
-    setup_error "base-slice2 archive exposes the intended core seam or differs from the recorded absence observation" \
-      "$(cat "$tmp/slice2-role-absence.err")" "$(cat "$tmp/slice2-role-absence.facts")"
+    setup_error "base-native-seam archive exposes the intended core seam or differs from the recorded absence observation" \
+      "$(cat "$tmp/native-seam-base-role-absence.err")" "$(cat "$tmp/native-seam-base-role-absence.facts")"
   elif [ "$rc" -ne 0 ]; then
-    setup_error "Slice 2 base absence detector failed" "$(cat "$tmp/slice2-role-absence.err")"
+    setup_error "native-seam base absence detector failed" "$(cat "$tmp/native-seam-base-role-absence.err")"
   fi
   local ex
   for ex in \
@@ -7509,16 +7509,16 @@ PY
     "taskSyncPrivateFastTypeCount:2" "taskSyncPrivateFastCarriesChanWaiter:1" \
     "taskSyncExternCount:25" "taskSyncExternSetExact:1" "taskSyncPrivateExternCount:25" \
     "cancelPortWatchOrCount:0"; do
-    expect_fact "base-slice2 absence-evidence" "$tmp/slice2-role-absence.facts" "${ex%%:*}" "${ex#*:}"
+    expect_fact "base-native-seam absence-evidence" "$tmp/native-seam-base-role-absence.facts" "${ex%%:*}" "${ex#*:}"
   done
 
   # Role 2: detector-validity-control on the same archive.
-  rc="$(slice2_detect slice2-base-validity "$root" role-validity)"
+  rc="$(native_seam_base_detect native-seam-base-validity "$root" role-validity)"
   if [ "$rc" -eq 1 ]; then
-    setup_error "base-slice2 detector-validity control did not resolve its pinned base facts" \
-      "$(cat "$tmp/slice2-role-validity.err")" "$(cat "$tmp/slice2-role-validity.facts")"
+    setup_error "base-native-seam detector-validity control did not resolve its pinned base facts" \
+      "$(cat "$tmp/native-seam-base-role-validity.err")" "$(cat "$tmp/native-seam-base-role-validity.facts")"
   elif [ "$rc" -ne 0 ]; then
-    setup_error "Slice 2 base detector-validity control failed" "$(cat "$tmp/slice2-role-validity.err")"
+    setup_error "native-seam base detector-validity control failed" "$(cat "$tmp/native-seam-base-role-validity.err")"
   fi
   for ex in \
     "baseModelNamespaceLine:43" "baseOldModelNamespaceCount:0" \
@@ -7526,13 +7526,13 @@ PY
     "baseRootSyncCoreExternCount:1" "baseRootSyncCoreSourceExact:1" \
     "baseCoreExternLibCount:0" "baseTaskSyncImportCount:3" "baseTaskSyncImportsExact:1" \
     "baseCancelPortWatchOrCount:0"; do
-    expect_fact "base-slice2 detector-validity-control" "$tmp/slice2-role-validity.facts" "${ex%%:*}" "${ex#*:}"
+    expect_fact "base-native-seam detector-validity-control" "$tmp/native-seam-base-role-validity.facts" "${ex%%:*}" "${ex#*:}"
   done
 
   # Role 3: equivalent-exposure on the same archive.
-  rc="$(slice2_detect slice2-base-equivalent "$root" role-equivalent)"
+  rc="$(native_seam_base_detect native-seam-base-equivalent "$root" role-equivalent)"
   if [ "$rc" -ne 0 ]; then
-    setup_error "Slice 2 base equivalent-exposure detector failed" "$(cat "$tmp/slice2-role-equivalent.err")"
+    setup_error "native-seam base equivalent-exposure detector failed" "$(cat "$tmp/native-seam-base-role-equivalent.err")"
   fi
   for ex in \
     "equivalentBoundary:0" "detected:0" \
@@ -7544,16 +7544,16 @@ PY
     "baseCoreNativeSyncCoreFilePresent:0" "baseCoreSyncOpsFilePresent:0" \
     "baseTaskPrivateParkOutcomeCount:1" "baseTaskCancelPortWatchOrCount:0" \
     "baseCancelPortContractPresent:0"; do
-    expect_fact "base-slice2 equivalent-exposure" "$tmp/slice2-role-equivalent.facts" "${ex%%:*}" "${ex#*:}"
+    expect_fact "base-native-seam equivalent-exposure" "$tmp/native-seam-base-role-equivalent.facts" "${ex%%:*}" "${ex#*:}"
   done
 
-  emit_record_from_facts "core-package-contract" "$tmp/slice2-role-absence.facts" \
-    "role=absence-evidence" "baseRoot=$root" "baseRootVerified=1" "baseCommit=$slice2_base_commit"
-  emit_record_from_facts "core-package-contract" "$tmp/slice2-role-validity.facts" \
-    "role=detector-validity-control" "baseRoot=$root" "baseRootVerified=1" "baseCommit=$slice2_base_commit"
-  emit_record_from_facts "core-package-contract" "$tmp/slice2-role-equivalent.facts" \
-    "role=equivalent-exposure" "baseRoot=$root" "baseRootVerified=1" "baseCommit=$slice2_base_commit"
-  printf 'core-package-contract: base-slice2 absence observation complete (not a scenario red)\n'
+  emit_record_from_facts "core-package-contract" "$tmp/native-seam-base-role-absence.facts" \
+    "role=absence-evidence" "baseRoot=$root" "baseRootVerified=1" "baseCommit=$native_seam_base_commit"
+  emit_record_from_facts "core-package-contract" "$tmp/native-seam-base-role-validity.facts" \
+    "role=detector-validity-control" "baseRoot=$root" "baseRootVerified=1" "baseCommit=$native_seam_base_commit"
+  emit_record_from_facts "core-package-contract" "$tmp/native-seam-base-role-equivalent.facts" \
+    "role=equivalent-exposure" "baseRoot=$root" "baseRootVerified=1" "baseCommit=$native_seam_base_commit"
+  printf 'core-package-contract: base-native-seam absence observation complete (not a scenario red)\n'
   exit 3
 }
 
@@ -7569,5 +7569,5 @@ CP8) run_cp8 ;;
 CP9) run_cp9 ;;
 CP10) run_cp10 ;;
 base) run_base ;;
-base-slice2) run_base_slice2 ;;
+base-native-seam) run_base_native_seam ;;
 esac

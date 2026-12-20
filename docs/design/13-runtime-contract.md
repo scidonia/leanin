@@ -2017,12 +2017,12 @@ invocation. The caller-driven command `tests/formal-impact-contract.sh dispose -
 - **No libuv replacement and no libuv types in the backend seam.** Libuv is one adapter of the
   backend-neutral capability seam, not part of the contract. Epoll/io_uring/kqueue backends remain
   future options.
-- **No runtime implementation edits** beyond the pure models `leanin-core/LeanInCore/Model/RuntimeContract.lean`
-  and `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`;
-  no changes to `c/`, `LeanIn/Runtime`, `LeanIn/Sched`, `LeanIn/Task`, `LeanIn/Net`, or
-  benchmarks; the later issue #264, #265 and #266 formal/conformance work changes only its named
-  owned test and documentation paths (including `tests/lower-layer-contract.*` and the trace
-  conformance contracts), not runtime implementation code.
+- **No runtime implementation edits in the D38 model work** beyond the pure models `leanin-core/LeanInCore/Model/RuntimeContract.lean`
+  and `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`; at D38 no changes were made to `c/`,
+  `LeanIn/Runtime`, `LeanIn/Sched`, `LeanIn/Task`, `LeanIn/Net` or benchmarks; the later issue #264, #265 and #266
+  formal/conformance work changes only its named test and documentation paths (including `tests/lower-layer-contract.*`
+  and the trace conformance contracts), not runtime implementation code. The later package split and
+  native-seam migration recorded in D40 (`leanin-core/c/sync_core.c`, `leanin-core/LeanInCore/Native/SyncCore.lean`, `leanin-core/LeanInCore/Sync/Ops.lean`) is separate from this model-only design contract and preserves the public `LeanIn.Task.Sync` API and runtime behavior.
 - **No new Lean axioms** beyond Lean built-ins (`propext`, `Classical.choice`, `Quot.sound`); no
   `sorry`, no `@[extern]`, no FFI/IO side effects, and no weak-memory or refinement proof of the C
   implementation is claimed. The pure models prove abstract protocol invariants,

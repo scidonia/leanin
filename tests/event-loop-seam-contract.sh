@@ -3094,7 +3094,7 @@ run_el8() {
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
   # docs/design/13-runtime-contract.md is re-pinned after the package-boundary documentation update; hash comparator controls are unchanged.
-  d13_base="538f47dd55b9d2453c4696de37363e128f45079f1599b1f2535ccd059591b53e"
+  d13_base="b735b86238d29b9f39feb7de6bbd25119d43657e52dc19fdfaaf12d228d2a4ed"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2
