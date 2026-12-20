@@ -146,12 +146,14 @@ before the body's first step, so the accept loop, that first step and the connec
 on that worker's pinned lane. A push the owner makes — the loop draining a raw completion, or an awaited delivery
 from the worker recorded on the connection — takes `Executor.pushPinnedOwnerRaw`: the private cell append, no
 mutex, no readiness word, no wake. A delivery from another thread — a timer firing off-owner, or a sibling acceptor aborting this
-accept (`Listener.abortAcceptForeign`) — takes `Executor.tryPushPinnedRaw`: the lane, the readiness word and the
-broadcast, or a reported refusal once `stop` has closed the lane. An awaited completion picks between the two
-verbs by comparing the registering step's recorded worker with the accepting worker recorded on the connection,
-and an unknown worker takes the foreign verb; a raw completion states its identity at the call site. On this
-route, therefore, a thread other than the owner can write the lane. The body's completion still takes the
-ordinary local route, so the registry's join can collect it.
+accept (`Listener.abortAcceptForeign`) — takes `Executor.tryPushPinnedRaw`: the foreign submission path's lane,
+readiness word and broadcast, or a reported refusal once `stop` has closed the lane; a call from the worker's
+registered driver on an executor that is not stopping takes the lock-free owner append there instead and issues
+no wake. An awaited completion picks between the two verbs by comparing the registering step's recorded worker
+with the accepting worker recorded on the connection, and an unknown worker takes the foreign verb; a raw
+completion states its identity at the call site. On this route, therefore, a thread other than the owner can
+write the lane. The body's completion still takes the ordinary local route, so the registry's join can collect
+it.
 
 **The removed `poked` flag and the maker-keyed rule.** The third off-owner local push —
 `LeanIn/Task/Basic.lean`'s `Async.await` and `select`, which registered `ctx.resume` on a `Join` cell and had
@@ -1102,19 +1104,33 @@ def Executor.pushPinnedOwnerRaw (e : Executor α cap) (i : Nat) (x : α) : BaseI
     else
       Executor.refuseForeignMaker
 
-/-- **Enqueue on worker `i`'s pinned lane from any thread**, and make the target live: the cell's submission
-section first, then the shared cell for the notification alone.
+/-- **Enqueue on worker `i`'s pinned lane from any thread**, taking the owner's private append on the registered
+owner lane and the submission-mutex path from any other thread.
 
-This is the **foreign** verb: a delivery that can arrive off the owning carrier — a timer on another thread, a
-cancellation or sibling abort from another carrier. The admission check, the payload marking, the append and the
-readiness release-store are one section under the cell's submission mutex; the shared cell is entered afterwards
-only to count and issue the broadcast. The producer's unlock synchronizes with the owner's later acquisition of
-that same mutex when it detaches the inbound list into its owner-only backlog, so the marked append is visible to
-the owner; `ready` is cleared under that mutex in the same section, so a push either lands before the detach and
-moves into the backlog or lands after it and sets `ready` for the next take. Broadcast rather than one-wake,
-because the woken carrier must be the one whose readiness word this push set and a single notification can be
-taken by a carrier whose own word is still clear. A call from the owner itself is safe but pays for a wake it
-does not need; an owner-made push uses `pushPinnedOwnerRaw`.
+**The owner-lane fast path.** When the calling thread is worker `i`'s registered driver for this executor
+(`Executor.isOwnerMaker`, the lane registration naming this executor instance and `i`'s normalized index) and
+the executor is not stopping — the same flag read with an acquire load of `stoppingMirror` that
+`Executor.isStopping` reads — the push takes `PinnedCell.pushOwner` and returns `accepted`. The payload is
+marked multi-threaded and appended to the cell's owner-only FIFO with no submission mutex, no readiness store,
+no `pinnedBroadcasts` count and no installed wake. A thread on no lane, on another worker's lane, on another
+executor's lane, or an owner-bound call once `stop` has published `stopping`, takes the foreign path below.
+
+**The stop race on the owner path.** `stop` closes every cell before it publishes `stopping`. An owner-bound
+call that reads `stoppingMirror` as clear and races a concurrent `stop` may still take `pushOwner` after the
+close; that is safe because the owner lane is the thread that drains its own lane and it has not left its step,
+so the accepted item is taken before its drain ends. Once `stop` has published `stopping`, the fast path is not
+taken and the call falls through to the foreign path, whose closed cell refuses it: nothing is appended, no
+readiness word is set, no broadcast is counted, no wake runs, and the result is `refused`.
+
+**The foreign path** serves every other delivery — a timer on another thread, a cancellation or sibling abort
+from another carrier. The admission check, the payload marking, the append and the readiness release-store are
+one section under the cell's submission mutex; the shared cell is entered afterwards only to count and issue
+the broadcast. The producer's unlock synchronizes with the owner's later acquisition of that same mutex when it
+detaches the inbound list into its owner-only backlog, so the marked append is visible to the owner; `ready` is
+cleared under that mutex in the same section, so a push either lands before the detach and moves into the
+backlog or lands after it and sets `ready` for the next take. Broadcast rather than one-wake, because the woken
+carrier must be the one whose readiness word this push set and a single notification can be taken by a carrier
+whose own word is still clear.
 
 **Admission is decided inside that submission section.** When the cell is closed, the push appends nothing,
 marks nothing, stores no readiness, consumes its owned reference exactly once, and returns without entering the
@@ -1158,10 +1174,18 @@ is not counted in `parked` and is not reached by the shared cell's condition var
 (`setCarrierWake`, the loop layer's process-wide wake) once, outside the shared cell and after the readiness
 store and the broadcast inside it, so a woken carrier re-reads the lane. That is the same wake the accepted
 foreign owner-stop commit and a live owner-poll offer run, and it is unconditional on the accepted path: no
-gate reaches a native-poll-parked carrier. The refused path wakes nobody, and an owner-origin push
-(`pushPinnedOwnerRaw`) issues no wake. -/
+gate reaches a native-poll-parked carrier. The refused path wakes nobody, and an owner-origin push (the owner
+fast path above, or `pushPinnedOwnerRaw`) issues no wake. -/
 def Executor.tryPushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) :
     BaseIO Executor.PinnedAdmission := do
+  -- Owner-lane fast path: the registered driver for worker `i`, on an executor that is not stopping, appends to
+  -- the owner-only FIFO with no mutex, readiness word, broadcast or wake. A race with `stop` that closes the cell
+  -- after this check is safe because this thread owns the lane and drains it before leaving its step; once
+  -- `stopping` is published the check fails and the foreign path's closed cell refuses the call with no wake.
+  if ← e.isOwnerMaker i then
+    unless (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.stoppingMirror) != 0 do
+      LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell i) x
+      return .accepted
   -- The cell's submission mutex covers admission, the marking, the append and the readiness publication; a
   -- refusal consumes the owned reference exactly once and touches nothing else.
   let admitted ← LeanIn.Runtime.PinnedCell.tryPushForeign (e.pinnedCell i) x
