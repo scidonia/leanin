@@ -446,6 +446,11 @@ private structure PinnedEnv where
   that would land there answers an error instead of leaving a request nothing can settle. No default: a route
   is only live when the construction site says how that is read. -/
   routeLive : IO Bool
+  /-- Whether this environment's connection has been explicitly closed. A connectionless environment — one built
+  by `Pinned.start`/`Pinned.startOn` with no connection — has no connection close and reports `false`, leaving the
+  owner-route check as its only close check. A connection-backed environment reads the once-allocated atomic
+  closed flag shared with its `PinnedConn`. -/
+  connClosed : IO Bool
   /-- Register a settlement item for this connection owner's pinned lane, answering the number that removes it or
   `none` once the owner's executor has taken its stop registrations. An admitted-lane post-stop registration is
   retained for a chain already in flight. -/
@@ -510,38 +515,38 @@ structure Pinned (α : Type) where
 namespace Pinned
 
 /-- Wrap a runtime step as a pinned computation. Private: the only way to make one. -/
-private def ofRun {α : Type} (run : PinnedEnv → Task.EAsync IO.Error α) : Pinned α :=
+@[inline] private def ofRun {α : Type} (run : PinnedEnv → Task.EAsync IO.Error α) : Pinned α :=
   ⟨(Pinned.spec α).ofImpl ⟨run⟩⟩
 
 /-- The runtime step a pinned computation denotes, given its environment. Private: this is `Pinned.run`, and it
 is what a route in this file uses to start a handler. No public operation returns the effect it produces. -/
-private def run {α : Type} (a : Pinned α) : PinnedEnv → Task.EAsync IO.Error α :=
+@[inline] private def run {α : Type} (a : Pinned α) : PinnedEnv → Task.EAsync IO.Error α :=
   ((Pinned.spec α).toImpl a.repr).run
 
 /-- The `pure` of pinned computations. A named definition rather than only an instance field because Lean
 elaborates an instance body in the exported view, where this file's private helpers are not visible; the
 instances below forward to it.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
-def ret {α : Type} (v : α) : Pinned α :=
+@[inline] def ret {α : Type} (v : α) : Pinned α :=
   Pinned.ofRun fun _ => pure v
 
 /-- The `bind` of pinned computations. The environment is threaded unchanged, so both halves run with the
 connection their runner was given.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
-def bind {α β : Type} (a : Pinned α) (f : α → Pinned β) : Pinned β :=
+@[inline] def bind {α β : Type} (a : Pinned α) (f : α → Pinned β) : Pinned β :=
   Pinned.ofRun fun env => do
     let v ← Pinned.run a env
     Pinned.run (f v) env
 
 /-- The `throw` of pinned computations: a failure is the value the runtime effect carries, not a panic.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
-def fail {α : Type} (e : IO.Error) : Pinned α :=
+@[inline] def fail {α : Type} (e : IO.Error) : Pinned α :=
   Pinned.ofRun fun _ => Task.EAsync.fail e
 
 /-- The `tryCatch` of pinned computations: the handler runs in the same environment as the computation it
 recovers.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
-def handle {α : Type} (a : Pinned α) (h : IO.Error → Pinned α) : Pinned α :=
+@[inline] def handle {α : Type} (a : Pinned α) (h : IO.Error → Pinned α) : Pinned α :=
   Pinned.ofRun fun env =>
     try
       Pinned.run a env
@@ -1195,6 +1200,9 @@ private structure PinnedConnImpl where
   /-- The connection's private wake attachment cell: at most one live `WakeRegistration` at a time, cleared by
   that registration's `close` only while its id still matches. -/
   wakeSlot : WakeSlot
+  /-- The connection's explicit-close flag: allocated once with the connection, set after a close succeeds, and
+  read by the environment's connection-closed check with one acquire load. -/
+  closedFlag : AtomicUInt64
 
 namespace PinnedConn
 
@@ -1289,7 +1297,15 @@ private def laneRefusal (what : String) (lane? : Option (Sched.Executor.OwnerTok
   | none => .userError (laneOwnerNoIdentityMessage what)
   | some (_, w) => .userError (laneOwnerWrongWorkerMessage what w owner)
 
+/-- The connection-closed check for an environment with no connection: there is no connection close to observe. -/
+private def noConnectionClosed : IO Bool := do
+  return false
+
 namespace PinnedConn
+
+/-- Read a connection's once-allocated explicit-close flag with one acquire load. -/
+private def atomicClosedRead (flag : AtomicUInt64) : IO Bool := do
+  return (← AtomicUInt64.loadAcquire flag) != 0
 
 /-- Build a pinned connection from the socket, the executor identity and the worker that owns it. Private: a route
 in this file constructs one only after installing that worker's delivery route on the connection. -/
@@ -1302,6 +1318,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     (commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (cancelStop : Nat → IO Unit) : IO PinnedConn := do
   let wakeSlot ← WakeSlot.new
+  let closedFlag ← AtomicUInt64.new 0
   pure ((PinnedConn.spec).ofImpl ⟨c, {
     owner := owner
     executorToken := executorToken
@@ -1310,11 +1327,12 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     admissionPush := admissionPush
     pinnedPush := pinnedPush
     routeLive := routeLive
+    connClosed := atomicClosedRead closedFlag
     onStopItem := onStopItem
     onStopItemStrict := onStopItemStrict
     commitStop := commitStop
     commitStopOwner := commitStopOwner
-    cancelStop := cancelStop }, none, wakeSlot⟩)
+    cancelStop := cancelStop }, none, wakeSlot, closedFlag⟩)
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -1824,6 +1842,14 @@ private def withBoundCtx (pc : PinnedConn) (ctx? : Option Task.Ctx) : PinnedConn
   let impl := PinnedConn.toImpl pc
   (PinnedConn.spec).ofImpl { impl with boundCtx := ctx? }
 
+/-- Whether this pinned connection's explicit close has succeeded, read from its closed flag. -/
+private def isClosed (pc : PinnedConn) : IO Bool :=
+  atomicClosedRead (PinnedConn.toImpl pc).closedFlag
+
+/-- Record that this pinned connection's close succeeded. -/
+private def markClosed (pc : PinnedConn) : IO Unit := do
+  AtomicUInt64.storeRelease (PinnedConn.toImpl pc).closedFlag 1
+
 /-- **Refuse unless this step is the connection's owner.** The step's opaque firing-lane identity must name the
 owner lane the connection's serving route recorded — executor token and normalized worker index together — and
 an absent identity refuses. The writable `worker`/`workerKnown` pair is never consulted. Every connection-bound
@@ -1834,6 +1860,36 @@ private def requireOwner (pc : PinnedConn) (what : String) : Task.EAsync IO.Erro
   let env := PinnedConn.envOf pc
   if laneOwns lane? env.executorToken env.owner then pure ()
   else throw (laneRefusal what lane? env.owner)
+
+/-- Run one `IO` action as a pinned computation's failing step: a raised `IO.Error` travels on the pinned channel
+rather than escaping the step as a raw exception. -/
+private def liftIOError {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  ⟨fun k ctx => do
+    let r ← try pure (.ok (← act)) catch e => pure (.error e)
+    k r ctx⟩
+
+/-- **Lift a synchronous `IO` action into the current pinned step on its owner lane.** The action runs inline on
+the carrier executing the step with no stop registration, no `Task.Item`, no fresh mutex or condition variable, and
+no commit or await; its value is the result, and a raised `IO.Error` fails the pinned channel so `Pinned.handle`
+can catch it. Before the action runs, the step's opaque firing-lane identity must own the ambient environment (the
+executor token and normalized worker together, with an absent identity treated as foreign); a lane refusal is
+reported first, naming `PinnedConn.liftIO`. A stopped owner route refuses next with the pinned closed error, and an
+explicitly closed connection refuses next with `Io.connClosedError`; a connectionless `Pinned.start` environment
+has no connection close and checks only the owner route. A lifted action cannot be cancelled or preempted while it
+is running, so an action that blocks stalls its owner carrier.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def liftIO {α : Type} (act : IO α) : Pinned α :=
+  Pinned.ofRun fun env => do
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if !laneOwns lane? env.executorToken env.owner then
+      throw (laneRefusal "PinnedConn.liftIO" lane? env.owner)
+    let live ← monadLift env.routeLive
+    if !live then
+      throw closedError
+    let closed ← monadLift env.connClosed
+    if closed then
+      throw connClosedError
+    liftIOError act
 
 /-- **Attach one retained wake registration to this pinned connection's owner lane.** Validates that the calling
 pinned step's opaque firing-lane identity owns this connection (`laneOwns` against the connection's `PinnedEnv`
@@ -2844,6 +2900,7 @@ def close (pc : PinnedConn) : Pinned Unit :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.close"
     monadLift (Io.close (PinnedConn.raw pc))
+    monadLift (PinnedConn.markClosed pc)
 
 /-- **The pinned stream dictionary over a `PinnedConn`.** Each field is the landed owner-gated operation
 verbatim: `read` is `PinnedConn.recv`, `recv?` is `some (PinnedConn.recv?)` — the stop-raced receive settled
@@ -4222,6 +4279,7 @@ private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Optio
       admissionPush := pinnedForeignAdmissionPush e target
       pinnedPush := pinnedForeignAdmissionPush e
       routeLive := routeLive
+      connClosed := noConnectionClosed
       onStopItem := Sched.Executor.OwnerStop.register capTarget
       onStopItemStrict := Sched.Executor.OwnerStop.registerStrict capTarget
       commitStop := Sched.Executor.OwnerStop.commit capTarget
@@ -4358,6 +4416,7 @@ private def PinnedConn.serve (body : PinnedConn → Pinned Unit) (pc : PinnedCon
         pure (none : Option IO.Error)
       catch e => pure (some e)
     monadLift (Io.close conn)
+    monadLift (PinnedConn.markClosed pc)
     match failed? with
     | none   => pure ()
     | some e => throw e
@@ -4462,6 +4521,7 @@ private def pinnedInstallAccepted (e : Executor cap) (c : Conn) :
       admissionPush := pinnedForeignAdmissionPush e worker
       pinnedPush := pinnedForeignAdmissionPush e
       routeLive := routeLive
+      connClosed := PinnedConn.isClosed pc
       onStopItem := Sched.Executor.OwnerStop.register cap
       onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
       commitStop := Sched.Executor.OwnerStop.commit cap
@@ -4785,6 +4845,7 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
       admissionPush := pinnedForeignAdmissionPush e worker
       pinnedPush := pinnedForeignAdmissionPush e
       routeLive := routeLive
+      connClosed := PinnedConn.isClosed pc
       onStopItem := Sched.Executor.OwnerStop.register cap
       onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
       commitStop := Sched.Executor.OwnerStop.commit cap
@@ -4794,6 +4855,10 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
   -- inline on that lane and its continuations stay on the owner.
   let bodyOutcome ← capturePinnedBody (Pinned.run (body pc) env)
   let closeOutcome ← captureConnectIO (Io.close c)
+  match closeOutcome with
+  | .ok () =>
+      Task.EAsync.ofAsync (Task.Async.ofIO (PinnedConn.markClosed pc))
+  | .error _ => pure ()
   match bodyOutcome, closeOutcome with
   | .ok (.ok v), .ok () => pure (.done v)
   | .ok (.ok _), .error closeError => pure (.lost closeError)
@@ -5499,6 +5564,7 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
             admissionPush := pinnedForeignAdmissionPush e worker
             pinnedPush := pinnedForeignAdmissionPush e
             routeLive := routeLive
+            connClosed := PinnedConn.isClosed pc
             onStopItem := Sched.Executor.OwnerStop.register cap
             onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
             commitStop := Sched.Executor.OwnerStop.commit cap
