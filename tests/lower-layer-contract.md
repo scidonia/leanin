@@ -1486,6 +1486,104 @@ implementation, adds no C-source proof, no semaphore or mutex model, no native r
 Lean/native ABI or compiler/FFI correspondence, no weak-memory or linearizability proof and no
 obligation discharge; all eight obligations remain undischarged.
 
+Issue #266 extends the same compiled checker and axiom audit with the concrete `sync_core`
+semaphore, one-permit mutex and waiter-node state machine without weakening existing declarations,
+checks, records or controls. The LL4 `vocab` array appends the public declaration names
+(`CSemGhost`, `CSemState`, `cSemNode?`, `cSemNodeUpdate`, `cSemNew`, `cSemProject`, `cSemLive`,
+`cSemLimbSum`, `CSemPermitRepr`, `cSemPermitLow`, `cSemPermitLimbsGo`, `cSemPermitLimbs`,
+`cSemPermitRepr`, `cSemPermitToNat`, `CSemParkOutcome`, `CSemAcquireResult`, `CSemReleaseResult`,
+`CSemParkResult`, `CSemAttachResult`, `CSemCancelResult`, `CSemInv`, `cSemInvPartA`,
+`cSemInvPartB`, `cSemInvPartC`, `cSemInvPartD`, `CSemModelWellFormed`, `cSemTryAcquire`,
+`cSemTryAcquireLocked`, `cSemDetachWaiterNode`, `cSemReleaseWakes`, `cSemRelease`, `cSemPark`,
+`cSemAttach`, `cSemCancel`, `cSemNodeNew`, `cSemNodeDestroy`, `cSemDestroy`, `CSemOp`,
+`cSemApplyOp`, `cSemRun`, `CSemStep`, `CSemReachable`, `cSemMutexSlice`, `cSemOutstanding`,
+`cSemDesc`, `cSemGoodEmpty`, `cSemGoodAcquired`, `cSemGoodParked`, `cSemGoodServedPark`,
+`cSemGoodReleasedWake`, `cSemGoodDestroyed`, `cSemGoodFullWidth`, `cSemGoodMutexIdle`,
+`cSemGoodMutexHeld`, `cSemGoodMutexMatched`, `cSemGoodMutexUnmatchedRelease`,
+`cSemGoodMutexUnmatchedTwoAcquires`, `cSemMutTruncatePermits`, `cSemMutAccounting`,
+`cSemMutDestroyedPermits`, `cSemMutDestroyedWaiters`, `cSemMutDropWaiters`,
+`cSemMutReleaseKeepsWaiters`, `cSemMutDoubleShellRelease`, `cSemMutWaiterOnDone`,
+`cSemMutBothDescriptors`); the `theorems` array appends the 24 public theorem names
+(`cSemInitial_inv`, `cSemReachable_inv`, `cSemReachable_wellFormed`,
+`cSemTryAcquire_accounting`, `cSemTryAcquireLocked_accounting`, `cSemRelease_accounting`,
+`cSemPark_accounting`, `cSemAttach_accounting`, `cSemCancel_accounting`,
+`cSemNodeDestroy_preserves`, `cSemDestroy_idempotent_drains_once`,
+`cSemPermitRepr_roundtrip`, `cSemFullWidth_carry_borrow_witness`, `cSem_initial_project`,
+`cSemProject_inv`, `cSem_step_refines`, `cSem_reachable_refines`,
+`cSemMutex_net_count_bound`, `cSemMutex_matched_witness`,
+`cSemMutex_unmatched_release_witness`, `cSemMutex_unmatched_release_two_acquires_witness`,
+`cSemGoodStates_reachable_and_inv`, `cSemGoodState_shapes`, `cSemMutants_rejected`); and the
+`private_theorems` array appends every private helper theorem from the final appended concrete
+semaphore/mutex/waiter section of `LeanIn/Model/RuntimeContract.lean` under its
+environment-resolved internal name
+(`_private.LeanIn.Model.RuntimeContract.0.LeanIn.Model.RuntimeContract.<name>`):
+`cSemNode?_mem`, `cSemNode?_id`, `cSemNode?_unique`, `cSemFind?_map_update_ne`,
+`cSemNodeUpdate_get_same`, `cSemNodeUpdate_get_ne`, `cSemNodeUpdate_ids`,
+`cSemNodeUpdate_mem`, `cSemNodeUpdate_mem_iff`, `cWaitPush_head_eq`, `cWaitPush_tail_eq`,
+`cWaitPush_len_eq`, `cWaitPush_nodup`, `cSemNew_inv`, `cSemInv_update_blocked`,
+`cSemInv_after_acquire`, `cSemTryAcquire_inv`, `cSemTryAcquireLocked_inv`,
+`cSemNotLinked_of_not_parked`, `cSemNotWaiters_of_preparing`, `cSemParked_props`,
+`cSemNodeNew_inv`, `cSemNodeUpdate_drops_inv`, `cSemAttach_inv`, `cSemPark_inv`,
+`cSemRelease_inv`, `cSemLimbSum_limbsGo`, `cSemPermitRepr_roundtrip_aux`, `cSemCancel_inv`,
+`cSemNotWaiters_of_not_parked`, `cSemNodeDestroy_unchanging_waiters_inv`,
+`cSemNodeDestroy_inv`, `cSemMapUpdate_same_const`, `cSemNode?_const_update`,
+`cNode_update_state_own_eq`, `cSemNodeDestroy_idempotent_node`, `cSemNodeDestroy_idem`,
+`cSemDestroy_inv`, `cSemWakes_map_waiter`, `cSemPark_parked_eq`, `cSemPark_served_eq`,
+`cSemDestroy_always_destroyed`, `cSemStep_eq_apply`,
+`cSemApplyOp_destroyed_of_ne_destroy`, `cSemStep_live_prev`, `cSemGoodEmpty_reachable`,
+`cSemGoodAcquired_reachable`, `cSemGoodParked_reachable`,
+`cSemGoodServedPark_reachable`, `cSemGoodReleasedWake_reachable`,
+`cSemGoodDestroyed_reachable`, `cSemGoodFullWidth_reachable`,
+`cSemGoodMutexIdle_reachable`, `cSemGoodMutexHeld_reachable`,
+`cSemGoodMutexMatched_reachable`, `cSemGoodMutexUnmatchedRelease_reachable`,
+`cSemGoodMutexUnmatchedTwoAcquires_reachable`. A non-weakening completeness check in LL4
+extracts `^private theorem ([A-Za-z0-9_?']+)` names from that appended source region and fails
+unless every extracted name is present in `private_theorems`; the existing lookup loop rejects
+any listed name absent from the built environment and the existing `collectAxioms` loop audits
+each listed private theorem. Compiled examples cover F1–F24, the concrete acquire/locked/blocked/
+destroyed-no-op checks, release/park/attach/cancel/node-destroy/destroy witnesses, full-width
+permits and permit representation (including `cSemPermitRepr (2^128) = { fast := 0, limbs := [0,
+0, 1] }`, `cSemPermitRepr (2^64 + 1) = { fast := 1, limbs := [1] }`, and six limbs for
+`2^256 - 1`), initial projection, live-state projection invariance, step and reachable
+refinement (including the served park branch), one-permit mutex net-count bound, matched and
+unmatched-release witnesses, positive reachable states/shapes, and all nine mutant rejections
+plus the four positive invariant examples. The computed `case=concrete-semaphore` behavior
+record reads the model definitions and asserts `emptyPermits=0`, `acquiredPermits=0`,
+`acquiredCount=1`, `parkedWaiters=1`, `parkedShellRefs=2`, `parkedLinked=true`, `servedPermits=0`,
+`servedPreparing=true`, `releasePermits=1`, `releaseWakes=1`, `releaseTaken=true`,
+`destroyDestroyed=true`, `destroyWaiters=0`, `destroyDrops=1`, `destroyIdempotent=true`,
+`fullWidthPermits=18446744073709551616`, `fullWidthFast=0`, `fullWidthLimbCount=1`,
+`fullWidthLimb0=1`, `fullWidthBorrow=true`, `mutexUnmatchedPermits=2`,
+`mutexUnmatchedOutstanding=1`, `mutexMatchedOutstanding=0`, `mutantsRejected=9`,
+`projectionInitial=true`, `projectionGood=true`, `destroyedAttachStored=false`,
+`destroyedAttachDrops=2`, `destroyedParkRefused=true` and `goodInvariants=true`, with exactly one
+record required. The concrete semaphore/mutex/waiter model is a pure-Lean concrete model under
+the explicit single-mutex serialization premise, with no projection to abstract `MutexState` and
+no owner-check or matched-right exclusion claimed for the native mutex; it is not a C-source
+proof, not a refinement from C semantics or Lean wrappers, not a weak-memory/atomic-ordering
+proof, not a compiler/FFI/ABI correspondence claim, not a linearizability, progress or fairness
+proof, not a concurrent/interleaved-schedule proof and not a universal conformance claim, and no
+obligation is discharged.
+
+**Issue #266 concrete semaphore, mutex and waiter model.** The pure Lean concrete model now
+also covers the `sync_core` semaphore, one-permit mutex and waiter-node family (`CSemState`,
+`CSemInv`, `CSemStep`, `CSemReachable`, `cSemProject`): a full-width permit count, `.waiters`
+list and node lifecycle with invariant, live-state projection to `SemState`, one-permit
+net-count bound and unmatched-release witnesses, reachable witnesses and mutation controls
+under the explicit single-mutex serialization premise. The issue #266 test-only C trace driver
+and temporary Lean differential harness (`tests/sync-core-semaphore-waiter-trace-contract.md`,
+SWT1–SWT6) add empirical C-to-concrete-model conformance evidence only on bounded scripted and
+deterministic generated traces under single-threaded, serialized `pthread_mutex_t` and pinned
+Lean C ABI assumptions on Linux x86_64 (scalar Lean Nat waiter descriptors, `-DNATIVE_SYNC_TEST`
+probe-only build). It is not a C-source proof, not a refinement, not a weak-memory proof, not a
+global ABI or compiler/FFI correspondence claim, and not a linearizability, progress or
+fairness proof; both the model and trace evidence discharge no obligation, and all eight
+obligations remain undischarged.
+
+The issue #265 channel trace evidence is channel-scoped and is not semaphore or mutex model
+coverage; the issue #266 concrete semaphore/mutex/waiter model and SWT trace evidence are
+separate.
+
 **Why.** The contract's Lean model must build under the repository gate with no `sorry`, no new
 axioms outside Lean built-ins, no FFI/IO side effects and corrected public semantics; the axiom audit
 with a negative control establishes the boundary.

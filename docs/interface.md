@@ -1030,10 +1030,11 @@ driver and temporary Lean differential harness (`tests/sync-core-channel-trace-c
 empirical C-to-concrete-model conformance evidence on bounded scripted and deterministic generated
 traces under single-threaded, serialized `pthread_mutex_t` and pinned Lean C ABI assumptions on
 Linux x86_64 (no other-platform/ABI claim), with scalar Lean Nat payloads and waiter descriptors
-and a `-DNATIVE_SYNC_TEST` probe-only build. That
-evidence is not a C-source proof, not a refinement, not a weak-memory proof, not a linearizability
-or progress/fairness proof, not a concurrent-schedule proof and not semaphore or mutex model
-coverage; all eight obligations remain undischarged and no runtime behavior changes. This is design documentation for the
+and a `-DNATIVE_SYNC_TEST` probe-only build. The issue #265 channel trace evidence is channel-scoped and is not semaphore or mutex model
+coverage, while the issue #266 concrete semaphore/mutex/waiter model and SWT trace evidence are
+separate; that evidence is not a C-source proof, not a refinement, not a weak-memory proof, not a
+linearizability or progress/fairness proof, not a concurrent-schedule proof; all eight obligations
+remain undischarged and no runtime behavior changes. This is design documentation for the
 existing lower layer and a later cleanroom native implementation, not a new public API route or a
 change to the awaitability and refusal tables above; scheduler policy, cancellation claims, typed
 outcomes, route selection and lifecycle stay in Lean (D38). The concrete event-loop
@@ -1061,6 +1062,32 @@ empirical trace conformance only under single-threaded ordered-atomic and pinned
 assumptions on Linux x86_64; it is not a C-source proof, not a refinement, not a weak-memory proof,
 not a linearizability or progress/fairness proof, adds no public API route and leaves all eight
 obligations remaining undischarged.
+
+**Issue #266 concrete semaphore, mutex and waiter model.** The pure Lean concrete model now also
+covers the `sync_core` semaphore, one-permit mutex and waiter-node family (`CSemState`, `CSemInv`,
+`CSemStep`, `CSemReachable`, `cSemProject`): a full-width permit count with base-2^32 cold-limb
+representation (`cSemPermitRepr`, `cSemPermitRepr_roundtrip`, `cSemFullWidth_carry_borrow_witness`),
+a `.waiters` list and node lifecycle with invariant, live-state projection to `SemState`
+(`cSem_initial_project`, `cSemProject_inv`, `cSem_step_refines`, `cSem_reachable_refines`), a
+one-permit mutex slice (`cSemMutexSlice`) with net-count bound and matched/unmatched-release
+witnesses (`cSemMutex_net_count_bound`, `cSemMutex_matched_witness`,
+`cSemMutex_unmatched_release_witness`, `cSemMutex_unmatched_release_two_acquires_witness`), and
+reachable witnesses with nine mutation controls rejected by the same
+`CSemInv`/`CSemModelWellFormed` predicate (`cSemGoodStates_reachable_and_inv`,
+`cSemGoodState_shapes`, `cSemMutants_rejected`) under the explicit single-mutex serialization
+premise. The native one-permit mutex has no owner check or matched-right exclusion and no
+projection to abstract `MutexState` is claimed. The LL4 checker compiles the declarations and
+examples, audits the added public and private theorem axiom dependencies against the allowed
+built-in set with no `sorry` or custom axiom, and asserts a computed concrete-semaphore behavior
+record. The issue #266 test-only C trace driver and temporary Lean differential harness
+([`tests/sync-core-semaphore-waiter-trace-contract.md`](../tests/sync-core-semaphore-waiter-trace-contract.md),
+SWT1–SWT6) add empirical C-to-concrete-model conformance evidence only on bounded scripted and
+deterministic generated traces under single-threaded, serialized `pthread_mutex_t` and pinned Lean
+C ABI assumptions on Linux x86_64 (scalar Lean Nat waiter descriptors, `-DNATIVE_SYNC_TEST`
+probe-only build). It is not a C-source proof, not a refinement, not a weak-memory proof, not a
+global ABI or compiler/FFI correspondence claim, and not a linearizability, progress or fairness
+proof; both the model and trace evidence discharge no obligation, and all eight obligations remain
+undischarged.
 
 **Worker and owner-lane observations.** Both declarations are task-op observations: `LeanIn.Task.Async.currentOwnerLane? : Task.Async (Option (Sched.Executor.OwnerToken × Nat))` and `LeanIn.Task.Async.worker? : Task.Async (Option Nat)`. Each is a step-local read at the step that runs, never at construction time; it is an observation, not a capability. `currentOwnerLane?` answers `none` on `Ctx.unbound`, a synthetic context with no recorded identity, and an identity naming another executor; `worker?` answers `none` on `Ctx.unbound` and a synthetic context with no recorded worker metadata (`workerKnown = false`), and returns `some c.worker` whenever `workerKnown = true`, so a metadata-only synthetic context reports metadata while owner-lane identity is `none`. `worker?` is writable scheduling metadata and must never be used for ownership or authorization; `currentOwnerLane?` is read-only identity. A non-pinned compiled machine runs under the ownerless operation context and answers `none`, while a `PinnedConn`-carried pinned body observes the bound owner-lane context and connection owner lane. Existing owner-lane and pinned-connection authorization rules are unchanged.
 

@@ -53030,6 +53030,4111 @@ theorem cChanMutants_rejected :
     have hne := hinv.waiter_not_done n0 hmem hw
     exact hne rfl
 
+/-! ### Concrete semaphore, one-permit mutex and waiter-node model
+
+This section models the pure state and transitions of the native `sync_core` semaphore core,
+its waiter-node lifecycle and its one-permit mutex slice under the single-mutex serialization
+premise: each operation is one atomic critical-section transition, with no interleaved
+ready-check/park schedule. It is a concrete pure-Lean transition model only; it does not claim
+a C-source proof, a refinement from C semantics, weak-memory or atomic-ordering properties,
+compiler/FFI/ABI correspondence, linearizability, progress or fairness, concurrent schedules,
+or discharge of any runtime-contract obligation. The native mutex is a one-permit semaphore with
+no owner check and no matched-right exclusion; no projection to the abstract `MutexState` is
+claimed. -/
+
+/-- Observation/accounting ledger for the concrete semaphore; not native `sync_sem_t` storage. -/
+structure CSemGhost where
+  /-- Initial permit count, kept for conservation accounting after permits are mutated. -/
+  initialPermits : Nat := 0
+  /-- Successful acquisitions, including served park calls. -/
+  acquired : Nat := 0
+  /-- Release calls on a live semaphore. -/
+  released : Nat := 0
+  /-- Live zero-permit acquire refusals, mirroring `SemState.acquire`. -/
+  blocked : Nat := 0
+deriving DecidableEq, Repr
+
+/-- Concrete semaphore state: full-width permit count, destroyed bit, `.waiters` list, node table
+and ghost accounting. No held count, owner check or matched-right identity is stored. -/
+structure CSemState where
+  permits : Nat := 0
+  destroyed : Bool := false
+  waiters : CWaiterList := { kind := .waiters }
+  nodes : List CNode := []
+  ghost : CSemGhost := {}
+deriving DecidableEq, Repr
+
+def cSemNode? (c : CSemState) (id : NodeId) : Option CNode :=
+  c.nodes.find? (fun n => n.id = id)
+
+def cSemNodeUpdate (c : CSemState) (id : NodeId) (f : CNode → CNode) : CSemState :=
+  { c with nodes := c.nodes.map (fun n => if n.id = id then f n else n) }
+
+/-- Fresh live semaphore with the given full-width permit count; zero permits are accepted. -/
+def cSemNew (permits : Nat) : CSemState :=
+  { permits := permits, destroyed := false, waiters := { kind := .waiters },
+    nodes := [], ghost := { initialPermits := permits } }
+
+/-- Live-state projection to the abstract semaphore model. Destroyed states remain structurally
+representable but are outside the live transition projection; destroyed teardown is proved by its
+own idempotence/teardown shape instead. -/
+def cSemProject (c : CSemState) : SemState :=
+  { initialPermits := c.ghost.initialPermits
+    permits := c.permits
+    acquired := c.ghost.acquired
+    released := c.ghost.released
+    blocked := c.ghost.blocked }
+
+/-- A live semaphore state, i.e. not destroyed. -/
+def cSemLive (c : CSemState) : Prop := c.destroyed = false
+
+instance cSemDecidableLive (c : CSemState) : Decidable (cSemLive c) :=
+  inferInstanceAs (Decidable (c.destroyed = false))
+
+/-- Little-endian base-2^32 value of a cold limb list above the fast 64-bit word. -/
+def cSemLimbSum : List Nat → Nat
+  | [] => 0
+  | x :: xs => x + 2 ^ 32 * cSemLimbSum xs
+
+/-- Observable native permit representation: low 64-bit fast word plus normalized base-2^32
+limbs above it. -/
+structure CSemPermitRepr where
+  fast : Nat := 0
+  limbs : List Nat := []
+deriving DecidableEq, Repr
+
+def cSemPermitLow (n : Nat) : Nat := n % 2 ^ 64
+
+/-- Base-2^32 little-endian cold limbs of a non-zero magnitude, normalized so the top limb is
+non-zero when non-empty; the first argument is a decreasing fuel bounded by the magnitude. -/
+def cSemPermitLimbsGo (fuel m : Nat) : List Nat :=
+  match fuel with
+  | 0 => []
+  | fuel + 1 =>
+      if m = 0 then []
+      else (m % 2 ^ 32) :: cSemPermitLimbsGo fuel (m / 2 ^ 32)
+
+/-- Limbs stored beyond the fast word, matching `sync_sem_permits_from_nat` (whose indices
+0 and 1 populate `fast` and whose indices 2 and above populate normalized little-endian limbs). -/
+def cSemPermitLimbs (n : Nat) : List Nat :=
+  let m := n / 2 ^ 64
+  cSemPermitLimbsGo m m
+
+def cSemPermitRepr (n : Nat) : CSemPermitRepr :=
+  { fast := cSemPermitLow n, limbs := cSemPermitLimbs n }
+
+/-- Reconstruct the full Nat represented by a fast word and cold limbs. -/
+def cSemPermitToNat (r : CSemPermitRepr) : Nat :=
+  r.fast + 2 ^ 64 * cSemLimbSum r.limbs
+
+inductive CSemParkOutcome where
+  | parked | served | refused
+deriving DecidableEq, Repr
+
+structure CSemAcquireResult where
+  state : CSemState
+  ok : Bool
+deriving DecidableEq, Repr
+
+structure CSemReleaseResult where
+  state : CSemState
+  wakes : List CWaitDesc
+deriving DecidableEq, Repr
+
+structure CSemParkResult where
+  state : CSemState
+  outcome : CSemParkOutcome
+deriving DecidableEq, Repr
+
+structure CSemAttachResult where
+  state : CSemState
+  stored : Bool
+deriving DecidableEq, Repr
+
+structure CSemCancelResult where
+  state : CSemState
+  returned : Option CWaitDesc
+deriving DecidableEq, Repr
+
+/-- Concrete semaphore/mutex/waiter-state invariant. The live permit conservation equation is
+conditional on not being destroyed; destroy clears permits and waiter links without mutating the
+ghost ledger. -/
+structure CSemInv (c : CSemState) : Prop where
+  permit_conservation : c.destroyed = false →
+    c.permits + c.ghost.acquired = c.ghost.initialPermits + c.ghost.released
+  waiters_kind : c.waiters.kind = .waiters
+  waiters_len : c.waiters.len = c.waiters.nodes.length
+  waiters_head : c.waiters.head = c.waiters.nodes.head?
+  waiters_tail : c.waiters.tail = c.waiters.nodes.reverse.head?
+  waiters_nodup : c.waiters.nodes.Nodup
+  node_nodup : (c.nodes.map CNode.id).Nodup
+  waiters_member : ∀ id ∈ c.waiters.nodes, ∃ n ∈ c.nodes, n.id = id
+  list_nodes_sound : ∀ n ∈ c.nodes, n.id ∈ c.waiters.nodes →
+    n.state = .parked ∧ n.linked = true ∧ n.ownerLockHeld = true
+  parked_linked : ∀ n ∈ c.nodes, n.state = .parked →
+    n.linked = true ∧ n.id ∈ c.waiters.nodes
+  linked_parked : ∀ n ∈ c.nodes, n.linked = true → n.state = .parked
+  waiters_permits_zero : c.waiters.nodes ≠ [] → c.permits = 0
+  shell_refs_eq : ∀ n ∈ c.nodes,
+    n.shellRefs = 1 + (if n.linked then 1 else 0)
+  descriptor_exclusive : ∀ n ∈ c.nodes, ¬ (n.waiter.isSome ∧ n.detachedWaiter.isSome)
+  detached_cleared : ∀ n ∈ c.nodes, n.detachedWaiter = none
+  waiter_not_terminal : ∀ n ∈ c.nodes, n.waiter.isSome →
+    n.state ≠ .done ∧ n.state ≠ .taken
+  destroyed_permits_zero : c.destroyed = true → c.permits = 0
+  destroyed_waiters_empty : c.destroyed = true →
+    c.waiters.nodes = [] ∧ c.waiters.head = none ∧
+      c.waiters.tail = none ∧ c.waiters.len = 0
+  destroyed_no_parked : c.destroyed = true →
+    ∀ n ∈ c.nodes, n.state ≠ .parked ∧ n.linked = false
+
+/-- Decidable decomposition pieces of `CSemInv`; each piece is small enough for computable
+instance synthesis in compiled concrete examples. -/
+abbrev cSemInvPartA (c : CSemState) : Prop :=
+  (c.destroyed = false →
+    c.permits + c.ghost.acquired = c.ghost.initialPermits + c.ghost.released) ∧
+  (c.waiters.kind = .waiters) ∧
+  (c.waiters.len = c.waiters.nodes.length) ∧
+  (c.waiters.head = c.waiters.nodes.head?) ∧
+  (c.waiters.tail = c.waiters.nodes.reverse.head?) ∧
+  (c.waiters.nodes.Nodup) ∧
+  ((c.nodes.map CNode.id).Nodup)
+
+abbrev cSemInvPartB (c : CSemState) : Prop :=
+  (∀ id ∈ c.waiters.nodes, ∃ n ∈ c.nodes, n.id = id) ∧
+  (∀ n ∈ c.nodes, n.id ∈ c.waiters.nodes →
+    n.state = .parked ∧ n.linked = true ∧ n.ownerLockHeld = true) ∧
+  (∀ n ∈ c.nodes, n.state = .parked →
+    n.linked = true ∧ n.id ∈ c.waiters.nodes) ∧
+  (∀ n ∈ c.nodes, n.linked = true → n.state = .parked) ∧
+  (c.waiters.nodes ≠ [] → c.permits = 0)
+
+abbrev cSemInvPartC (c : CSemState) : Prop :=
+  (∀ n ∈ c.nodes, n.shellRefs = 1 + (if n.linked then 1 else 0)) ∧
+  (∀ n ∈ c.nodes, ¬ (n.waiter.isSome ∧ n.detachedWaiter.isSome)) ∧
+  (∀ n ∈ c.nodes, n.detachedWaiter = none) ∧
+  (∀ n ∈ c.nodes, n.waiter.isSome → n.state ≠ .done ∧ n.state ≠ .taken)
+
+abbrev cSemInvPartD (c : CSemState) : Prop :=
+  (c.destroyed = true → c.permits = 0) ∧
+  (c.destroyed = true →
+    c.waiters.nodes = [] ∧ c.waiters.head = none ∧
+      c.waiters.tail = none ∧ c.waiters.len = 0) ∧
+  (c.destroyed = true →
+    ∀ n ∈ c.nodes, n.state ≠ .parked ∧ n.linked = false)
+
+instance cSemDecidableInvPartA (c : CSemState) : Decidable (cSemInvPartA c) :=
+  inferInstanceAs (Decidable (
+    (c.destroyed = false →
+      c.permits + c.ghost.acquired = c.ghost.initialPermits + c.ghost.released) ∧
+    (c.waiters.kind = .waiters) ∧
+    (c.waiters.len = c.waiters.nodes.length) ∧
+    (c.waiters.head = c.waiters.nodes.head?) ∧
+    (c.waiters.tail = c.waiters.nodes.reverse.head?) ∧
+    (c.waiters.nodes.Nodup) ∧
+    ((c.nodes.map CNode.id).Nodup)))
+
+instance cSemDecidableInvPartB (c : CSemState) : Decidable (cSemInvPartB c) :=
+  inferInstanceAs (Decidable (
+    (∀ id ∈ c.waiters.nodes, ∃ n ∈ c.nodes, n.id = id) ∧
+    (∀ n ∈ c.nodes, n.id ∈ c.waiters.nodes →
+      n.state = .parked ∧ n.linked = true ∧ n.ownerLockHeld = true) ∧
+    (∀ n ∈ c.nodes, n.state = .parked →
+      n.linked = true ∧ n.id ∈ c.waiters.nodes) ∧
+    (∀ n ∈ c.nodes, n.linked = true → n.state = .parked) ∧
+    (c.waiters.nodes ≠ [] → c.permits = 0)))
+
+instance cSemDecidableInvPartC (c : CSemState) : Decidable (cSemInvPartC c) :=
+  inferInstanceAs (Decidable (
+    (∀ n ∈ c.nodes, n.shellRefs = 1 + (if n.linked then 1 else 0)) ∧
+    (∀ n ∈ c.nodes, ¬ (n.waiter.isSome ∧ n.detachedWaiter.isSome)) ∧
+    (∀ n ∈ c.nodes, n.detachedWaiter = none) ∧
+    (∀ n ∈ c.nodes, n.waiter.isSome → n.state ≠ .done ∧ n.state ≠ .taken)))
+
+instance cSemDecidableInvPartD (c : CSemState) : Decidable (cSemInvPartD c) :=
+  inferInstanceAs (Decidable (
+    (c.destroyed = true → c.permits = 0) ∧
+    (c.destroyed = true →
+      c.waiters.nodes = [] ∧ c.waiters.head = none ∧
+        c.waiters.tail = none ∧ c.waiters.len = 0) ∧
+    (c.destroyed = true →
+      ∀ n ∈ c.nodes, n.state ≠ .parked ∧ n.linked = false)))
+
+/-- Decidable form of `CSemInv` for compiled concrete examples and mutation controls. -/
+instance cSemDecidableInv (c : CSemState) : Decidable (CSemInv c) :=
+  match (inferInstance : Decidable (
+      cSemInvPartA c ∧ cSemInvPartB c ∧ cSemInvPartC c ∧ cSemInvPartD c)) with
+  | isTrue h =>
+      isTrue (by
+        rcases h with ⟨ha, hb, hc, hd⟩
+        rcases ha with ⟨h1, h2, h3, h4, h5, h6, h7⟩
+        rcases hb with ⟨h8, h9, h10, h11, h12⟩
+        rcases hc with ⟨h13, h14, h15, h16⟩
+        rcases hd with ⟨h17, h18, h19⟩
+        exact {
+          permit_conservation := h1
+          waiters_kind := h2
+          waiters_len := h3
+          waiters_head := h4
+          waiters_tail := h5
+          waiters_nodup := h6
+          node_nodup := h7
+          waiters_member := h8
+          list_nodes_sound := h9
+          parked_linked := h10
+          linked_parked := h11
+          waiters_permits_zero := h12
+          shell_refs_eq := h13
+          descriptor_exclusive := h14
+          detached_cleared := h15
+          waiter_not_terminal := h16
+          destroyed_permits_zero := h17
+          destroyed_waiters_empty := h18
+          destroyed_no_parked := h19 })
+  | isFalse h =>
+      isFalse (fun inv =>
+        h ⟨
+          ⟨inv.permit_conservation, inv.waiters_kind, inv.waiters_len,
+            inv.waiters_head, inv.waiters_tail, inv.waiters_nodup, inv.node_nodup⟩,
+          ⟨inv.waiters_member, inv.list_nodes_sound, inv.parked_linked,
+            inv.linked_parked, inv.waiters_permits_zero⟩,
+          ⟨inv.shell_refs_eq, inv.descriptor_exclusive, inv.detached_cleared,
+            inv.waiter_not_terminal⟩,
+          ⟨inv.destroyed_permits_zero, inv.destroyed_waiters_empty,
+            inv.destroyed_no_parked⟩⟩)
+
+def CSemModelWellFormed (c : CSemState) : Prop := CSemInv c
+
+instance cSemDecidableWellFormed (c : CSemState) : Decidable (CSemModelWellFormed c) :=
+  inferInstanceAs (Decidable (CSemInv c))
+
+/-- One native try-acquire under the serialization premise. Destroyed states are unchanged; a
+live zero-permit refusal increments the ghost `blocked` counter to match `SemState.acquire`. -/
+def cSemTryAcquire (c : CSemState) : CSemAcquireResult :=
+  if c.destroyed then
+    { state := c, ok := false }
+  else if c.permits = 0 then
+    { state := { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } },
+      ok := false }
+  else
+    { state := { c with permits := c.permits - 1,
+                         ghost := { c.ghost with acquired := c.ghost.acquired + 1 } },
+      ok := true }
+
+/-- Locked try-acquire as called by the park slow path under the caller's core lock; same
+transition and accounting under the serialization premise. -/
+def cSemTryAcquireLocked (c : CSemState) : CSemAcquireResult :=
+  if c.destroyed then
+    { state := c, ok := false }
+  else if c.permits = 0 then
+    { state := { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } },
+      ok := false }
+  else
+    { state := { c with permits := c.permits - 1,
+                         ghost := { c.ghost with acquired := c.ghost.acquired + 1 } },
+      ok := true }
+
+/-- Detached-node shape after a release detaches a waiter: terminal `TAKEN`, descriptor moved
+to the call's wake batch, link cleared and its shell reference released once. -/
+def cSemDetachWaiterNode (n : CNode) : CNode :=
+  { n with state := .taken, waiter := none, detachedWaiter := none,
+           linked := false, ownerLockHeld := false,
+           shellRefs := n.shellRefs - 1 }
+
+/-- Detached descriptor batch for a release, in waiter-list order. -/
+def cSemReleaseWakes (c : CSemState) : List CWaitDesc :=
+  c.waiters.nodes.filterMap (fun id => (cSemNode? c id).bind CNode.waiter)
+
+/-- Release on a live semaphore increments permits and released count, detaches the whole
+waiter list to `TAKEN`, returns its descriptors and releases linked shell references once.
+Destroyed states are unchanged with no wakes. -/
+def cSemRelease (c : CSemState) : CSemReleaseResult :=
+  if c.destroyed then
+    { state := c, wakes := [] }
+  else
+    let ids := c.waiters.nodes
+    { state :=
+        { c with permits := c.permits + 1,
+                 waiters := c.waiters.empty,
+                 nodes := c.nodes.map (fun n =>
+                   if n.id ∈ ids then cSemDetachWaiterNode n else n),
+                 ghost := { c.ghost with released := c.ghost.released + 1 } },
+      wakes := cSemReleaseWakes c }
+
+/-- Park a node under the semaphore's core lock: destroyed and non-preparing nodes are refused;
+a positive permit is consumed as `served` leaving the node `PREPARING`; zero permits link the
+node into `.waiters`, set the owner-lock marker, increment its shell reference and return
+`parked`. -/
+def cSemPark (c : CSemState) (id : NodeId) : CSemParkResult :=
+  if c.destroyed then
+    { state := c, outcome := .refused }
+  else
+    match cSemNode? c id with
+    | none => { state := c, outcome := .refused }
+    | some n =>
+        if n.state ≠ .preparing then
+          { state := c, outcome := .refused }
+        else if c.permits = 0 then
+          { state :=
+              { c with nodes := c.nodes.map (fun m =>
+                  if m.id = id then
+                    { m with state := .parked, linked := true, ownerLockHeld := true,
+                             shellRefs := m.shellRefs + 1 }
+                  else m),
+                       waiters := c.waiters.push id },
+            outcome := .parked }
+        else
+          { state :=
+              { c with permits := c.permits - 1,
+                       ghost := { c.ghost with acquired := c.ghost.acquired + 1 } },
+            outcome := .served }
+
+/-- Attach a descriptor under the core lock: only a live semaphore and a still-`PREPARING` node
+without an existing waiter stores it. Every refusal on an existing node consumes the descriptor
+once by incrementing `descriptorDrops`. -/
+def cSemAttach (c : CSemState) (id : NodeId) (desc : CWaitDesc) : CSemAttachResult :=
+  match cSemNode? c id with
+  | none => { state := c, stored := false }
+  | some n =>
+      if c.destroyed = false ∧ n.state = .preparing ∧ n.waiter = none then
+        { state := cSemNodeUpdate c id (fun m => { m with waiter := some desc }),
+          stored := true }
+      else
+        { state := cSemNodeUpdate c id
+            (fun m => { m with descriptorDrops := m.descriptorDrops + 1 }),
+          stored := false }
+
+/-- Cancel a node under the core lock: `PREPARING` becomes `CANCELLED` with no return; `PARKED`
+unlinks, becomes `CANCELLED`, returns its descriptor and releases its shell reference; terminal
+states are unchanged. -/
+def cSemCancel (c : CSemState) (id : NodeId) : CSemCancelResult :=
+  match cSemNode? c id with
+  | none => { state := c, returned := none }
+  | some n =>
+      match n.state with
+      | .preparing =>
+          { state := cSemNodeUpdate c id (fun m => { m with state := .cancelled }),
+            returned := none }
+      | .parked =>
+          let waiters' :=
+            if id ∈ c.waiters.nodes then c.waiters.unlink id else c.waiters
+          let n' :=
+            { n with state := .cancelled, waiter := none, linked := false,
+                     ownerLockHeld := false, shellRefs := n.shellRefs - 1 }
+          { state :=
+              { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                       waiters := waiters' },
+            returned := n.waiter }
+      | .taken => { state := c, returned := none }
+      | .done => { state := c, returned := none }
+      | .cancelled => { state := c, returned := none }
+
+/-- Allocate a fresh node shell: fail on a duplicate node id, otherwise append a `PREPARING`
+node with default descriptor, link, owner-lock and shell-reference fields. -/
+def cSemNodeNew (c : CSemState) (id : NodeId) : Option CSemState :=
+  match cSemNode? c id with
+  | some _ => none
+  | none => some { c with nodes := c.nodes ++ [{ id := id }] }
+
+/-- Destroy a waiter node shell: `PREPARING`/`CANCELLED` become `DONE` and drop any stored
+descriptor; `PARKED` unlinks, becomes `DONE`, drops its descriptor and releases its shell
+reference; `TAKEN`/`DONE` are terminal observations with the owner-lock marker cleared. The
+operation is idempotent. -/
+def cSemNodeDestroy (c : CSemState) (id : NodeId) : CSemState :=
+  match cSemNode? c id with
+  | none => c
+  | some n =>
+      let waiters' :=
+        if n.state = .parked then
+          (if id ∈ c.waiters.nodes then c.waiters.unlink id else c.waiters)
+        else c.waiters
+      let n' :=
+        match n.state with
+        | .preparing =>
+            { n with state := .done, waiter := none, ownerLockHeld := false,
+                     descriptorDrops := n.descriptorDrops +
+                       (if n.waiter.isSome then 1 else 0) }
+        | .cancelled =>
+            { n with state := .done, waiter := none, ownerLockHeld := false,
+                     descriptorDrops := n.descriptorDrops +
+                       (if n.waiter.isSome then 1 else 0) }
+        | .parked =>
+            { n with state := .done, waiter := none, linked := false,
+                     ownerLockHeld := false, shellRefs := n.shellRefs - 1,
+                     descriptorDrops := n.descriptorDrops +
+                       (if n.waiter.isSome then 1 else 0) }
+        | .taken => { n with ownerLockHeld := false }
+        | .done => { n with ownerLockHeld := false }
+      { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+               waiters := waiters' }
+
+/-- Idempotent semaphore teardown: the first call sets `destroyed`, detaches the waiter list as
+`DONE`, clears permits and the waiter list, drops queued descriptors and releases linked shell
+references once; later calls are no-ops. -/
+def cSemDestroy (c : CSemState) : CSemState :=
+  if c.destroyed then c
+  else
+    let ids := c.waiters.nodes
+    let nodes' := c.nodes.map (fun n =>
+      if n.id ∈ ids then
+        { n with state := .done, waiter := none, detachedWaiter := none,
+                 linked := false, ownerLockHeld := false,
+                 shellRefs := n.shellRefs - 1,
+                 descriptorDrops := n.descriptorDrops +
+                   (if n.waiter.isSome then 1 else 0) }
+      else n)
+    { c with destroyed := true, permits := 0,
+             waiters := c.waiters.empty,
+             nodes := nodes' }
+
+inductive CSemOp where
+  | nodeNew (id : NodeId)
+  | nodeDestroy (id : NodeId)
+  | tryAcquire
+  | tryAcquireLocked
+  | release
+  | park (id : NodeId)
+  | attach (id : NodeId) (desc : CWaitDesc)
+  | cancel (id : NodeId)
+  | destroy
+deriving DecidableEq, Repr
+
+def cSemApplyOp (c : CSemState) : CSemOp → CSemState
+  | .nodeNew id => (cSemNodeNew c id).getD c
+  | .nodeDestroy id => cSemNodeDestroy c id
+  | .tryAcquire => (cSemTryAcquire c).state
+  | .tryAcquireLocked => (cSemTryAcquireLocked c).state
+  | .release => (cSemRelease c).state
+  | .park id => (cSemPark c id).state
+  | .attach id desc => (cSemAttach c id desc).state
+  | .cancel id => (cSemCancel c id).state
+  | .destroy => cSemDestroy c
+
+def cSemRun (c : CSemState) : List CSemOp → CSemState
+  | [] => c
+  | op :: rest => cSemRun (cSemApplyOp c op) rest
+
+inductive CSemStep : CSemOp → CSemState → CSemState → Prop
+  | nodeNew {c c' : CSemState} {id : NodeId}
+      (h : cSemNodeNew c id = some c') :
+      CSemStep (.nodeNew id) c c'
+  | nodeDestroy {c c' : CSemState} {id : NodeId}
+      (h : c' = cSemNodeDestroy c id) :
+      CSemStep (.nodeDestroy id) c c'
+  | tryAcquire {c c' : CSemState} {ok : Bool}
+      (h : cSemTryAcquire c = { state := c', ok := ok }) :
+      CSemStep .tryAcquire c c'
+  | tryAcquireLocked {c c' : CSemState} {ok : Bool}
+      (h : cSemTryAcquireLocked c = { state := c', ok := ok }) :
+      CSemStep .tryAcquireLocked c c'
+  | release {c c' : CSemState} {wakes : List CWaitDesc}
+      (h : cSemRelease c = { state := c', wakes := wakes }) :
+      CSemStep .release c c'
+  | park {c c' : CSemState} {id : NodeId} {outcome : CSemParkOutcome}
+      (h : cSemPark c id = { state := c', outcome := outcome }) :
+      CSemStep (.park id) c c'
+  | attach {c c' : CSemState} {id : NodeId} {desc : CWaitDesc} {stored : Bool}
+      (h : cSemAttach c id desc = { state := c', stored := stored }) :
+      CSemStep (.attach id desc) c c'
+  | cancel {c c' : CSemState} {id : NodeId} {ret : Option CWaitDesc}
+      (h : cSemCancel c id = { state := c', returned := ret }) :
+      CSemStep (.cancel id) c c'
+  | destroy {c c' : CSemState}
+      (h : c' = cSemDestroy c) :
+      CSemStep .destroy c c'
+
+inductive CSemReachable : CSemState → Prop where
+  | init (permits : Nat) : CSemReachable (cSemNew permits)
+  | step {op : CSemOp} {c c' : CSemState} :
+      CSemReachable c → CSemStep op c c' → CSemReachable c'
+
+/-- One-permit native mutex slice: initial permit count one and live. The native core has no
+owner check or matched-right identity; net-count bounds and unmatched-release witnesses are the
+only mutex claims, and no projection to abstract `MutexState` is made. -/
+def cSemMutexSlice (c : CSemState) : Prop :=
+  c.ghost.initialPermits = 1 ∧ c.destroyed = false
+
+instance cSemDecidableMutexSlice (c : CSemState) : Decidable (cSemMutexSlice c) :=
+  inferInstanceAs (Decidable (c.ghost.initialPermits = 1 ∧ c.destroyed = false))
+
+/-- Outstanding acquisitions under matched acquire/release discipline: `acquired - released`. -/
+def cSemOutstanding (c : CSemState) : Nat :=
+  c.ghost.acquired - c.ghost.released
+
+def cSemDesc (w : Nat) : CWaitDesc := { waiter := WaiterId.mk w }
+
+def cSemGoodEmpty : CSemState := cSemNew 0
+
+def cSemGoodAcquired : CSemState :=
+  cSemRun (cSemNew 1) [.tryAcquire]
+
+def cSemGoodParked : CSemState :=
+  cSemRun (cSemNew 0)
+    [.nodeNew (NodeId.mk 0), .attach (NodeId.mk 0) (cSemDesc 0),
+     .park (NodeId.mk 0)]
+
+def cSemGoodServedPark : CSemState :=
+  cSemRun (cSemNew 1)
+    [.nodeNew (NodeId.mk 0), .attach (NodeId.mk 0) (cSemDesc 0),
+     .park (NodeId.mk 0)]
+
+def cSemGoodReleasedWake : CSemState :=
+  cSemRun (cSemNew 0)
+    [.nodeNew (NodeId.mk 0), .attach (NodeId.mk 0) (cSemDesc 0),
+     .park (NodeId.mk 0), .release]
+
+def cSemGoodDestroyed : CSemState :=
+  cSemRun (cSemNew 0)
+    [.nodeNew (NodeId.mk 0), .attach (NodeId.mk 0) (cSemDesc 0),
+     .park (NodeId.mk 0), .destroy]
+
+/-- Full-width permit state built by a live carry transition from `2^64 - 1` to `2^64`. -/
+def cSemGoodFullWidth : CSemState :=
+  cSemRun (cSemNew (2 ^ 64 - 1)) [.release]
+
+def cSemGoodMutexIdle : CSemState := cSemNew 1
+
+def cSemGoodMutexHeld : CSemState :=
+  cSemRun (cSemNew 1) [.tryAcquire]
+
+def cSemGoodMutexMatched : CSemState :=
+  cSemRun (cSemNew 1) [.tryAcquire, .release]
+
+def cSemGoodMutexUnmatchedRelease : CSemState :=
+  cSemRun (cSemNew 1) [.release]
+
+def cSemGoodMutexUnmatchedTwoAcquires : CSemState :=
+  cSemRun (cSemNew 1) [.release, .tryAcquire, .tryAcquire]
+
+def cSemMutTruncatePermits (c : CSemState) : CSemState :=
+  { c with permits := c.permits % 2 ^ 64 }
+
+def cSemMutAccounting (c : CSemState) : CSemState :=
+  { c with ghost := { c.ghost with acquired := c.ghost.acquired + 1 } }
+
+def cSemMutDestroyedPermits (c : CSemState) : CSemState :=
+  { c with permits := 1 }
+
+def cSemMutDestroyedWaiters (c : CSemState) : CSemState :=
+  { c with destroyed := true }
+
+def cSemMutDropWaiters (c : CSemState) : CSemState :=
+  { c with waiters := c.waiters.empty }
+
+def cSemMutReleaseKeepsWaiters (c : CSemState) : CSemState :=
+  { c with permits := c.permits + 1,
+           ghost := { c.ghost with released := c.ghost.released + 1 } }
+
+def cSemMutDoubleShellRelease (c : CSemState) : CSemState :=
+  { c with nodes := c.nodes.map (fun n =>
+      if n.id = NodeId.mk 0 then { n with shellRefs := n.shellRefs - 2 } else n) }
+
+def cSemMutWaiterOnDone (c : CSemState) : CSemState :=
+  { c with nodes := c.nodes.map (fun n =>
+      if n.id = NodeId.mk 0 then { n with waiter := some (cSemDesc 0) } else n) }
+
+def cSemMutBothDescriptors (c : CSemState) : CSemState :=
+  { c with nodes := c.nodes.map (fun n =>
+      if n.id = NodeId.mk 0 then { n with detachedWaiter := some (cSemDesc 0) } else n) }
+
+private theorem cSemNode?_mem {c : CSemState} {id : NodeId} {n : CNode}
+    (h : cSemNode? c id = some n) : n ∈ c.nodes :=
+  (cFind?_some_mem_id h).1
+
+private theorem cSemNode?_id {c : CSemState} {id : NodeId} {n : CNode}
+    (h : cSemNode? c id = some n) : n.id = id :=
+  (cFind?_some_mem_id h).2
+
+private theorem cSemNode?_unique {c : CSemState} {id : NodeId} {n m : CNode}
+    (hn : cSemNode? c id = some n) (hm : cSemNode? c id = some m) : n = m := by
+  rw [hn] at hm
+  injection hm
+
+private theorem cSemFind?_map_update_ne {l : List CNode} {id x : NodeId}
+    {f : CNode → CNode} (hid : ∀ m, (f m).id = m.id) (hx : x ≠ id) :
+    (l.map (fun m => if m.id = id then f m else m)).find? (fun m => m.id = x) =
+      l.find? (fun m => m.id = x) := by
+  induction l with
+  | nil => rfl
+  | cons a t ih =>
+      by_cases ha : a.id = id
+      · have hif : (if a.id = id then f a else a) = f a := if_pos ha
+        have hfa : ¬ (f a).id = x := by
+          rw [hid a, ha]
+          intro h
+          exact hx h.symm
+        have hax : ¬ a.id = x := by
+          intro h
+          exact hx (h.symm.trans ha)
+        rw [List.map_cons, hif]
+        simp [List.find?_cons, hfa, hax, ih]
+      · have hif : (if a.id = id then f a else a) = a := if_neg ha
+        rw [List.map_cons, hif]
+        by_cases hax : a.id = x
+        · simp [List.find?_cons, hax]
+        · simp [List.find?_cons, hax, ih]
+
+private theorem cSemNodeUpdate_get_same {c : CSemState} {id : NodeId}
+    {f : CNode → CNode} (hid : ∀ m, m.id = id → (f m).id = id) {n : CNode}
+    (h : cSemNode? c id = some n) :
+    cSemNode? (cSemNodeUpdate c id f) id = some (f n) := by
+  unfold cSemNode? cSemNodeUpdate
+  exact cNodeFind_map_update_same c.nodes hid h
+
+private theorem cSemNodeUpdate_get_ne {c : CSemState} {id x : NodeId}
+    {f : CNode → CNode} (hid : ∀ m, (f m).id = m.id) (hx : x ≠ id) :
+    cSemNode? (cSemNodeUpdate c id f) x = cSemNode? c x := by
+  unfold cSemNode? cSemNodeUpdate
+  exact cSemFind?_map_update_ne hid hx
+
+private theorem cSemNodeUpdate_ids {c : CSemState} {id : NodeId}
+    {f : CNode → CNode} (hid : ∀ m, (f m).id = m.id) :
+    (cSemNodeUpdate c id f).nodes.map CNode.id = c.nodes.map CNode.id := by
+  unfold cSemNodeUpdate
+  dsimp only
+  rw [List.map_map]
+  apply cMap_congr_mem
+  intro m hm
+  by_cases hmi : m.id = id
+  · simp [hmi, hid m]
+  · simp [hmi]
+
+private theorem cSemNodeUpdate_mem (c : CSemState) (id : NodeId)
+    (f : CNode → CNode) {n : CNode} (hn : n ∈ c.nodes) :
+    (if n.id = id then f n else n) ∈ (cSemNodeUpdate c id f).nodes := by
+  unfold cSemNodeUpdate
+  exact List.mem_map.mpr ⟨n, hn, rfl⟩
+
+private theorem cSemNodeUpdate_mem_iff {c : CSemState} {id : NodeId}
+    {f : CNode → CNode} {n' : CNode} :
+    n' ∈ (cSemNodeUpdate c id f).nodes ↔
+      ∃ n ∈ c.nodes, n' = (if n.id = id then f n else n) := by
+  unfold cSemNodeUpdate
+  constructor
+  · intro h
+    rcases List.mem_map.mp h with ⟨n, hn, hnn⟩
+    exact ⟨n, hn, hnn.symm⟩
+  · rintro ⟨n, hn, rfl⟩
+    exact List.mem_map.mpr ⟨n, hn, rfl⟩
+
+private theorem cWaitPush_head_eq {l : CWaiterList} {id : NodeId}
+    (hhead : l.head = l.nodes.head?) :
+    (l.push id).head = (l.nodes ++ [id]).head? := by
+  cases hn : l.nodes with
+  | nil =>
+      have hh : l.head = none := by simpa [hn] using hhead
+      simp [CWaiterList.push, hh]
+  | cons a t =>
+      have hh : l.head = some a := by simpa [hn] using hhead
+      simp [CWaiterList.push, hh]
+
+private theorem cWaitPush_tail_eq (l : CWaiterList) (id : NodeId) :
+    (l.push id).tail = (l.nodes ++ [id]).reverse.head? := by
+  unfold CWaiterList.push
+  rw [List.reverse_append]
+  simp
+
+private theorem cWaitPush_len_eq {l : CWaiterList} {id : NodeId}
+    (hlen : l.len = l.nodes.length) :
+    (l.push id).len = (l.push id).nodes.length := by
+  simp [CWaiterList.push, hlen]
+
+private theorem cWaitPush_nodup {l : CWaiterList} {id : NodeId}
+    (hnd : l.nodes.Nodup) (hn : id ∉ l.nodes) :
+    (l.push id).nodes.Nodup := by
+  simp only [CWaiterList.push]
+  rw [List.nodup_append]
+  refine ⟨hnd, by simp, ?_⟩
+  intro x hx y hy
+  simp at hy
+  subst hy
+  exact fun hxy => hn (hxy ▸ hx)
+
+private theorem cSemNew_inv (permits : Nat) : CSemInv (cSemNew permits) := by
+  refine {
+    permit_conservation := ?_
+    waiters_kind := rfl
+    waiters_len := rfl
+    waiters_head := rfl
+    waiters_tail := rfl
+    waiters_nodup := List.nodup_nil
+    node_nodup := by simp [cSemNew]
+    waiters_member := by intro id h; simp [cSemNew] at h
+    list_nodes_sound := by intro n h; simp [cSemNew] at h
+    parked_linked := by intro n h; simp [cSemNew] at h
+    linked_parked := by intro n h; simp [cSemNew] at h
+    waiters_permits_zero := by intro h; simp [cSemNew] at h
+    shell_refs_eq := by intro n h; simp [cSemNew] at h
+    descriptor_exclusive := by intro n h; simp [cSemNew] at h
+    detached_cleared := by intro n h; simp [cSemNew] at h
+    waiter_not_terminal := by intro n h; simp [cSemNew] at h
+    destroyed_permits_zero := by intro h; simp [cSemNew] at h
+    destroyed_waiters_empty := by intro h; simp [cSemNew] at h
+    destroyed_no_parked := by intro h; simp [cSemNew] at h
+  }
+  intro hd
+  simp [cSemNew]
+
+private theorem cSemInv_update_blocked (c : CSemState) (hinv : CSemInv c) :
+    CSemInv { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } } := by
+  refine {
+    permit_conservation := ?_
+    waiters_kind := hinv.waiters_kind
+    waiters_len := hinv.waiters_len
+    waiters_head := hinv.waiters_head
+    waiters_tail := hinv.waiters_tail
+    waiters_nodup := hinv.waiters_nodup
+    node_nodup := hinv.node_nodup
+    waiters_member := hinv.waiters_member
+    list_nodes_sound := hinv.list_nodes_sound
+    parked_linked := hinv.parked_linked
+    linked_parked := hinv.linked_parked
+    waiters_permits_zero := hinv.waiters_permits_zero
+    shell_refs_eq := hinv.shell_refs_eq
+    descriptor_exclusive := hinv.descriptor_exclusive
+    detached_cleared := hinv.detached_cleared
+    waiter_not_terminal := hinv.waiter_not_terminal
+    destroyed_permits_zero := hinv.destroyed_permits_zero
+    destroyed_waiters_empty := hinv.destroyed_waiters_empty
+    destroyed_no_parked := hinv.destroyed_no_parked
+  }
+  intro hd
+  simpa using hinv.permit_conservation hd
+
+private theorem cSemInv_after_acquire {c : CSemState} (hinv : CSemInv c)
+    (hd : c.destroyed = false) (hp : 0 < c.permits) :
+    CSemInv ({ c with permits := c.permits - 1,
+                      ghost := { c.ghost with acquired := c.ghost.acquired + 1 } } : CSemState) := by
+  refine {
+    permit_conservation := ?_
+    waiters_kind := hinv.waiters_kind
+    waiters_len := hinv.waiters_len
+    waiters_head := hinv.waiters_head
+    waiters_tail := hinv.waiters_tail
+    waiters_nodup := hinv.waiters_nodup
+    node_nodup := hinv.node_nodup
+    waiters_member := hinv.waiters_member
+    list_nodes_sound := hinv.list_nodes_sound
+    parked_linked := hinv.parked_linked
+    linked_parked := hinv.linked_parked
+    waiters_permits_zero := by
+      intro hne
+      have h0 := hinv.waiters_permits_zero hne
+      omega
+    shell_refs_eq := hinv.shell_refs_eq
+    descriptor_exclusive := hinv.descriptor_exclusive
+    detached_cleared := hinv.detached_cleared
+    waiter_not_terminal := hinv.waiter_not_terminal
+    destroyed_permits_zero := by
+      intro hdT
+      have h0 := hinv.destroyed_permits_zero hdT
+      omega
+    destroyed_waiters_empty := hinv.destroyed_waiters_empty
+    destroyed_no_parked := hinv.destroyed_no_parked
+  }
+  intro _
+  have hcons := hinv.permit_conservation hd
+  dsimp only
+  omega
+
+private theorem cSemTryAcquire_inv {c c' : CSemState} {ok : Bool}
+    (hinv : CSemInv c) (h : cSemTryAcquire c = { state := c', ok := ok }) :
+    CSemInv c' := by
+  unfold cSemTryAcquire at h
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd] at h
+    injection h with hs _
+    rw [← hs]
+    exact hinv
+  · rw [if_neg hd] at h
+    by_cases hp : c.permits = 0
+    · rw [if_pos hp] at h
+      injection h with hs _
+      have hc' : c' = { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } } :=
+        hs.symm
+      rw [hc']
+      exact cSemInv_update_blocked c hinv
+    · rw [if_neg hp] at h
+      have hpos : 0 < c.permits := Nat.pos_of_ne_zero hp
+      injection h with hs _
+      have hc' : c' = { c with permits := c.permits - 1,
+                                ghost := { c.ghost with acquired := c.ghost.acquired + 1 } } :=
+        hs.symm
+      rw [hc']
+      have hdF : c.destroyed = false := by cases h : c.destroyed <;> simp_all
+      exact cSemInv_after_acquire hinv hdF hpos
+
+private theorem cSemTryAcquireLocked_inv {c c' : CSemState} {ok : Bool}
+    (hinv : CSemInv c) (h : cSemTryAcquireLocked c = { state := c', ok := ok }) :
+    CSemInv c' := by
+  unfold cSemTryAcquireLocked at h
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd] at h
+    injection h with hs _
+    rw [← hs]
+    exact hinv
+  · rw [if_neg hd] at h
+    by_cases hp : c.permits = 0
+    · rw [if_pos hp] at h
+      injection h with hs _
+      have hc' : c' = { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } } :=
+        hs.symm
+      rw [hc']
+      exact cSemInv_update_blocked c hinv
+    · rw [if_neg hp] at h
+      have hpos : 0 < c.permits := Nat.pos_of_ne_zero hp
+      injection h with hs _
+      have hc' : c' = { c with permits := c.permits - 1,
+                                ghost := { c.ghost with acquired := c.ghost.acquired + 1 } } :=
+        hs.symm
+      rw [hc']
+      have hdF : c.destroyed = false := by cases h : c.destroyed <;> simp_all
+      exact cSemInv_after_acquire hinv hdF hpos
+
+private theorem cSemNotLinked_of_not_parked {c : CSemState} {n : CNode}
+    (hinv : CSemInv c) (hnmem : n ∈ c.nodes) (hnot : n.state ≠ .parked) :
+    n.linked = false := by
+  cases hl : n.linked with
+  | false => rfl
+  | true =>
+      have hp := hinv.linked_parked n hnmem hl
+      exact absurd hp hnot
+
+private theorem cSemNotWaiters_of_preparing {c : CSemState} {id : NodeId} {n : CNode}
+    (hinv : CSemInv c) (hget : cSemNode? c id = some n)
+    (hprep : n.state = .preparing) :
+    id ∉ c.waiters.nodes := by
+  intro hm
+  have hmem := cSemNode?_mem hget
+  have hnid := cSemNode?_id hget
+  have hls := hinv.list_nodes_sound n hmem (by rw [hnid]; exact hm)
+  rw [hprep] at hls
+  cases hls.1
+
+private theorem cSemParked_props {c : CSemState} {n : CNode}
+    (hinv : CSemInv c) (hnmem : n ∈ c.nodes) (hparked : n.state = .parked) :
+    n.linked = true ∧ n.ownerLockHeld = true ∧ n.shellRefs = 2 ∧
+      n.id ∈ c.waiters.nodes := by
+  have hpk := hinv.parked_linked n hnmem hparked
+  have hls := hinv.list_nodes_sound n hnmem hpk.2
+  have hsh := hinv.shell_refs_eq n hnmem
+  have hshell : n.shellRefs = 2 := by
+    rw [hsh, hpk.1]
+    rfl
+  exact ⟨hpk.1, hls.2.2, hshell, hpk.2⟩
+
+private theorem cSemNodeNew_inv {c c' : CSemState} {id : NodeId}
+    (hinv : CSemInv c) (h : cSemNodeNew c id = some c') : CSemInv c' := by
+  unfold cSemNodeNew at h
+  cases hget : cSemNode? c id with
+  | some n => simp [hget] at h
+  | none =>
+      simp [hget] at h
+      have hc' : c' = { c with nodes := c.nodes ++ [{ id := id }] } := h.symm
+      rw [hc']
+      let newN : CNode := { id := id }
+      have hidNotNodes : id ∉ c.nodes.map CNode.id := by
+        intro hmem
+        rcases List.mem_map.mp hmem with ⟨n, hn, hmid⟩
+        have hfind : cSemNode? c id = some n := by
+          unfold cSemNode?
+          have hf := cFind?_of_mem hinv.node_nodup hn
+          rw [hmid] at hf
+          exact hf
+        rw [hget] at hfind
+        cases hfind
+      have hidNotWaiters : id ∉ c.waiters.nodes := by
+        intro hm
+        rcases hinv.waiters_member id hm with ⟨n, hn, hmid⟩
+        exact hidNotNodes (List.mem_map.mpr ⟨n, hn, hmid⟩)
+      refine {
+        permit_conservation := fun hd => by simpa using hinv.permit_conservation hd
+        waiters_kind := hinv.waiters_kind
+        waiters_len := hinv.waiters_len
+        waiters_head := hinv.waiters_head
+        waiters_tail := hinv.waiters_tail
+        waiters_nodup := hinv.waiters_nodup
+        node_nodup := by
+          have hnd : (c.nodes.map CNode.id ++ [id]).Nodup := by
+            rw [List.nodup_append]
+            refine ⟨hinv.node_nodup, by simp, ?_⟩
+            intro x hx y hy
+            simp at hy
+            subst hy
+            exact fun hxy => hidNotNodes (hxy ▸ hx)
+          simpa [newN] using hnd
+        waiters_member := by
+          intro idL hL
+          rcases hinv.waiters_member idL hL with ⟨m, hm, hmid⟩
+          exact ⟨m, List.mem_append.mpr (Or.inl hm), hmid⟩
+        list_nodes_sound := by
+          intro m hm hlist
+          rw [List.mem_append, List.mem_singleton] at hm
+          rcases hm with hm | rfl
+          · exact hinv.list_nodes_sound m hm hlist
+          · exact absurd hlist hidNotWaiters
+        parked_linked := by
+          intro m hm hparked
+          rw [List.mem_append, List.mem_singleton] at hm
+          rcases hm with hm | rfl
+          · exact hinv.parked_linked m hm hparked
+          · simp [newN] at hparked
+        linked_parked := by
+          intro m hm hlinked
+          rw [List.mem_append, List.mem_singleton] at hm
+          rcases hm with hm | rfl
+          · exact hinv.linked_parked m hm hlinked
+          · simp [newN] at hlinked
+        waiters_permits_zero := hinv.waiters_permits_zero
+        shell_refs_eq := by
+          intro m hm
+          rw [List.mem_append, List.mem_singleton] at hm
+          rcases hm with hm | rfl
+          · exact hinv.shell_refs_eq m hm
+          · simp [newN]
+        descriptor_exclusive := by
+          intro m hm hboth
+          rw [List.mem_append, List.mem_singleton] at hm
+          rcases hm with hm | rfl
+          · exact hinv.descriptor_exclusive m hm hboth
+          · simp [newN] at hboth
+        detached_cleared := by
+          intro m hm
+          rw [List.mem_append, List.mem_singleton] at hm
+          rcases hm with hm | rfl
+          · exact hinv.detached_cleared m hm
+          · simp [newN]
+        waiter_not_terminal := by
+          intro m hm hw
+          rw [List.mem_append, List.mem_singleton] at hm
+          rcases hm with hm | rfl
+          · exact hinv.waiter_not_terminal m hm hw
+          · simp [newN] at hw
+        destroyed_permits_zero := fun hd => by simpa using hinv.destroyed_permits_zero hd
+        destroyed_waiters_empty := fun hd => by simpa using hinv.destroyed_waiters_empty hd
+        destroyed_no_parked := by
+          intro hd m hm
+          rw [List.mem_append, List.mem_singleton] at hm
+          rcases hm with hm | rfl
+          · exact hinv.destroyed_no_parked hd m hm
+          · simp [newN]
+      }
+
+private theorem cSemNodeUpdate_drops_inv {c : CSemState} {id : NodeId}
+    (hinv : CSemInv c) :
+    CSemInv (cSemNodeUpdate c id (fun m => { m with descriptorDrops := m.descriptorDrops + 1 })) := by
+  let f : CNode → CNode := fun m => { m with descriptorDrops := m.descriptorDrops + 1 }
+  change CSemInv (cSemNodeUpdate c id f)
+  have hfid : ∀ m, (f m).id = m.id := fun m => rfl
+  refine {
+    permit_conservation := fun hd => by simpa [cSemNodeUpdate] using hinv.permit_conservation hd
+    waiters_kind := hinv.waiters_kind
+    waiters_len := hinv.waiters_len
+    waiters_head := hinv.waiters_head
+    waiters_tail := hinv.waiters_tail
+    waiters_nodup := hinv.waiters_nodup
+    node_nodup := by
+      rw [cSemNodeUpdate_ids (f := f) hfid]
+      exact hinv.node_nodup
+    waiters_member := by
+      intro idL hL
+      rcases hinv.waiters_member idL hL with ⟨m, hm, hmid⟩
+      refine ⟨(if m.id = id then f m else m), cSemNodeUpdate_mem c id f hm, ?_⟩
+      have hidif : (if m.id = id then f m else m).id = m.id := by
+        by_cases hmi : m.id = id <;> simp [f, hmi]
+      rw [hidif]
+      exact hmid
+    list_nodes_sound := by
+      intro m' hm' hlist'
+      rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi] at hlist' ⊢
+        have hlistm : m.id ∈ c.waiters.nodes := by
+          simpa [cSemNodeUpdate, f] using hlist'
+        simpa [f] using hinv.list_nodes_sound m hm hlistm
+      · rw [if_neg hmi] at hlist' ⊢
+        exact hinv.list_nodes_sound m hm (by simpa [cSemNodeUpdate, f] using hlist')
+    parked_linked := by
+      intro m' hm' hparked
+      rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi] at hparked ⊢
+        have hpk := hinv.parked_linked m hm (by simpa [cSemNodeUpdate, f] using hparked)
+        simpa [cSemNodeUpdate, f] using hpk
+      · rw [if_neg hmi] at hparked ⊢
+        exact hinv.parked_linked m hm (by simpa [cSemNodeUpdate, f] using hparked)
+    linked_parked := by
+      intro m' hm' hlinked
+      rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi] at hlinked ⊢
+        have hlp := hinv.linked_parked m hm (by simpa [f] using hlinked)
+        simpa [f] using hlp
+      · rw [if_neg hmi] at hlinked ⊢
+        exact hinv.linked_parked m hm (by simpa [f] using hlinked)
+    waiters_permits_zero := hinv.waiters_permits_zero
+    shell_refs_eq := by
+      intro m' hm'
+      rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi]
+        simpa [cSemNodeUpdate, f] using hinv.shell_refs_eq m hm
+      · rw [if_neg hmi]
+        exact hinv.shell_refs_eq m hm
+    descriptor_exclusive := by
+      intro m' hm' hboth
+      rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi] at hboth
+        exact hinv.descriptor_exclusive m hm (by simpa [cSemNodeUpdate, f] using hboth)
+      · rw [if_neg hmi] at hboth
+        exact hinv.descriptor_exclusive m hm hboth
+    detached_cleared := by
+      intro m' hm'
+      rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi]
+        simpa [cSemNodeUpdate, f] using hinv.detached_cleared m hm
+      · rw [if_neg hmi]
+        exact hinv.detached_cleared m hm
+    waiter_not_terminal := by
+      intro m' hm' hw
+      rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi] at hw ⊢
+        simpa [f] using hinv.waiter_not_terminal m hm (by simpa [cSemNodeUpdate, f] using hw)
+      · rw [if_neg hmi] at hw ⊢
+        exact hinv.waiter_not_terminal m hm (by simpa [cSemNodeUpdate] using hw)
+    destroyed_permits_zero := fun hd => by
+      simpa [cSemNodeUpdate] using hinv.destroyed_permits_zero hd
+    destroyed_waiters_empty := fun hd => by
+      simpa [cSemNodeUpdate] using hinv.destroyed_waiters_empty hd
+    destroyed_no_parked := by
+      intro hd m' hm'
+      rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi]
+        simpa [f] using hinv.destroyed_no_parked hd m hm
+      · rw [if_neg hmi]
+        exact hinv.destroyed_no_parked hd m hm
+  }
+
+private theorem cSemAttach_inv {c c' : CSemState} {id : NodeId} {desc : CWaitDesc}
+    {stored : Bool} (hinv : CSemInv c)
+    (h : cSemAttach c id desc = { state := c', stored := stored }) :
+    CSemInv c' := by
+  unfold cSemAttach at h
+  cases hget : cSemNode? c id with
+  | none =>
+      simp [hget] at h
+      rcases h with ⟨hc, _⟩
+      rw [← hc]
+      exact hinv
+  | some n =>
+      simp only [hget] at h
+      have hnmem := cSemNode?_mem hget
+      have hnid := cSemNode?_id hget
+      by_cases hcond : c.destroyed = false ∧ n.state = .preparing ∧ n.waiter = none
+      · rw [if_pos hcond] at h
+        injection h with hs _
+        have hc' : c' = cSemNodeUpdate c id (fun m => { m with waiter := some desc }) :=
+          hs.symm
+        rw [hc']
+        let f : CNode → CNode := fun m => { m with waiter := some desc }
+        change CSemInv (cSemNodeUpdate c id f)
+        rcases hcond with ⟨hdest, hprep, _⟩
+        have hfid : ∀ m, (f m).id = m.id := fun m => rfl
+        have idNotWaiters : id ∉ c.waiters.nodes :=
+          cSemNotWaiters_of_preparing hinv hget hprep
+        refine {
+          permit_conservation := fun hd => by
+            simpa [cSemNodeUpdate] using hinv.permit_conservation hd
+          waiters_kind := hinv.waiters_kind
+          waiters_len := hinv.waiters_len
+          waiters_head := hinv.waiters_head
+          waiters_tail := hinv.waiters_tail
+          waiters_nodup := hinv.waiters_nodup
+          node_nodup := by
+            rw [cSemNodeUpdate_ids (f := f) hfid]
+            exact hinv.node_nodup
+          waiters_member := by
+            intro idL hL
+            rcases hinv.waiters_member idL hL with ⟨m, hm, hmid⟩
+            refine ⟨(if m.id = id then f m else m), cSemNodeUpdate_mem c id f hm, ?_⟩
+            have hidif : (if m.id = id then f m else m).id = m.id := by
+              by_cases hmi : m.id = id <;> simp [f, hmi]
+            rw [hidif]
+            exact hmid
+          list_nodes_sound := by
+            intro m' hm' hlist'
+            rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+            by_cases hmi : m.id = id
+            · rw [if_pos hmi] at hlist' ⊢
+              have hlistm : m.id ∈ c.waiters.nodes := by
+                simpa [cSemNodeUpdate, f] using hlist'
+              have hmn : m = n :=
+                cNodup_map_id_eq hinv.node_nodup hm hnmem (by rw [hmi, hnid])
+              have hlistN : n.id ∈ c.waiters.nodes := by rwa [hmn] at hlistm
+              exact absurd hlistN (by simpa [hnid] using idNotWaiters)
+            · rw [if_neg hmi] at hlist' ⊢
+              exact hinv.list_nodes_sound m hm (by simpa [cSemNodeUpdate, f] using hlist')
+          parked_linked := by
+            intro m' hm' hparked
+            rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+            by_cases hmi : m.id = id
+            · rw [if_pos hmi] at hparked ⊢
+              have hmn : m = n :=
+                cNodup_map_id_eq hinv.node_nodup hm hnmem (by rw [hmi, hnid])
+              have hparkM : m.state = .parked := by simpa [cSemNodeUpdate, f] using hparked
+              have hparkN : n.state = .parked := by rwa [hmn] at hparkM
+              rw [hprep] at hparkN
+              cases hparkN
+            · rw [if_neg hmi] at hparked ⊢
+              exact hinv.parked_linked m hm (by simpa [cSemNodeUpdate, f] using hparked)
+          linked_parked := by
+            intro m' hm' hlinked
+            rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+            by_cases hmi : m.id = id
+            · rw [if_pos hmi] at hlinked ⊢
+              have hmn : m = n :=
+                cNodup_map_id_eq hinv.node_nodup hm hnmem (by rw [hmi, hnid])
+              have hlinkM : m.linked = true := by simpa [f] using hlinked
+              have hlinkN : n.linked = true := by rwa [hmn] at hlinkM
+              have hnotpark : n.state ≠ .parked := by rw [hprep]; decide
+              exact absurd (hinv.linked_parked n hnmem hlinkN) hnotpark
+            · rw [if_neg hmi] at hlinked ⊢
+              exact hinv.linked_parked m hm (by simpa [f] using hlinked)
+          waiters_permits_zero := hinv.waiters_permits_zero
+          shell_refs_eq := by
+            intro m' hm'
+            rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+            by_cases hmi : m.id = id
+            · rw [if_pos hmi]
+              simpa [f] using hinv.shell_refs_eq m hm
+            · rw [if_neg hmi]
+              exact hinv.shell_refs_eq m hm
+          descriptor_exclusive := by
+            intro m' hm' hboth
+            rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+            by_cases hmi : m.id = id
+            · rw [if_pos hmi] at hboth
+              have hdet := hinv.detached_cleared m hm
+              have hdetSome : (f m).detachedWaiter.isSome = true := hboth.2
+              have : (f m).detachedWaiter = none := by simpa [f] using hdet
+              rw [this] at hdetSome
+              cases hdetSome
+            · rw [if_neg hmi] at hboth
+              exact hinv.descriptor_exclusive m hm hboth
+          detached_cleared := by
+            intro m' hm'
+            rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+            by_cases hmi : m.id = id
+            · rw [if_pos hmi]
+              simpa [f] using hinv.detached_cleared m hm
+            · rw [if_neg hmi]
+              exact hinv.detached_cleared m hm
+          waiter_not_terminal := by
+            intro m' hm' hw
+            rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+            by_cases hmi : m.id = id
+            · rw [if_pos hmi] at hw ⊢
+              have hmn : m = n :=
+                cNodup_map_id_eq hinv.node_nodup hm hnmem (by rw [hmi, hnid])
+              have hmprep : m.state = .preparing := by rw [hmn]; exact hprep
+              have hprep' : (f m).state = .preparing := by simpa [f] using hmprep
+              rw [hprep']
+              decide
+            · rw [if_neg hmi] at hw ⊢
+              exact hinv.waiter_not_terminal m hm (by simpa [cSemNodeUpdate, f] using hw)
+          destroyed_permits_zero := by
+            intro hd
+            have : c.destroyed = true := by simpa [cSemNodeUpdate] using hd
+            rw [hdest] at this
+            cases this
+          destroyed_waiters_empty := by
+            intro hd
+            have : c.destroyed = true := by simpa [cSemNodeUpdate] using hd
+            rw [hdest] at this
+            cases this
+          destroyed_no_parked := by
+            intro hd
+            have : c.destroyed = true := by simpa [cSemNodeUpdate] using hd
+            rw [hdest] at this
+            cases this
+        }
+      · rw [if_neg hcond] at h
+        injection h with hs _
+        have hc' : c' = cSemNodeUpdate c id
+            (fun m => { m with descriptorDrops := m.descriptorDrops + 1 }) := hs.symm
+        rw [hc']
+        exact cSemNodeUpdate_drops_inv hinv
+
+private theorem cSemPark_inv {c c' : CSemState} {id : NodeId}
+    {outcome : CSemParkOutcome} (hinv : CSemInv c)
+    (h : cSemPark c id = { state := c', outcome := outcome }) :
+    CSemInv c' := by
+  unfold cSemPark at h
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd] at h
+    injection h with hs _
+    rw [← hs]
+    exact hinv
+  · rw [if_neg hd] at h
+    have hdf : c.destroyed = false := by cases hcb : c.destroyed <;> simp_all
+    cases hget : cSemNode? c id with
+    | none =>
+        simp [hget] at h
+        rcases h with ⟨hc, _⟩
+        rw [← hc]
+        exact hinv
+    | some n =>
+        simp only [hget] at h
+        by_cases hnprep : n.state ≠ .preparing
+        · rw [if_pos hnprep] at h
+          injection h with hs _
+          rw [← hs]
+          exact hinv
+        · rw [if_neg hnprep] at h
+          have hprep : n.state = .preparing := by
+            cases hstate : n.state <;> simp_all
+          by_cases hp0 : c.permits = 0
+          · rw [if_pos hp0] at h
+            injection h with hs _
+            have hc' : c' =
+                { c with nodes := c.nodes.map (fun m =>
+                    if m.id = id then
+                      { m with state := .parked, linked := true,
+                               ownerLockHeld := true, shellRefs := m.shellRefs + 1 }
+                    else m),
+                           waiters := c.waiters.push id } := hs.symm
+            rw [hc']
+            let f : CNode → CNode := fun m =>
+              { m with state := .parked, linked := true,
+                       ownerLockHeld := true, shellRefs := m.shellRefs + 1 }
+            let st : CSemState :=
+              { cSemNodeUpdate c id f with waiters := c.waiters.push id }
+            change CSemInv st
+            have hnmem := cSemNode?_mem hget
+            have hnid := cSemNode?_id hget
+            have hfid : ∀ m, (f m).id = m.id := fun m => rfl
+            have idNotWaiters : id ∉ c.waiters.nodes :=
+              cSemNotWaiters_of_preparing hinv hget hprep
+            refine {
+              permit_conservation := by
+                intro _
+                have hcons := hinv.permit_conservation hdf
+                simpa [st, cSemNodeUpdate] using hcons
+              waiters_kind := by simpa [st, cSemNodeUpdate, CWaiterList.push] using hinv.waiters_kind
+              waiters_len := by
+                simpa [st, cSemNodeUpdate] using
+                  cWaitPush_len_eq (l := c.waiters) (id := id) hinv.waiters_len
+              waiters_head := by
+                simpa [st, cSemNodeUpdate, CWaiterList.push] using
+                  cWaitPush_head_eq (l := c.waiters) (id := id) hinv.waiters_head
+              waiters_tail := by
+                simpa [st, cSemNodeUpdate, CWaiterList.push] using cWaitPush_tail_eq c.waiters id
+              waiters_nodup := by
+                simpa [st, cSemNodeUpdate] using
+                  cWaitPush_nodup (l := c.waiters) (id := id) hinv.waiters_nodup idNotWaiters
+              node_nodup := by
+                have h := cSemNodeUpdate_ids (c := c) (id := id) (f := f) hfid
+                have hst : st.nodes.map CNode.id = c.nodes.map CNode.id := by
+                  simpa [st, cSemNodeUpdate] using h
+                rw [hst]
+                exact hinv.node_nodup
+              waiters_member := by
+                intro idL hL
+                have hLpush : idL ∈ (c.waiters.push id).nodes := by
+                  simpa [st, cSemNodeUpdate] using hL
+                rcases cWaitPush_mem_iff.mp hLpush with hidEq | hold
+                · subst idL
+                  have hnmem_st : f n ∈ st.nodes := by
+                    have hm := cSemNodeUpdate_mem c id f hnmem
+                    simpa [st, cSemNodeUpdate, f, hnid] using hm
+                  refine ⟨f n, hnmem_st, ?_⟩
+                  simp [f, hnid]
+                · rcases hinv.waiters_member idL hold with ⟨m, hm, hmid⟩
+                  refine ⟨(if m.id = id then f m else m), ?_, ?_⟩
+                  · have hm' := cSemNodeUpdate_mem c id f hm
+                    simpa [st, cSemNodeUpdate] using hm'
+                  · have hidif : (if m.id = id then f m else m).id = m.id := by
+                      by_cases hmi : m.id = id <;> simp [f, hmi]
+                    rw [hidif]
+                    exact hmid
+              list_nodes_sound := by
+                intro m' hm' hlist'
+                have hm_st : m' ∈ (cSemNodeUpdate c id f).nodes := by
+                  simpa [st, cSemNodeUpdate] using hm'
+                rcases cSemNodeUpdate_mem_iff.mp hm_st with ⟨m, hm, rfl⟩
+                have hlistPush :
+                    (if m.id = id then f m else m).id ∈ (c.waiters.push id).nodes := by
+                  simpa [st, cSemNodeUpdate] using hlist'
+                by_cases hmi : m.id = id
+                · rw [if_pos hmi] at hlistPush ⊢
+                  exact ⟨rfl, rfl, rfl⟩
+                · rw [if_neg hmi] at hlistPush ⊢
+                  have hlistOld : m.id ∈ c.waiters.nodes := by
+                    rcases cWaitPush_mem_iff.mp hlistPush with hidEq | hold
+                    · exact absurd hidEq hmi
+                    · exact hold
+                  exact hinv.list_nodes_sound m hm hlistOld
+              parked_linked := by
+                intro m' hm' hparked
+                have hm_st : m' ∈ (cSemNodeUpdate c id f).nodes := by
+                  simpa [st, cSemNodeUpdate] using hm'
+                rcases cSemNodeUpdate_mem_iff.mp hm_st with ⟨m, hm, rfl⟩
+                by_cases hmi : m.id = id
+                · rw [if_pos hmi] at hparked ⊢
+                  refine ⟨rfl, ?_⟩
+                  have hmSelf : id ∈ (c.waiters.push id).nodes :=
+                    cWaitPush_mem_self c.waiters id
+                  simpa [st, cSemNodeUpdate, f, hmi] using hmSelf
+                · rw [if_neg hmi] at hparked ⊢
+                  have hpk := hinv.parked_linked m hm hparked
+                  refine ⟨hpk.1, ?_⟩
+                  have hmPush : m.id ∈ (c.waiters.push id).nodes :=
+                    cWaitPush_mem_of_mem hpk.2
+                  simpa [st, cSemNodeUpdate] using hmPush
+              linked_parked := by
+                intro m' hm' hlinked
+                have hm_st : m' ∈ (cSemNodeUpdate c id f).nodes := by
+                  simpa [st, cSemNodeUpdate] using hm'
+                rcases cSemNodeUpdate_mem_iff.mp hm_st with ⟨m, hm, rfl⟩
+                by_cases hmi : m.id = id
+                · simp [f, hmi]
+                · rw [if_neg hmi] at hlinked ⊢
+                  exact hinv.linked_parked m hm hlinked
+              waiters_permits_zero := by
+                intro _
+                simp [st, cSemNodeUpdate, hp0]
+              shell_refs_eq := by
+                intro m' hm'
+                have hm_st : m' ∈ (cSemNodeUpdate c id f).nodes := by
+                  simpa [st, cSemNodeUpdate] using hm'
+                rcases cSemNodeUpdate_mem_iff.mp hm_st with ⟨m, hm, rfl⟩
+                by_cases hmi : m.id = id
+                · rw [if_pos hmi]
+                  have hmn : m = n :=
+                    cNodup_map_id_eq hinv.node_nodup hm hnmem (by rw [hmi, hnid])
+                  have hmnotpark : m.state ≠ .parked := by
+                    rw [hmn, hprep]
+                    decide
+                  have hmlink : m.linked = false :=
+                    cSemNotLinked_of_not_parked hinv hm hmnotpark
+                  have hs1 : m.shellRefs = 1 := by
+                    have hs := hinv.shell_refs_eq m hm
+                    rw [hmlink] at hs
+                    simpa using hs
+                  simp [f, hs1]
+                · rw [if_neg hmi]
+                  exact hinv.shell_refs_eq m hm
+              descriptor_exclusive := by
+                intro m' hm' hboth
+                have hm_st : m' ∈ (cSemNodeUpdate c id f).nodes := by
+                  simpa [st, cSemNodeUpdate] using hm'
+                rcases cSemNodeUpdate_mem_iff.mp hm_st with ⟨m, hm, rfl⟩
+                by_cases hmi : m.id = id
+                · rw [if_pos hmi] at hboth
+                  exact hinv.descriptor_exclusive m hm (by simpa [f] using hboth)
+                · rw [if_neg hmi] at hboth
+                  exact hinv.descriptor_exclusive m hm hboth
+              detached_cleared := by
+                intro m' hm'
+                have hm_st : m' ∈ (cSemNodeUpdate c id f).nodes := by
+                  simpa [st, cSemNodeUpdate] using hm'
+                rcases cSemNodeUpdate_mem_iff.mp hm_st with ⟨m, hm, rfl⟩
+                by_cases hmi : m.id = id
+                · rw [if_pos hmi]
+                  simpa [f] using hinv.detached_cleared m hm
+                · rw [if_neg hmi]
+                  exact hinv.detached_cleared m hm
+              waiter_not_terminal := by
+                intro m' hm' hw
+                have hm_st : m' ∈ (cSemNodeUpdate c id f).nodes := by
+                  simpa [st, cSemNodeUpdate] using hm'
+                rcases cSemNodeUpdate_mem_iff.mp hm_st with ⟨m, hm, rfl⟩
+                by_cases hmi : m.id = id
+                · rw [if_pos hmi]
+                  simp [f]
+                · rw [if_neg hmi] at hw ⊢
+                  exact hinv.waiter_not_terminal m hm hw
+              destroyed_permits_zero := by
+                intro hdst
+                have : c.destroyed = true := by simpa [st, cSemNodeUpdate] using hdst
+                rw [hdf] at this
+                cases this
+              destroyed_waiters_empty := by
+                intro hdst
+                have : c.destroyed = true := by simpa [st, cSemNodeUpdate] using hdst
+                rw [hdf] at this
+                cases this
+              destroyed_no_parked := by
+                intro hdst
+                have : c.destroyed = true := by simpa [st, cSemNodeUpdate] using hdst
+                rw [hdf] at this
+                cases this
+            }
+          · rw [if_neg hp0] at h
+            injection h with hs _
+            have hc' : c' =
+                { c with permits := c.permits - 1,
+                         ghost := { c.ghost with acquired := c.ghost.acquired + 1 } } := hs.symm
+            rw [hc']
+            have hpos : 0 < c.permits := Nat.pos_of_ne_zero hp0
+            exact cSemInv_after_acquire hinv hdf hpos
+
+private theorem cSemRelease_inv {c c' : CSemState} {wakes : List CWaitDesc}
+    (hinv : CSemInv c) (h : cSemRelease c = { state := c', wakes := wakes }) :
+    CSemInv c' := by
+  unfold cSemRelease at h
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd] at h
+    injection h with hs _
+    rw [← hs]
+    exact hinv
+  · rw [if_neg hd] at h
+    have hdf : c.destroyed = false := by cases hcb : c.destroyed <;> simp_all
+    dsimp only at h
+    injection h with hs _
+    have hc' : c' =
+        { c with permits := c.permits + 1,
+                 waiters := c.waiters.empty,
+                 nodes := c.nodes.map (fun n =>
+                   if n.id ∈ c.waiters.nodes then cSemDetachWaiterNode n else n),
+                 ghost := { c.ghost with released := c.ghost.released + 1 } } := hs.symm
+    rw [hc']
+    let ids := c.waiters.nodes
+    let f : CNode → CNode := fun n =>
+      if n.id ∈ ids then cSemDetachWaiterNode n else n
+    let st : CSemState :=
+      { c with permits := c.permits + 1, waiters := c.waiters.empty,
+               nodes := c.nodes.map f,
+               ghost := { c.ghost with released := c.ghost.released + 1 } }
+    change CSemInv st
+    have hfid : ∀ m, (f m).id = m.id := by
+      intro m
+      by_cases hm : m.id ∈ ids <;> simp [f, hm, cSemDetachWaiterNode]
+    refine {
+      permit_conservation := by
+        intro _
+        have hcons := hinv.permit_conservation hdf
+        dsimp only [st]
+        omega
+      waiters_kind := by simpa [st, CWaiterList.empty] using hinv.waiters_kind
+      waiters_len := by simp [st, CWaiterList.empty]
+      waiters_head := by simp [st, CWaiterList.empty]
+      waiters_tail := by simp [st, CWaiterList.empty]
+      waiters_nodup := by simp [st, CWaiterList.empty]
+      node_nodup := by
+        have hids : st.nodes.map CNode.id = c.nodes.map CNode.id := by
+          dsimp only [st]
+          rw [List.map_map]
+          apply cMap_congr_mem
+          intro m hm
+          exact hfid m
+        rw [hids]
+        exact hinv.node_nodup
+      waiters_member := by
+        intro id hmem
+        simp [st, CWaiterList.empty] at hmem
+      list_nodes_sound := by
+        intro n hn hlist
+        simp [st, CWaiterList.empty] at hlist
+      parked_linked := by
+        intro m' hm' hparked
+        have hmem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hmem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · have hstate : (f m).state = .taken := by
+            simp [f, hcond, cSemDetachWaiterNode]
+          rw [hstate] at hparked
+          cases hparked
+        · have hparkM : m.state = .parked := by simpa [f, hcond] using hparked
+          have hpk := hinv.parked_linked m hm hparkM
+          have hlistM : m.id ∈ c.waiters.nodes := by simpa [ids] using hpk.2
+          exact absurd hlistM hcond
+      linked_parked := by
+        intro m' hm' hlinked
+        have hmem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hmem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · have hlinkFalse : (f m).linked = false := by
+            simp [f, hcond, cSemDetachWaiterNode]
+          rw [hlinkFalse] at hlinked
+          cases hlinked
+        · have hlinkM : m.linked = true := by simpa [f, hcond] using hlinked
+          have hpark := hinv.linked_parked m hm hlinkM
+          simpa [f, hcond] using hpark
+      waiters_permits_zero := by
+        intro hne
+        simp [st, CWaiterList.empty] at hne
+      shell_refs_eq := by
+        intro m' hm'
+        have hmem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hmem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · have hlistM : m.id ∈ c.waiters.nodes := by simpa [ids] using hcond
+          have hls := hinv.list_nodes_sound m hm hlistM
+          have hlinkM : m.linked = true := hls.2.1
+          have hs := hinv.shell_refs_eq m hm
+          rw [hlinkM] at hs
+          have hs2 : m.shellRefs = 2 := by simpa using hs
+          simp [f, hcond, cSemDetachWaiterNode, hs2]
+        · simpa [f, hcond] using hinv.shell_refs_eq m hm
+      descriptor_exclusive := by
+        intro m' hm' hboth
+        have hmem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hmem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · have hboth' : (cSemDetachWaiterNode m).waiter.isSome ∧
+              (cSemDetachWaiterNode m).detachedWaiter.isSome := by
+            simpa [f, hcond] using hboth
+          simp [cSemDetachWaiterNode] at hboth'
+        · exact hinv.descriptor_exclusive m hm (by simpa [f, hcond] using hboth)
+      detached_cleared := by
+        intro m' hm'
+        have hmem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hmem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · simp [f, hcond, cSemDetachWaiterNode]
+        · simpa [f, hcond] using hinv.detached_cleared m hm
+      waiter_not_terminal := by
+        intro m' hm' hw
+        have hmem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hmem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · have hwaiterNone : (f m).waiter = none := by
+            simp [f, hcond, cSemDetachWaiterNode]
+          rw [hwaiterNone] at hw
+          cases hw
+        · have hwM : m.waiter.isSome = true := by simpa [f, hcond] using hw
+          have hne := hinv.waiter_not_terminal m hm hwM
+          simpa [f, hcond] using hne
+      destroyed_permits_zero := by
+        intro hdst
+        have : c.destroyed = true := by simpa [st] using hdst
+        rw [hdf] at this
+        cases this
+      destroyed_waiters_empty := by
+        intro hdst
+        have : c.destroyed = true := by simpa [st] using hdst
+        rw [hdf] at this
+        cases this
+      destroyed_no_parked := by
+        intro hdst
+        have : c.destroyed = true := by simpa [st] using hdst
+        rw [hdf] at this
+        cases this
+    }
+
+private theorem cSemLimbSum_limbsGo : ∀ (fuel m : Nat), m ≤ fuel →
+    cSemLimbSum (cSemPermitLimbsGo fuel m) = m := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro m hm
+      have hm0 : m = 0 := Nat.le_zero.mp hm
+      subst m
+      rfl
+  | succ f ih =>
+      intro m hm
+      unfold cSemPermitLimbsGo
+      by_cases h0 : m = 0
+      · subst m
+        simp [cSemLimbSum]
+      · rw [if_neg h0]
+        have hdiv_lt : m / 2 ^ 32 < m :=
+          Nat.div_lt_self (Nat.pos_of_ne_zero h0) (by decide)
+        have hdiv_le : m / 2 ^ 32 ≤ f := by omega
+        have hrec := ih (m / 2 ^ 32) hdiv_le
+        dsimp only [cSemLimbSum]
+        rw [hrec, Nat.add_comm]
+        exact Nat.div_add_mod m (2 ^ 32)
+
+private theorem cSemPermitRepr_roundtrip_aux (n : Nat) :
+    cSemPermitToNat (cSemPermitRepr n) = n := by
+  unfold cSemPermitToNat cSemPermitRepr cSemPermitLimbs cSemPermitLow
+  dsimp only
+  have hlimb := cSemLimbSum_limbsGo (n / 2 ^ 64) (n / 2 ^ 64) (Nat.le_refl _)
+  rw [hlimb, Nat.add_comm]
+  exact Nat.div_add_mod n (2 ^ 64)
+
+private theorem cSemCancel_inv {c c' : CSemState} {id : NodeId}
+    {ret : Option CWaitDesc} (hinv : CSemInv c)
+    (h : cSemCancel c id = { state := c', returned := ret }) :
+    CSemInv c' := by
+  unfold cSemCancel at h
+  cases hget : cSemNode? c id with
+  | none =>
+      simp [hget] at h
+      rcases h with ⟨hc, _⟩
+      rw [← hc]
+      exact hinv
+  | some n =>
+      simp only [hget] at h
+      have hnmem := cSemNode?_mem hget
+      have hnid := cSemNode?_id hget
+      cases hstate : n.state with
+      | preparing =>
+          simp only [hstate] at h
+          injection h with hs _
+          have hc' : c' = cSemNodeUpdate c id (fun m => { m with state := .cancelled }) :=
+            hs.symm
+          rw [hc']
+          let f : CNode → CNode := fun m => { m with state := .cancelled }
+          change CSemInv (cSemNodeUpdate c id f)
+          have hfid : ∀ m, (f m).id = m.id := fun m => rfl
+          have idNotWaiters : id ∉ c.waiters.nodes :=
+            cSemNotWaiters_of_preparing hinv hget hstate
+          refine {
+            permit_conservation := fun hd => by
+              simpa [cSemNodeUpdate] using hinv.permit_conservation hd
+            waiters_kind := hinv.waiters_kind
+            waiters_len := hinv.waiters_len
+            waiters_head := hinv.waiters_head
+            waiters_tail := hinv.waiters_tail
+            waiters_nodup := hinv.waiters_nodup
+            node_nodup := by
+              rw [cSemNodeUpdate_ids (f := f) hfid]
+              exact hinv.node_nodup
+            waiters_member := by
+              intro idL hL
+              rcases hinv.waiters_member idL hL with ⟨m, hm, hmid⟩
+              refine ⟨(if m.id = id then f m else m), cSemNodeUpdate_mem c id f hm, ?_⟩
+              have hidif : (if m.id = id then f m else m).id = m.id := by
+                by_cases hmi : m.id = id <;> simp [f, hmi]
+              rw [hidif]
+              exact hmid
+            list_nodes_sound := by
+              intro m' hm' hlist'
+              rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · rw [if_pos hmi] at hlist' ⊢
+                have hlistId : id ∈ c.waiters.nodes := by
+                  simpa [cSemNodeUpdate, f, hmi] using hlist'
+                exact absurd hlistId idNotWaiters
+              · rw [if_neg hmi] at hlist' ⊢
+                exact hinv.list_nodes_sound m hm (by simpa [cSemNodeUpdate, f] using hlist')
+            parked_linked := by
+              intro m' hm' hparked
+              rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · rw [if_pos hmi] at hparked ⊢
+                have hstate' : (f m).state = .cancelled := rfl
+                rw [hstate'] at hparked
+                cases hparked
+              · rw [if_neg hmi] at hparked ⊢
+                exact hinv.parked_linked m hm (by simpa [cSemNodeUpdate, f] using hparked)
+            linked_parked := by
+              intro m' hm' hlinked
+              rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · rw [if_pos hmi] at hlinked ⊢
+                have hlinkedM : m.linked = true := by simpa [f] using hlinked
+                have hmn : m = n :=
+                  cNodup_map_id_eq hinv.node_nodup hm hnmem (by rw [hmi, hnid])
+                have hpark := hinv.linked_parked m hm hlinkedM
+                rw [hmn, hstate] at hpark
+                cases hpark
+              · rw [if_neg hmi] at hlinked ⊢
+                exact hinv.linked_parked m hm (by simpa [cSemNodeUpdate, f] using hlinked)
+            waiters_permits_zero := hinv.waiters_permits_zero
+            shell_refs_eq := by
+              intro m' hm'
+              rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · rw [if_pos hmi]
+                simpa [f] using hinv.shell_refs_eq m hm
+              · rw [if_neg hmi]
+                exact hinv.shell_refs_eq m hm
+            descriptor_exclusive := by
+              intro m' hm' hboth
+              rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · rw [if_pos hmi] at hboth
+                exact hinv.descriptor_exclusive m hm (by simpa [f] using hboth)
+              · rw [if_neg hmi] at hboth
+                exact hinv.descriptor_exclusive m hm hboth
+            detached_cleared := by
+              intro m' hm'
+              rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · rw [if_pos hmi]
+                simpa [f] using hinv.detached_cleared m hm
+              · rw [if_neg hmi]
+                exact hinv.detached_cleared m hm
+            waiter_not_terminal := by
+              intro m' hm' hw
+              rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · rw [if_pos hmi]
+                simp [f]
+              · rw [if_neg hmi] at hw ⊢
+                exact hinv.waiter_not_terminal m hm hw
+            destroyed_permits_zero := fun hd => by
+              simpa [cSemNodeUpdate] using hinv.destroyed_permits_zero hd
+            destroyed_waiters_empty := fun hd => by
+              simpa [cSemNodeUpdate] using hinv.destroyed_waiters_empty hd
+            destroyed_no_parked := by
+              intro hd m' hm'
+              have hdC : c.destroyed = true := by simpa [cSemNodeUpdate] using hd
+              rcases cSemNodeUpdate_mem_iff.mp hm' with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · rw [if_pos hmi]
+                have hmn : m = n :=
+                  cNodup_map_id_eq hinv.node_nodup hm hnmem (by rw [hmi, hnid])
+                have hlinkN : n.linked = false :=
+                  cSemNotLinked_of_not_parked hinv hnmem (by rw [hstate]; decide)
+                have hlinkM : m.linked = false := by
+                  rw [hmn]
+                  exact hlinkN
+                simp [f, hlinkM]
+              · rw [if_neg hmi]
+                exact hinv.destroyed_no_parked hdC m hm
+          }
+      | parked =>
+          simp only [hstate] at h
+          let n' : CNode :=
+            { n with state := .cancelled, waiter := none, linked := false,
+                     ownerLockHeld := false, shellRefs := n.shellRefs - 1 }
+          let waiters' := if id ∈ c.waiters.nodes then c.waiters.unlink id else c.waiters
+          injection h with hs _
+          have hpk := cSemParked_props hinv hnmem hstate
+          have hmemId : id ∈ c.waiters.nodes := by
+            simpa [hnid] using hpk.2.2.2
+          have hc' : c' =
+              { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                       waiters := c.waiters.unlink id } := by
+            simpa [n', waiters', hmemId] using hs.symm
+          rw [hc']
+          let g : CNode → CNode := fun m => if m.id = id then n' else m
+          let st : CSemState :=
+            { c with nodes := c.nodes.map g, waiters := c.waiters.unlink id }
+          change CSemInv st
+          have hdFalse : c.destroyed = false := by
+            cases hdb : c.destroyed with
+            | false => rfl
+            | true =>
+                have hempty := (hinv.destroyed_waiters_empty hdb).1
+                rw [hempty] at hmemId
+                cases hmemId
+          have hgid : ∀ m, (g m).id = m.id := by
+            intro m
+            by_cases hm : m.id = id <;> simp [g, hm, n', hnid]
+          have hnsh : n.shellRefs = 2 := hpk.2.2.1
+          refine {
+            permit_conservation := by
+              intro _
+              have hcons := hinv.permit_conservation hdFalse
+              simpa [st] using hcons
+            waiters_kind := by simpa [st, CWaiterList.unlink] using hinv.waiters_kind
+            waiters_len := by simp [st, CWaiterList.unlink]
+            waiters_head := by simp [st, CWaiterList.unlink]
+            waiters_tail := by simp [st, CWaiterList.unlink]
+            waiters_nodup := by
+              have hfil := cNodup_filter hinv.waiters_nodup (fun x : NodeId => decide (x ≠ id))
+              simpa [st, CWaiterList.unlink] using hfil
+            node_nodup := by
+              have hids : st.nodes.map CNode.id = c.nodes.map CNode.id := by
+                dsimp only [st]
+                rw [List.map_map]
+                apply cMap_congr_mem
+                intro m hm
+                exact hgid m
+              rw [hids]
+              exact hinv.node_nodup
+            waiters_member := by
+              intro idL hL
+              have hLun : idL ∈ (c.waiters.unlink id).nodes := by simpa [st] using hL
+              have hLmem := cWaitUnlink_mem_iff.mp hLun
+              rcases hinv.waiters_member idL hLmem.1 with ⟨m, hm, hmid⟩
+              have hmidne : m.id ≠ id := by
+                intro hEq
+                exact hLmem.2 (hmid.symm.trans hEq)
+              refine ⟨g m, ?_, ?_⟩
+              · dsimp only [st]
+                exact List.mem_map.mpr ⟨m, hm, rfl⟩
+              · have hgm : g m = m := by simp [g, hmidne]
+                rw [hgm]
+                exact hmid
+            list_nodes_sound := by
+              intro m' hm' hlist'
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              have hlistUn : (g m).id ∈ (c.waiters.unlink id).nodes := by
+                simpa [st] using hlist'
+              have hlistMem := cWaitUnlink_mem_iff.mp hlistUn
+              by_cases hmi : m.id = id
+              · have hgid : (g m).id = id := by simp [g, hmi, n', hnid]
+                exact absurd hgid hlistMem.2
+              · have hgm : g m = m := by simp [g, hmi]
+                rw [hgm] at hlistMem ⊢
+                exact hinv.list_nodes_sound m hm hlistMem.1
+            parked_linked := by
+              intro m' hm' hparked
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hstate' : (g m).state = .cancelled := by simp [g, hmi, n']
+                rw [hstate'] at hparked
+                cases hparked
+              · have hgm : g m = m := by simp [g, hmi]
+                have hparkedM : m.state = .parked := by simpa [hgm] using hparked
+                have hpk := hinv.parked_linked m hm hparkedM
+                refine ⟨?_, ?_⟩
+                · simpa [hgm] using hpk.1
+                · have hmemUnlink : m.id ∈ (c.waiters.unlink id).nodes := by
+                    rw [cWaitUnlink_mem_iff]
+                    exact ⟨hpk.2, hmi⟩
+                  simpa [st, hgm] using hmemUnlink
+            linked_parked := by
+              intro m' hm' hlinked
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hlinkFalse : (g m).linked = false := by simp [g, hmi, n']
+                rw [hlinkFalse] at hlinked
+                cases hlinked
+              · have hgm : g m = m := by simp [g, hmi]
+                have hlinkedM : m.linked = true := by simpa [hgm] using hlinked
+                have hpark := hinv.linked_parked m hm hlinkedM
+                simpa [hgm] using hpark
+            waiters_permits_zero := by
+              intro hne
+              have hneOld : c.waiters.nodes ≠ [] := by
+                intro hemp
+                apply hne
+                simp [st, CWaiterList.unlink, hemp]
+              have hperm0 := hinv.waiters_permits_zero hneOld
+              simpa [st] using hperm0
+            shell_refs_eq := by
+              intro m' hm'
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hgm : g m = n' := by simp [g, hmi]
+                rw [hgm]
+                simp [n', hnsh]
+              · have hgm : g m = m := by simp [g, hmi]
+                rw [hgm]
+                exact hinv.shell_refs_eq m hm
+            descriptor_exclusive := by
+              intro m' hm' hboth
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hboth' : n'.waiter.isSome ∧ n'.detachedWaiter.isSome := by
+                  simpa [g, hmi] using hboth
+                have hdetN := hinv.detached_cleared n hnmem
+                simp [n', hdetN] at hboth'
+              · have hgm : g m = m := by simp [g, hmi]
+                exact hinv.descriptor_exclusive m hm (by simpa [hgm] using hboth)
+            detached_cleared := by
+              intro m' hm'
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hgm : g m = n' := by simp [g, hmi]
+                rw [hgm]
+                have hdetN := hinv.detached_cleared n hnmem
+                simp [n', hdetN]
+              · have hgm : g m = m := by simp [g, hmi]
+                rw [hgm]
+                exact hinv.detached_cleared m hm
+            waiter_not_terminal := by
+              intro m' hm' hw
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hgm : g m = n' := by simp [g, hmi]
+                rw [hgm]
+                simp [n']
+              · have hgm : g m = m := by simp [g, hmi]
+                have hwM : m.waiter.isSome = true := by simpa [hgm] using hw
+                simpa [hgm] using hinv.waiter_not_terminal m hm hwM
+            destroyed_permits_zero := by
+              intro hd
+              have hdC : c.destroyed = true := by simpa [st] using hd
+              rw [hdFalse] at hdC
+              cases hdC
+            destroyed_waiters_empty := by
+              intro hd
+              have hdC : c.destroyed = true := by simpa [st] using hd
+              rw [hdFalse] at hdC
+              cases hdC
+            destroyed_no_parked := by
+              intro hd
+              have hdC : c.destroyed = true := by simpa [st] using hd
+              rw [hdFalse] at hdC
+              cases hdC
+          }
+      | taken =>
+          simp [hstate] at h
+          rcases h with ⟨hc, _⟩
+          rw [← hc]
+          exact hinv
+      | done =>
+          simp [hstate] at h
+          rcases h with ⟨hc, _⟩
+          rw [← hc]
+          exact hinv
+      | cancelled =>
+          simp [hstate] at h
+          rcases h with ⟨hc, _⟩
+          rw [← hc]
+          exact hinv
+
+private theorem cSemNotWaiters_of_not_parked {c : CSemState} {id : NodeId} {n : CNode}
+    (hinv : CSemInv c) (hget : cSemNode? c id = some n)
+    (hnot : n.state ≠ .parked) :
+    id ∉ c.waiters.nodes := by
+  intro hm
+  have hnid := cSemNode?_id hget
+  have hls := hinv.list_nodes_sound n (cSemNode?_mem hget) (by rw [hnid]; exact hm)
+  exact hnot hls.1
+
+private theorem cSemNodeDestroy_unchanging_waiters_inv {c : CSemState} {id : NodeId}
+    {n n' : CNode} (hinv : CSemInv c) (hget : cSemNode? c id = some n)
+    (hn'id : n'.id = id) (hn'state : n'.state ≠ .parked)
+    (hn'linked : n'.linked = false) (hn'waiter : n'.waiter = none)
+    (hn'detached : n'.detachedWaiter = n.detachedWaiter)
+    (hn'shell : n'.shellRefs = n.shellRefs)
+    (hnoldlinked : n.linked = false)
+    (hnotwaiters : id ∉ c.waiters.nodes) :
+    CSemInv { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                     waiters := c.waiters } := by
+  let st : CSemState :=
+    { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+             waiters := c.waiters }
+  change CSemInv st
+  have hnmem := cSemNode?_mem hget
+  have hnid := cSemNode?_id hget
+  have hnshell : n.shellRefs = 1 := by
+    have hs := hinv.shell_refs_eq n hnmem
+    rw [hnoldlinked] at hs
+    simpa using hs
+  have hidif : ∀ m : CNode,
+      (if m.id = id then n' else m).id = m.id := by
+    intro m
+    by_cases hmi : m.id = id
+    · simp [hmi, hn'id]
+    · simp [hmi]
+  refine {
+    permit_conservation := fun hd => by
+      simpa [st] using hinv.permit_conservation hd
+    waiters_kind := by simpa [st] using hinv.waiters_kind
+    waiters_len := by simpa [st] using hinv.waiters_len
+    waiters_head := by simpa [st] using hinv.waiters_head
+    waiters_tail := by simpa [st] using hinv.waiters_tail
+    waiters_nodup := by simpa [st] using hinv.waiters_nodup
+    node_nodup := by
+      have hids : st.nodes.map CNode.id = c.nodes.map CNode.id := by
+        dsimp only [st]
+        rw [List.map_map]
+        apply cMap_congr_mem
+        intro m hm
+        exact hidif m
+      rw [hids]
+      exact hinv.node_nodup
+    waiters_member := by
+      intro idL hL
+      rcases hinv.waiters_member idL hL with ⟨m, hm, hmid⟩
+      refine ⟨(if m.id = id then n' else m), ?_, ?_⟩
+      · dsimp only [st]
+        exact List.mem_map.mpr ⟨m, hm, rfl⟩
+      · rw [hidif m]
+        exact hmid
+    list_nodes_sound := by
+      intro m' hm' hlist'
+      have hm_mem : m' ∈ c.nodes.map (fun m => if m.id = id then n' else m) := by
+        simpa [st] using hm'
+      rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi] at hlist' ⊢
+        have hlistId : id ∈ c.waiters.nodes := by
+          simpa [st, hn'id] using hlist'
+        exact absurd hlistId hnotwaiters
+      · rw [if_neg hmi] at hlist' ⊢
+        have hlistM : m.id ∈ c.waiters.nodes := by simpa [st] using hlist'
+        exact hinv.list_nodes_sound m hm hlistM
+    parked_linked := by
+      intro m' hm' hparked
+      have hm_mem : m' ∈ c.nodes.map (fun m => if m.id = id then n' else m) := by
+        simpa [st] using hm'
+      rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi] at hparked ⊢
+        exact absurd hparked hn'state
+      · rw [if_neg hmi] at hparked ⊢
+        have hparkedM : m.state = .parked := by simpa [st] using hparked
+        exact hinv.parked_linked m hm hparkedM
+    linked_parked := by
+      intro m' hm' hlinked
+      have hm_mem : m' ∈ c.nodes.map (fun m => if m.id = id then n' else m) := by
+        simpa [st] using hm'
+      rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi] at hlinked ⊢
+        rw [hn'linked] at hlinked
+        cases hlinked
+      · rw [if_neg hmi] at hlinked ⊢
+        exact hinv.linked_parked m hm (by simpa [st] using hlinked)
+    waiters_permits_zero := by
+      simpa [st] using hinv.waiters_permits_zero
+    shell_refs_eq := by
+      intro m' hm'
+      have hm_mem : m' ∈ c.nodes.map (fun m => if m.id = id then n' else m) := by
+        simpa [st] using hm'
+      rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi]
+        simp [hn'shell, hn'linked, hnshell]
+      · rw [if_neg hmi]
+        exact hinv.shell_refs_eq m hm
+    descriptor_exclusive := by
+      intro m' hm' hboth
+      have hm_mem : m' ∈ c.nodes.map (fun m => if m.id = id then n' else m) := by
+        simpa [st] using hm'
+      rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi] at hboth
+        simp [hn'waiter] at hboth
+      · rw [if_neg hmi] at hboth
+        exact hinv.descriptor_exclusive m hm (by simpa [st] using hboth)
+    detached_cleared := by
+      intro m' hm'
+      have hm_mem : m' ∈ c.nodes.map (fun m => if m.id = id then n' else m) := by
+        simpa [st] using hm'
+      rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi]
+        rw [hn'detached]
+        exact hinv.detached_cleared n hnmem
+      · rw [if_neg hmi]
+        exact hinv.detached_cleared m hm
+    waiter_not_terminal := by
+      intro m' hm' hw
+      have hm_mem : m' ∈ c.nodes.map (fun m => if m.id = id then n' else m) := by
+        simpa [st] using hm'
+      rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi] at hw
+        have hwF : False := by simpa [hn'waiter] using hw
+        exact hwF.elim
+      · rw [if_neg hmi] at hw ⊢
+        exact hinv.waiter_not_terminal m hm (by simpa [st] using hw)
+    destroyed_permits_zero := fun hd => by
+      simpa [st] using hinv.destroyed_permits_zero hd
+    destroyed_waiters_empty := fun hd => by
+      simpa [st] using hinv.destroyed_waiters_empty hd
+    destroyed_no_parked := by
+      intro hd m' hm'
+      have hdC : c.destroyed = true := by simpa [st] using hd
+      have hm_mem : m' ∈ c.nodes.map (fun m => if m.id = id then n' else m) := by
+        simpa [st] using hm'
+      rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+      by_cases hmi : m.id = id
+      · rw [if_pos hmi]
+        exact ⟨hn'state, hn'linked⟩
+      · rw [if_neg hmi]
+        exact hinv.destroyed_no_parked hdC m hm
+  }
+
+private theorem cSemNodeDestroy_inv {c : CSemState} {id : NodeId}
+    (hinv : CSemInv c) : CSemInv (cSemNodeDestroy c id) := by
+  unfold cSemNodeDestroy
+  cases hget : cSemNode? c id with
+  | none =>
+      simp only [hget]
+      exact hinv
+  | some n =>
+      simp only [hget]
+      have hnmem := cSemNode?_mem hget
+      have hnid := cSemNode?_id hget
+      cases hstate : n.state with
+      | preparing =>
+          simp only [hstate]
+          let n' : CNode :=
+            { n with state := .done, waiter := none, ownerLockHeld := false,
+                     descriptorDrops := n.descriptorDrops + (if n.waiter.isSome then 1 else 0) }
+          change CSemInv { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                                   waiters := c.waiters }
+          have hnotpark : n.state ≠ .parked := by rw [hstate]; decide
+          have hnoldlinked : n.linked = false :=
+            cSemNotLinked_of_not_parked hinv hnmem hnotpark
+          have hnotwaiters : id ∉ c.waiters.nodes :=
+            cSemNotWaiters_of_not_parked hinv hget hnotpark
+          exact cSemNodeDestroy_unchanging_waiters_inv hinv hget
+            (by simp [n', hnid])
+            (by simp [n'])
+            (by simpa [n'] using hnoldlinked)
+            (by simp [n'])
+            rfl rfl hnoldlinked hnotwaiters
+      | cancelled =>
+          simp only [hstate]
+          let n' : CNode :=
+            { n with state := .done, waiter := none, ownerLockHeld := false,
+                     descriptorDrops := n.descriptorDrops + (if n.waiter.isSome then 1 else 0) }
+          change CSemInv { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                                   waiters := c.waiters }
+          have hnotpark : n.state ≠ .parked := by rw [hstate]; decide
+          have hnoldlinked : n.linked = false :=
+            cSemNotLinked_of_not_parked hinv hnmem hnotpark
+          have hnotwaiters : id ∉ c.waiters.nodes :=
+            cSemNotWaiters_of_not_parked hinv hget hnotpark
+          exact cSemNodeDestroy_unchanging_waiters_inv hinv hget
+            (by simp [n', hnid])
+            (by simp [n'])
+            (by simpa [n'] using hnoldlinked)
+            (by simp [n'])
+            rfl rfl hnoldlinked hnotwaiters
+      | taken =>
+          simp [hstate]
+          let n' : CNode := { n with state := .taken, ownerLockHeld := false }
+          change CSemInv { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                                   waiters := c.waiters }
+          have hnotpark : n.state ≠ .parked := by rw [hstate]; decide
+          have hnoldlinked : n.linked = false :=
+            cSemNotLinked_of_not_parked hinv hnmem hnotpark
+          have hnotwaiters : id ∉ c.waiters.nodes :=
+            cSemNotWaiters_of_not_parked hinv hget hnotpark
+          have hnwaiter : n.waiter = none := by
+            cases hw : n.waiter with
+            | none => rfl
+            | some d =>
+                have hwSome : n.waiter.isSome = true := by simp [hw]
+                have hne := hinv.waiter_not_terminal n hnmem hwSome
+                exact absurd hstate hne.2
+          exact cSemNodeDestroy_unchanging_waiters_inv hinv hget
+            (by simp [n', hnid])
+            (by simp [n', hstate])
+            (by simpa [n'] using hnoldlinked)
+            (by simpa [n'] using hnwaiter)
+            rfl rfl hnoldlinked hnotwaiters
+      | done =>
+          simp [hstate]
+          let n' : CNode := { n with state := .done, ownerLockHeld := false }
+          change CSemInv { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                                   waiters := c.waiters }
+          have hnotpark : n.state ≠ .parked := by rw [hstate]; decide
+          have hnoldlinked : n.linked = false :=
+            cSemNotLinked_of_not_parked hinv hnmem hnotpark
+          have hnotwaiters : id ∉ c.waiters.nodes :=
+            cSemNotWaiters_of_not_parked hinv hget hnotpark
+          have hnwaiter : n.waiter = none := by
+            cases hw : n.waiter with
+            | none => rfl
+            | some d =>
+                have hwSome : n.waiter.isSome = true := by simp [hw]
+                have hne := hinv.waiter_not_terminal n hnmem hwSome
+                exact absurd hstate hne.1
+          exact cSemNodeDestroy_unchanging_waiters_inv hinv hget
+            (by simp [n', hnid])
+            (by simp [n', hstate])
+            (by simpa [n'] using hnoldlinked)
+            (by simpa [n'] using hnwaiter)
+            rfl rfl hnoldlinked hnotwaiters
+      | parked =>
+          simp only [hstate]
+          have hpk := cSemParked_props hinv hnmem hstate
+          have hmemId : id ∈ c.waiters.nodes := by
+            simpa [hnid] using hpk.2.2.2
+          rw [if_pos hmemId]
+          let n' : CNode :=
+            { n with state := .done, waiter := none, linked := false,
+                     ownerLockHeld := false, shellRefs := n.shellRefs - 1,
+                     descriptorDrops := n.descriptorDrops + (if n.waiter.isSome then 1 else 0) }
+          change CSemInv { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                                   waiters := c.waiters.unlink id }
+          let g : CNode → CNode := fun m => if m.id = id then n' else m
+          let st : CSemState :=
+            { c with nodes := c.nodes.map g, waiters := c.waiters.unlink id }
+          change CSemInv st
+          have hdFalse : c.destroyed = false := by
+            cases hdb : c.destroyed with
+            | false => rfl
+            | true =>
+                have hempty := (hinv.destroyed_waiters_empty hdb).1
+                rw [hempty] at hmemId
+                cases hmemId
+          have hgid : ∀ m, (g m).id = m.id := by
+            intro m
+            by_cases hm : m.id = id <;> simp [g, hm, n', hnid]
+          have hnsh : n.shellRefs = 2 := hpk.2.2.1
+          refine {
+            permit_conservation := by
+              intro _
+              have hcons := hinv.permit_conservation hdFalse
+              simpa [st] using hcons
+            waiters_kind := by simpa [st, CWaiterList.unlink] using hinv.waiters_kind
+            waiters_len := by simp [st, CWaiterList.unlink]
+            waiters_head := by simp [st, CWaiterList.unlink]
+            waiters_tail := by simp [st, CWaiterList.unlink]
+            waiters_nodup := by
+              have hfil := cNodup_filter hinv.waiters_nodup (fun x : NodeId => decide (x ≠ id))
+              simpa [st, CWaiterList.unlink] using hfil
+            node_nodup := by
+              have hids : st.nodes.map CNode.id = c.nodes.map CNode.id := by
+                dsimp only [st]
+                rw [List.map_map]
+                apply cMap_congr_mem
+                intro m hm
+                exact hgid m
+              rw [hids]
+              exact hinv.node_nodup
+            waiters_member := by
+              intro idL hL
+              have hLun : idL ∈ (c.waiters.unlink id).nodes := by simpa [st] using hL
+              have hLmem := cWaitUnlink_mem_iff.mp hLun
+              rcases hinv.waiters_member idL hLmem.1 with ⟨m, hm, hmid⟩
+              have hmidne : m.id ≠ id := by
+                intro hEq
+                exact hLmem.2 (hmid.symm.trans hEq)
+              refine ⟨g m, ?_, ?_⟩
+              · dsimp only [st]
+                exact List.mem_map.mpr ⟨m, hm, rfl⟩
+              · have hgm : g m = m := by simp [g, hmidne]
+                rw [hgm]
+                exact hmid
+            list_nodes_sound := by
+              intro m' hm' hlist'
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              have hlistUn : (g m).id ∈ (c.waiters.unlink id).nodes := by
+                simpa [st] using hlist'
+              have hlistMem := cWaitUnlink_mem_iff.mp hlistUn
+              by_cases hmi : m.id = id
+              · have hgid : (g m).id = id := by simp [g, hmi, n', hnid]
+                exact absurd hgid hlistMem.2
+              · have hgm : g m = m := by simp [g, hmi]
+                rw [hgm] at hlistMem ⊢
+                exact hinv.list_nodes_sound m hm hlistMem.1
+            parked_linked := by
+              intro m' hm' hparked
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hstate' : (g m).state = .done := by simp [g, hmi, n']
+                rw [hstate'] at hparked
+                cases hparked
+              · have hgm : g m = m := by simp [g, hmi]
+                have hparkedM : m.state = .parked := by simpa [hgm] using hparked
+                have hpk := hinv.parked_linked m hm hparkedM
+                refine ⟨?_, ?_⟩
+                · simpa [hgm] using hpk.1
+                · have hmemUnlink : m.id ∈ (c.waiters.unlink id).nodes := by
+                    rw [cWaitUnlink_mem_iff]
+                    exact ⟨hpk.2, hmi⟩
+                  simpa [st, hgm] using hmemUnlink
+            linked_parked := by
+              intro m' hm' hlinked
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hlinkFalse : (g m).linked = false := by simp [g, hmi, n']
+                rw [hlinkFalse] at hlinked
+                cases hlinked
+              · have hgm : g m = m := by simp [g, hmi]
+                have hlinkedM : m.linked = true := by simpa [hgm] using hlinked
+                have hpark := hinv.linked_parked m hm hlinkedM
+                simpa [hgm] using hpark
+            waiters_permits_zero := by
+              intro hne
+              have hneOld : c.waiters.nodes ≠ [] := by
+                intro hemp
+                apply hne
+                simp [st, CWaiterList.unlink, hemp]
+              have hperm0 := hinv.waiters_permits_zero hneOld
+              simpa [st] using hperm0
+            shell_refs_eq := by
+              intro m' hm'
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hgm : g m = n' := by simp [g, hmi]
+                rw [hgm]
+                simp [n', hnsh]
+              · have hgm : g m = m := by simp [g, hmi]
+                rw [hgm]
+                exact hinv.shell_refs_eq m hm
+            descriptor_exclusive := by
+              intro m' hm' hboth
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hboth' : n'.waiter.isSome ∧ n'.detachedWaiter.isSome := by
+                  simpa [g, hmi] using hboth
+                have hdetN := hinv.detached_cleared n hnmem
+                simp [n', hdetN] at hboth'
+              · have hgm : g m = m := by simp [g, hmi]
+                exact hinv.descriptor_exclusive m hm (by simpa [hgm] using hboth)
+            detached_cleared := by
+              intro m' hm'
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hgm : g m = n' := by simp [g, hmi]
+                rw [hgm]
+                have hdetN := hinv.detached_cleared n hnmem
+                simp [n', hdetN]
+              · have hgm : g m = m := by simp [g, hmi]
+                rw [hgm]
+                exact hinv.detached_cleared m hm
+            waiter_not_terminal := by
+              intro m' hm' hw
+              have hm_mem : m' ∈ c.nodes.map g := by simpa [st] using hm'
+              rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+              by_cases hmi : m.id = id
+              · have hgm : g m = n' := by simp [g, hmi]
+                rw [hgm] at hw
+                have hwaiterNone : n'.waiter = none := by simp [n']
+                have hwF : False := by simpa [hwaiterNone] using hw
+                exact hwF.elim
+              · have hgm : g m = m := by simp [g, hmi]
+                have hwM : m.waiter.isSome = true := by simpa [hgm] using hw
+                simpa [hgm] using hinv.waiter_not_terminal m hm hwM
+            destroyed_permits_zero := by
+              intro hd
+              have hdC : c.destroyed = true := by simpa [st] using hd
+              rw [hdFalse] at hdC
+              cases hdC
+            destroyed_waiters_empty := by
+              intro hd
+              have hdC : c.destroyed = true := by simpa [st] using hd
+              rw [hdFalse] at hdC
+              cases hdC
+            destroyed_no_parked := by
+              intro hd
+              have hdC : c.destroyed = true := by simpa [st] using hd
+              rw [hdFalse] at hdC
+              cases hdC
+          }
+
+private theorem cSemMapUpdate_same_const (l : List CNode) (id : NodeId) (n' : CNode)
+    (hn'id : n'.id = id) :
+    (l.map (fun m => if m.id = id then n' else m)).map
+        (fun m => if m.id = id then n' else m) =
+      l.map (fun m => if m.id = id then n' else m) := by
+  rw [List.map_map]
+  apply cMap_congr_mem
+  intro m hm
+  by_cases hmi : m.id = id
+  · simp [hmi, hn'id]
+  · simp [hmi]
+
+private theorem cSemNode?_const_update {c : CSemState} {id : NodeId} {n : CNode}
+    {n' : CNode} (hget : cSemNode? c id = some n) (hn'id : n'.id = id) :
+    cSemNode?
+      { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m) } id =
+      some n' := by
+  unfold cSemNode?
+  dsimp only
+  exact cNodeFind_map_update_same c.nodes (f := fun _ => n') (fun _ _ => hn'id) hget
+
+private theorem cNode_update_state_own_eq {n : CNode} {s : CNodeState}
+    (hstate : n.state = s) (hown : n.ownerLockHeld = false) :
+    ({ n with state := s, ownerLockHeld := false } : CNode) = n := by
+  cases n
+  simp_all
+
+private theorem cSemNodeDestroy_idempotent_node {c1 : CSemState} {id : NodeId} {n' : CNode}
+    (hget1 : cSemNode? c1 id = some n')
+    (hstate1 : n'.state = .done ∨ n'.state = .taken)
+    (hn'own : n'.ownerLockHeld = false)
+    (hnodes : c1.nodes.map (fun m => if m.id = id then n' else m) = c1.nodes) :
+    cSemNodeDestroy c1 id = c1 := by
+  unfold cSemNodeDestroy
+  simp only [hget1]
+  rcases hstate1 with hd | ht
+  · have hrec : ({ n' with state := .done, ownerLockHeld := false } : CNode) = n' :=
+      cNode_update_state_own_eq hd hn'own
+    simp [hd, hrec, hnodes]
+  · have hrec : ({ n' with state := .taken, ownerLockHeld := false } : CNode) = n' :=
+      cNode_update_state_own_eq ht hn'own
+    simp [ht, hrec, hnodes]
+
+private theorem cSemNodeDestroy_idem (c : CSemState) (id : NodeId) :
+    cSemNodeDestroy (cSemNodeDestroy c id) id = cSemNodeDestroy c id := by
+  unfold cSemNodeDestroy
+  cases hget : cSemNode? c id with
+  | none =>
+      simp only [hget]
+  | some n =>
+      simp only [hget]
+      have hnid := cSemNode?_id hget
+      cases hstate : n.state with
+      | preparing =>
+          simp only [hstate]
+          let n' : CNode :=
+            { n with state := .done, waiter := none, ownerLockHeld := false,
+                     descriptorDrops := n.descriptorDrops + (if n.waiter.isSome then 1 else 0) }
+          have hn'id : n'.id = id := by simp [n', hnid]
+          let c1 : CSemState :=
+            { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                     waiters := c.waiters }
+          change cSemNodeDestroy c1 id = c1
+          have hget1 := cSemNode?_const_update hget hn'id
+          have hnodes : c1.nodes.map (fun m => if m.id = id then n' else m) = c1.nodes := by
+            dsimp only [c1]
+            exact cSemMapUpdate_same_const c.nodes id n' hn'id
+          exact cSemNodeDestroy_idempotent_node hget1 (Or.inl rfl) rfl hnodes
+      | cancelled =>
+          simp only [hstate]
+          let n' : CNode :=
+            { n with state := .done, waiter := none, ownerLockHeld := false,
+                     descriptorDrops := n.descriptorDrops + (if n.waiter.isSome then 1 else 0) }
+          have hn'id : n'.id = id := by simp [n', hnid]
+          let c1 : CSemState :=
+            { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                     waiters := c.waiters }
+          change cSemNodeDestroy c1 id = c1
+          have hget1 := cSemNode?_const_update hget hn'id
+          have hnodes : c1.nodes.map (fun m => if m.id = id then n' else m) = c1.nodes := by
+            dsimp only [c1]
+            exact cSemMapUpdate_same_const c.nodes id n' hn'id
+          exact cSemNodeDestroy_idempotent_node hget1 (Or.inl rfl) rfl hnodes
+      | taken =>
+          simp only [hstate]
+          rw [if_neg (by decide : ¬ CNodeState.taken = CNodeState.parked)]
+          let n' : CNode := { n with state := .taken, ownerLockHeld := false }
+          have hn'id : n'.id = id := by simp [n', hnid]
+          let c1 : CSemState :=
+            { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                     waiters := c.waiters }
+          change cSemNodeDestroy c1 id = c1
+          have hget1 := cSemNode?_const_update hget hn'id
+          have hnodes : c1.nodes.map (fun m => if m.id = id then n' else m) = c1.nodes := by
+            dsimp only [c1]
+            exact cSemMapUpdate_same_const c.nodes id n' hn'id
+          exact cSemNodeDestroy_idempotent_node hget1 (Or.inr rfl) rfl hnodes
+      | done =>
+          simp only [hstate]
+          rw [if_neg (by decide : ¬ CNodeState.done = CNodeState.parked)]
+          let n' : CNode := { n with state := .done, ownerLockHeld := false }
+          have hn'id : n'.id = id := by simp [n', hnid]
+          let c1 : CSemState :=
+            { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                     waiters := c.waiters }
+          change cSemNodeDestroy c1 id = c1
+          have hget1 := cSemNode?_const_update hget hn'id
+          have hnodes : c1.nodes.map (fun m => if m.id = id then n' else m) = c1.nodes := by
+            dsimp only [c1]
+            exact cSemMapUpdate_same_const c.nodes id n' hn'id
+          exact cSemNodeDestroy_idempotent_node hget1 (Or.inl rfl) rfl hnodes
+      | parked =>
+          simp only [hstate]
+          let n' : CNode :=
+            { n with state := .done, waiter := none, linked := false,
+                     ownerLockHeld := false, shellRefs := n.shellRefs - 1,
+                     descriptorDrops := n.descriptorDrops + (if n.waiter.isSome then 1 else 0) }
+          have hn'id : n'.id = id := by simp [n', hnid]
+          let c1 : CSemState :=
+            { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                     waiters := if id ∈ c.waiters.nodes then c.waiters.unlink id else c.waiters }
+          change cSemNodeDestroy c1 id = c1
+          have hget1 := cSemNode?_const_update hget hn'id
+          have hnodes : c1.nodes.map (fun m => if m.id = id then n' else m) = c1.nodes := by
+            dsimp only [c1]
+            exact cSemMapUpdate_same_const c.nodes id n' hn'id
+          exact cSemNodeDestroy_idempotent_node hget1 (Or.inl rfl) rfl hnodes
+
+private theorem cSemDestroy_inv {c : CSemState} (hinv : CSemInv c) :
+    CSemInv (cSemDestroy c) := by
+  unfold cSemDestroy
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd]
+    exact hinv
+  · rw [if_neg hd]
+    have hdf : c.destroyed = false := by cases hcb : c.destroyed <;> simp_all
+    dsimp only
+    let ids := c.waiters.nodes
+    let f : CNode → CNode := fun n =>
+      if n.id ∈ ids then
+        { n with state := .done, waiter := none, detachedWaiter := none,
+                 linked := false, ownerLockHeld := false,
+                 shellRefs := n.shellRefs - 1,
+                 descriptorDrops := n.descriptorDrops + (if n.waiter.isSome then 1 else 0) }
+      else n
+    let st : CSemState :=
+      { c with destroyed := true, permits := 0,
+               waiters := c.waiters.empty, nodes := c.nodes.map f }
+    change CSemInv st
+    have hfid : ∀ m, (f m).id = m.id := by
+      intro m
+      by_cases hm : m.id ∈ ids <;> simp [f, hm]
+    refine {
+      permit_conservation := by
+        intro hdst
+        have hfalse : False := by simpa [st] using hdst
+        exact hfalse.elim
+      waiters_kind := by simpa [st, CWaiterList.empty] using hinv.waiters_kind
+      waiters_len := by simp [st, CWaiterList.empty]
+      waiters_head := by simp [st, CWaiterList.empty]
+      waiters_tail := by simp [st, CWaiterList.empty]
+      waiters_nodup := by simp [st, CWaiterList.empty]
+      node_nodup := by
+        have hids : st.nodes.map CNode.id = c.nodes.map CNode.id := by
+          dsimp only [st]
+          rw [List.map_map]
+          apply cMap_congr_mem
+          intro m hm
+          exact hfid m
+        rw [hids]
+        exact hinv.node_nodup
+      waiters_member := by
+        intro id hm
+        simp [st, CWaiterList.empty] at hm
+      list_nodes_sound := by
+        intro n hn hlist
+        simp [st, CWaiterList.empty] at hlist
+      parked_linked := by
+        intro m' hm' hparked
+        have hm_mem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · have hstate : (f m).state = .done := by simp [f, hcond]
+          rw [hstate] at hparked
+          cases hparked
+        · have hparkedM : m.state = .parked := by simpa [f, hcond] using hparked
+          have hpk := hinv.parked_linked m hm hparkedM
+          have hlistM : m.id ∈ c.waiters.nodes := by simpa [ids] using hpk.2
+          exact absurd hlistM hcond
+      linked_parked := by
+        intro m' hm' hlinked
+        have hm_mem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · have hlinkFalse : (f m).linked = false := by simp [f, hcond]
+          rw [hlinkFalse] at hlinked
+          cases hlinked
+        · have hlinkedM : m.linked = true := by simpa [f, hcond] using hlinked
+          have hpark := hinv.linked_parked m hm hlinkedM
+          simpa [f, hcond] using hpark
+      waiters_permits_zero := by
+        intro hne
+        simp [st, CWaiterList.empty] at hne
+      shell_refs_eq := by
+        intro m' hm'
+        have hm_mem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · have hlistM : m.id ∈ c.waiters.nodes := by simpa [ids] using hcond
+          have hls := hinv.list_nodes_sound m hm hlistM
+          have hlinkM : m.linked = true := hls.2.1
+          have hs := hinv.shell_refs_eq m hm
+          rw [hlinkM] at hs
+          have hs2 : m.shellRefs = 2 := by simpa using hs
+          simp [f, hcond, hs2]
+        · simpa [f, hcond] using hinv.shell_refs_eq m hm
+      descriptor_exclusive := by
+        intro m' hm' hboth
+        have hm_mem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · have hboth' : (f m).waiter.isSome ∧ (f m).detachedWaiter.isSome := by
+            simpa [f, hcond] using hboth
+          simp [f, hcond] at hboth'
+        · exact hinv.descriptor_exclusive m hm (by simpa [f, hcond] using hboth)
+      detached_cleared := by
+        intro m' hm'
+        have hm_mem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · simp [f, hcond]
+        · simpa [f, hcond] using hinv.detached_cleared m hm
+      waiter_not_terminal := by
+        intro m' hm' hw
+        have hm_mem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · have hwaiterNone : (f m).waiter = none := by simp [f, hcond]
+          rw [hwaiterNone] at hw
+          cases hw
+        · have hwM : m.waiter.isSome = true := by simpa [f, hcond] using hw
+          have hne := hinv.waiter_not_terminal m hm hwM
+          simpa [f, hcond] using hne
+      destroyed_permits_zero := by
+        intro _
+        simp [st]
+      destroyed_waiters_empty := by
+        simp [st, CWaiterList.empty]
+      destroyed_no_parked := by
+        intro _ m' hm'
+        have hm_mem : m' ∈ c.nodes.map f := by simpa [st] using hm'
+        rcases List.mem_map.mp hm_mem with ⟨m, hm, rfl⟩
+        by_cases hcond : m.id ∈ ids
+        · simp [f, hcond]
+        · have hnotparked : m.state ≠ .parked := by
+            intro hpark
+            have hpk := hinv.parked_linked m hm hpark
+            have hlistM : m.id ∈ c.waiters.nodes := by simpa [ids] using hpk.2
+            exact hcond hlistM
+          have hnotlinked : m.linked = false :=
+            cSemNotLinked_of_not_parked hinv hm hnotparked
+          simpa [f, hcond] using And.intro hnotparked hnotlinked
+    }
+
+private theorem cSemWakes_map_waiter (c : CSemState) (ids : List NodeId) :
+    (ids.filterMap (fun id => (cSemNode? c id).bind CNode.waiter)).map CWaitDesc.waiter =
+      ids.filterMap (fun id =>
+        (cSemNode? c id).bind (fun n => n.waiter.map CWaitDesc.waiter)) := by
+  induction ids with
+  | nil => rfl
+  | cons id rest ih =>
+      cases hget : cSemNode? c id with
+      | none => simp [List.filterMap_cons, hget, ih]
+      | some n =>
+          cases hw : n.waiter with
+          | none => simp [List.filterMap_cons, hget, hw, ih]
+          | some d => simp [List.filterMap_cons, hget, hw, ih]
+
+private theorem cSemPark_parked_eq {c c' : CSemState} {id : NodeId}
+    {outcome : CSemParkOutcome}
+    (h : cSemPark c id = { state := c', outcome := outcome })
+    (hout : outcome = .parked) :
+    c' = { c with
+      nodes := c.nodes.map (fun m =>
+        if m.id = id then
+          { m with state := .parked, linked := true,
+                   ownerLockHeld := true, shellRefs := m.shellRefs + 1 }
+        else m),
+      waiters := c.waiters.push id } := by
+  unfold cSemPark at h
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd] at h
+    injection h with _ ho
+    have hEq : CSemParkOutcome.refused = .parked := by rw [ho]; exact hout
+    cases hEq
+  · rw [if_neg hd] at h
+    cases hget : cSemNode? c id with
+    | none =>
+        simp only [hget] at h
+        injection h with _ ho
+        have hEq : CSemParkOutcome.refused = .parked := by rw [ho]; exact hout
+        cases hEq
+    | some n =>
+        simp only [hget] at h
+        by_cases hnprep : n.state ≠ .preparing
+        · rw [if_pos hnprep] at h
+          injection h with _ ho
+          have hEq : CSemParkOutcome.refused = .parked := by rw [ho]; exact hout
+          cases hEq
+        · rw [if_neg hnprep] at h
+          by_cases hp0 : c.permits = 0
+          · rw [if_pos hp0] at h
+            injection h with hs _
+            exact hs.symm
+          · rw [if_neg hp0] at h
+            injection h with _ ho
+            have hEq : CSemParkOutcome.served = .parked := by rw [ho]; exact hout
+            cases hEq
+
+private theorem cSemPark_served_eq {c c' : CSemState} {id : NodeId}
+    {outcome : CSemParkOutcome}
+    (h : cSemPark c id = { state := c', outcome := outcome })
+    (hout : outcome = .served) :
+    c' = { c with permits := c.permits - 1,
+                    ghost := { c.ghost with acquired := c.ghost.acquired + 1 } } := by
+  unfold cSemPark at h
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd] at h
+    injection h with _ ho
+    have hEq : CSemParkOutcome.refused = .served := by rw [ho]; exact hout
+    cases hEq
+  · rw [if_neg hd] at h
+    cases hget : cSemNode? c id with
+    | none =>
+        simp only [hget] at h
+        injection h with _ ho
+        have hEq : CSemParkOutcome.refused = .served := by rw [ho]; exact hout
+        cases hEq
+    | some n =>
+        simp only [hget] at h
+        by_cases hnprep : n.state ≠ .preparing
+        · rw [if_pos hnprep] at h
+          injection h with _ ho
+          have hEq : CSemParkOutcome.refused = .served := by rw [ho]; exact hout
+          cases hEq
+        · rw [if_neg hnprep] at h
+          by_cases hp0 : c.permits = 0
+          · rw [if_pos hp0] at h
+            injection h with _ ho
+            have hEq : CSemParkOutcome.parked = .served := by rw [ho]; exact hout
+            cases hEq
+          · rw [if_neg hp0] at h
+            injection h with hs _
+            exact hs.symm
+
+theorem cSemInitial_inv (permits : Nat) : CSemInv (cSemNew permits) :=
+  cSemNew_inv permits
+
+theorem cSemReachable_inv {c : CSemState} (h : CSemReachable c) : CSemInv c := by
+  induction h with
+  | init permits => exact cSemInitial_inv permits
+  | step hprev hstep ih =>
+      cases hstep with
+      | nodeNew hs => exact cSemNodeNew_inv ih hs
+      | nodeDestroy hs => rw [hs]; exact cSemNodeDestroy_inv ih
+      | tryAcquire hs => exact cSemTryAcquire_inv ih hs
+      | tryAcquireLocked hs => exact cSemTryAcquireLocked_inv ih hs
+      | release hs => exact cSemRelease_inv ih hs
+      | park hs => exact cSemPark_inv ih hs
+      | attach hs => exact cSemAttach_inv ih hs
+      | cancel hs => exact cSemCancel_inv ih hs
+      | destroy hs => rw [hs]; exact cSemDestroy_inv ih
+
+theorem cSemReachable_wellFormed {c : CSemState} (h : CSemReachable c) :
+    CSemModelWellFormed c := by
+  exact cSemReachable_inv h
+
+theorem cSemTryAcquire_accounting {c c' : CSemState} {ok : Bool}
+    (hinv : CSemInv c)
+    (h : cSemTryAcquire c = { state := c', ok := ok }) :
+    (c.destroyed = true → c' = c ∧ ok = false) ∧
+    (c.destroyed = false → c.permits = 0 →
+      c' = { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } } ∧
+      ok = false ∧ c'.permits = c.permits ∧
+      c'.ghost.acquired = c.ghost.acquired) ∧
+    (c.destroyed = false → 0 < c.permits →
+      ok = true ∧ c'.permits = c.permits - 1 ∧
+      c'.ghost.acquired = c.ghost.acquired + 1 ∧
+      c'.ghost.released = c.ghost.released ∧
+      c'.ghost.blocked = c.ghost.blocked ∧ CSemInv c') := by
+  have hinv' := cSemTryAcquire_inv hinv h
+  unfold cSemTryAcquire at h
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd] at h
+    injection h with hs hok
+    have hc' : c' = c := hs.symm
+    have hok' : ok = false := hok.symm
+    refine ⟨?_, ?_, ?_⟩
+    · intro _; exact ⟨hc', hok'⟩
+    · intro hdf; rw [hd] at hdf; cases hdf
+    · intro hdf; rw [hd] at hdf; cases hdf
+  · rw [if_neg hd] at h
+    have hdf : c.destroyed = false := by cases hcb : c.destroyed <;> simp_all
+    by_cases hp : c.permits = 0
+    · rw [if_pos hp] at h
+      injection h with hs hok
+      have hc' : c' = { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } } :=
+        hs.symm
+      have hok' : ok = false := hok.symm
+      refine ⟨?_, ?_, ?_⟩
+      · intro hdt; rw [hdf] at hdt; cases hdt
+      · intro _ _; refine ⟨hc', hok', ?_, ?_⟩
+        · simp [hc']
+        · simp [hc']
+      · intro _ hpos; omega
+    · rw [if_neg hp] at h
+      have hpos : 0 < c.permits := by omega
+      injection h with hs hok
+      have hc' : c' = { c with permits := c.permits - 1,
+                                ghost := { c.ghost with acquired := c.ghost.acquired + 1 } } :=
+        hs.symm
+      have hok' : ok = true := hok.symm
+      refine ⟨?_, ?_, ?_⟩
+      · intro hdt; rw [hdf] at hdt; cases hdt
+      · intro _ hp0; omega
+      · intro _ _
+        refine ⟨hok', ?_, ?_, ?_, ?_, hinv'⟩
+        · simp [hc']
+        · simp [hc']
+        · simp [hc']
+        · simp [hc']
+
+theorem cSemTryAcquireLocked_accounting {c c' : CSemState} {ok : Bool}
+    (hinv : CSemInv c)
+    (h : cSemTryAcquireLocked c = { state := c', ok := ok }) :
+    (c.destroyed = true → c' = c ∧ ok = false) ∧
+    (c.destroyed = false → c.permits = 0 →
+      c' = { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } } ∧
+      ok = false ∧ c'.permits = c.permits ∧
+      c'.ghost.acquired = c.ghost.acquired) ∧
+    (c.destroyed = false → 0 < c.permits →
+      ok = true ∧ c'.permits = c.permits - 1 ∧
+      c'.ghost.acquired = c.ghost.acquired + 1 ∧
+      c'.ghost.released = c.ghost.released ∧
+      c'.ghost.blocked = c.ghost.blocked ∧ CSemInv c') := by
+  have hinv' := cSemTryAcquireLocked_inv hinv h
+  unfold cSemTryAcquireLocked at h
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd] at h
+    injection h with hs hok
+    have hc' : c' = c := hs.symm
+    have hok' : ok = false := hok.symm
+    refine ⟨?_, ?_, ?_⟩
+    · intro _; exact ⟨hc', hok'⟩
+    · intro hdf; rw [hd] at hdf; cases hdf
+    · intro hdf; rw [hd] at hdf; cases hdf
+  · rw [if_neg hd] at h
+    have hdf : c.destroyed = false := by cases hcb : c.destroyed <;> simp_all
+    by_cases hp : c.permits = 0
+    · rw [if_pos hp] at h
+      injection h with hs hok
+      have hc' : c' = { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } } :=
+        hs.symm
+      have hok' : ok = false := hok.symm
+      refine ⟨?_, ?_, ?_⟩
+      · intro hdt; rw [hdf] at hdt; cases hdt
+      · intro _ _; refine ⟨hc', hok', ?_, ?_⟩
+        · simp [hc']
+        · simp [hc']
+      · intro _ hpos; omega
+    · rw [if_neg hp] at h
+      have hpos : 0 < c.permits := by omega
+      injection h with hs hok
+      have hc' : c' = { c with permits := c.permits - 1,
+                                ghost := { c.ghost with acquired := c.ghost.acquired + 1 } } :=
+        hs.symm
+      have hok' : ok = true := hok.symm
+      refine ⟨?_, ?_, ?_⟩
+      · intro hdt; rw [hdf] at hdt; cases hdt
+      · intro _ hp0; omega
+      · intro _ _
+        refine ⟨hok', ?_, ?_, ?_, ?_, hinv'⟩
+        · simp [hc']
+        · simp [hc']
+        · simp [hc']
+        · simp [hc']
+
+theorem cSemRelease_accounting {c c' : CSemState} {wakes : List CWaitDesc}
+    (hinv : CSemInv c)
+    (h : cSemRelease c = { state := c', wakes := wakes }) :
+    (c.destroyed = true → c' = c ∧ wakes = []) ∧
+    (c.destroyed = false →
+      c' = { c with permits := c.permits + 1,
+                      waiters := c.waiters.empty,
+                      nodes := c.nodes.map (fun n =>
+                        if n.id ∈ c.waiters.nodes then cSemDetachWaiterNode n else n),
+                      ghost := { c.ghost with released := c.ghost.released + 1 } } ∧
+      wakes = cSemReleaseWakes c ∧
+      c'.permits = c.permits + 1 ∧
+      c'.ghost.released = c.ghost.released + 1 ∧
+      c'.ghost.acquired = c.ghost.acquired ∧
+      c'.ghost.blocked = c.ghost.blocked ∧
+      c'.waiters.nodes = [] ∧ c'.waiters.kind = .waiters ∧
+      wakes.map CWaitDesc.waiter =
+        c.waiters.nodes.filterMap (fun id =>
+          (cSemNode? c id).bind (fun n => n.waiter.map CWaitDesc.waiter)) ∧
+      (∀ n ∈ c.nodes, n.id ∈ c.waiters.nodes →
+        ∃ n' ∈ c'.nodes,
+          n'.id = n.id ∧ n'.state = .taken ∧ n'.waiter = none ∧
+          n'.detachedWaiter = none ∧ n'.linked = false ∧
+          n'.ownerLockHeld = false ∧ n'.shellRefs = n.shellRefs - 1) ∧
+      CSemInv c') := by
+  have hinv' := cSemRelease_inv hinv h
+  unfold cSemRelease at h
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd] at h
+    injection h with hs hw
+    have hc' : c' = c := hs.symm
+    have hw' : wakes = [] := hw.symm
+    refine ⟨?_, ?_⟩
+    · intro _; exact ⟨hc', hw'⟩
+    · intro hdf; rw [hd] at hdf; cases hdf
+  · rw [if_neg hd] at h
+    dsimp only at h
+    injection h with hs hw
+    have hc' : c' = { c with permits := c.permits + 1,
+                             waiters := c.waiters.empty,
+                             nodes := c.nodes.map (fun n =>
+                               if n.id ∈ c.waiters.nodes then cSemDetachWaiterNode n else n),
+                             ghost := { c.ghost with released := c.ghost.released + 1 } } :=
+      hs.symm
+    have hw' : wakes = cSemReleaseWakes c := hw.symm
+    refine ⟨?_, ?_⟩
+    · intro hdt; exact absurd hdt hd
+    · intro _
+      refine ⟨hc', hw', ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hinv'⟩
+      · simp [hc']
+      · simp [hc']
+      · simp [hc']
+      · simp [hc']
+      · simpa [hc', CWaiterList.empty]
+      · simpa [hc', CWaiterList.empty] using hinv.waiters_kind
+      · rw [hw']
+        unfold cSemReleaseWakes
+        exact cSemWakes_map_waiter c c.waiters.nodes
+      · intro n hn hmem
+        refine ⟨cSemDetachWaiterNode n, ?_, ?_⟩
+        · rw [hc']
+          dsimp only
+          exact List.mem_map.mpr ⟨n, hn, by simp [hmem]⟩
+        · simp [cSemDetachWaiterNode]
+
+theorem cSemPark_accounting {c c' : CSemState} {id : NodeId}
+    {outcome : CSemParkOutcome}
+    (hinv : CSemInv c)
+    (h : cSemPark c id = { state := c', outcome := outcome }) :
+    (outcome = .refused →
+      c' = c ∧ (c.destroyed = true ∨
+        ∀ n, cSemNode? c id = some n → n.state ≠ .preparing)) ∧
+    (outcome = .parked →
+      c.destroyed = false ∧ c.permits = 0 ∧
+      (∃ n, cSemNode? c id = some n ∧ n.state = .preparing) ∧
+      c'.waiters = c.waiters.push id ∧
+      (∃ n ∈ c.nodes, n.id = id ∧
+        ∃ n' ∈ c'.nodes,
+          n'.id = id ∧ n'.state = .parked ∧ n'.linked = true ∧
+          n'.ownerLockHeld = true ∧ n'.shellRefs = n.shellRefs + 1) ∧
+      c'.permits = c.permits ∧ c'.ghost.acquired = c.ghost.acquired ∧
+      CSemInv c') ∧
+    (outcome = .served →
+      c.destroyed = false ∧ 0 < c.permits ∧
+      (∃ n, cSemNode? c id = some n ∧ n.state = .preparing) ∧
+      c'.permits = c.permits - 1 ∧
+      c'.ghost.acquired = c.ghost.acquired + 1 ∧
+      c'.waiters = c.waiters ∧ c'.nodes = c.nodes ∧
+      (∀ n' ∈ c'.nodes, n'.id = id → n'.state = .preparing) ∧
+      CSemInv c') := by
+  have hinv' := cSemPark_inv hinv h
+  have h0 := h
+  refine ⟨?_, ?_, ?_⟩
+  · intro hout
+    unfold cSemPark at h
+    by_cases hd : c.destroyed = true
+    · rw [if_pos hd] at h
+      injection h with hs _
+      exact ⟨hs.symm, Or.inl hd⟩
+    · rw [if_neg hd] at h
+      cases hget : cSemNode? c id with
+      | none =>
+          simp only [hget] at h
+          injection h with hs _
+          refine ⟨hs.symm, Or.inr ?_⟩
+          intro n hn
+          cases hn
+      | some n =>
+          simp only [hget] at h
+          by_cases hnprep : n.state ≠ .preparing
+          · rw [if_pos hnprep] at h
+            injection h with hs _
+            refine ⟨hs.symm, Or.inr ?_⟩
+            intro m hm
+            have hEq : n = m := by injection hm
+            rw [← hEq]
+            exact hnprep
+          · rw [if_neg hnprep] at h
+            by_cases hp0 : c.permits = 0
+            · rw [if_pos hp0] at h
+              injection h with _ ho
+              have hEq : CSemParkOutcome.parked = .refused := by rw [ho]; exact hout
+              cases hEq
+            · rw [if_neg hp0] at h
+              injection h with _ ho
+              have hEq : CSemParkOutcome.served = .refused := by rw [ho]; exact hout
+              cases hEq
+  · intro hout
+    unfold cSemPark at h
+    by_cases hd : c.destroyed = true
+    · rw [if_pos hd] at h
+      injection h with _ ho
+      have hEq : CSemParkOutcome.refused = .parked := by rw [ho]; exact hout
+      cases hEq
+    · rw [if_neg hd] at h
+      have hdf : c.destroyed = false := by cases hcb : c.destroyed <;> simp_all
+      cases hget : cSemNode? c id with
+      | none =>
+          simp only [hget] at h
+          injection h with _ ho
+          have hEq : CSemParkOutcome.refused = .parked := by rw [ho]; exact hout
+          cases hEq
+      | some n =>
+          simp only [hget] at h
+          by_cases hnprep : n.state ≠ .preparing
+          · rw [if_pos hnprep] at h
+            injection h with _ ho
+            have hEq : CSemParkOutcome.refused = .parked := by rw [ho]; exact hout
+            cases hEq
+          · rw [if_neg hnprep] at h
+            have hprep : n.state = .preparing := by cases hst : n.state <;> simp_all
+            by_cases hp0 : c.permits = 0
+            · rw [if_pos hp0] at h
+              have hc' := cSemPark_parked_eq h0 hout
+              have hnid := cSemNode?_id hget
+              have hnmem := cSemNode?_mem hget
+              refine ⟨hdf, hp0, ⟨n, rfl, hprep⟩, ?_, ?_, ?_, ?_, hinv'⟩
+              · simp [hc']
+              · refine ⟨n, hnmem, hnid, ?_⟩
+                let n' : CNode :=
+                  { n with state := .parked, linked := true,
+                           ownerLockHeld := true, shellRefs := n.shellRefs + 1 }
+                have hmem' : n' ∈ c'.nodes := by
+                  rw [hc']
+                  dsimp only
+                  exact List.mem_map.mpr ⟨n, hnmem, by simp [n', hnid]⟩
+                refine ⟨n', hmem', ?_⟩
+                simp [n', hnid]
+              · simp [hc']
+              · simp [hc']
+            · rw [if_neg hp0] at h
+              injection h with _ ho
+              have hEq : CSemParkOutcome.served = .parked := by rw [ho]; exact hout
+              cases hEq
+  · intro hout
+    unfold cSemPark at h
+    by_cases hd : c.destroyed = true
+    · rw [if_pos hd] at h
+      injection h with _ ho
+      have hEq : CSemParkOutcome.refused = .served := by rw [ho]; exact hout
+      cases hEq
+    · rw [if_neg hd] at h
+      have hdf : c.destroyed = false := by cases hcb : c.destroyed <;> simp_all
+      cases hget : cSemNode? c id with
+      | none =>
+          simp only [hget] at h
+          injection h with _ ho
+          have hEq : CSemParkOutcome.refused = .served := by rw [ho]; exact hout
+          cases hEq
+      | some n =>
+          simp only [hget] at h
+          by_cases hnprep : n.state ≠ .preparing
+          · rw [if_pos hnprep] at h
+            injection h with _ ho
+            have hEq : CSemParkOutcome.refused = .served := by rw [ho]; exact hout
+            cases hEq
+          · rw [if_neg hnprep] at h
+            have hprep : n.state = .preparing := by cases hst : n.state <;> simp_all
+            by_cases hp0 : c.permits = 0
+            · rw [if_pos hp0] at h
+              injection h with _ ho
+              have hEq : CSemParkOutcome.parked = .served := by rw [ho]; exact hout
+              cases hEq
+            · rw [if_neg hp0] at h
+              have hpos : 0 < c.permits := by omega
+              have hc' := cSemPark_served_eq h0 hout
+              have hnid := cSemNode?_id hget
+              have hnmem := cSemNode?_mem hget
+              refine ⟨hdf, hpos, ⟨n, rfl, hprep⟩, ?_, ?_, ?_, ?_, ?_, hinv'⟩
+              · simp [hc']
+              · simp [hc']
+              · simp [hc']
+              · simp [hc']
+              · intro n' hn' hid'
+                have hnC : n' ∈ c.nodes := by simpa [hc'] using hn'
+                have hmn : n' = n :=
+                  cNodup_map_id_eq hinv.node_nodup hnC hnmem (by rw [hid', hnid])
+                rw [hmn]
+                exact hprep
+
+theorem cSemAttach_accounting {c c' : CSemState} {id : NodeId} {desc : CWaitDesc}
+    {stored : Bool}
+    (hinv : CSemInv c)
+    (h : cSemAttach c id desc = { state := c', stored := stored }) :
+    (stored = true →
+      c.destroyed = false ∧
+      (∃ n, cSemNode? c id = some n ∧ n.state = .preparing ∧ n.waiter = none) ∧
+      c' = cSemNodeUpdate c id (fun m => { m with waiter := some desc }) ∧
+      CSemInv c') ∧
+    (stored = false →
+      ((cSemNode? c id = none ∧ c' = c) ∨
+        ∃ n, cSemNode? c id = some n ∧
+          c' = cSemNodeUpdate c id
+            (fun m => { m with descriptorDrops := m.descriptorDrops + 1 }) ∧
+          (c.destroyed = true ∨ n.state ≠ .preparing ∨ n.waiter ≠ none) ∧
+          (∀ m ∈ c'.nodes, m.id = id →
+            m.descriptorDrops = n.descriptorDrops + 1)) ∧
+      CSemInv c') := by
+  have hinv' := cSemAttach_inv hinv h
+  unfold cSemAttach at h
+  cases hget : cSemNode? c id with
+  | none =>
+      simp only [hget] at h
+      injection h with hs hst
+      have hc' : c' = c := hs.symm
+      have hstf : stored = false := hst.symm
+      refine ⟨?_, ?_⟩
+      · intro hstt
+        rw [hstt] at hstf
+        cases hstf
+      · intro _
+        exact ⟨Or.inl ⟨rfl, hc'⟩, hinv'⟩
+  | some n =>
+      simp only [hget] at h
+      have hnmem := cSemNode?_mem hget
+      have hnid := cSemNode?_id hget
+      by_cases hcond : c.destroyed = false ∧ n.state = .preparing ∧ n.waiter = none
+      · rw [if_pos hcond] at h
+        injection h with hs hst
+        have hc' : c' = cSemNodeUpdate c id (fun m => { m with waiter := some desc }) :=
+          hs.symm
+        have hstt : stored = true := hst.symm
+        refine ⟨?_, ?_⟩
+        · intro _
+          rcases hcond with ⟨hd, hp, hw⟩
+          exact ⟨hd, ⟨n, rfl, hp, hw⟩, hc', hinv'⟩
+        · intro hstf
+          rw [hstt] at hstf
+          cases hstf
+      · rw [if_neg hcond] at h
+        injection h with hs hst
+        have hc' : c' = cSemNodeUpdate c id
+            (fun m => { m with descriptorDrops := m.descriptorDrops + 1 }) := hs.symm
+        have hstf : stored = false := hst.symm
+        refine ⟨?_, ?_⟩
+        · intro hstt
+          rw [hstf] at hstt
+          cases hstt
+        · intro _
+          refine ⟨Or.inr ⟨n, rfl, hc', ?_, ?_⟩, hinv'⟩
+          · by_cases hd : c.destroyed = true
+            · exact Or.inl hd
+            · have hdf : c.destroyed = false := by
+                cases hcb : c.destroyed with
+                | false => rfl
+                | true => exact absurd hcb hd
+              by_cases hp : n.state = .preparing
+              · have hw : n.waiter ≠ none := by
+                  intro hwn
+                  exact hcond ⟨hdf, hp, hwn⟩
+                exact Or.inr (Or.inr hw)
+              · exact Or.inr (Or.inl hp)
+          · intro m hm hmid
+            rw [hc'] at hm
+            rcases cSemNodeUpdate_mem_iff.mp hm with ⟨m0, hm0, rfl⟩
+            by_cases hmi : m0.id = id
+            · rw [if_pos hmi]
+              have hm0n : m0 = n :=
+                cNodup_map_id_eq hinv.node_nodup hm0 hnmem (by rw [hmi, hnid])
+              rw [hm0n]
+            · rw [if_neg hmi] at hmid
+              exact absurd hmid hmi
+
+theorem cSemCancel_accounting {c c' : CSemState} {id : NodeId}
+    {ret : Option CWaitDesc}
+    (hinv : CSemInv c)
+    (h : cSemCancel c id = { state := c', returned := ret }) :
+    (cSemNode? c id = none → c' = c ∧ ret = none) ∧
+    (∀ n, cSemNode? c id = some n →
+      match n.state with
+      | .preparing =>
+          c' = cSemNodeUpdate c id (fun m => { m with state := .cancelled }) ∧
+            ret = none
+      | .parked =>
+          ret = n.waiter ∧
+            c'.waiters =
+              (if id ∈ c.waiters.nodes then c.waiters.unlink id else c.waiters) ∧
+            (∃ n' ∈ c'.nodes,
+              n'.id = id ∧ n'.state = .cancelled ∧ n'.waiter = none ∧
+              n'.linked = false ∧ n'.ownerLockHeld = false ∧
+              n'.shellRefs = n.shellRefs - 1) ∧
+            CSemInv c'
+      | .taken => c' = c ∧ ret = none
+      | .done => c' = c ∧ ret = none
+      | .cancelled => c' = c ∧ ret = none) ∧
+    CSemInv c' := by
+  have hinv' := cSemCancel_inv hinv h
+  unfold cSemCancel at h
+  cases hget : cSemNode? c id with
+  | none =>
+      simp only [hget] at h
+      injection h with hs hret
+      have hc' : c' = c := hs.symm
+      have hret' : ret = none := hret.symm
+      refine ⟨?_, ?_, hinv'⟩
+      · intro _; exact ⟨hc', hret'⟩
+      · intro n hn
+        cases hn
+  | some n =>
+      simp only [hget] at h
+      have hnmem := cSemNode?_mem hget
+      have hnid := cSemNode?_id hget
+      cases hstate : n.state with
+      | preparing =>
+          simp only [hstate] at h
+          injection h with hs hret
+          have hc' : c' = cSemNodeUpdate c id (fun m => { m with state := .cancelled }) :=
+            hs.symm
+          have hret' : ret = none := hret.symm
+          refine ⟨?_, ?_, hinv'⟩
+          · intro hnone; cases hnone
+          · intro m hm
+            have hmn : m = n := by injection hm with hEq; exact hEq.symm
+            rw [hmn]
+            simp only [hstate]
+            exact ⟨hc', hret'⟩
+      | parked =>
+          simp only [hstate] at h
+          let n' : CNode :=
+            { n with state := .cancelled, waiter := none, linked := false,
+                     ownerLockHeld := false, shellRefs := n.shellRefs - 1 }
+          let waiters' := if id ∈ c.waiters.nodes then c.waiters.unlink id else c.waiters
+          injection h with hs hret
+          have hc' : c' =
+              { c with nodes := c.nodes.map (fun m => if m.id = id then n' else m),
+                       waiters := waiters' } := by
+            simpa [n', waiters'] using hs.symm
+          have hret' : ret = n.waiter := hret.symm
+          refine ⟨?_, ?_, hinv'⟩
+          · intro hnone; cases hnone
+          · intro m hm
+            have hmn : m = n := by injection hm with hEq; exact hEq.symm
+            rw [hmn]
+            simp only [hstate]
+            refine ⟨hret', ?_, ?_, hinv'⟩
+            · rw [hc']
+            · refine ⟨n', ?_, ?_⟩
+              · rw [hc']
+                dsimp only
+                exact List.mem_map.mpr ⟨n, hnmem, by simp [n', hnid]⟩
+              · simp [n', hnid]
+      | taken =>
+          simp only [hstate] at h
+          injection h with hs hret
+          have hc' : c' = c := hs.symm
+          have hret' : ret = none := hret.symm
+          refine ⟨?_, ?_, hinv'⟩
+          · intro hnone; cases hnone
+          · intro m hm
+            have hmn : m = n := by injection hm with hEq; exact hEq.symm
+            rw [hmn]
+            simp only [hstate]
+            exact ⟨hc', hret'⟩
+      | done =>
+          simp only [hstate] at h
+          injection h with hs hret
+          have hc' : c' = c := hs.symm
+          have hret' : ret = none := hret.symm
+          refine ⟨?_, ?_, hinv'⟩
+          · intro hnone; cases hnone
+          · intro m hm
+            have hmn : m = n := by injection hm with hEq; exact hEq.symm
+            rw [hmn]
+            simp only [hstate]
+            exact ⟨hc', hret'⟩
+      | cancelled =>
+          simp only [hstate] at h
+          injection h with hs hret
+          have hc' : c' = c := hs.symm
+          have hret' : ret = none := hret.symm
+          refine ⟨?_, ?_, hinv'⟩
+          · intro hnone; cases hnone
+          · intro m hm
+            have hmn : m = n := by injection hm with hEq; exact hEq.symm
+            rw [hmn]
+            simp only [hstate]
+            exact ⟨hc', hret'⟩
+
+theorem cSemNodeDestroy_preserves {c : CSemState} {id : NodeId}
+    (hinv : CSemInv c) :
+    CSemInv (cSemNodeDestroy c id) ∧
+    cSemNodeDestroy (cSemNodeDestroy c id) id = cSemNodeDestroy c id :=
+  ⟨cSemNodeDestroy_inv hinv, cSemNodeDestroy_idem c id⟩
+
+theorem cSemDestroy_idempotent_drains_once {c : CSemState} (hinv : CSemInv c) :
+    CSemInv (cSemDestroy c) ∧
+    cSemDestroy (cSemDestroy c) = cSemDestroy c ∧
+    (cSemDestroy c).destroyed = true ∧
+    (cSemDestroy c).permits = 0 ∧
+    (cSemDestroy c).waiters.nodes = [] ∧
+    (c.destroyed = true → cSemDestroy c = c) ∧
+    (c.destroyed = false → ∀ n ∈ c.nodes, n.id ∈ c.waiters.nodes →
+      ∃ n' ∈ (cSemDestroy c).nodes,
+        n'.id = n.id ∧ n'.state = .done ∧ n'.waiter = none ∧
+        n'.detachedWaiter = none ∧ n'.linked = false ∧
+        n'.shellRefs = n.shellRefs - 1 ∧
+        n'.descriptorDrops = n.descriptorDrops +
+          (if n.waiter.isSome then 1 else 0)) := by
+  have hinvD := cSemDestroy_inv hinv
+  by_cases hd : c.destroyed = true
+  · have hdest : cSemDestroy c = c := by
+      unfold cSemDestroy
+      rw [if_pos hd]
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · rw [hdest]; exact hinv
+    · rw [hdest, hdest]
+    · rw [hdest]; exact hd
+    · rw [hdest]; exact hinv.destroyed_permits_zero hd
+    · rw [hdest]; exact (hinv.destroyed_waiters_empty hd).1
+    · intro _; exact hdest
+    · intro hdf; rw [hd] at hdf; cases hdf
+  · have hdf : c.destroyed = false := by cases hcb : c.destroyed <;> simp_all
+    let d : CSemState :=
+      { c with destroyed := true, permits := 0,
+               waiters := c.waiters.empty,
+               nodes := c.nodes.map (fun n =>
+                 if n.id ∈ c.waiters.nodes then
+                   { n with state := .done, waiter := none, detachedWaiter := none,
+                            linked := false, ownerLockHeld := false,
+                            shellRefs := n.shellRefs - 1,
+                            descriptorDrops := n.descriptorDrops +
+                              (if n.waiter.isSome then 1 else 0) }
+                 else n) }
+    have hdest : cSemDestroy c = d := by
+      unfold cSemDestroy
+      rw [if_neg hd]
+    have hdestD : cSemDestroy d = d := by
+      unfold cSemDestroy
+      rw [if_pos (show d.destroyed = true from rfl)]
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · exact hinvD
+    · rw [hdest]
+      exact hdestD
+    · rw [hdest]
+    · rw [hdest]
+    · rw [hdest]
+      simp [d, CWaiterList.empty]
+    · intro hdt; exact absurd hdt hd
+    · intro _ n hn hmem
+      let n' : CNode :=
+        { n with state := .done, waiter := none, detachedWaiter := none,
+                 linked := false, ownerLockHeld := false,
+                 shellRefs := n.shellRefs - 1,
+                 descriptorDrops := n.descriptorDrops +
+                   (if n.waiter.isSome then 1 else 0) }
+      have hmem' : n' ∈ (cSemDestroy c).nodes := by
+        rw [hdest]
+        dsimp only [d]
+        exact List.mem_map.mpr ⟨n, hn, by simp [n', hmem]⟩
+      refine ⟨n', hmem', ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> simp [n']
+
+theorem cSemPermitRepr_roundtrip (n : Nat) :
+    cSemPermitToNat (cSemPermitRepr n) = n :=
+  cSemPermitRepr_roundtrip_aux n
+
+theorem cSemFullWidth_carry_borrow_witness :
+    cSemGoodFullWidth.permits = 2 ^ 64 ∧
+    cSemPermitRepr cSemGoodFullWidth.permits = { fast := 0, limbs := [1] } ∧
+    cSemGoodFullWidth.ghost.initialPermits = 2 ^ 64 - 1 ∧
+    cSemGoodFullWidth.ghost.released = 1 ∧
+    (cSemTryAcquire cSemGoodFullWidth).ok = true ∧
+    (cSemTryAcquire cSemGoodFullWidth).state.permits = 2 ^ 64 - 1 ∧
+    cSemPermitRepr (cSemTryAcquire cSemGoodFullWidth).state.permits =
+      { fast := 2 ^ 64 - 1, limbs := [] } ∧
+    (cSemRelease (cSemNew (2 ^ 64 - 1))).state.permits = 2 ^ 64 ∧
+    cSemPermitRepr (cSemRelease (cSemNew (2 ^ 64 - 1))).state.permits =
+      { fast := 0, limbs := [1] } ∧
+    cSemPermitRepr (2 ^ 64 + 1) = { fast := 1, limbs := [1] } := by
+  decide
+
+theorem cSem_initial_project (permits : Nat) :
+    cSemProject (cSemNew permits) = SemState.initial permits := by
+  rfl
+
+theorem cSemProject_inv {c : CSemState} (hinv : CSemInv c) (hlive : cSemLive c) :
+    SemInv (cSemProject c) := by
+  have hdf : c.destroyed = false := by simpa [cSemLive] using hlive
+  exact ⟨by simpa [cSemProject] using hinv.permit_conservation hdf⟩
+
+private theorem cSemDestroy_always_destroyed (c : CSemState) :
+    (cSemDestroy c).destroyed = true := by
+  unfold cSemDestroy
+  by_cases hd : c.destroyed = true
+  · rw [if_pos hd]
+    exact hd
+  · rw [if_neg hd]
+
+private theorem cSemStep_eq_apply {op : CSemOp} {c c' : CSemState}
+    (hstep : CSemStep op c c') : c' = cSemApplyOp c op := by
+  cases hstep with
+  | @nodeNew c c' id h =>
+      dsimp only [cSemApplyOp]
+      unfold cSemNodeNew at h
+      cases hget : cSemNode? c id with
+      | some n => simp [hget] at h
+      | none =>
+          simp only [hget] at h
+          injection h with hs
+          rw [hs.symm]
+          simp [cSemNodeNew, hget]
+  | @nodeDestroy c c' id h =>
+      dsimp only [cSemApplyOp]
+      exact h
+  | @tryAcquire c c' ok h =>
+      dsimp only [cSemApplyOp]
+      rw [h]
+  | @tryAcquireLocked c c' ok h =>
+      dsimp only [cSemApplyOp]
+      rw [h]
+  | @release c c' wakes h =>
+      dsimp only [cSemApplyOp]
+      rw [h]
+  | @park c c' id outcome h =>
+      dsimp only [cSemApplyOp]
+      rw [h]
+  | @attach c c' id desc stored h =>
+      dsimp only [cSemApplyOp]
+      rw [h]
+  | @cancel c c' id ret h =>
+      dsimp only [cSemApplyOp]
+      rw [h]
+  | @destroy c c' h =>
+      dsimp only [cSemApplyOp]
+      exact h
+
+private theorem cSemApplyOp_destroyed_of_ne_destroy (c : CSemState) (op : CSemOp)
+    (h : op ≠ .destroy) : (cSemApplyOp c op).destroyed = c.destroyed := by
+  cases op with
+  | nodeNew id =>
+      dsimp only [cSemApplyOp]
+      unfold cSemNodeNew
+      cases hget : cSemNode? c id <;> simp [hget]
+  | nodeDestroy id =>
+      dsimp only [cSemApplyOp]
+      unfold cSemNodeDestroy
+      cases hget : cSemNode? c id <;> rfl
+  | tryAcquire =>
+      dsimp only [cSemApplyOp]
+      unfold cSemTryAcquire
+      by_cases hd : c.destroyed = true <;> by_cases hp : c.permits = 0 <;> simp [hd, hp]
+  | tryAcquireLocked =>
+      dsimp only [cSemApplyOp]
+      unfold cSemTryAcquireLocked
+      by_cases hd : c.destroyed = true <;> by_cases hp : c.permits = 0 <;> simp [hd, hp]
+  | release =>
+      dsimp only [cSemApplyOp]
+      unfold cSemRelease
+      by_cases hd : c.destroyed = true <;> simp [hd]
+  | park id =>
+      dsimp only [cSemApplyOp]
+      unfold cSemPark
+      by_cases hd : c.destroyed = true
+      · simp [hd]
+      · rw [if_neg hd]
+        cases hget : cSemNode? c id with
+        | none => simp [hget]
+        | some n =>
+            simp only [hget]
+            by_cases hn : n.state ≠ .preparing
+            · simp [hn]
+            · simp only [if_neg hn]
+              by_cases hp : c.permits = 0
+              · simp [hp]
+              · simp [hp]
+  | attach id desc =>
+      dsimp only [cSemApplyOp]
+      unfold cSemAttach
+      cases hget : cSemNode? c id with
+      | none => simp [hget]
+      | some n =>
+          simp only [hget]
+          by_cases hcond : c.destroyed = false ∧ n.state = .preparing ∧ n.waiter = none
+          · simp [hcond, cSemNodeUpdate]
+          · simp [hcond, cSemNodeUpdate]
+  | cancel id =>
+      dsimp only [cSemApplyOp]
+      unfold cSemCancel
+      cases hget : cSemNode? c id with
+      | none => simp [hget]
+      | some n =>
+          simp only [hget]
+          cases hstate : n.state <;> simp [hstate, cSemNodeUpdate]
+  | destroy =>
+      exact absurd rfl h
+
+private theorem cSemStep_live_prev {op : CSemOp} {c c' : CSemState}
+    (hstep : CSemStep op c c') (hlive : cSemLive c') : cSemLive c := by
+  have hdf' : c'.destroyed = false := by simpa [cSemLive] using hlive
+  by_cases hdop : op = .destroy
+  · subst op
+    cases hstep with
+    | destroy h =>
+        rw [h] at hdf'
+        have hdt : (cSemDestroy c).destroyed = true := cSemDestroy_always_destroyed c
+        rw [hdt] at hdf'
+        cases hdf'
+  · have hc' := cSemStep_eq_apply hstep
+    rw [hc'] at hdf'
+    rw [cSemApplyOp_destroyed_of_ne_destroy c op hdop] at hdf'
+    simpa [cSemLive] using hdf'
+
+theorem cSem_step_refines {op : CSemOp} {c c' : CSemState}
+    (hinv : CSemInv c) (hlive : cSemLive c) (hnd : op ≠ .destroy)
+    (hstep : CSemStep op c c') :
+    CSemInv c' ∧
+    (match op with
+      | .tryAcquire =>
+          cSemProject c' = (SemState.acquire (cSemProject c)).1 ∧
+            (cSemTryAcquire c).ok = (SemState.acquire (cSemProject c)).2
+      | .tryAcquireLocked =>
+          cSemProject c' = (SemState.acquire (cSemProject c)).1 ∧
+            (cSemTryAcquireLocked c).ok = (SemState.acquire (cSemProject c)).2
+      | .release =>
+          cSemProject c' = SemState.release (cSemProject c)
+      | .nodeNew _ | .nodeDestroy _ | .attach _ _ | .cancel _ =>
+          cSemProject c' = cSemProject c
+      | .park id =>
+          match (cSemPark c id).outcome with
+          | .served =>
+              cSemProject c' = (SemState.acquire (cSemProject c)).1 ∧
+                (SemState.acquire (cSemProject c)).2 = true
+          | .parked => cSemProject c' = cSemProject c
+          | .refused => cSemProject c' = cSemProject c
+      | .destroy => False) := by
+  have hdf : c.destroyed = false := by simpa [cSemLive] using hlive
+  cases hstep with
+  | @nodeNew c c' id hnew =>
+      dsimp only
+      have hinv' := cSemNodeNew_inv hinv hnew
+      refine ⟨hinv', ?_⟩
+      unfold cSemNodeNew at hnew
+      cases hget : cSemNode? c id with
+      | some n => simp [hget] at hnew
+      | none =>
+          simp only [hget] at hnew
+          injection hnew with hs
+          rw [hs.symm]
+          unfold cSemProject
+          rfl
+  | @nodeDestroy c c' id h =>
+      dsimp only
+      have hc' : c' = cSemNodeDestroy c id := h
+      rw [hc']
+      refine ⟨cSemNodeDestroy_inv hinv, ?_⟩
+      unfold cSemProject cSemNodeDestroy
+      cases hget : cSemNode? c id <;> rfl
+  | @tryAcquire c c' ok h =>
+      dsimp only
+      have hinv' := cSemTryAcquire_inv hinv h
+      have hacc := cSemTryAcquire_accounting hinv h
+      refine ⟨hinv', ?_⟩
+      by_cases hp : c.permits = 0
+      · have hzero := hacc.2.1 hdf hp
+        have hc' : c' = { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } } :=
+          hzero.1
+        have hok : ok = false := hzero.2.1
+        refine ⟨?_, ?_⟩
+        · rw [hc']
+          unfold cSemProject SemState.acquire
+          simp [hp]
+        · have hokEq : (cSemTryAcquire c).ok = ok := by rw [h]
+          rw [hokEq, hok]
+          unfold cSemProject SemState.acquire
+          simp [hp]
+      · have hpos : 0 < c.permits := by omega
+        have hposAcc := hacc.2.2 hdf hpos
+        have hc' : c' = { c with permits := c.permits - 1,
+                                  ghost := { c.ghost with acquired := c.ghost.acquired + 1 } } := by
+          unfold cSemTryAcquire at h
+          rw [if_neg (by rw [hdf]; decide)] at h
+          rw [if_neg hp] at h
+          injection h with hs _
+          exact hs.symm
+        have hok : ok = true := hposAcc.1
+        refine ⟨?_, ?_⟩
+        · rw [hc']
+          unfold cSemProject SemState.acquire
+          simp [hpos]
+        · have hokEq : (cSemTryAcquire c).ok = ok := by rw [h]
+          rw [hokEq, hok]
+          unfold cSemProject SemState.acquire
+          simp [hpos]
+  | @tryAcquireLocked c c' ok h =>
+      dsimp only
+      have hinv' := cSemTryAcquireLocked_inv hinv h
+      have hacc := cSemTryAcquireLocked_accounting hinv h
+      refine ⟨hinv', ?_⟩
+      by_cases hp : c.permits = 0
+      · have hzero := hacc.2.1 hdf hp
+        have hc' : c' = { c with ghost := { c.ghost with blocked := c.ghost.blocked + 1 } } :=
+          hzero.1
+        have hok : ok = false := hzero.2.1
+        refine ⟨?_, ?_⟩
+        · rw [hc']
+          unfold cSemProject SemState.acquire
+          simp [hp]
+        · have hokEq : (cSemTryAcquireLocked c).ok = ok := by rw [h]
+          rw [hokEq, hok]
+          unfold cSemProject SemState.acquire
+          simp [hp]
+      · have hpos : 0 < c.permits := by omega
+        have hposAcc := hacc.2.2 hdf hpos
+        have hc' : c' = { c with permits := c.permits - 1,
+                                  ghost := { c.ghost with acquired := c.ghost.acquired + 1 } } := by
+          unfold cSemTryAcquireLocked at h
+          rw [if_neg (by rw [hdf]; decide)] at h
+          rw [if_neg hp] at h
+          injection h with hs _
+          exact hs.symm
+        have hok : ok = true := hposAcc.1
+        refine ⟨?_, ?_⟩
+        · rw [hc']
+          unfold cSemProject SemState.acquire
+          simp [hpos]
+        · have hokEq : (cSemTryAcquireLocked c).ok = ok := by rw [h]
+          rw [hokEq, hok]
+          unfold cSemProject SemState.acquire
+          simp [hpos]
+  | @release c c' wakes h =>
+      dsimp only
+      have hinv' := cSemRelease_inv hinv h
+      refine ⟨hinv', ?_⟩
+      have hc' : c' = { c with permits := c.permits + 1,
+                               waiters := c.waiters.empty,
+                               nodes := c.nodes.map (fun n =>
+                                 if n.id ∈ c.waiters.nodes then cSemDetachWaiterNode n else n),
+                               ghost := { c.ghost with released := c.ghost.released + 1 } } := by
+        unfold cSemRelease at h
+        rw [if_neg (by rw [hdf]; decide)] at h
+        dsimp only at h
+        injection h with hs _
+        exact hs.symm
+      rw [hc']
+      unfold cSemProject SemState.release
+      rfl
+  | @attach c c' id desc stored h =>
+      dsimp only
+      have hinv' := cSemAttach_inv hinv h
+      refine ⟨hinv', ?_⟩
+      unfold cSemAttach at h
+      cases hget : cSemNode? c id with
+      | none =>
+          simp only [hget] at h
+          injection h with hs _
+          rw [hs.symm]
+      | some n =>
+          simp only [hget] at h
+          by_cases hcond : c.destroyed = false ∧ n.state = .preparing ∧ n.waiter = none
+          · rw [if_pos hcond] at h
+            injection h with hs _
+            rw [hs.symm]
+            unfold cSemProject cSemNodeUpdate
+            rfl
+          · rw [if_neg hcond] at h
+            injection h with hs _
+            rw [hs.symm]
+            unfold cSemProject cSemNodeUpdate
+            rfl
+  | @cancel c c' id ret h =>
+      dsimp only
+      have hinv' := cSemCancel_inv hinv h
+      refine ⟨hinv', ?_⟩
+      unfold cSemCancel at h
+      cases hget : cSemNode? c id with
+      | none =>
+          simp only [hget] at h
+          injection h with hs _
+          rw [hs.symm]
+      | some n =>
+          simp only [hget] at h
+          cases hstate : n.state with
+          | preparing =>
+              simp only [hstate] at h
+              injection h with hs _
+              rw [hs.symm]
+              unfold cSemProject cSemNodeUpdate
+              rfl
+          | parked =>
+              simp only [hstate] at h
+              injection h with hs _
+              rw [hs.symm]
+              unfold cSemProject
+              rfl
+          | taken =>
+              simp only [hstate] at h
+              injection h with hs _
+              rw [hs.symm]
+          | done =>
+              simp only [hstate] at h
+              injection h with hs _
+              rw [hs.symm]
+          | cancelled =>
+              simp only [hstate] at h
+              injection h with hs _
+              rw [hs.symm]
+  | @park c c' id outcome h =>
+      dsimp only
+      have hinv' := cSemPark_inv hinv h
+      have hacc := cSemPark_accounting hinv h
+      have houtval : (cSemPark c id).outcome = outcome := by rw [h]
+      refine ⟨hinv', ?_⟩
+      rw [houtval]
+      cases outcome with
+      | served =>
+          dsimp only
+          have hserved := hacc.2.2 rfl
+          have hpos : 0 < c.permits := hserved.2.1
+          have hc' := cSemPark_served_eq h rfl
+          refine ⟨?_, ?_⟩
+          · rw [hc']
+            unfold cSemProject SemState.acquire
+            simp [hpos]
+          · unfold cSemProject SemState.acquire
+            simp [hpos]
+      | parked =>
+          dsimp only
+          have hc' := cSemPark_parked_eq h rfl
+          rw [hc']
+          unfold cSemProject
+          rfl
+      | refused =>
+          dsimp only
+          have href := hacc.1 rfl
+          rw [href.1]
+  | @destroy c c' h =>
+      exact (hnd rfl).elim
+
+theorem cSem_reachable_refines {c : CSemState} (hreach : CSemReachable c)
+    (hlive : cSemLive c) : SemReachable (cSemProject c) := by
+  revert hlive
+  induction hreach with
+  | init permits =>
+      intro _
+      rw [cSem_initial_project]
+      exact SemReachable.init permits
+  | @step op c0 c1 hprev hstep ih =>
+      intro hlive1
+      have hlive0 : cSemLive c0 := cSemStep_live_prev hstep hlive1
+      have hreachProj : SemReachable (cSemProject c0) := ih hlive0
+      have hinv0 : CSemInv c0 := cSemReachable_inv hprev
+      have hnd : op ≠ .destroy := by
+        intro hEq
+        have hdf1 : c1.destroyed = false := by simpa [cSemLive] using hlive1
+        have hc' := cSemStep_eq_apply hstep
+        rw [hc', hEq] at hdf1
+        have hdt : (cSemApplyOp c0 .destroy).destroyed = true :=
+          cSemDestroy_always_destroyed c0
+        rw [hdt] at hdf1
+        cases hdf1
+      have hstepRef := cSem_step_refines hinv0 hlive0 hnd hstep
+      have hinv1 := hstepRef.1
+      have hmatch := hstepRef.2
+      cases op with
+      | tryAcquire =>
+          dsimp only at hmatch
+          rw [hmatch.1]
+          exact SemReachable.acquire hreachProj
+      | tryAcquireLocked =>
+          dsimp only at hmatch
+          rw [hmatch.1]
+          exact SemReachable.acquire hreachProj
+      | release =>
+          dsimp only at hmatch
+          rw [hmatch]
+          exact SemReachable.release hreachProj
+      | nodeNew id =>
+          dsimp only at hmatch
+          rw [hmatch]
+          exact hreachProj
+      | nodeDestroy id =>
+          dsimp only at hmatch
+          rw [hmatch]
+          exact hreachProj
+      | attach id desc =>
+          dsimp only at hmatch
+          rw [hmatch]
+          exact hreachProj
+      | cancel id =>
+          dsimp only at hmatch
+          rw [hmatch]
+          exact hreachProj
+      | park id =>
+          dsimp only at hmatch
+          cases hout : (cSemPark c0 id).outcome with
+          | served =>
+              have hm := hmatch
+              rw [hout] at hm
+              dsimp only at hm
+              rw [hm.1]
+              exact SemReachable.acquire hreachProj
+          | parked =>
+              have hm := hmatch
+              rw [hout] at hm
+              dsimp only at hm
+              rw [hm]
+              exact hreachProj
+          | refused =>
+              have hm := hmatch
+              rw [hout] at hm
+              dsimp only at hm
+              rw [hm]
+              exact hreachProj
+      | destroy =>
+          exact absurd rfl hnd
+
+private theorem cSemGoodEmpty_reachable : CSemReachable cSemGoodEmpty := by
+  change CSemReachable (cSemNew 0)
+  exact CSemReachable.init 0
+
+private theorem cSemGoodAcquired_reachable : CSemReachable cSemGoodAcquired := by
+  let c1 := cSemRun (cSemNew 1) [.tryAcquire]
+  have hs : CSemStep .tryAcquire (cSemNew 1) c1 :=
+    CSemStep.tryAcquire (ok := true) (by
+      dsimp only [c1, cSemRun, cSemApplyOp, cSemTryAcquire]
+      decide)
+  have r := CSemReachable.step (CSemReachable.init 1) hs
+  change CSemReachable c1
+  exact r
+
+private theorem cSemGoodParked_reachable : CSemReachable cSemGoodParked := by
+  let c0 := cSemNew 0
+  let c1 := cSemRun c0 [.nodeNew (NodeId.mk 0)]
+  let c2 := cSemRun c0 [.nodeNew (NodeId.mk 0),
+                        .attach (NodeId.mk 0) (cSemDesc 0)]
+  let c3 := cSemRun c0 [.nodeNew (NodeId.mk 0),
+                        .attach (NodeId.mk 0) (cSemDesc 0),
+                        .park (NodeId.mk 0)]
+  have hs1 : CSemStep (.nodeNew (NodeId.mk 0)) c0 c1 := by
+    apply CSemStep.nodeNew
+    dsimp only [c0, c1, cSemRun, cSemApplyOp, cSemNodeNew]
+    decide
+  have hs2 : CSemStep (.attach (NodeId.mk 0) (cSemDesc 0)) c1 c2 := by
+    apply CSemStep.attach (stored := true)
+    dsimp only [c1, c2, cSemRun, cSemApplyOp]
+    decide
+  have hs3 : CSemStep (.park (NodeId.mk 0)) c2 c3 := by
+    apply CSemStep.park (outcome := .parked)
+    dsimp only [c2, c3, cSemRun, cSemApplyOp]
+    decide
+  have r1 := CSemReachable.step (CSemReachable.init 0) hs1
+  have r2 := CSemReachable.step r1 hs2
+  have r3 := CSemReachable.step r2 hs3
+  change CSemReachable c3
+  exact r3
+
+private theorem cSemGoodServedPark_reachable : CSemReachable cSemGoodServedPark := by
+  let c0 := cSemNew 1
+  let c1 := cSemRun c0 [.nodeNew (NodeId.mk 0)]
+  let c2 := cSemRun c0 [.nodeNew (NodeId.mk 0),
+                        .attach (NodeId.mk 0) (cSemDesc 0)]
+  let c3 := cSemRun c0 [.nodeNew (NodeId.mk 0),
+                        .attach (NodeId.mk 0) (cSemDesc 0),
+                        .park (NodeId.mk 0)]
+  have hs1 : CSemStep (.nodeNew (NodeId.mk 0)) c0 c1 := by
+    apply CSemStep.nodeNew
+    dsimp only [c0, c1, cSemRun, cSemApplyOp, cSemNodeNew]
+    decide
+  have hs2 : CSemStep (.attach (NodeId.mk 0) (cSemDesc 0)) c1 c2 := by
+    apply CSemStep.attach (stored := true)
+    dsimp only [c1, c2, cSemRun, cSemApplyOp]
+    decide
+  have hs3 : CSemStep (.park (NodeId.mk 0)) c2 c3 := by
+    apply CSemStep.park (outcome := .served)
+    dsimp only [c2, c3, cSemRun, cSemApplyOp]
+    decide
+  have r1 := CSemReachable.step (CSemReachable.init 1) hs1
+  have r2 := CSemReachable.step r1 hs2
+  have r3 := CSemReachable.step r2 hs3
+  change CSemReachable c3
+  exact r3
+
+private theorem cSemGoodReleasedWake_reachable : CSemReachable cSemGoodReleasedWake := by
+  have hs : CSemStep .release cSemGoodParked cSemGoodReleasedWake :=
+    CSemStep.release (wakes := cSemReleaseWakes cSemGoodParked) (by
+      dsimp only [cSemGoodReleasedWake, cSemGoodParked, cSemRun, cSemApplyOp]
+      decide)
+  exact CSemReachable.step cSemGoodParked_reachable hs
+
+private theorem cSemGoodDestroyed_reachable : CSemReachable cSemGoodDestroyed := by
+  have hs : CSemStep .destroy cSemGoodParked cSemGoodDestroyed :=
+    CSemStep.destroy (by
+      dsimp only [cSemGoodDestroyed, cSemGoodParked, cSemRun, cSemApplyOp])
+  exact CSemReachable.step cSemGoodParked_reachable hs
+
+private theorem cSemGoodFullWidth_reachable : CSemReachable cSemGoodFullWidth := by
+  let c0 := cSemNew (2 ^ 64 - 1)
+  let c1 := cSemRun c0 [.release]
+  have hs : CSemStep .release c0 c1 :=
+    CSemStep.release (wakes := cSemReleaseWakes c0) (by
+      dsimp only [c0, c1, cSemRun, cSemApplyOp]
+      decide)
+  change CSemReachable c1
+  exact CSemReachable.step (CSemReachable.init (2 ^ 64 - 1)) hs
+
+private theorem cSemGoodMutexIdle_reachable : CSemReachable cSemGoodMutexIdle := by
+  change CSemReachable (cSemNew 1)
+  exact CSemReachable.init 1
+
+private theorem cSemGoodMutexHeld_reachable : CSemReachable cSemGoodMutexHeld := by
+  change CSemReachable cSemGoodAcquired
+  exact cSemGoodAcquired_reachable
+
+private theorem cSemGoodMutexMatched_reachable : CSemReachable cSemGoodMutexMatched := by
+  let c0 := cSemNew 1
+  let c1 := cSemRun c0 [.tryAcquire]
+  let c2 := cSemRun c0 [.tryAcquire, .release]
+  have hs1 : CSemStep .tryAcquire c0 c1 :=
+    CSemStep.tryAcquire (ok := true) (by
+      dsimp only [c0, c1, cSemRun, cSemApplyOp, cSemTryAcquire]
+      decide)
+  have hs2 : CSemStep .release c1 c2 :=
+    CSemStep.release (wakes := cSemReleaseWakes c1) (by
+      dsimp only [c1, c2, cSemRun, cSemApplyOp]
+      decide)
+  have r1 := CSemReachable.step (CSemReachable.init 1) hs1
+  have r2 := CSemReachable.step r1 hs2
+  change CSemReachable c2
+  exact r2
+
+private theorem cSemGoodMutexUnmatchedRelease_reachable :
+    CSemReachable cSemGoodMutexUnmatchedRelease := by
+  let c0 := cSemNew 1
+  let c1 := cSemRun c0 [.release]
+  have hs : CSemStep .release c0 c1 :=
+    CSemStep.release (wakes := cSemReleaseWakes c0) (by
+      dsimp only [c0, c1, cSemRun, cSemApplyOp]
+      decide)
+  change CSemReachable c1
+  exact CSemReachable.step (CSemReachable.init 1) hs
+
+private theorem cSemGoodMutexUnmatchedTwoAcquires_reachable :
+    CSemReachable cSemGoodMutexUnmatchedTwoAcquires := by
+  let c0 := cSemNew 1
+  let c1 := cSemRun c0 [.release]
+  let c2 := cSemRun c0 [.release, .tryAcquire]
+  let c3 := cSemRun c0 [.release, .tryAcquire, .tryAcquire]
+  have hs1 : CSemStep .release c0 c1 :=
+    CSemStep.release (wakes := cSemReleaseWakes c0) (by
+      dsimp only [c0, c1, cSemRun, cSemApplyOp]
+      decide)
+  have hs2 : CSemStep .tryAcquire c1 c2 :=
+    CSemStep.tryAcquire (ok := true) (by
+      dsimp only [c1, c2, cSemRun, cSemApplyOp, cSemTryAcquire]
+      decide)
+  have hs3 : CSemStep .tryAcquire c2 c3 :=
+    CSemStep.tryAcquire (ok := true) (by
+      dsimp only [c2, c3, cSemRun, cSemApplyOp, cSemTryAcquire]
+      decide)
+  have r1 := CSemReachable.step (CSemReachable.init 1) hs1
+  have r2 := CSemReachable.step r1 hs2
+  have r3 := CSemReachable.step r2 hs3
+  change CSemReachable c3
+  exact r3
+
+theorem cSemMutex_net_count_bound {c : CSemState}
+    (hreach : CSemReachable c) (hslice : cSemMutexSlice c)
+    (hmatched : c.ghost.released ≤ c.ghost.acquired) :
+    c.permits ≤ 1 ∧ cSemOutstanding c ≤ 1 ∧
+      (cSemProject c).permits ≤ 1 ∧ (cSemProject c).outstanding ≤ 1 := by
+  have hinv := cSemReachable_inv hreach
+  have hcons := hinv.permit_conservation hslice.2
+  have hone : c.ghost.initialPermits = 1 := hslice.1
+  unfold cSemOutstanding cSemProject SemState.outstanding
+  dsimp only
+  omega
+
+theorem cSemMutex_matched_witness :
+    CSemReachable cSemGoodMutexMatched ∧
+    cSemMutexSlice cSemGoodMutexMatched ∧
+    CSemInv cSemGoodMutexMatched ∧
+    cSemGoodMutexMatched.permits = 1 ∧
+    cSemGoodMutexMatched.ghost.acquired = 1 ∧
+    cSemGoodMutexMatched.ghost.released = 1 ∧
+    cSemOutstanding cSemGoodMutexMatched = 0 := by
+  have hreach := cSemGoodMutexMatched_reachable
+  have hinv := cSemReachable_inv hreach
+  refine ⟨hreach, ?_, hinv, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem cSemMutex_unmatched_release_witness :
+    CSemReachable cSemGoodMutexUnmatchedRelease ∧
+    cSemMutexSlice cSemGoodMutexUnmatchedRelease ∧
+    CSemInv cSemGoodMutexUnmatchedRelease ∧
+    cSemGoodMutexUnmatchedRelease.permits = 2 ∧
+    cSemGoodMutexUnmatchedRelease.ghost.acquired = 0 ∧
+    cSemGoodMutexUnmatchedRelease.ghost.released = 1 ∧
+    ¬ (cSemGoodMutexUnmatchedRelease.permits ≤ 1) := by
+  have hreach := cSemGoodMutexUnmatchedRelease_reachable
+  have hinv := cSemReachable_inv hreach
+  refine ⟨hreach, ?_, hinv, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem cSemMutex_unmatched_release_two_acquires_witness :
+    CSemReachable cSemGoodMutexUnmatchedTwoAcquires ∧
+    cSemMutexSlice cSemGoodMutexUnmatchedTwoAcquires ∧
+    CSemInv cSemGoodMutexUnmatchedTwoAcquires ∧
+    cSemGoodMutexUnmatchedTwoAcquires.permits = 0 ∧
+    cSemGoodMutexUnmatchedTwoAcquires.ghost.acquired = 2 ∧
+    cSemGoodMutexUnmatchedTwoAcquires.ghost.released = 1 ∧
+    cSemOutstanding cSemGoodMutexUnmatchedTwoAcquires = 1 := by
+  have hreach := cSemGoodMutexUnmatchedTwoAcquires_reachable
+  have hinv := cSemReachable_inv hreach
+  refine ⟨hreach, ?_, hinv, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem cSemGoodStates_reachable_and_inv :
+    CSemReachable cSemGoodEmpty ∧ CSemInv cSemGoodEmpty ∧
+    CSemReachable cSemGoodAcquired ∧ CSemInv cSemGoodAcquired ∧
+    CSemReachable cSemGoodParked ∧ CSemInv cSemGoodParked ∧
+    CSemReachable cSemGoodServedPark ∧ CSemInv cSemGoodServedPark ∧
+    CSemReachable cSemGoodReleasedWake ∧ CSemInv cSemGoodReleasedWake ∧
+    CSemReachable cSemGoodDestroyed ∧ CSemInv cSemGoodDestroyed ∧
+    CSemReachable cSemGoodFullWidth ∧ CSemInv cSemGoodFullWidth ∧
+    CSemReachable cSemGoodMutexIdle ∧ CSemInv cSemGoodMutexIdle ∧
+    CSemReachable cSemGoodMutexHeld ∧ CSemInv cSemGoodMutexHeld ∧
+    CSemReachable cSemGoodMutexMatched ∧ CSemInv cSemGoodMutexMatched ∧
+    CSemReachable cSemGoodMutexUnmatchedRelease ∧
+      CSemInv cSemGoodMutexUnmatchedRelease ∧
+    CSemReachable cSemGoodMutexUnmatchedTwoAcquires ∧
+      CSemInv cSemGoodMutexUnmatchedTwoAcquires := by
+  exact ⟨cSemGoodEmpty_reachable, cSemReachable_inv cSemGoodEmpty_reachable,
+    cSemGoodAcquired_reachable, cSemReachable_inv cSemGoodAcquired_reachable,
+    cSemGoodParked_reachable, cSemReachable_inv cSemGoodParked_reachable,
+    cSemGoodServedPark_reachable, cSemReachable_inv cSemGoodServedPark_reachable,
+    cSemGoodReleasedWake_reachable, cSemReachable_inv cSemGoodReleasedWake_reachable,
+    cSemGoodDestroyed_reachable, cSemReachable_inv cSemGoodDestroyed_reachable,
+    cSemGoodFullWidth_reachable, cSemReachable_inv cSemGoodFullWidth_reachable,
+    cSemGoodMutexIdle_reachable, cSemReachable_inv cSemGoodMutexIdle_reachable,
+    cSemGoodMutexHeld_reachable, cSemReachable_inv cSemGoodMutexHeld_reachable,
+    cSemGoodMutexMatched_reachable, cSemReachable_inv cSemGoodMutexMatched_reachable,
+    cSemGoodMutexUnmatchedRelease_reachable,
+      cSemReachable_inv cSemGoodMutexUnmatchedRelease_reachable,
+    cSemGoodMutexUnmatchedTwoAcquires_reachable,
+      cSemReachable_inv cSemGoodMutexUnmatchedTwoAcquires_reachable⟩
+
+theorem cSemGoodState_shapes :
+    cSemGoodEmpty.destroyed = false ∧ cSemGoodEmpty.permits = 0 ∧
+    cSemGoodAcquired.permits = 0 ∧ cSemGoodAcquired.ghost.acquired = 1 ∧
+    cSemGoodParked.permits = 0 ∧ cSemGoodParked.waiters.kind = .waiters ∧
+    cSemGoodParked.waiters.nodes = [NodeId.mk 0] ∧
+    (∃ n ∈ cSemGoodParked.nodes,
+      n.id = NodeId.mk 0 ∧ n.state = .parked ∧ n.linked = true ∧
+      n.ownerLockHeld = true ∧ n.shellRefs = 2 ∧
+      n.waiter = some (cSemDesc 0)) ∧
+    cSemGoodServedPark.permits = 0 ∧ cSemGoodServedPark.ghost.acquired = 1 ∧
+    (∃ n ∈ cSemGoodServedPark.nodes,
+      n.id = NodeId.mk 0 ∧ n.state = .preparing ∧ n.linked = false ∧
+      n.shellRefs = 1 ∧ n.waiter = some (cSemDesc 0)) ∧
+    cSemGoodReleasedWake.permits = 1 ∧ cSemGoodReleasedWake.ghost.released = 1 ∧
+    cSemGoodReleasedWake.waiters.nodes = [] ∧
+    (∃ n ∈ cSemGoodReleasedWake.nodes,
+      n.id = NodeId.mk 0 ∧ n.state = .taken ∧ n.waiter = none ∧
+      n.detachedWaiter = none ∧ n.linked = false ∧ n.shellRefs = 1) ∧
+    cSemGoodDestroyed.destroyed = true ∧ cSemGoodDestroyed.permits = 0 ∧
+    cSemGoodDestroyed.waiters.nodes = [] ∧
+    (∃ n ∈ cSemGoodDestroyed.nodes,
+      n.id = NodeId.mk 0 ∧ n.state = .done ∧ n.waiter = none ∧
+      n.shellRefs = 1 ∧ n.descriptorDrops = 1) ∧
+    cSemGoodFullWidth.permits = 2 ^ 64 := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    ?_, by decide, by decide, ?_, by decide, by decide, by decide, ?_,
+    by decide, by decide, by decide, ?_, by decide⟩
+  · refine ⟨({ id := NodeId.mk 0, state := .parked,
+                waiter := some (cSemDesc 0), detachedWaiter := none,
+                linked := true, ownerLockHeld := true,
+                shellRefs := 2, descriptorDrops := 0 } : CNode), ?_, ?_⟩
+    · decide
+    · decide
+  · refine ⟨({ id := NodeId.mk 0, state := .preparing,
+                waiter := some (cSemDesc 0), detachedWaiter := none,
+                linked := false, ownerLockHeld := false,
+                shellRefs := 1, descriptorDrops := 0 } : CNode), ?_, ?_⟩
+    · decide
+    · decide
+  · refine ⟨({ id := NodeId.mk 0, state := .taken,
+                waiter := none, detachedWaiter := none,
+                linked := false, ownerLockHeld := false,
+                shellRefs := 1, descriptorDrops := 0 } : CNode), ?_, ?_⟩
+    · decide
+    · decide
+  · refine ⟨({ id := NodeId.mk 0, state := .done,
+                waiter := none, detachedWaiter := none,
+                linked := false, ownerLockHeld := false,
+                shellRefs := 1, descriptorDrops := 1 } : CNode), ?_, ?_⟩
+    · decide
+    · decide
+
+theorem cSemMutants_rejected :
+    ¬ CSemInv (cSemMutTruncatePermits cSemGoodFullWidth) ∧
+    ¬ CSemInv (cSemMutAccounting cSemGoodAcquired) ∧
+    ¬ CSemInv (cSemMutDestroyedPermits cSemGoodDestroyed) ∧
+    ¬ CSemInv (cSemMutDestroyedWaiters cSemGoodParked) ∧
+    ¬ CSemInv (cSemMutDropWaiters cSemGoodParked) ∧
+    ¬ CSemInv (cSemMutReleaseKeepsWaiters cSemGoodParked) ∧
+    ¬ CSemInv (cSemMutDoubleShellRelease cSemGoodParked) ∧
+    ¬ CSemInv (cSemMutWaiterOnDone cSemGoodDestroyed) ∧
+    ¬ CSemInv (cSemMutBothDescriptors cSemGoodParked) ∧
+    CSemInv cSemGoodFullWidth ∧ CSemInv cSemGoodAcquired ∧
+    CSemInv cSemGoodDestroyed ∧ CSemInv cSemGoodParked := by
+  decide
+
 end LeanIn.Model.RuntimeContract
 
 end
