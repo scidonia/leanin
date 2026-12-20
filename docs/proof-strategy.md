@@ -303,3 +303,19 @@ ______________________________________________________________________
 | anything not provable yet | **deterministic replay + stress**                                                                                                                                                                                                                                                                               | a scripted interleaving that must reproduce                                                    |
 
 The user's environment already has the local Rocq 9 switch with `rocq-prover 9.0.0`, `coq-iris 4.4.0`, `rocq-iris dev 2026-06-04`, `rocq-iris-heap-lang`, `coq-stdpp 1.12.0`, `coq-itree 5.2.1` and `coq-lsp` **[S]** — so the Rocq fallback is installed and ready, not aspirational. Use it for liveness (T2) and weak memory (T3) if Lean cannot host them.
+
+**Concrete event-loop seam model (issue #272).** [`docs/design/20-event-loop-seam.md`](design/20-event-loop-seam.md)
+and [`LeanIn/Model/EventLoopSeam.lean`](../LeanIn/Model/EventLoopSeam.lean) add a standalone
+pure-Lean concrete event-loop capability-seam model, a separate 12-entry
+`EventLoopAssumptionId`/`seamAssumptionRegister` register (2 platform guarantees / 7
+implementation duties / 2 adapter assumptions / 1 empirical adaptation cue, all unverified with
+`no_seam_assumption_discharged`) and focused controls in `tests/event-loop-seam-contract.md`/
+`tests/event-loop-seam-contract.sh`. The model states loop-phase, backend-lock, callback
+record/drain, timer, readiness, wake, handle close/reuse and projection properties over the
+existing capability seam. No TCB row, trusted-base assumption, refinement obligation or D38 model
+baseline changes, no assumption or obligation is discharged, no public runtime API route or runtime
+behavior changes (the new `LeanIn.Model.EventLoopSeam` module is a public Lean model surface under
+the existing library glob), and the bounded design-page decision retains libuv as one adapter with
+no own-backend replacement now and explicit revisit triggers. It makes no libuv, OS, backend,
+C-source, Lean/native ABI, compiler/FFI, refinement, weak-memory, linearizability, progress,
+liveness or timing proof claim; all eight D38 obligations remain undischarged.

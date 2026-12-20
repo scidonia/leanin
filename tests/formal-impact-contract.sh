@@ -32,6 +32,7 @@ cd "$repo_root" || {
 readonly base_commit="f381966217d3c62fa86855e107cc12007a1401f6"
 readonly map_rel="tests/formal-impact-contract.md"
 readonly model_rel="LeanIn/Model/RuntimeContract.lean"
+readonly event_loop_model_rel="LeanIn/Model/EventLoopSeam.lean"
 
 scenario="${1:-}"
 if [ "$#" -gt 0 ]; then shift; fi
@@ -169,6 +170,7 @@ $disp_arg ||= '';
 $changed_list_arg ||= '';
 my $map_rel = "tests/formal-impact-contract.md";
 my $model_rel = "LeanIn/Model/RuntimeContract.lean";
+my $event_loop_model_rel = "LeanIn/Model/EventLoopSeam.lean";
 my @failures;
 my @facts;
 
@@ -867,6 +869,14 @@ while ($model =~ /^(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|part
 }
 setup_fail("model declaration parse produced no declarations: $model_rel") unless keys %declarations;
 
+my $event_loop_model = read_file_or_setup("$root/$event_loop_model_rel", $event_loop_model_rel);
+my $event_loop_declarations = 0;
+while ($event_loop_model =~ /^(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*(?:structure|inductive|def|theorem|abbrev|class|opaque|axiom|constant)\s+([A-Za-z_][A-Za-z0-9_.']*)/mg) {
+  $declarations{$1} = 1;
+  $event_loop_declarations++;
+}
+setup_fail("model declaration parse produced no declarations: $event_loop_model_rel") unless $event_loop_declarations;
+
 # --- coverage map parsing and closure ------------------------------------------------------------
 
 my $map_path = "$root/$map_rel";
@@ -1453,6 +1463,11 @@ run_fi1() {
   cp -R "$pristine" "$case_dir" || setup_error "cannot copy isolated tree for missing model declaration control"
   perl -i -ne 'print unless /^structure SlotInv\b/' "$case_dir/$model_rel"
   run_negative "missing-model-declaration" "$case_dir" "unresolved model declaration"
+
+  case_dir="$tmp/fi1-case-missing-event-loop-model-declaration"
+  cp -R "$pristine" "$case_dir" || setup_error "cannot copy isolated tree for missing event-loop model declaration control"
+  perl -i -ne 'print unless /^inductive LoopStep\b/' "$case_dir/$event_loop_model_rel"
+  run_negative "missing-event-loop-model-declaration" "$case_dir" "unresolved model declaration for surface loop-ffi: LoopStep"
 
   case_dir="$tmp/fi1-case-missing-contract-anchor"
   cp -R "$pristine" "$case_dir" || setup_error "cannot copy isolated tree for missing contract anchor control"

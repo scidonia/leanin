@@ -1036,7 +1036,11 @@ or progress/fairness proof, not a concurrent-schedule proof and not semaphore or
 coverage; all eight obligations remain undischarged and no runtime behavior changes. This is design documentation for the
 existing lower layer and a later cleanroom native implementation, not a new public API route or a
 change to the awaitability and refusal tables above; scheduler policy, cancellation claims, typed
-outcomes, route selection and lifecycle stay in Lean (D38).
+outcomes, route selection and lifecycle stay in Lean (D38). The concrete event-loop
+capability-seam model ([`docs/design/20-event-loop-seam.md`](design/20-event-loop-seam.md) and
+[`LeanIn/Model/EventLoopSeam.lean`](../LeanIn/Model/EventLoopSeam.lean)) is likewise design
+documentation and model facts with no libuv or OS proof claim, no new public API route and no
+discharged assumption or obligation.
 
 **Worker and owner-lane observations.** Both declarations are task-op observations: `LeanIn.Task.Async.currentOwnerLane? : Task.Async (Option (Sched.Executor.OwnerToken × Nat))` and `LeanIn.Task.Async.worker? : Task.Async (Option Nat)`. Each is a step-local read at the step that runs, never at construction time; it is an observation, not a capability. `currentOwnerLane?` answers `none` on `Ctx.unbound`, a synthetic context with no recorded identity, and an identity naming another executor; `worker?` answers `none` on `Ctx.unbound` and a synthetic context with no recorded worker metadata (`workerKnown = false`), and returns `some c.worker` whenever `workerKnown = true`, so a metadata-only synthetic context reports metadata while owner-lane identity is `none`. `worker?` is writable scheduling metadata and must never be used for ownership or authorization; `currentOwnerLane?` is read-only identity. A non-pinned compiled machine runs under the ownerless operation context and answers `none`, while a `PinnedConn`-carried pinned body observes the bound owner-lane context and connection owner lane. Existing owner-lane and pinned-connection authorization rules are unchanged.
 
