@@ -1649,9 +1649,10 @@ worker index decides the origin: the runtime's lane registration for the calling
 the match reads.
 
 The enqueue alone reaches a carrier parked on the executor's condition variable, but not one parked in its
-native loop poll; for a pinned connection the owning loop is woken through its own context after the enqueue.
-An ordinary route is the shared push, which already wakes every carrier loop. `closeRaw` is a synchronous
-submission and does not use this. -/
+native loop poll. An owner-made raw completion runs on the owning loop thread, which returns to its take loop
+after the callback, so its owner push owes no native wake. A foreign delivery enqueues for a pinned connection
+and then wakes the owning loop through its own context. An ordinary route is the shared push, which already
+wakes every carrier loop. `closeRaw` is a synchronous submission and does not use this. -/
 private def Conn.deliverOn (c : Conn) (foreign : Bool) (act : IO Unit) : IO Unit := do
   let ci := c.toImpl
   match ← routeCellAcquire ci.route with
@@ -1679,8 +1680,9 @@ private def Conn.deliverOn (c : Conn) (foreign : Bool) (act : IO Unit) : IO Unit
             d.foreignPush item
             if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
       else
+        -- The owning loop thread is running the callback and returns to its take loop, so the owner push
+        -- needs no native wake.
         d.ownerPush item
-        if ci.pinned && ci.ctx != 0 then npUvCtxWheelWake ci.ctx
   | none => act
 
 /-- Deliver a completion made by the connection's own loop. -/
