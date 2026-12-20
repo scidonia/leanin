@@ -364,15 +364,15 @@ as its affirmative control, then scans each page for the required native-sync re
   `docs/primitive-theory.md`, and `sync primitives change the TCB in no way (D14).` in
   `docs/proof-strategy.md`) and `c/pinned_cell.c` in `docs/proof-strategy.md`. A control that does not match
   is status 2.
-- `docs/decisions.md` carries the `### D36` heading, `c/sync_core.c`, the `np_sync_chan_*`,
+- `docs/decisions.md` carries the `### D36` heading, `leanin-core/c/sync_core.c`, the `np_sync_chan_*`,
   `np_sync_sem_*` and `np_sync_node_*` family names, `pthread_mutex_t`, C11 `_Atomic`, `lean_mark_mt`, the
   `Historical note, superseded for the native core (D36).` D14/W6 history-preserving supersession, the
   NS1/NS4/`stress` controls and `**Limits.**`.
-- `docs/primitive-theory.md` carries the `## Native sync core` section with `c/sync_core.c`, the three
+- `docs/primitive-theory.md` carries the `## Native sync core` section with `leanin-core/c/sync_core.c`, the three
   family names, `pthread_mutex_t`, `C11 atomics`, `lean_mark_mt`, the
   `Superseded for the native core (D36).` note retaining the W6 historical record, NS1–NS3, NS4, `stress`,
   `No new Lean axiom or theorem is added` and `**Limits.**`.
-- `docs/proof-strategy.md` carries the bounded trusted row `(D36)` with `c/sync_core.c`, the three family
+- `docs/proof-strategy.md` carries the bounded trusted row `(D36)` with `leanin-core/c/sync_core.c`, the three family
   names, `pthread_mutex_t`, C11 `_Atomic`, `lean_mark_mt`, `NS1–NS4 and \`stress\`` and
   `not proved or refined`.
 - When any required literal is absent the missing-marker assertion ends at status 1 naming the missing

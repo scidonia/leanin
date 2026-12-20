@@ -168,6 +168,35 @@ readonly -a merged_collector_paths=(
   leanin-core-proofs/lake-manifest.json
   leanin-core-proofs/lakefile.lean
   leanin-core-proofs/lean-toolchain
+  # Exact package-boundary documentation and sync_core package paths added after the package documentation update.
+  LeanIn/Task/Sync.lean
+  bench/PROTOCOL.md
+  bench/dispatch.sh
+  docs/channels.md
+  docs/design/15-native-verification-spike.md
+  leanin-core/LeanInCore/Native/SyncCore.lean
+  leanin-core/LeanInCore/Sync/Ops.lean
+  leanin-core/c/sync_core.c
+  tests/channel-mailbox-contract.md
+  tests/channel-mailbox-contract.sh
+  tests/channel-owner-route-contract.md
+  tests/channel-owner-route-contract.sh
+  tests/core-package-contract.md
+  tests/core-package-contract.sh
+  tests/effect-naming-contract.sh
+  tests/lane-benchmark-contract.md
+  tests/lane-benchmark-contract.sh
+  tests/lane-integration-contract.md
+  tests/lane-integration-contract.sh
+  tests/machine-await-contract.md
+  tests/machine-await-contract.sh
+  tests/mpsc-handoff-contract.md
+  tests/mpsc-handoff-contract.sh
+  tests/mpsc-handoff/bench.sh
+  tests/native-sync-contract.md
+  tests/native-sync-contract.sh
+  tests/native-sync/fixture.lean
+  tests/vm-errors-contract.sh
 )
 
 scenario="${1:-}"
@@ -3064,7 +3093,8 @@ run_el8() {
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
-  d13_base="08cf4da2a6f3a4e34062cc08a335a337f69a5095812f59e4d9ceaf6909c5172a"
+  # docs/design/13-runtime-contract.md is re-pinned after the package-boundary documentation update; hash comparator controls are unchanged.
+  d13_base="538f47dd55b9d2453c4696de37363e128f45079f1599b1f2535ccd059591b53e"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2

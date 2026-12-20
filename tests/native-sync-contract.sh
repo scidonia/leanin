@@ -418,7 +418,7 @@ run_ns6() {
 
   local -a required_specs=(
     'docs/decisions.md|d36-heading|### D36 — The Task.Sync hot state and waiter storage are a native C core behind private externs; public operations stay in Lean.'
-    'docs/decisions.md|sync-core-file|c/sync_core.c'
+    'docs/decisions.md|sync-core-file|leanin-core/c/sync_core.c'
     'docs/decisions.md|np-sync-chan-family|np_sync_chan_*'
     'docs/decisions.md|np-sync-sem-family|np_sync_sem_*'
     'docs/decisions.md|np-sync-node-family|np_sync_node_*'
@@ -432,7 +432,7 @@ run_ns6() {
     'docs/decisions.md|control-stress|`stress` (public multi-carrier channel/semaphore/mutex contention'
     'docs/decisions.md|limits|**Limits.**'
     'docs/primitive-theory.md|native-sync-section|## Native sync core'
-    'docs/primitive-theory.md|sync-core-file|c/sync_core.c'
+    'docs/primitive-theory.md|sync-core-file|leanin-core/c/sync_core.c'
     'docs/primitive-theory.md|np-sync-chan-family|np_sync_chan_*'
     'docs/primitive-theory.md|np-sync-sem-family|np_sync_sem_*'
     'docs/primitive-theory.md|np-sync-node-family|np_sync_node_*'
@@ -447,7 +447,7 @@ run_ns6() {
     'docs/primitive-theory.md|no-new-axiom|No new Lean axiom or theorem is added'
     'docs/primitive-theory.md|limits|**Limits.**'
     'docs/proof-strategy.md|d36-trusted-row|**The native sync core adds one bounded trusted row (D36).**'
-    'docs/proof-strategy.md|sync-core-file|c/sync_core.c'
+    'docs/proof-strategy.md|sync-core-file|leanin-core/c/sync_core.c'
     'docs/proof-strategy.md|np-sync-chan-family|np_sync_chan_*'
     'docs/proof-strategy.md|np-sync-sem-family|np_sync_sem_*'
     'docs/proof-strategy.md|np-sync-node-family|np_sync_node_*'

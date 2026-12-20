@@ -32,6 +32,8 @@ nix develop -c bash tests/core-package-contract.sh CP5
 nix develop -c bash tests/core-package-contract.sh CP6
 nix develop -c bash tests/core-package-contract.sh CP7
 nix develop -c bash tests/core-package-contract.sh CP8
+nix develop -c bash tests/core-package-contract.sh CP9
+nix develop -c bash tests/core-package-contract.sh CP10
 nix develop -c bash tests/core-package-contract.sh base
 nix develop -c bash tests/core-package-contract.sh base --base-root /absolute/path/to/isolated/base/archive
 nix develop -c bash tests/core-package-contract.sh base-slice2
@@ -39,13 +41,14 @@ nix develop -c bash tests/core-package-contract.sh base-slice2 --base-root /abso
 ```
 
 CP1–CP3 and CP6–CP8 build in clean scratch copies with `lake build` bounded by
-`LEANIN_CORE_PACKAGE_BUILD_WATCHDOG` (default `1800` seconds). CP4, CP5, CP7, `base` and
-`base-slice2` are pure filesystem/source/git checks and run their whole path under
-`LEANIN_CORE_PACKAGE_WATCHDOG` (default `300` seconds); CP6 and CP8 run their source/control/probe
-steps under that watchdog while a build is bounded only by the larger build watchdog. A watchdog
-expiry is a setup failure (exit `2`), never a scenario assertion failure. Scratch files live only
-under `mktemp -d` outside the repository with an exit trap removing them, and the fixture rejects a
-temporary directory inside the repository. No tracked file is written.
+`LEANIN_CORE_PACKAGE_BUILD_WATCHDOG` (default `1800` seconds). CP4, CP5, CP7, CP9 and CP10 are pure
+filesystem/Markdown/source checks (`base` and `base-slice2` additionally read git objects for the
+pinned archive comparison) and run their whole path under `LEANIN_CORE_PACKAGE_WATCHDOG` (default
+`300` seconds); CP6 and CP8 run their source/control/probe steps under that watchdog while a build
+is bounded only by the larger build watchdog. A watchdog expiry is a setup failure (exit `2`),
+never a scenario assertion failure. Scratch files live only under `mktemp -d` outside the
+repository with an exit trap removing them, and the fixture rejects a temporary directory inside
+the repository. No tracked file is written.
 
 **Exit status.**
 
@@ -57,8 +60,9 @@ temporary directory inside the repository. No tracked file is written.
 | `3` | the base or `base-slice2` absence observation completed on the isolated base archive and the three separately named role records were printed and verified; not a scenario failure and not a setup failure |
 
 **Records and parsing.** Each passing scenario prints exactly one `cp1|...`/`cp2|...`/`cp3|...`/
-`cp4|...`/`cp5|...`/`cp6|...`/`cp7|...`/`cp8|...` record on stdout: a single line of `|`-separated
-`key=value` members where each key appears once with a nonempty value and the line ends `|done=1`.
+`cp4|...`/`cp5|...`/`cp6|...`/`cp7|...`/`cp8|...`/`cp9|...`/`cp10|...` record on stdout: a single
+line of `|`-separated `key=value` members where each key appears once with a nonempty value and the
+line ends `|done=1`. The CP9 and CP10 records carry `controls=ok` and `slice3Base=19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`.
 When a scenario's own relation fails, it exits `1` with `core-package-contract: <selector>
 assertion failed: ...` diagnostics and the collected facts on stderr and prints no record on stdout.
 The base selectors print exactly three `core-package-contract|role=...|...|done=1` records and one
@@ -763,3 +767,250 @@ stdout record; the same bytes exit `0` on the current tree.
 **Limits.** CP8 observes the clean-copy loader/static-archive/closure composition and a probe
 through the copied closure; it makes no claim about private runtime internals, GC/ABI isolation,
 or live network services.
+
+## CP9 — Reader-facing package boundary, build separation, limits, route target and historical-pointer documentation
+
+**Actor.** A reader or documentation/tooling check inspecting the current reader-facing
+documentation surfaces for the documented supported package/build/loader route and declared limits.
+
+**Boundary.** Tracked `README.md`, `AGENTS.md`, `docs/decisions.md`, `docs/proof-strategy.md`,
+`docs/primitive-theory.md`, `docs/interface.md`, `docs/channels.md`,
+`docs/design/00-glossary.md`, `docs/design/03-synchronization.md`, `docs/design/10-using.md`,
+`docs/design/13-runtime-contract.md`, `docs/design/14-direct-machine-fast-path.md`,
+`docs/design/15-native-verification-spike.md`, `docs/design/16-machine-entry-spike.md`,
+`docs/design/17-spsc-refinement.md`, `docs/design/19-runtime-boundary.md` and
+`docs/design/20-event-loop-seam.md`; and read-only cross-checks against the real tree paths and
+packages those docs name (`lakefile.lean`, `lake-manifest.json`, `leanin-core/lakefile.lean`,
+`leanin-core/lake-manifest.json`, `leanin-core/c/sync_core.c`, `leanin-core/LeanInCore.lean`,
+`leanin-core/LeanInCore/{Model/RuntimeContract,Native/SyncCore,Sync/Ops}.lean`,
+`leanin-core-proofs/lakefile.lean`, `leanin-core-proofs/lake-manifest.json`,
+`leanin-core-proofs/LeanInCoreProofs.lean`,
+`leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`, `leanin-core-proofs/C/`,
+`LeanIn/Task/Sync.lean` and `LeanIn/Model/EventLoopSeam.lean`). No build, import or private runtime
+access.
+
+**Given.** The current repository tree and the tracked Markdown pages; the fixture parses Markdown
+into pages, headings, paragraphs/sentences, tables and fenced code blocks, preserving code/command
+blocks separately from prose.
+
+**When.** The fixture parses the required pages and relations, cross-checks referenced paths,
+module↔file pairs, package names and documented build commands against the real tree, and runs
+same-invocation synthetic-doc controls under `mktemp -d`.
+
+**Then.**
+
+1. **Package boundary and dependency direction.** The README §"Packages and build separation"
+   section states a three-package Lake workspace: root `leanin` requires only the sibling path
+   package `«leanin-core»` (`leanin-core/`), which has no Lake dependencies beyond Lean
+   (`Std`/`Init`), and `«leanin-core»` holds `leanin-core/c/sync_core.c` (`extern_lib sync_core`),
+   `LeanInCore.Model.RuntimeContract`, `LeanInCore.Native.SyncCore` and `LeanInCore.Sync.Ops`; the
+   separate `«leanin-core-proofs»` package (`leanin-core-proofs/`) requires `«leanin-core»` and
+   holds `LeanInCoreProofs.Model.SyncCoreConcrete` and `leanin-core-proofs/C/`. The AGENTS.md
+   package bullet binds the same root/proof direction and normal-build exclusion. `docs/decisions.md`
+   has `### D40` as the last `### D*` register entry with paragraphs binding three packages,
+   direction `leanin` -> `«leanin-core»` only and `«leanin-core-proofs»` -> `«leanin-core»`, core no
+   Lake dependencies beyond `Std`/`Init`, no reverse or proof-to-runtime dependency, no Sealean
+   dependency added now, core/proof contents, `LeanIn` keeping `LeanIn.Task.Sync`, `WaitGroup`,
+   scheduler/task/net/pinned/serve policy and `LeanIn.Model.EventLoopSeam`, build separation,
+   loader/closure, limits and route target. Equivalent bound placement/direction statements are
+   checked in the owning blocks/rows of `docs/design/00-glossary.md` (Lake packages),
+   `docs/design/13-runtime-contract.md`, `docs/proof-strategy.md`, `docs/design/19-runtime-boundary.md`,
+   `docs/design/20-event-loop-seam.md`, `docs/interface.md`, `docs/channels.md`,
+   `docs/design/03-synchronization.md` and `docs/primitive-theory.md`. D36's current-path
+   `**Package placement (D40).**` paragraph, D38's current-path/split statements and D14's retained
+   historical note pointing to `leanin-core/c/sync_core.c` are present. Parsed package declarations
+   agree: root `package leanin` with require set exactly `{«leanin-core» from "leanin-core"}`; core
+   `package «leanin-core»`; proof `package «leanin-core-proofs»` with require set exactly
+   `{«leanin-core» from "../leanin-core"}`.
+2. **Build separation and documented commands.** README's root build comment names the library and
+   sync-core dependency `(not the proof package)`; its build-separation paragraph states normal
+   `lake build`/`lake build LeanIn` from the root resolves/builds `«leanin-core»` only and never
+   `«leanin-core-proofs»`, a Sealean dependency or proof-package modules; its fenced block gives
+   `cd leanin-core && lake build` and `cd leanin-core-proofs && lake build` with core/proof labels.
+   AGENTS.md, D40's **Build separation.** paragraph, proof-strategy, design/13, design/10, glossary,
+   design/19, design/20, channels and interface state the corresponding build separation. Every
+   documented `cd <dir> && lake build` command in the scoped pages binds `<dir>` to an existing
+   directory whose `lakefile.lean` declares the expected quoted package name, with the proof package
+   requiring core; no documented command places the proof package in the root/default build.
+3. **`sync_core` slice placement and module↔path bindings.** `leanin-core/c/sync_core.c` is the only
+   `sync_core.c` path, and core `leanin-core/lakefile.lean` declares `extern_lib sync_core` sourcing
+   package-relative `c/sync_core.c` into `libsync_core.a`. Module↔path pairs and their parsed
+   namespaces are bound: `LeanInCore.Model.RuntimeContract` ↔
+   `leanin-core/LeanInCore/Model/RuntimeContract.lean` (`namespace LeanInCore.Model.RuntimeContract`),
+   `LeanInCore.Native.SyncCore` ↔ `leanin-core/LeanInCore/Native/SyncCore.lean`
+   (`namespace LeanInCore.Native.SyncCore`), `LeanInCore.Sync.Ops` ↔
+   `leanin-core/LeanInCore/Sync/Ops.lean` (`namespace LeanInCore.Sync`), and
+   `LeanInCoreProofs.Model.SyncCoreConcrete` ↔
+   `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`
+   (`namespace LeanInCoreProofs.Model.SyncCoreConcrete`), with both proof-package trace drivers
+   present under `leanin-core-proofs/C/`. The designated pages bind these names to current paths.
+4. **`LeanIn.Task.Sync` policy boundary.** The designated pages state that `LeanIn.Task.Sync`
+   remains the public module/namespace with its existing public API and
+   route/cancellation/owner-stop/close/drain policy, that `WaitGroup` and scheduler/task/net/pinned/
+   serve policy stay in LeanIn, and that no public Task.Sync API change is claimed; parsed
+   `LeanIn/Task/Sync.lean` declares `namespace LeanIn.Task.Sync`.
+5. **Module/namespace migration and no-shim rule.** README, AGENTS.md, D40, proof-strategy,
+   design/13 and primitive-theory each state the old `LeanIn/Model/RuntimeContract.lean`, root
+   `c/sync_core.c` and old trace-driver paths are removed/deleted with no alias modules or re-export
+   shims (AGENTS.md states the same as `old paths are removed with no alias modules or re-exports`).
+   The old paths are actually absent from the tree, the new paths exist, and the absence detector
+   has a same-run affirmative control showing it detects a path when present.
+6. **ABI/GC non-isolation and no proof claims.** The designated pages state non-isolation of Lean
+   ABI, GC, reference counting and `lean_mark_mt`; no C-source, weak-memory,
+   concurrency/linearizability/progress/fairness or Lean/native ABI/compiler/FFI correspondence
+   proof claim; concrete models pure Lean under their single-mutex serialization premise; CCT/SWT
+   bounded empirical trace-conformance evidence; and all eight obligations undischarged. A second
+   detector over scoped current docs rejects un-negated positive claim sentences for a
+   C-source/weak-memory/concurrency/linearizability/progress/fairness proof, proving the C
+   implementation, isolating Lean ABI/GC, or discharging an obligation, requiring negation in the
+   same sentence; historical pages and design/17's base-revision section are excluded as in CP10.
+7. **Stable single-loader and copied-closure limit.** README, AGENTS.md, D40, proof-strategy and
+   design/10 bind the single `libleanin_LeanIn.so` folding root and core Lean objects and all
+   production native archives including `leanin-core/.lake/build/lib/libsync_core.a`, no root
+   native-library or dependency shared-library `NEEDED` entries, the flat root static archive with
+   a manual static consumer adding the core exported archive, downstream
+   `lake build @leanin/LeanIn:shared`, a copied closure with only one `.so` plus the merged root and
+   `LeanInCore` `.olean` tree running without sibling native libraries, no per-library
+   `--load-dynlib` list, loud missing/unreadable loader failure, and the NL1–NL4 contract reference.
+8. **#263/#278 formal route target `leanin-core-proofs`.** The designated pages bind both `#263`
+   and `#278` to the formal route target `leanin-core-proofs` (with the runtime seam in
+   `leanin-core` where stated); D40 preserves the `#279` stable single-loader behavior.
+9. **Historical records preserved with dated forward notes.** `docs/design/15-native-verification-spike.md`
+   and `docs/design/16-machine-entry-spike.md` carry `**Package note (2026-12-20).**` naming the
+   current path, package placement and route target and stating "The historical observations and
+   pins below are unchanged."; their historical bodies still retain old `c/sync_core.c` observations.
+   `docs/releases/0.21.0.md`, `0.22.0.md`, `0.27.0.md`, `docs/PERFORMANCE.md` retain their historical
+   old-path records, design/17's `### Base-revision absence check` retains its base revision and old
+   paths, and D14's historical note retains its marker and current-path pointer.
+
+**Reachability.** `red`. The documentation boundary and all owned pages exist at
+`19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`, but they lack the package-boundary/build-separation/
+limits/route-target/loader-closure statements, the D40 decision, the dated spike pointers and the
+current path forms; the scenario's own relations fail at base.
+
+**Base observation.** At `19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb` the scoped docs have `0`
+occurrences of `«leanin-core»`, `«leanin-core-proofs»`, `LeanInCoreProofs.Model.SyncCoreConcrete`
+and `leanin-core-proofs/C/`; README lacks the `### Packages and build separation` section, the
+separate core/proof commands and the `(not the proof package)` comment; `docs/decisions.md` has
+D0–D39 with no D40; design 15/16 lack the dated package note; the package split/no-Sealean/
+no-proof-claim/single-loader statements are absent. On an isolated `git archive` of `19c39dd` with
+the drafted contract files copied into its `tests/`, CP9 exits `1` at its own README
+package/build-separation relation with `core-package-contract: CP9 assertion failed: ...` and facts
+on stderr only, no stdout record; the same bytes exit `0` on the final tree.
+
+**Controls.** Same-invocation positive and near-miss controls under `mktemp -d`: package/direction
+statement accepted, reversed direction or a root also requiring `«leanin-core-proofs»` rejected,
+and Markdown-level controls over the parsed README package section reject a reversed-direction or
+root-requires-proof sentence added to that bound block while the semicolon-separated AGENTS form
+is not falsely flagged; the package-direction and limit detectors run on the real bound README,
+AGENTS and D40 blocks and combined limit blocks; the path-migration detector accepts a clean
+synthetic tree with the new paths present, reports an old model path, a `RuntimeContract*.lean`
+family file or a root `c/sync_core.c` as old-path hits, and reports a missing new path; documented
+command to an existing directory/wrong package/missing directory accepted/rejected; module↔path/
+namespace pair accepted, swapped/missing path or wrong namespace rejected; removal/no-shim
+sentence accepted, old paths kept or missing no-alias clause rejected; limit/non-isolation
+statement accepted, positive `isolates Lean ABI/GC` or missing limit rejected both directly and
+when added to a parsed bound limit block; loader closure statement accepted, per-library
+`--load-dynlib` list or missing loader statement rejected; route-target sentence with both issues
+and `leanin-core-proofs` accepted, `leanin-core`-only or single-issue target rejected; dated
+historical note plus retained old-path body accepted, missing note or rewritten body lacking the
+historical old path rejected; negative proof-claim detector accepts negated limits and rejects
+positive claim sentences; any control behaving opposite exits `2`. Real-tree detector validity
+confirms an existing required statement/path pair is parsed.
+
+**Focused command.** `nix develop -c bash tests/core-package-contract.sh CP9` from the repository
+root (under `flock -x /tmp/leanin-heavy-build.lock` on the shared host). Base run: extract
+`19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`, copy the drafted contract files into that archive's
+`tests/`, run the same selector from that archive root and expect exit `1`.
+
+**Limits.** CP9 is a pure filesystem/Markdown/source detector; it builds nothing and claims no
+theorem, runtime, ABI or proof behavior beyond the documented statements, command bindings, paths
+and parsed package/source declarations.
+
+## CP10 — Current-tree documentation reference reconciliation: stale deleted paths/namespaces and current path resolution
+
+**Actor.** A path-sensitive documentation/tooling check or maintainer resolving current-tree
+documentation references to source paths, deleted paths and namespaces.
+
+**Boundary.** Tracked `README.md`, `AGENTS.md` and `docs/**/*.md`, parsed as Markdown; excluded
+surfaces are historical `docs/releases/**`, `docs/PERFORMANCE.md`,
+`docs/design/15-native-verification-spike.md`, `docs/design/16-machine-entry-spike.md`,
+pre-existing planning page `docs/PLAN.md` (old 0.12 plan/roadmap page untouched by Slice 3, outside
+its owned paths, with zero deleted-path/old-namespace tokens and 12 pre-existing root-prefixed
+relative links that resolve under `docs/docs/...`; ignored by the relative-link check), and the
+`### Base-revision absence check` section of `docs/design/17-spsc-refinement.md` (from that heading
+to the next `## ` heading). Referenced tree paths are read-only existence checks; no build, import
+or private runtime access.
+
+**Given.** The current repository tree and the scoped Markdown pages.
+
+**When.** The fixture parses scoped pages into prose paragraphs/sentences, fenced code blocks,
+inline code spans and relative Markdown link targets, scans for deleted path/namespace tokens and
+stale current references, and resolves referenced paths and links against the tree, with
+same-invocation synthetic-doc controls under `mktemp -d`.
+
+**Then.**
+
+1. **No stale current-tree deleted-path/namespace references.** In the scoped docs, occurrences of
+   `c/sync_core.c` (as a path token, not the suffix of `leanin-core/c/sync_core.c`),
+   `LeanIn/Model/RuntimeContract.lean`, `tests/sync-core-channel-trace-driver.c`,
+   `tests/sync-core-semaphore-waiter-trace-driver.c` and the old namespace
+   `LeanIn.Model.RuntimeContract` are permitted only inside a prose sentence that names the token as
+   old (`old` before the token), states it was removed/deleted (`are removed` or `are deleted` after
+   the token), and contains `with no alias modules or re-export shims`, with no `not removed`/
+   `not deleted`. Occurrences in Markdown link targets, fenced code blocks/commands or any other
+   prose sentence fail. At current bytes the only allowed prose mentions are the removal sentences
+   in `README.md:81`, `docs/decisions.md:884`, `docs/proof-strategy.md:243`,
+   `docs/design/13-runtime-contract.md:91` and `docs/primitive-theory.md:221`; there are zero
+   old-namespace and zero exact old-driver references in scoped docs. Historical excluded surfaces
+   retain old tokens and are not scanned.
+2. **Current source paths resolve.** Every relative Markdown link target in the scoped docs
+   (external `http(s)://`, `mailto:`, bare `#fragment` excluded; fragment stripped before path
+  resolution) resolves to an existing tracked path relative to the page's directory (at current
+  bytes 2668 relative links resolve; the uninstrumented 2687 count also included 19 resolved links
+  in the now-excluded `docs/PLAN.md`, and historical page 16's old links and `docs/PLAN.md`'s
+  pre-existing root-prefixed links are excluded by Boundary). Every occurrence in the scoped docs
+   of the fixed current source-path set `leanin-core/c/sync_core.c`, `leanin-core/lakefile.lean`,
+   `leanin-core/LeanInCore/Native/SyncCore.lean`, `leanin-core/LeanInCore/Sync/Ops.lean`,
+   `leanin-core/LeanInCore/Model/RuntimeContract.lean`,
+   `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`, `leanin-core-proofs/C/`,
+   `leanin-core-proofs/C/sync-core-channel-trace-driver.c`,
+   `leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c`, `LeanIn/Task/Sync.lean` and
+   `LeanIn/Model/EventLoopSeam.lean` resolves to an existing file/directory; build-artifact paths
+   under `.lake/` are excluded from existence checks.
+3. **Detector validity on the real tree.** The same scanner finds and resolves at least one existing
+   current tree path literal in the scoped docs, establishing that absence counts come from a
+   detector that finds present paths.
+
+**Reachability.** `red`. At `19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb` the documentation boundary
+and pages exist and the deleted paths/files already moved at Slice 2, so current normative docs
+carry stale references under the same boundary; assertion-level red is required.
+
+**Base observation.** In scoped current docs at base `c/sync_core.c` occurs 33 times as a current
+path reference in 11 normative pages; `LeanIn/Model/RuntimeContract.lean` occurs as a current
+reference at `README.md:137` (design/17:358 is in the excluded base-revision section); the old
+namespace `LeanIn.Model.RuntimeContract` occurs at `AGENTS.md:62` and design/17:46,150,398.
+Historical pages/sections also carry old tokens but are excluded. The stale references are
+scenario own-relation facts (exit `1`), not setup errors; subject files already exist at base. On
+an isolated `git archive` of `19c39dd` with the drafted contract files copied into its `tests/`,
+CP10 exits `1` at its own stale-reference assertion with `core-package-contract: CP10 assertion
+failed: ...` and file:line stale-reference facts on stderr only, no stdout record; the same bytes
+exit `0` on the final tree.
+
+**Controls.** Same-invocation controls: scoped doc with `leanin-core/c/sync_core.c` accepted while
+standalone `c/sync_core.c` in a normal sentence rejected; old model path, old driver paths and old
+namespace rejected; valid old-removal sentence accepted while "the old `c/sync_core.c` is not
+removed with no alias modules or re-export shims", a sentence lacking "no alias modules or re-export
+shims", an old path in a Markdown link target and an old path in a fenced code block rejected; an
+old path inside an excluded historical page and inside design 17's base-revision section ignored;
+relative link to existing path accepted and to missing path rejected; fixed current path present
+accepted and a synthetic missing current path rejected; excluded `docs/PLAN.md` ignored by the
+relative-link check; opposite control exits `2`.
+
+**Focused command.** `nix develop -c bash tests/core-package-contract.sh CP10` from the repository
+root (under `flock -x /tmp/leanin-heavy-build.lock` on the shared host). Base run: extract
+`19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb`, copy the drafted contract files into that archive's
+`tests/`, run the same selector from that archive root and expect exit `1`.
+
+**Limits.** CP10 is a pure filesystem/Markdown/regex detector; it builds nothing, checks only the
+named current-tree reference relations and makes no semantic documentation or runtime claim.

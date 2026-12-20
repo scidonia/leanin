@@ -417,6 +417,16 @@ which uses the same heading and table format.
 
 | Changed path | Surface | Disposition | Evidence |
 | --- | --- | --- | --- |
+| `LeanIn/Model/EventLoopSeam.lean` | `loop-ffi` | `semantics preserved + matching controls` | `scenario:tests/raw-vm-multi-carrier-contract.md#rv1--a-raw-cell-a-fake-clock-sleep-and-a-cancellation-token-cross-two-carriers` |
+| `leanin-core/c/sync_core.c` | `wake-waiter` | `semantics preserved + matching controls` | `scenario:tests/native-sync-contract.md#ns2--native-waiter-node-lifecycle-and-public-channel-route-settlement` |
+| `leanin-core/c/sync_core.c` | `owner-stop-close-drain` | `semantics preserved + matching controls` | `scenario:tests/stop-drain-contract.md#sd18--the-owner-stop-capability-arbitrates-one-settlement-per-registration` |
+| `leanin-core/c/sync_core.c` | `handoff` | `semantics preserved + matching controls` | `scenario:tests/lane-handoff-core-contract.md#c2--common-offertakeclosebackpressure-conventions-classify-every-value-as-stated` |
+| `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` | `semantics preserved + matching controls` | `scenario:tests/native-sync-contract.md#ns2--native-waiter-node-lifecycle-and-public-channel-route-settlement` |
+| `leanin-core/LeanInCore/Native/SyncCore.lean` | `owner-stop-close-drain` | `semantics preserved + matching controls` | `scenario:tests/stop-drain-contract.md#sd18--the-owner-stop-capability-arbitrates-one-settlement-per-registration` |
+| `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` | `semantics preserved + matching controls` | `scenario:tests/lane-handoff-core-contract.md#c2--common-offertakeclosebackpressure-conventions-classify-every-value-as-stated` |
+| `LeanIn/Task/Sync.lean` | `wake-waiter` | `semantics preserved + matching controls` | `scenario:tests/native-sync-contract.md#ns2--native-waiter-node-lifecycle-and-public-channel-route-settlement` |
+| `LeanIn/Task/Sync.lean` | `owner-stop-close-drain` | `semantics preserved + matching controls` | `scenario:tests/stop-drain-contract.md#sd18--the-owner-stop-capability-arbitrates-one-settlement-per-registration` |
+| `LeanIn/Task/Sync.lean` | `handoff` | `semantics preserved + matching controls` | `scenario:tests/lane-handoff-core-contract.md#c2--common-offertakeclosebackpressure-conventions-classify-every-value-as-stated` |
 
 ## FI1 — coverage map, contracts and primitive registry closure
 

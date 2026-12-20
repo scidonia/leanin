@@ -27,10 +27,10 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 197-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 199-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 55 baseline branch paths already changed at base eece636, the 14 E276
-# evidence paths and the 14 P280 evidence paths); without `.git`
+# evidence paths, the 14 P280 evidence paths and the 2 machine-await documentation paths); without `.git`
 # metadata it runs the file
 # and symbol checks only.
 #
@@ -1522,6 +1522,9 @@ IODIRECTCALLERS
     scope_allow[tests/channel-mailbox-contract.md]=1
     scope_allow[tests/channel-owner-route-contract.sh]=1
     scope_allow[tests/channel-owner-route-contract.md]=1
+    # Machine-await documentation paths updated for the D40 last-entry pin.
+    scope_allow[tests/machine-await-contract.sh]=1
+    scope_allow[tests/machine-await-contract.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

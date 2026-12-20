@@ -40,10 +40,10 @@ production runtime behavior changes.
 - [`tests/spsc-handoff-contract.md`](../../tests/spsc-handoff-contract.md) — public SPSC
   endpoint, capacity, ownership, wake, close/cancel and no-lock object promises (H1–H11).
 - [`tests/sync-core-channel-trace-contract.md`](../../tests/sync-core-channel-trace-contract.md)
-  — the separate `c/sync_core.c` channel C trace conformance contract and its precedent.
+  — the separate `leanin-core/c/sync_core.c` channel C trace conformance contract and its precedent.
 - [`docs/design/13-runtime-contract.md`](13-runtime-contract.md) — lower-layer runtime
   contract, trusted-base assumptions and the eight refinement obligations; the concrete SPSC
-  module has no import edge to `LeanIn.Model.RuntimeContract` and claims no projection or
+  module has no import edge to `LeanInCore.Model.RuntimeContract` and claims no projection or
   refinement relation to the abstract `SpscArmState`/`RingState` models there.
 - [`tests/formal-impact-contract.md`](../../tests/formal-impact-contract.md) — production
   primitive registry and coverage map; the guarded `NATIVE_SYNC_TEST` probes are not
@@ -147,7 +147,7 @@ wake-failed phase consequences, distinct marked entries, and dead-shell quiescen
 `releaseShell`. `spsc_reachable_inv` shows every reachable state satisfies `SpscInv`.
 
 The concrete module is intentionally standalone: it has no import edge to
-`LeanIn.Model.RuntimeContract` or any runtime module, and it makes **no refinement**
+`LeanInCore.Model.RuntimeContract` or any runtime module, and it makes **no refinement**
 claim about the abstract `SpscArmState`/`RingState` models in `RuntimeContract.lean`.
 
 ## 4. Obligations and mutation controls
@@ -395,7 +395,7 @@ exposure existed under another name.
   no public destroy export; `spscReleaseShell` models quiescent release and last-shell
   residual drop at the model level.
 - **No abstract-model relation.** The concrete module has no import edge to
-  `LeanIn.Model.RuntimeContract` and claims no projection or refinement theorem to its
+  `LeanInCore.Model.RuntimeContract` and claims no projection or refinement theorem to its
   abstract `SpscArmState`/`RingState` models.
 - **Platform and capacity limits.** Results are stated for Linux x86_64 with the pinned Lean
   toolchain; capacities are bounded to trace width in scripted traces (at most 256 for trace

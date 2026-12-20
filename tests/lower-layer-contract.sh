@@ -1288,15 +1288,15 @@ check_interface_anchors() {
 }
 
 check_decisions_heading_order() {
-  # check_decisions_heading_order <file> <log> — D0..D39 each once, ascending, D38 after D37 and D39 after D38.
+  # check_decisions_heading_order <file> <log> — D0..D40 each once, ascending, D38 after D37, D39 after D38 and D40 after D39.
   local file="$1" log="$2"
   local nums
   nums="$(grep -E '^### D[0-9]+ ' "$file" | sed -E 's/^### D([0-9]+) .*/\1/' || true)"
   local expected idx=0 got n failed=0
   local -a arr=()
   while IFS= read -r n; do [ -n "$n" ] && arr+=("$n"); done < <(printf '%s\n' "$nums")
-  if [ "${#arr[@]}" -ne 40 ]; then
-    printf 'decisions D headings count=%s expected 40\n' "${#arr[@]}" >>"$log"
+  if [ "${#arr[@]}" -ne 41 ]; then
+    printf 'decisions D headings count=%s expected 41\n' "${#arr[@]}" >>"$log"
     failed=1
   fi
   for n in "${arr[@]}"; do
@@ -1307,16 +1307,21 @@ check_decisions_heading_order() {
     fi
     idx=$((idx + 1))
   done
-  local d37 d38 d39
+  local d37 d38 d39 d40
   d37="$(grep -nE '^### D37 ' "$file" | head -n 1 | cut -d: -f1)"
   d38="$(grep -nE '^### D38 ' "$file" | head -n 1 | cut -d: -f1)"
   d39="$(grep -nE '^### D39 ' "$file" | head -n 1 | cut -d: -f1)"
+  d40="$(grep -nE '^### D40 ' "$file" | head -n 1 | cut -d: -f1)"
   [ -n "$d37" ] && [ -n "$d38" ] && [ "$d38" -gt "$d37" ] || {
     printf 'D38 is not after D37 (d37=%s d38=%s)\n' "$d37" "$d38" >>"$log"
     failed=1
   }
   [ -n "$d38" ] && [ -n "$d39" ] && [ "$d39" -gt "$d38" ] || {
     printf 'D39 is not after D38 (d38=%s d39=%s)\n' "$d38" "$d39" >>"$log"
+    failed=1
+  }
+  [ -n "$d39" ] && [ -n "$d40" ] && [ "$d40" -gt "$d39" ] || {
+    printf 'D40 is not after D39 (d39=%s d40=%s)\n' "$d39" "$d40" >>"$log"
     failed=1
   }
   return "$failed"
@@ -1395,13 +1400,13 @@ check_decisions_open_last_entry() {
     rm -f "$open_block"
     return 1
   fi
-  if [ "$last" != "39" ]; then
-    printf 'D39 is not the last Dxx heading before ## Open (last=D%s)\n' "$last" >>"$log"
+  if [ "$last" != "40" ]; then
+    printf 'D40 is not the last Dxx heading before ## Open (last=D%s)\n' "$last" >>"$log"
     failed=1
   fi
   awk '/^## Open$/ { captured = 1 } captured { print }' "$file" >"$open_block"
-  if ! grep -Fq -- "D39 is this register's last entry" "$open_block"; then
-    printf '## Open does not name D39 as the last entry\n' >>"$log"
+  if ! grep -Fq -- "D40 is this register's last entry" "$open_block"; then
+    printf '## Open does not name D40 as the last entry\n' >>"$log"
     failed=1
   fi
   rm -f "$open_block"
@@ -1946,26 +1951,26 @@ EOF
   fi
   printf 'll3|role=detector-control|case=missing-d38-heading|rejected=1|done=1\n'
 
-  cp "$decisions_rel" "$work/missing-d39-heading.md" || setup_error "cannot copy decisions for missing-d39-heading control"
-  grep -v '^### D39 ' "$work/missing-d39-heading.md" >"$work/missing-d39-heading.tmp" ||
-    setup_error "LL3 missing-d39-heading control copy failed"
-  mv "$work/missing-d39-heading.tmp" "$work/missing-d39-heading.md" ||
-    setup_error "cannot update missing-d39-heading control copy"
-  if cmp -s "$decisions_rel" "$work/missing-d39-heading.md"; then
-    setup_error "LL3 missing-d39-heading control did not remove the D39 heading"
+  cp "$decisions_rel" "$work/missing-d40-heading.md" || setup_error "cannot copy decisions for missing-d40-heading control"
+  grep -v '^### D40 ' "$work/missing-d40-heading.md" >"$work/missing-d40-heading.tmp" ||
+    setup_error "LL3 missing-d40-heading control copy failed"
+  mv "$work/missing-d40-heading.tmp" "$work/missing-d40-heading.md" ||
+    setup_error "cannot update missing-d40-heading control copy"
+  if cmp -s "$decisions_rel" "$work/missing-d40-heading.md"; then
+    setup_error "LL3 missing-d40-heading control did not remove the D40 heading"
   fi
-  : >"$work/missing-d39-heading.log"
-  if check_decisions_heading_order "$work/missing-d39-heading.md" "$work/missing-d39-heading.log"; then
-    setup_error "LL3 missing-d39-heading control was not rejected by heading order" "$(cat "$work/missing-d39-heading.log")"
+  : >"$work/missing-d40-heading.log"
+  if check_decisions_heading_order "$work/missing-d40-heading.md" "$work/missing-d40-heading.log"; then
+    setup_error "LL3 missing-d40-heading control was not rejected by heading order" "$(cat "$work/missing-d40-heading.log")"
   fi
-  : >"$work/missing-d39-heading-open.log"
-  if check_decisions_open_last_entry "$work/missing-d39-heading.md" "$work/missing-d39-heading-open.log"; then
-    setup_error "LL3 missing-d39-heading control was not rejected by Open last entry" "$(cat "$work/missing-d39-heading-open.log")"
+  : >"$work/missing-d40-heading-open.log"
+  if check_decisions_open_last_entry "$work/missing-d40-heading.md" "$work/missing-d40-heading-open.log"; then
+    setup_error "LL3 missing-d40-heading control was not rejected by Open last entry" "$(cat "$work/missing-d40-heading-open.log")"
   fi
-  printf 'll3|role=detector-control|case=missing-d39-heading|rejected=1|done=1\n'
+  printf 'll3|role=detector-control|case=missing-d40-heading|rejected=1|done=1\n'
 
   awk '
-    /^## Open$/ && !inserted { print "### D40 - Synthetic"; print ""; inserted = 1 }
+    /^## Open$/ && !inserted { print "### D41 - Synthetic"; print ""; inserted = 1 }
     { print }
   ' "$decisions_rel" >"$work/later-dxx-before-open.md" ||
     setup_error "LL3 later-dxx-before-open control copy failed"
@@ -1984,7 +1989,7 @@ EOF
 
   cp "$decisions_rel" "$work/open-last-entry-changed.md" ||
     setup_error "cannot copy decisions for open-last-entry-changed control"
-  sed "s/D39 is this register's last entry/D38 is this register's last entry/" \
+  sed "s/D40 is this register's last entry/D39 is this register's last entry/" \
     "$work/open-last-entry-changed.md" >"$work/open-last-entry-changed.tmp" ||
     setup_error "LL3 open-last-entry-changed control copy failed"
   mv "$work/open-last-entry-changed.tmp" "$work/open-last-entry-changed.md" ||

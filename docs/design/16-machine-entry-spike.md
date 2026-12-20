@@ -16,6 +16,8 @@ live in an external scratch directory outside the repository and are not committ
 report is a research record, not a runnable setup recipe; its command transcriptions are
 historical observations.
 
+**Package note (2026-12-20).** The `c/sync_core.c` studied below now lives at `leanin-core/c/sync_core.c`; the runtime seam and abstract contract are in `leanin-core/`, the concrete models and C trace harnesses are in `leanin-core-proofs/`, and the #263/#278 formal route targets `leanin-core-proofs`. The historical observations and pins below are unchanged.
+
 **Pins.**
 
 - LeanIn worktree base: `eece6363d6dd409ccc8e9bb8f1b3285662d9a9ea` (`wi/h188`).

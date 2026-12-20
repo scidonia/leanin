@@ -37,7 +37,7 @@ The model covers the seams at the Lean runtime ABI boundary:
 This page adds no public API route, executable, Lake target, CLI mode, service, network behavior
 or performance claim. The module imports only `Std` and does not import or modify the shared model
 [`LeanInCore/Model/RuntimeContract.lean`](../../leanin-core/LeanInCore/Model/RuntimeContract.lean). Its model states are
-abstract Lean data; they are not wire formats or runtime structs.
+abstract Lean data; they are not wire formats or runtime structs. Under the package split (D40), the native seam and abstract contract live in `«leanin-core»`, the concrete models and C trace harnesses live in `«leanin-core-proofs»`, and an ordinary LeanIn build does not resolve or build the proof package or Sealean; the boundary does not isolate Lean ABI, GC, reference counting or `lean_mark_mt`.
 
 ## 2. Model states, transitions and table mapping
 
@@ -168,7 +168,7 @@ completeness and uniqueness checked by `boundaryLimitRegister_nodup` and
 
 | Limit id | Explicit unverified limit |
 | --- | --- |
-| `noCSourceProof` | No C-source proof: the model does not prove `c/sync_core.c`, `c/lane_handoff_*.c`, `c/pinned_cell.c`, `c/netuv.c`, or any other C implementation. |
+| `noCSourceProof` | No C-source proof: the model does not prove `leanin-core/c/sync_core.c`, `c/lane_handoff_*.c`, `c/pinned_cell.c`, `c/netuv.c`, or any other C implementation. |
 | `noNativeRuntimeProof` | No native implementation proof: the model does not prove a native runtime, shell, external-class, reference-count, GC or finalizer implementation. |
 | `noCompilerBoundaryProof` | No Lean runtime/ABI/compiler/FFI semantics proof: the model does not prove Lean runtime ABI mapping, compiler lowering, wrapper refinement, or FFI semantics. |
 | `noWeakMemoryProof` | No weak-memory, linearizability, progress/fairness or concurrent-interleaving proof; atomic once-registration and mark-before-publication are model transitions under named assumptions. |

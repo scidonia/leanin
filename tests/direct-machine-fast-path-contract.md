@@ -600,7 +600,7 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     load range, 60 records over 5 interleaved cycles, `--iterations 1000 --repeats 1`, no
     thresholds/ratios/fixed-worker claim and raw stream not committed under `bench/results/`. The
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
-    unrenumbered, and the register's last-entry sentence names D39.
+    unrenumbered, and the register's last-entry sentence names D40.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
     `M1 = 215`, `M2 = 228`, `M3a = 731`, `M3b = 449`, the page's pinned table and sum carry the
     same four values and sum `1623` (204 scope files), the live `## DC1` Then states the same four

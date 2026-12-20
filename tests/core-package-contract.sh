@@ -12,6 +12,8 @@
 #   nix develop -c bash tests/core-package-contract.sh CP6
 #   nix develop -c bash tests/core-package-contract.sh CP7
 #   nix develop -c bash tests/core-package-contract.sh CP8
+#   nix develop -c bash tests/core-package-contract.sh CP9
+#   nix develop -c bash tests/core-package-contract.sh CP10
 #   nix develop -c bash tests/core-package-contract.sh base
 #   nix develop -c bash tests/core-package-contract.sh base --base-root /absolute/path/to/isolated/base/archive
 #   nix develop -c bash tests/core-package-contract.sh base-slice2
@@ -24,6 +26,10 @@
 # CP6 checks the core native seam, generic extern bindings, operation/callback contract and
 # dependency boundary. CP7 checks the sync_core.c/native-extern path and ownership migration. CP8
 # checks the single loader, flat static archive and copied closure over the dependency package.
+# CP9 checks the reader-facing package boundary, build separation, sync_core module/path bindings,
+# Task.Sync policy, migration/no-shim, limits/no-claims, single-loader closure, formal route target
+# and historical-pointer documentation. CP10 checks current-tree documentation references for stale
+# deleted paths/namespaces, unresolved relative links and missing current source paths.
 # `base` reports the absence observation on an isolated archive of
 # 9c87618209d35921148e57cb36ec710165b488b9. `base-slice2` reports the Slice 2 base absence
 # observation on an isolated archive of 5b3506461a787b28b23e7356db11b8e7c6e02bc6.
@@ -59,6 +65,7 @@ cd "$repo_root" || setup_error "cannot enter $repo_root"
 
 readonly base_commit="9c87618209d35921148e57cb36ec710165b488b9"
 readonly slice2_base_commit="5b3506461a787b28b23e7356db11b8e7c6e02bc6"
+readonly slice3_base_commit="19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb"
 readonly watchdog="${LEANIN_CORE_PACKAGE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_CORE_PACKAGE_BUILD_WATCHDOG:-1800}"
 
@@ -99,8 +106,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$scenario" in
-CP1 | CP2 | CP3 | CP4 | CP5 | CP6 | CP7 | CP8 | base | base-slice2) ;;
-*) setup_error "usage: nix develop -c bash tests/core-package-contract.sh CP1|CP2|CP3|CP4|CP5|CP6|CP7|CP8|base|base-slice2 [--base-root <absolute path>]" ;;
+CP1 | CP2 | CP3 | CP4 | CP5 | CP6 | CP7 | CP8 | CP9 | CP10 | base | base-slice2) ;;
+*) setup_error "usage: nix develop -c bash tests/core-package-contract.sh CP1|CP2|CP3|CP4|CP5|CP6|CP7|CP8|CP9|CP10|base|base-slice2 [--base-root <absolute path>]" ;;
 esac
 
 case "$scenario" in
@@ -112,12 +119,12 @@ base | base-slice2) ;;
   ;;
 esac
 
-# CP4, CP5, CP7 and the base selectors run their whole scenario path under the watchdog; CP1-CP3,
-# CP6 and CP8 bound each build individually under the larger build watchdog.
+# CP4, CP5, CP7, CP9, CP10 and the base selectors run their whole scenario path under the watchdog;
+# CP1-CP3, CP6 and CP8 bound each build individually under the larger build watchdog.
 if [ "${LEANIN_CORE_PACKAGE_WATCHDOG_INNER:-0}" != "1" ]; then
   watchdog_path=0
   case "$scenario" in
-  CP4 | CP5 | CP7 | base | base-slice2) watchdog_path=1 ;;
+  CP4 | CP5 | CP7 | CP9 | CP10 | base | base-slice2) watchdog_path=1 ;;
   esac
   if [ "$watchdog_path" -eq 1 ]; then
     case "$scenario" in
@@ -4203,6 +4210,2079 @@ package «leanin-core» where
 
 
 # ---------------------------------------------------------------------------------------------------
+# Slice 3 documentation detectors (CP9/CP10)
+# ---------------------------------------------------------------------------------------------------
+
+SLICE3_BASE_COMMIT = "19c39dd9089e9d74cb10cbdac3d39bc7fe1ef6eb"
+CP9_REQUIRED_DOCS = [
+    "README.md",
+    "AGENTS.md",
+    "docs/decisions.md",
+    "docs/proof-strategy.md",
+    "docs/primitive-theory.md",
+    "docs/interface.md",
+    "docs/channels.md",
+    "docs/design/00-glossary.md",
+    "docs/design/03-synchronization.md",
+    "docs/design/10-using.md",
+    "docs/design/13-runtime-contract.md",
+    "docs/design/14-direct-machine-fast-path.md",
+    "docs/design/15-native-verification-spike.md",
+    "docs/design/16-machine-entry-spike.md",
+    "docs/design/17-spsc-refinement.md",
+    "docs/design/19-runtime-boundary.md",
+    "docs/design/20-event-loop-seam.md",
+]
+CP10_EXCLUDED_PAGES = {
+    "docs/PERFORMANCE.md",
+    "docs/PLAN.md",
+    "docs/design/15-native-verification-spike.md",
+    "docs/design/16-machine-entry-spike.md",
+}
+CP10_FIXED_CURRENT_PATHS = [
+    "leanin-core/c/sync_core.c",
+    "leanin-core/lakefile.lean",
+    "leanin-core/LeanInCore/Native/SyncCore.lean",
+    "leanin-core/LeanInCore/Sync/Ops.lean",
+    "leanin-core/LeanInCore/Model/RuntimeContract.lean",
+    "leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean",
+    "leanin-core-proofs/C/",
+    "leanin-core-proofs/C/sync-core-channel-trace-driver.c",
+    "leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c",
+    "LeanIn/Task/Sync.lean",
+    "LeanIn/Model/EventLoopSeam.lean",
+]
+CP9_MODULE_PAIRS = [
+    ("LeanInCore.Model.RuntimeContract", CORE_MODEL, ["LeanInCore.Model.RuntimeContract"]),
+    ("LeanInCore.Native.SyncCore", CORE_NATIVE, ["LeanInCore.Native.SyncCore"]),
+    ("LeanInCore.Sync.Ops", CORE_OPS, ["LeanInCore.Sync"]),
+    ("LeanInCoreProofs.Model.SyncCoreConcrete", PROOFS_MODEL, ["LeanInCoreProofs.Model.SyncCoreConcrete"]),
+]
+CP9_OLD_PATHS = [
+    OLD_MODEL,
+    OLD_SYNC_C,
+    "tests/sync-core-channel-trace-driver.c",
+    "tests/sync-core-semaphore-waiter-trace-driver.c",
+]
+CP9_NEW_PATHS = [
+    CORE_SYNC_C,
+    CORE_LAKEFILE,
+    CORE_NATIVE,
+    CORE_OPS,
+    CORE_MODEL,
+    PROOFS_MODEL,
+    CHANNEL_DRIVER_NEW,
+    SEMAPHORE_DRIVER_NEW,
+    "leanin-core-proofs/C",
+    "LeanIn/Task/Sync.lean",
+    EVENT_LOOP,
+    "leanin-core/LeanInCore.lean",
+    "leanin-core-proofs/LeanInCoreProofs.lean",
+    "leanin-core/lake-manifest.json",
+    "leanin-core-proofs/lakefile.lean",
+]
+CP9_COMMAND_PAGES = [
+    "README.md",
+    "AGENTS.md",
+    "docs/decisions.md",
+    "docs/proof-strategy.md",
+    "docs/design/00-glossary.md",
+    "docs/design/10-using.md",
+    "docs/design/13-runtime-contract.md",
+    "docs/design/19-runtime-boundary.md",
+    "docs/design/20-event-loop-seam.md",
+    "docs/interface.md",
+]
+
+MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
+MD_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+MD_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+MD_INLINE_LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*(<[^>]*>|[^)\s]+)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)")
+MD_REF_LINK_RE = re.compile(r"^\s*\[[^\]]+\]:\s*(\S+)")
+CP10_OLD_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])c/sync_core\.c(?![A-Za-z0-9_/-])"
+    r"|(?<![A-Za-z0-9_./-])LeanIn/Model/RuntimeContract\.lean(?![A-Za-z0-9_/-])"
+    r"|(?<![A-Za-z0-9_./-])tests/sync-core-channel-trace-driver\.c(?![A-Za-z0-9_/-])"
+    r"|(?<![A-Za-z0-9_./-])tests/sync-core-semaphore-waiter-trace-driver\.c(?![A-Za-z0-9_/-])"
+    r"|(?<![A-Za-z0-9_])LeanIn\.Model\.RuntimeContract(?![A-Za-z0-9_.])"
+)
+
+
+def normalize_text(text):
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def md_parse_entries(entries):
+    blocks = []
+    i = 0
+    n = len(entries)
+    while i < n:
+        lineno, line = entries[i]
+        if line.strip() == "":
+            i += 1
+            continue
+        hm = MD_HEADING_RE.match(line)
+        if hm:
+            blocks.append({
+                "kind": "heading",
+                "level": len(hm.group(1)),
+                "title": hm.group(2).strip(),
+                "line": lineno,
+                "end_line": lineno,
+                "text": normalize_text(hm.group(2)),
+                "raw": line,
+                "raw_lines": [(lineno, line)],
+            })
+            i += 1
+            continue
+        fm = MD_FENCE_RE.match(line)
+        if fm:
+            fence_mark = line.strip()[:3]
+            body = []
+            raw_lines = [(lineno, line)]
+            j = i + 1
+            while j < n:
+                ln, l = entries[j]
+                raw_lines.append((ln, l))
+                if re.match(r"^\s*" + re.escape(fence_mark) + r"{1,}\s*$", l):
+                    break
+                body.append((ln, l))
+                j += 1
+            blocks.append({
+                "kind": "fence",
+                "lang": line.strip()[3:].strip(),
+                "line": lineno,
+                "end_line": raw_lines[-1][0],
+                "text": "\n".join(l for _, l in body),
+                "raw": "\n".join(l for _, l in raw_lines),
+                "raw_lines": raw_lines,
+            })
+            i = j + 1 if j < n else n
+            continue
+        if line.lstrip().startswith("|"):
+            ls = []
+            j = i
+            while j < n and entries[j][1].strip() and entries[j][1].lstrip().startswith("|"):
+                ls.append(entries[j])
+                j += 1
+            blocks.append({
+                "kind": "table",
+                "line": lineno,
+                "end_line": ls[-1][0],
+                "text": normalize_text(" ".join(l for _, l in ls)),
+                "raw": "\n".join(l for _, l in ls),
+                "raw_lines": ls,
+            })
+            i = j
+            continue
+        if MD_BULLET_RE.match(line):
+            ls = [entries[i]]
+            j = i + 1
+            while (
+                j < n
+                and entries[j][1].strip()
+                and not MD_HEADING_RE.match(entries[j][1])
+                and not MD_FENCE_RE.match(entries[j][1])
+                and not entries[j][1].lstrip().startswith("|")
+                and not MD_BULLET_RE.match(entries[j][1])
+            ):
+                ls.append(entries[j])
+                j += 1
+            blocks.append({
+                "kind": "list",
+                "line": lineno,
+                "end_line": ls[-1][0],
+                "text": normalize_text(" ".join(l for _, l in ls)),
+                "raw": "\n".join(l for _, l in ls),
+                "raw_lines": ls,
+            })
+            i = j
+            continue
+        ls = []
+        j = i
+        while (
+            j < n
+            and entries[j][1].strip()
+            and not MD_HEADING_RE.match(entries[j][1])
+            and not MD_FENCE_RE.match(entries[j][1])
+            and not entries[j][1].lstrip().startswith("|")
+            and not MD_BULLET_RE.match(entries[j][1])
+        ):
+            ls.append(entries[j])
+            j += 1
+        if not ls:
+            ls = [entries[i]]
+            j = i + 1
+        blocks.append({
+            "kind": "paragraph",
+            "line": lineno,
+            "end_line": ls[-1][0],
+            "text": normalize_text(" ".join(l for _, l in ls)),
+            "raw": "\n".join(l for _, l in ls),
+            "raw_lines": ls,
+        })
+        i = j
+    return blocks
+
+
+def md_parse_markdown(text):
+    return md_parse_entries([(i + 1, line) for i, line in enumerate(text.splitlines())])
+
+
+def md_sections(blocks):
+    sections = []
+    for idx, b in enumerate(blocks):
+        if b["kind"] != "heading":
+            continue
+        end = len(blocks)
+        for j in range(idx + 1, len(blocks)):
+            if blocks[j]["kind"] == "heading" and blocks[j]["level"] <= b["level"]:
+                end = j
+                break
+        body = blocks[idx + 1:end]
+        sections.append({
+            "level": b["level"],
+            "title": b["title"],
+            "line": b["line"],
+            "blocks": body,
+            "text": normalize_text(" ".join(x["text"] for x in body)),
+        })
+    return sections
+
+
+def md_find_section(blocks, title_contains):
+    for sec in md_sections(blocks):
+        if title_contains in sec["title"]:
+            return sec
+    return None
+
+
+def md_blocks_text(blocks, anchor):
+    for b in blocks or []:
+        if anchor in b["text"]:
+            return b["text"]
+    return ""
+
+
+def md_page_blocks(root, rel):
+    p = Path(root) / rel
+    if not p.is_file():
+        return None, ""
+    text = p.read_text(encoding="utf-8")
+    return md_parse_markdown(text), normalize_text(text)
+
+
+def md_terms_missing(text, terms):
+    return [t for t in terms if t not in text]
+
+
+def md_patterns_missing(text, specs):
+    return [desc for desc, pat in specs if not re.search(pat, text)]
+
+
+def cp10_page_entries_for_text(rel, text):
+    entries = [(i + 1, line) for i, line in enumerate(text.splitlines())]
+    if rel == "docs/design/17-spsc-refinement.md":
+        skip = False
+        out = []
+        for ln, line in entries:
+            if line.startswith("### Base-revision absence check"):
+                skip = True
+            elif skip and line.startswith("## "):
+                skip = False
+            out.append((ln, "" if skip else line))
+        entries = out
+    return entries
+
+
+def cp10_scoped_page_names(root):
+    rootp = Path(root)
+    names = []
+    for rel in ["README.md", "AGENTS.md"]:
+        if (rootp / rel).is_file():
+            names.append(rel)
+    docs = rootp / "docs"
+    if docs.is_dir():
+        for p in sorted(docs.rglob("*.md")):
+            rel = p.relative_to(rootp).as_posix()
+            if rel in CP10_EXCLUDED_PAGES or rel.startswith("docs/releases/"):
+                continue
+            names.append(rel)
+    return names
+
+
+def cp10_collect_scoped_pages(root):
+    rootp = Path(root)
+    result = []
+    for rel in cp10_scoped_page_names(rootp):
+        text = (rootp / rel).read_text(encoding="utf-8")
+        result.append((rel, cp10_page_entries_for_text(rel, text)))
+    return result
+
+
+def split_sentence_spans(text):
+    spans = []
+    start = 0
+    for m in re.finditer(r"(?<=[.!?])\s+", text):
+        spans.append((start, m.start()))
+        start = m.end()
+    if start < len(text):
+        spans.append((start, len(text)))
+    return spans
+
+
+def split_sentences_text(text):
+    return [text[a:b].strip() for a, b in split_sentence_spans(text)]
+
+
+# ---------------------------------------------------------------------------------------------------
+# CP9 reader-facing documentation detectors
+# ---------------------------------------------------------------------------------------------------
+
+CP9_PACKAGE_DIRECTION_NEGATIVES = [
+    (r"`«leanin-core»`\s+requires\s+`«leanin-core-proofs»`", "core package requires proof package"),
+    (r"root[^.;]*`leanin`[^.;]*(?:also\s+)?requires[^.;]*`«leanin-core-proofs»`",
+     "root package requires proof package"),
+    (r"`«leanin-core-proofs»`[^.;]*requires[^.;]*`leanin-core/`",
+     "proof package requires the core directory path as a package"),
+]
+
+
+def cp9_package_direction_contradictions(text):
+    t = normalize_text(text)
+    return [label for pat, label in CP9_PACKAGE_DIRECTION_NEGATIVES if re.search(pat, t)]
+
+
+def cp9_package_direction_ok(text):
+    t = normalize_text(text)
+    if cp9_package_direction_contradictions(t):
+        return False
+    required = [
+        r"Lake workspace of three packages",
+        r"root (?:package )?`leanin` requires only [^.]*`«leanin-core»` \(`leanin-core/`\)",
+        r"`«leanin-core»` has no Lake dependencies beyond Lean \(`Std`/`Init`\)",
+        r"`«leanin-core-proofs»`(?: package)? \(`leanin-core-proofs/`\) requires `«leanin-core»`",
+    ]
+    return all(re.search(p, t) for p in required)
+
+
+def cp9_migration_ok(text, require_named=False):
+    t = normalize_text(text)
+    if re.search(r"not\s+(?:removed|deleted)|old paths? (?:are )?kept|kept as alias|compatibility alias|re-export shim exists", t, re.I):
+        return False
+    named = re.search(
+        r"old(?: paths)? `LeanIn/Model/RuntimeContract\.lean`, root `c/sync_core\.c` and (?:the )?old trace(?:-driver)? paths are (?:removed|deleted) with no alias modules or re-export shims",
+        t,
+    ) is not None
+    summary = re.search(
+        r"old paths are (?:removed|deleted) with no alias modules or re-exports?(?: shims)?",
+        t,
+    ) is not None
+    return named if require_named else (named or summary)
+
+
+def cp9_limit_ok(text, require_all_eight=False):
+    t = normalize_text(text)
+    noniso = re.search(r"does not isolate Lean(?:'s)? ABI", t) is not None and re.search(
+        r"lean_mark_mt|mark-MT", t
+    ) is not None
+    no_claim = (
+        re.search(r"(?:no|not a) C-source", t, re.I) is not None
+        and re.search(r"weak-memory", t, re.I) is not None
+        and re.search(r"concurrency|linearizability", t, re.I) is not None
+        and re.search(r"proof|claim", t, re.I) is not None
+    )
+    if not (noniso and no_claim):
+        return False
+    if require_all_eight and re.search(
+        r"all eight(?: runtime-contract)?(?: D38)? obligations (?:remain )?undischarged", t
+    ) is None:
+        return False
+    for start, end in split_sentence_spans(t):
+        if cp9_sentence_claim_flags(t[start:end]):
+            return False
+    return True
+
+
+def cp9_loader_closure_ok(text):
+    t = normalize_text(text)
+    if re.search(r"(?:a|with|include[sd]?) per-library `?--load-dynlib`? list", t, re.I):
+        return False
+    required = [
+        r"libleanin_LeanIn\.so",
+        r"fold(?:s|ed)?[^.]*root[^.]*core[^.]*Lean`? objects|fold(?:s|ed)?[^.]*(?:compiled )?`LeanInCore` Lean objects",
+        r"libsync_core\.a",
+        r"`?NEEDED`? entries",
+        r"static archive[^.]*flat|flat[^.]*static archive",
+        r"manual static consumer adds",
+        r"only (?:one |the one )?`?libleanin_LeanIn\.so`?",
+        r"`LeanInCore`[^.]*`?\.olean",
+        r"no per-library (?:`?--load-dynlib`? )?list",
+        r"missing[^.]*unreadable[^.]*(?:loader path )?fails",
+        r"fails?[^.]*loudly|loud[^.]*missing-loader failure",
+        r"--load-dynlib",
+    ]
+    return all(re.search(p, t, re.I) for p in required)
+
+
+def cp9_route_target_ok(text, require_runtime_seam=False, require_279=False):
+    t = normalize_text(text)
+    ok = False
+    for s in split_sentences_text(t):
+        if "#263" not in s or "#278" not in s:
+            continue
+        if "leanin-core-proofs" not in s:
+            continue
+        if not re.search(r"\b(?:target|targets|route|routes)\b", s):
+            continue
+        if re.search(r"#263[^;.]*targets? `leanin-core`(?![-A-Za-z0-9_])", s):
+            continue
+        if require_runtime_seam and not ("leanin-core" in s and "runtime seam" in s):
+            continue
+        ok = True
+        break
+    if not ok:
+        return False
+    if require_279:
+        if not any(
+            "#279" in s and "stable single-loader" in s and "preserved" in s
+            for s in split_sentences_text(t)
+        ):
+            return False
+    return True
+
+
+def cp9_historical_note_check_text(text):
+    blocks = md_parse_markdown(text)
+    note = None
+    for b in blocks:
+        if b["kind"] in ("paragraph", "list") and "**Package note (2026-12-20).**" in b["text"]:
+            note = b
+            break
+    if note is None:
+        return False, "missing dated package note", 0
+    nt = note["text"]
+    required = [
+        "The `c/sync_core.c` studied below now lives at `leanin-core/c/sync_core.c`",
+        "runtime seam and abstract contract are in `leanin-core/`",
+        "concrete models and C trace harnesses are in `leanin-core-proofs/`",
+        "#263/#278 formal route targets `leanin-core-proofs`",
+        "The historical observations and pins below are unchanged.",
+    ]
+    missing = [t for t in required if t not in nt]
+    body_count = 0
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if lineno <= note["end_line"]:
+            continue
+        body_count += len(CP10_OLD_TOKEN_RE.findall(line))
+    if missing:
+        return False, "missing note terms: " + ", ".join(missing), body_count
+    if body_count < 1:
+        return False, "historical body no longer retains old c/sync_core.c observation", body_count
+    return True, "", body_count
+
+
+def cp9_command_binding_errors(root, dirs):
+    expected = {"leanin-core": "«leanin-core»", "leanin-core-proofs": "«leanin-core-proofs»"}
+    errs = []
+    for d in dirs:
+        if d not in expected:
+            errs.append(f"unexpected documented command directory: {d}")
+            continue
+        lf = Path(root) / d / "lakefile.lean"
+        if not lf.is_file():
+            errs.append(f"documented command directory has no lakefile.lean: {d}")
+            continue
+        try:
+            lake = parse_lakefile(lf)
+        except SetupError as exc:
+            errs.append(f"cannot parse {lf}: {exc}")
+            continue
+        names = [p["name"] for p in lake["packages"]]
+        if names != [expected[d]]:
+            errs.append(f"{d}: package declarations {names} expected [{expected[d]}]")
+        if d == "leanin-core-proofs":
+            if not any(
+                r["name"] == "«leanin-core»" and r["path"] == "../leanin-core"
+                for r in lake["requires"]
+            ):
+                errs.append(f"{d}: missing require «leanin-core» from ../leanin-core")
+    return errs
+
+
+def cp9_extract_cd_commands(text):
+    t = normalize_text(text)
+    return [m.group(1) for m in re.finditer(r"cd\s+([A-Za-z0-9._/-]+)\s*&&\s*lake\s+build\b", t)]
+
+
+def cp9_module_pair_errors(root, pairs):
+    errs = []
+    for module, rel, expected_namespaces in pairs:
+        p = Path(root) / rel
+        if not p.is_file():
+            errs.append(f"{module}: missing path {rel}")
+            continue
+        if not rel.endswith(module.replace(".", "/") + ".lean"):
+            errs.append(f"{module}: path {rel} does not map to module")
+        try:
+            stripped = strip_lean(read_text(p))
+        except SetupError as exc:
+            errs.append(f"{module}: cannot read {rel}: {exc}")
+            continue
+        names = {ns["name"] for ns in namespaces_in_text(stripped)}
+        if not any(e in names for e in expected_namespaces):
+            errs.append(f"{module}: {rel} namespaces {sorted(names)} lack {expected_namespaces}")
+    return errs
+
+
+CP9_POSITIVE_CLAIM_PATTERNS = [
+    ("c-source/weak-memory/concurrency proof claim",
+     re.compile(r"\b(?:is|are|provides?|constitutes?|establishes?)\s+(?:a\s+|an\s+)?(?:C-source|weak-memory|concurrency|linearizability|progress|fairness)\s+(?:proof|claim)\b", re.I)),
+    ("proves the C implementation",
+     re.compile(r"\bproves?\s+the\s+C\s+(?:implementation|code|state machine)\b", re.I)),
+    ("isolates Lean ABI/GC",
+     re.compile(r"\bisolates?\s+(?:the\s+)?Lean(?:'s)?\s+(?:ABI|GC)(?:\s*(?:/|,|and)\s*(?:GC|ABI|refcount|reference counting))?", re.I)),
+    ("discharges an obligation",
+     re.compile(r"\bdischarges?\s+(?:an?|the|any|all|no|none of the)\s+(?:eight\s+)?obligations?\b", re.I)),
+]
+CP9_CLAIM_NEGATION_RE = re.compile(
+    r"\b(?:not|no|none|never|undischarged|remains? undischarged)\b", re.I
+)
+
+
+def cp9_sentence_claim_flags(sentence):
+    labels = []
+    if CP9_CLAIM_NEGATION_RE.search(sentence):
+        return labels
+    for label, rx in CP9_POSITIVE_CLAIM_PATTERNS:
+        if rx.search(sentence):
+            labels.append(label)
+    return labels
+
+
+def cp9_scan_positive_claims_on_page(rel, entries):
+    blocks = md_parse_entries(entries)
+    findings = []
+    for b in blocks:
+        if b["kind"] == "fence":
+            continue
+        text = b["text"]
+        for start, end in split_sentence_spans(text):
+            sentence = text[start:end]
+            for label in cp9_sentence_claim_flags(sentence):
+                findings.append((rel, b["line"], label, sentence.strip()[:180]))
+    return findings
+
+
+def cp9_path_migration_state(root):
+    rootp = Path(root)
+    old_existing = [rel for rel in CP9_OLD_PATHS if (rootp / rel).exists()]
+    old_family = []
+    model_dir = rootp / "LeanIn/Model"
+    if model_dir.is_dir():
+        old_family = sorted(rel_posix(p, rootp) for p in model_dir.glob("RuntimeContract*.lean"))
+    new_missing = [rel for rel in CP9_NEW_PATHS if not (rootp / rel).exists()]
+    return old_existing, old_family, new_missing
+
+
+def cp9_check(root):
+    rootp = Path(root)
+    pages = {}
+    missing_pages = []
+    for rel in CP9_REQUIRED_DOCS:
+        blocks, text = md_page_blocks(rootp, rel)
+        if blocks is None:
+            missing_pages.append(rel)
+        pages[rel] = {"blocks": blocks, "text": text}
+    failures = []
+    facts = []
+
+    def record(name, ok, detail=""):
+        facts.append((name, 1 if ok else 0))
+        if not ok:
+            failures.append(f"{name}: {detail}" if detail else name)
+        return ok
+
+    def block(pages_map, rel, anchor):
+        data = pages_map.get(rel)
+        if not data or data["blocks"] is None:
+            return None
+        return md_blocks_text(data["blocks"], anchor) or None
+
+    def check_block_terms(rel, anchor, terms, label):
+        txt = block(pages, rel, anchor)
+        if txt is None:
+            return False, f"{rel}: missing block anchored by {anchor!r}"
+        miss = md_terms_missing(txt, terms)
+        if miss:
+            return False, f"{rel}: missing {miss}"
+        return True, ""
+
+    record("requiredPagesPresent", not missing_pages, f"missing pages: {missing_pages}")
+
+    # CP9 relation 1: package boundary and dependency direction.
+    blocks_readme = pages.get("README.md", {}).get("blocks")
+    readme_pkg_ok = False
+    readme_pkg_detail = "missing README.md"
+    if blocks_readme is not None:
+        sec = md_find_section(blocks_readme, "Packages and build separation")
+        if sec is None:
+            readme_pkg_detail = "README.md lacks ### Packages and build separation"
+        else:
+            specs = [
+                ("three packages", r"Lake workspace of three packages"),
+                ("root requires only core dir", r"root package `leanin` requires only the sibling path package `«leanin-core»` \(`leanin-core/`\)"),
+                ("core no Lake deps", r"`«leanin-core»` has no Lake dependencies beyond Lean \(`Std`/`Init`\)"),
+                ("proof package requires core dir", r"`«leanin-core-proofs»` package \(`leanin-core-proofs/`\) requires `«leanin-core»`"),
+            ]
+            terms = [
+                "leanin-core/c/sync_core.c",
+                "extern_lib sync_core",
+                "LeanInCore.Model.RuntimeContract",
+                "LeanInCore.Native.SyncCore",
+                "LeanInCore.Sync.Ops",
+                "LeanInCoreProofs.Model.SyncCoreConcrete",
+                "leanin-core-proofs/C/",
+            ]
+            miss = md_patterns_missing(sec["text"], specs) + md_terms_missing(sec["text"], terms)
+            if not cp9_package_direction_ok(sec["text"]):
+                contradictions = cp9_package_direction_contradictions(sec["text"])
+                miss.append(
+                    "package-direction detector rejected README package section"
+                    + (f": {contradictions}" if contradictions else "")
+                )
+            readme_pkg_ok = not miss
+            readme_pkg_detail = f"missing {miss}"
+    record("readmePackages", readme_pkg_ok, readme_pkg_detail)
+
+    agents_pkg_ok = False
+    agents_pkg_detail = "missing AGENTS.md"
+    if pages.get("AGENTS.md", {}).get("blocks") is not None:
+        txt = block(pages, "AGENTS.md", "Lake packages and dependency direction:")
+        if txt is None:
+            agents_pkg_detail = "AGENTS.md lacks Lake packages bullet"
+        else:
+            specs = [
+                ("root requires core dir only", r"root `leanin` requires `«leanin-core»` \(`leanin-core/`\) only"),
+                ("proof package requires core dir", r"`«leanin-core-proofs»` \(`leanin-core-proofs/`\) requires `«leanin-core»`"),
+                ("normal build excludes proof/Sealean", r"Normal `lake build`/`lake build LeanIn` resolves and builds `«leanin-core»` only and never the proof package or Sealean"),
+            ]
+            miss = md_patterns_missing(txt, specs)
+            contradictions = cp9_package_direction_contradictions(txt)
+            if contradictions:
+                miss.append(f"package-direction contradiction: {contradictions}")
+            agents_pkg_ok = not miss
+            agents_pkg_detail = f"missing {miss}"
+    record("agentsPackages", agents_pkg_ok, agents_pkg_detail)
+
+    d40_ok = False
+    d40_detail = "missing docs/decisions.md"
+    blocks_decisions = pages.get("docs/decisions.md", {}).get("blocks")
+    if blocks_decisions is not None:
+        d40 = md_find_section(blocks_decisions, "D40")
+        if d40 is None:
+            d40_detail = "docs/decisions.md lacks ### D40"
+        else:
+            t = d40["text"]
+            specs = [
+                ("three packages", r"Lake workspace of three packages"),
+                ("root -> core only", r"root `leanin` -> `«leanin-core»` only"),
+                ("proofs -> core", r"`«leanin-core-proofs»` -> `«leanin-core»`"),
+                ("core no Lake deps", r"no Lake dependencies beyond Lean \(`Std`/`Init`\)"),
+                ("no reverse proof-to-runtime / Sealean", r"no reverse or proof-to-runtime dependency and no Sealean dependency is added now"),
+            ]
+            terms = [
+                "**Build separation.**",
+                "**Loader and closure.**",
+                "**Limits.**",
+                "**Route target.**",
+                "leanin-core/c/sync_core.c",
+                "`extern_lib sync_core`",
+                "leanin-core/lakefile.lean",
+                "`LeanInCore.Native.SyncCore`",
+                "`LeanInCore.Sync.Ops`",
+                "`LeanInCore.Model.RuntimeContract`",
+                "`LeanInCoreProofs.Model.SyncCoreConcrete`",
+                "leanin-core-proofs/C/sync-core-*-trace-driver.c",
+                "`LeanIn` keeps `LeanIn.Task.Sync`",
+                "`WaitGroup`",
+                "all scheduler/task/net/pinned/serve policy",
+                "`LeanIn.Model.EventLoopSeam`",
+            ]
+            miss = md_patterns_missing(t, specs) + md_terms_missing(t, terms)
+            contradictions = cp9_package_direction_contradictions(t)
+            if contradictions:
+                miss.append(f"package-direction contradiction: {contradictions}")
+            d40_ok = not miss
+            d40_detail = f"missing {miss}"
+    record("decisionsD40", d40_ok, d40_detail)
+
+    d40_last_ok = False
+    d40_last_detail = "missing decisions register"
+    if blocks_decisions is not None:
+        d_headings = [
+            b for b in blocks_decisions
+            if b["kind"] == "heading" and b["level"] == 3 and re.match(r"D[0-9]+\b", b["title"])
+        ]
+        if not d_headings:
+            d40_last_detail = "no ### D headings found"
+        else:
+            last = d_headings[-1]
+            d40_last_ok = last["title"].startswith("D40")
+            d40_last_detail = f"last register heading is {last['title'][:40]!r}, expected D40"
+    record("decisionsD40LastEntry", d40_last_ok, d40_last_detail)
+
+    d36_ok = False
+    d36_detail = "missing docs/decisions.md"
+    d38_ok = False
+    d38_detail = "missing docs/decisions.md"
+    d14_ok = False
+    d14_detail = "missing docs/decisions.md"
+    if blocks_decisions is not None:
+        d36 = md_find_section(blocks_decisions, "D36")
+        if d36 is None:
+            d36_detail = "docs/decisions.md lacks ### D36"
+        else:
+            miss = md_terms_missing(d36["text"], [
+                "leanin-core/c/sync_core.c",
+                "LeanInCore.Native.SyncCore",
+                "LeanInCore.Sync.Ops",
+                "leanin-core/lakefile.lean",
+                "LeanIn/Task/Sync.lean",
+                "**Package placement (D40).**",
+                "LeanIn.Task.Sync",
+                "no public API change",
+                "`«leanin-core»`",
+                "`leanin-core/`",
+                "`«leanin-core-proofs»`",
+                "`leanin-core-proofs/`",
+            ])
+            d36_ok = not miss
+            d36_detail = f"missing {miss}"
+        d38 = md_find_section(blocks_decisions, "D38")
+        if d38 is None:
+            d38_detail = "docs/decisions.md lacks ### D38"
+        else:
+            miss = md_terms_missing(d38["text"], [
+                "leanin-core/LeanInCore/Model/RuntimeContract.lean",
+                "LeanInCore.Model.RuntimeContract",
+                "LeanInCoreProofs.Model.SyncCoreConcrete",
+                "leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean",
+                "excludes the proof package and Sealean from ordinary LeanIn builds",
+                "isolates no Lean ABI/GC/refcount/mark-MT and claims no proof",
+                "the #263 and #278 formal routes target `leanin-core-proofs`",
+            ])
+            d38_ok = not miss
+            d38_detail = f"missing {miss}"
+        d14_txt = md_blocks_text(blocks_decisions, "**Historical note, superseded for the native core (D36).**")
+        if not d14_txt:
+            d14_detail = "missing D14 historical note"
+        else:
+            miss = md_terms_missing(d14_txt, ["retained as that history", "leanin-core/c/sync_core.c"])
+            d14_ok = not miss
+            d14_detail = f"missing {miss}"
+    record("decisionsD36Placement", d36_ok, d36_detail)
+    record("decisionsD38Split", d38_ok, d38_detail)
+    record("decisionsD14HistoricalNote", d14_ok, d14_detail)
+
+    pkg_decl_ok = False
+    pkg_decl_detail = ""
+    try:
+        root_lake = parse_lakefile(rootp / "lakefile.lean")
+        core_lake = parse_lakefile(rootp / CORE_LAKEFILE)
+        proofs_lake = parse_lakefile(rootp / "leanin-core-proofs/lakefile.lean")
+        root_pkgs = [p["name"] for p in root_lake["packages"]]
+        core_pkgs = [p["name"] for p in core_lake["packages"]]
+        proofs_pkgs = [p["name"] for p in proofs_lake["packages"]]
+        root_reqs = sorted((r["name"], r["path"]) for r in root_lake["requires"])
+        core_reqs = sorted((r["name"], r["path"]) for r in core_lake["requires"])
+        proofs_reqs = sorted((r["name"], r["path"]) for r in proofs_lake["requires"])
+        pkg_decl_ok = (
+            root_pkgs == ["leanin"]
+            and root_reqs == [("«leanin-core»", "leanin-core")]
+            and core_pkgs == ["«leanin-core»"]
+            and core_reqs == []
+            and proofs_pkgs == ["«leanin-core-proofs»"]
+            and proofs_reqs == [("«leanin-core»", "../leanin-core")]
+        )
+        pkg_decl_detail = (
+            f"root={root_pkgs}/{root_reqs} core={core_pkgs}/{core_reqs} "
+            f"proofs={proofs_pkgs}/{proofs_reqs}"
+        )
+    except SetupError as exc:
+        pkg_decl_detail = str(exc)
+    record("packageDeclarationsAgree", pkg_decl_ok, pkg_decl_detail)
+
+    # Equivalent package direction/placement pages.
+    equiv_specs = [
+        ("glossary", "docs/design/00-glossary.md", "| Lake packages |", [
+            "Root `leanin` requires only `«leanin-core»` (`leanin-core/`)",
+            "`«leanin-core-proofs»` (`leanin-core-proofs/`) requires `«leanin-core»`",
+            "builds separately with no Sealean dependency in this tree and no proof package in the ordinary LeanIn build",
+            "The `sync_core` family lives in `leanin-core/`",
+            "`LeanIn.Task.Sync` keeps its public API and policy",
+        ]),
+        ("design13", "docs/design/13-runtime-contract.md", "**Package layout and build separation (D40).**", [
+            "Root package `leanin` requires only the sibling path package `«leanin-core»` (`leanin-core/`)",
+            "`«leanin-core-proofs»` (`leanin-core-proofs/`) requires `«leanin-core»`",
+            "The `sync_core` family places `leanin-core/c/sync_core.c`",
+            "`LeanInCore.Native.SyncCore`",
+            "`LeanInCore.Sync.Ops`",
+            "`LeanInCore.Model.RuntimeContract`",
+            "`LeanInCoreProofs.Model.SyncCoreConcrete`",
+            "`leanin-core-proofs/C/`",
+        ]),
+        ("proof-strategy", "docs/proof-strategy.md", "**Package split (D40).**", [
+            "root `leanin` requires only the sibling path package `«leanin-core»`",
+            "`«leanin-core-proofs»` (`leanin-core-proofs/`) requires `«leanin-core»`",
+            "there is no reverse or proof-to-runtime dependency and no Sealean dependency is added",
+            "`leanin-core/c/sync_core.c`",
+            "`LeanInCore.Native.SyncCore`",
+            "`LeanInCore.Sync.Ops`",
+            "`LeanInCore.Model.RuntimeContract`",
+            "`LeanInCoreProofs.Model.SyncCoreConcrete`",
+            "`leanin-core-proofs/C/`",
+        ]),
+        ("design19", "docs/design/19-runtime-boundary.md", "Under the package split (D40)", [
+            "the native seam and abstract contract live in `«leanin-core»`",
+            "the concrete models and C trace harnesses live in `«leanin-core-proofs»`",
+            "an ordinary LeanIn build does not resolve or build the proof package or Sealean",
+        ]),
+        ("design20", "docs/design/20-event-loop-seam.md", "Under the package split (D40)", [
+            "`LeanIn.Model.EventLoopSeam` stays in the `LeanIn` package",
+            "imports the abstract contract `LeanInCore.Model.RuntimeContract` from `«leanin-core»`",
+            "the concrete `sync_core` model and C trace drivers live in `«leanin-core-proofs»`",
+            "ordinary LeanIn builds do not resolve or build",
+        ]),
+        ("interface", "docs/interface.md", "The abstract contract lives in the", [
+            "The abstract contract lives in the `«leanin-core»` package",
+            "`LeanInCore.Model.RuntimeContract`",
+            "`leanin-core/LeanInCore/Model/RuntimeContract.lean`",
+            "the concrete `sync_core` channel/semaphore/mutex/waiter model lives in the separate `«leanin-core-proofs»` package",
+            "`LeanInCoreProofs.Model.SyncCoreConcrete`",
+            "`leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`",
+            "`leanin-core-proofs/C/`",
+            "ordinary `lake build`/`lake build LeanIn` resolves and builds `leanin-core` only and never the proof package or Sealean",
+        ]),
+        ("channels", "docs/channels.md", "The native core source, abstract model", [
+            "`leanin-core/c/sync_core.c`",
+            "`LeanInCore.Native.SyncCore`",
+            "`leanin-core/LeanInCore/Native/SyncCore.lean`",
+            "`LeanInCore.Sync.Ops`",
+            "`leanin-core/LeanInCore/Sync/Ops.lean`",
+            "The native core source, abstract model (`LeanInCore.Model.RuntimeContract`) and generic bindings live in `leanin-core/`",
+            "the concrete channel state machine (`LeanInCoreProofs.Model.SyncCoreConcrete`) and its test-only C trace drivers (`leanin-core-proofs/C/`) live in `leanin-core-proofs/`, which an ordinary LeanIn build does not resolve or build",
+        ]),
+        ("design03", "docs/design/03-synchronization.md", "Three of the four primitives", [
+            "`leanin-core/c/sync_core.c`",
+            "`LeanInCore.Native.SyncCore`",
+            "`leanin-core/LeanInCore/Native/SyncCore.lean`",
+            "`LeanInCore.Sync.Ops`",
+            "`leanin-core/LeanInCore/Sync/Ops.lean`",
+            "built by the `extern_lib sync_core` block in `leanin-core/lakefile.lean`",
+            "The package boundary places the native seam, abstract model and generic bindings in `«leanin-core»` and the concrete models and C trace harnesses in `«leanin-core-proofs»` (D40)",
+            "ordinary LeanIn builds do not resolve or build the proof package",
+        ]),
+        ("primitive-theory", "docs/primitive-theory.md", "`LeanIn.Task.Sync.Channel`, `Semaphore` and one-permit `Mutex` hold their hot state", [
+            "`leanin-core/c/sync_core.c`",
+            "`leanin-core/LeanInCore/Native/SyncCore.lean`",
+            "`LeanInCore.Native.SyncCore`",
+            "`leanin-core/LeanInCore/Sync/Ops.lean`",
+            "`LeanInCore.Sync.Ops`",
+            "`leanin-core/lakefile.lean`",
+            "The package boundary places the native seam, generic bindings and abstract contract in `«leanin-core»` and the concrete models and C trace harnesses in `«leanin-core-proofs»`",
+        ]),
+    ]
+    eq_fail = []
+    for label, rel, anchor, terms in equiv_specs:
+        ok, detail = check_block_terms(rel, anchor, terms, label)
+        if not ok:
+            eq_fail.append(f"{label}: {detail}")
+    record("equivalentPackagePages", not eq_fail, "; ".join(eq_fail))
+
+    # CP9 relation 2: build separation and documented commands.
+    build_fail = []
+    def need_block(rel, anchor, terms, specs=None):
+        txt = block(pages, rel, anchor)
+        if txt is None:
+            build_fail.append(f"{rel}: missing block anchored by {anchor!r}")
+            return
+        miss = md_terms_missing(txt, terms)
+        if specs:
+            miss += md_patterns_missing(txt, specs)
+        if miss:
+            build_fail.append(f"{rel}: missing {miss}")
+
+    need_block("README.md", "A normal `lake build`", [
+        "A normal `lake build` or `lake build LeanIn` from the root resolves and builds `«leanin-core»` only",
+        "it never resolves or builds `«leanin-core-proofs»`, a Sealean dependency or proof-package modules",
+    ])
+    need_block("README.md", "nix develop -c lake build", [
+        "# the library and its sync-core dependency (not the proof package)",
+    ])
+    need_block("README.md", "nix develop -c bash -c 'cd leanin-core && lake build'", [
+        "nix develop -c bash -c 'cd leanin-core && lake build'",
+        "# the core package standalone",
+        "nix develop -c bash -c 'cd leanin-core-proofs && lake build'",
+        "# concrete models, proofs and trace harnesses",
+    ])
+    need_block("AGENTS.md", "Lake packages and dependency direction:", [
+        "builds separately",
+        "core standalone `nix develop -c bash -c 'cd leanin-core && lake build'`",
+        "proof package `nix develop -c bash -c 'cd leanin-core-proofs && lake build'`",
+        "Normal `lake build`/`lake build LeanIn` resolves and builds `«leanin-core»` only and never the proof package or Sealean",
+    ])
+    need_block("docs/decisions.md", "**Build separation.**", [
+        "A normal `lake build` or `lake build LeanIn` resolves and builds `«leanin-core»` only and never resolves or builds `«leanin-core-proofs»`, a Sealean dependency or proof-package modules",
+        "the proof package builds separately with `nix develop -c bash -c 'cd leanin-core-proofs && lake build'`",
+        "the core package builds standalone with `nix develop -c bash -c 'cd leanin-core && lake build'`",
+        "the root manifest carries the path entry name `\"«leanin-core»\"`",
+    ])
+    need_block("docs/proof-strategy.md", "**Package split (D40).**", [
+        "A normal `lake build` or `lake build LeanIn` resolves and builds `«leanin-core»` only and never `«leanin-core-proofs»` or proof-package modules",
+        "the proof package builds separately with `nix develop -c bash -c 'cd leanin-core-proofs && lake build'`",
+        "the core standalone with `nix develop -c bash -c 'cd leanin-core && lake build'`",
+    ])
+    need_block("docs/design/13-runtime-contract.md", "**Package layout and build separation (D40).**", [
+        "A normal `lake build` or `lake build LeanIn` resolves and builds `«leanin-core»` only and never resolves or builds `«leanin-core-proofs»`, a Sealean dependency or proof-package modules",
+        "the proof package builds separately with `nix develop -c bash -c 'cd leanin-core-proofs && lake build'`",
+        "the core package builds standalone with `nix develop -c bash -c 'cd leanin-core && lake build'`",
+    ])
+    need_block("docs/design/10-using.md", "The separate proof package builds with", [
+        "The separate proof package builds with `nix develop -c bash -c 'cd leanin-core-proofs && lake build'`",
+        "its concrete models, proofs and trace harnesses are not in the ordinary LeanIn build graph",
+    ])
+    need_block("docs/design/00-glossary.md", "| Lake packages |", [
+        "builds separately with no Sealean dependency in this tree and no proof package in the ordinary LeanIn build",
+    ])
+    need_block("docs/design/19-runtime-boundary.md", "Under the package split (D40)", [
+        "an ordinary LeanIn build does not resolve or build the proof package or Sealean",
+    ])
+    need_block("docs/design/20-event-loop-seam.md", "Under the package split (D40)", [
+        "ordinary LeanIn builds do not resolve or build",
+    ])
+    need_block("docs/interface.md", "The abstract contract lives in the", [
+        "ordinary `lake build`/`lake build LeanIn` resolves and builds `leanin-core` only and never the proof package or Sealean",
+    ])
+    need_block("docs/channels.md", "The native core source, abstract model", [
+        "which an ordinary LeanIn build does not resolve or build",
+    ])
+    need_block("docs/design/03-synchronization.md", "Three of the four primitives", [
+        "ordinary LeanIn builds do not resolve or build the proof package",
+    ])
+
+    command_dirs = []
+    command_fail = []
+    for rel in CP9_COMMAND_PAGES:
+        data = pages.get(rel)
+        if not data or data["blocks"] is None:
+            command_fail.append(f"missing page {rel}")
+            continue
+        command_dirs.extend(cp9_extract_cd_commands(data["text"]))
+    command_fail.extend(cp9_command_binding_errors(rootp, command_dirs))
+    for rel, anchor in [
+        ("README.md", "nix develop -c bash -c 'cd leanin-core && lake build'"),
+        ("AGENTS.md", "Lake packages and dependency direction:"),
+        ("docs/decisions.md", "**Build separation.**"),
+        ("docs/proof-strategy.md", "**Package split (D40).**"),
+        ("docs/design/13-runtime-contract.md", "**Package layout and build separation (D40).**"),
+    ]:
+        txt = block(pages, rel, anchor) or ""
+        for required_cmd in ["cd leanin-core && lake build", "cd leanin-core-proofs && lake build"]:
+            if required_cmd not in txt:
+                command_fail.append(f"{rel}: missing documented command {required_cmd!r}")
+    for rel in CP9_COMMAND_PAGES:
+        data = pages.get(rel)
+        if not data or data["blocks"] is None:
+            continue
+        for b in data["blocks"]:
+            if b["kind"] != "fence":
+                continue
+            for line in b["text"].splitlines():
+                if "lake build" in line and "leanin-core-proofs" in line and "cd leanin-core-proofs" not in line:
+                    command_fail.append(f"{rel}: command places proof package in root/default build: {line.strip()}")
+    record("buildSeparationPages", not build_fail, "; ".join(build_fail))
+    record("documentedCommands", not command_fail, "; ".join(command_fail))
+
+    # CP9 relation 3: sync_core slice placement and module/path bindings.
+    pair_errs = cp9_module_pair_errors(rootp, CP9_MODULE_PAIRS)
+    sync_paths = sorted(
+        rel_posix(p, rootp) for p in walk_files(rootp, pruned=True)
+        if p.is_file() and p.name == "sync_core.c"
+    )
+    sync_unique = sync_paths == [CORE_SYNC_C]
+    core_lake_ok = False
+    core_lake_detail = ""
+    try:
+        core_l = parse_lakefile(rootp / CORE_LAKEFILE)
+        counts, blocks_ex = lakefile_extern_lib_blocks(core_l["stripped"])
+        facts_ex = sync_core_block_facts(blocks_ex.get("sync_core", ""))
+        core_lake_ok = counts == {"sync_core": 1} and facts_ex["sourceExact"] == 1 and facts_ex["archiveExact"] == 1
+        core_lake_detail = f"counts={counts} block={facts_ex}"
+    except SetupError as exc:
+        core_lake_detail = str(exc)
+    drivers_ok = all((rootp / d).is_file() and (rootp / d).stat().st_size > 0 for d in [CHANNEL_DRIVER_NEW, SEMAPHORE_DRIVER_NEW])
+    pages_bind_fail = []
+    bind_pages = [
+        ("README.md", "The repository is a Lake workspace of three packages", [CORE_SYNC_C, "LeanInCore.Model.RuntimeContract", "LeanInCore.Native.SyncCore", "LeanInCore.Sync.Ops", "LeanInCoreProofs.Model.SyncCoreConcrete", "leanin-core-proofs/C/"]),
+        ("README.md", "`Task.Sync.Channel`, `Semaphore` and `Mutex` are backed", [CORE_SYNC_C, "`leanin-core/LeanInCore/Native/SyncCore.lean`", "`leanin-core/LeanInCore/Sync/Ops.lean`", "`leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`", "`leanin-core-proofs/C/`"]),
+        ("AGENTS.md", "Lake packages and dependency direction:", ["leanin-core/c/sync_core.c", "LeanInCore.Native.SyncCore", "leanin-core/LeanInCore/Native/SyncCore.lean", "LeanInCore.Sync.Ops", "leanin-core/LeanInCore/Sync/Ops.lean", "LeanInCore.Model.RuntimeContract", "leanin-core/LeanInCore/Model/RuntimeContract.lean", "LeanInCoreProofs.Model.SyncCoreConcrete", "leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean", "leanin-core-proofs/C/"]),
+        ("docs/proof-strategy.md", "The native sync core adds one bounded trusted row (D36).", [CORE_SYNC_C, "`leanin-core/LeanInCore/Native/SyncCore.lean`", "`leanin-core/LeanInCore/Sync/Ops.lean`"]),
+        ("docs/proof-strategy.md", "**Package split (D40).**", ["leanin-core/c/sync_core.c", "leanin-core/LeanInCore/Native/SyncCore.lean", "leanin-core/LeanInCore/Sync/Ops.lean", "leanin-core/LeanInCore/Model/RuntimeContract.lean", "leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean", "leanin-core-proofs/C/"]),
+        ("docs/interface.md", "The abstract contract lives in the", ["leanin-core/LeanInCore/Model/RuntimeContract.lean", "leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean", "leanin-core-proofs/C/"]),
+        ("docs/channels.md", "The native core source, abstract model", [CORE_SYNC_C, "leanin-core/LeanInCore/Native/SyncCore.lean", "leanin-core/LeanInCore/Sync/Ops.lean", "LeanInCoreProofs.Model.SyncCoreConcrete", "leanin-core-proofs/C/"]),
+        ("docs/design/03-synchronization.md", "Three of the four primitives", [CORE_SYNC_C, "leanin-core/LeanInCore/Native/SyncCore.lean", "leanin-core/LeanInCore/Sync/Ops.lean"]),
+        ("docs/design/03-synchronization.md", "keep their hot state and parked-waiter storage in `leanin-core/c/sync_core.c` behind the generic bindings", [CORE_SYNC_C, "LeanInCore.Native.SyncCore", "LeanInCore.Sync.Ops"]),
+        ("docs/design/13-runtime-contract.md", "**Package layout and build separation (D40).**", [CORE_SYNC_C, "leanin-core/LeanInCore/Native/SyncCore.lean", "leanin-core/LeanInCore/Sync/Ops.lean", "leanin-core/LeanInCore/Model/RuntimeContract.lean", "leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean", "leanin-core-proofs/C/"]),
+        ("docs/design/14-direct-machine-fast-path.md", "attempt the native ready operation in-step", [CORE_SYNC_C]),
+        ("docs/design/17-spsc-refinement.md", "the separate `leanin-core/c/sync_core.c` channel C trace conformance contract", [CORE_SYNC_C]),
+        ("docs/design/17-spsc-refinement.md", "module has no import edge to `LeanInCore.Model.RuntimeContract`", ["LeanInCore.Model.RuntimeContract"]),
+        ("docs/design/17-spsc-refinement.md", "the concrete SPSC", ["LeanInCore.Model.RuntimeContract"]),
+        ("docs/design/19-runtime-boundary.md", "This page adds no public API route", ["leanin-core/LeanInCore/Model/RuntimeContract.lean"]),
+        ("docs/design/19-runtime-boundary.md", "`noCSourceProof`", [CORE_SYNC_C]),
+        ("docs/design/20-event-loop-seam.md", "Under the package split (D40)", ["leanin-core/LeanInCore/Model/RuntimeContract.lean", "LeanInCore.Model.RuntimeContract", "LeanIn.Model.EventLoopSeam"]),
+        ("docs/design/20-event-loop-seam.md", "LeanIn/Model/EventLoopSeam.lean", ["LeanIn/Model/EventLoopSeam.lean"]),
+        ("docs/design/15-native-verification-spike.md", "**Package note (2026-12-20).**", ["leanin-core/c/sync_core.c", "leanin-core/", "leanin-core-proofs/"]),
+        ("docs/design/16-machine-entry-spike.md", "**Package note (2026-12-20).**", ["leanin-core/c/sync_core.c", "leanin-core/", "leanin-core-proofs/"]),
+        ("docs/design/00-glossary.md", "| Lower-layer runtime contract |", ["leanin-core/LeanInCore/Model/RuntimeContract.lean", "leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean"]),
+        ("docs/primitive-theory.md", "`LeanIn.Task.Sync.Channel`, `Semaphore` and one-permit `Mutex` hold their hot state", ["leanin-core/c/sync_core.c", "leanin-core/LeanInCore/Native/SyncCore.lean", "LeanInCore.Native.SyncCore", "leanin-core/LeanInCore/Sync/Ops.lean", "LeanInCore.Sync.Ops"]),
+        ("docs/decisions.md", "**Package placement (D40).**", ["`«leanin-core»` package (`leanin-core/`)", "`«leanin-core-proofs»` (`leanin-core-proofs/`)", "LeanIn.Task.Sync"]),
+    ]
+    for rel, anchor, terms in bind_pages:
+        txt = block(pages, rel, anchor)
+        if txt is None:
+            pages_bind_fail.append(f"{rel}: missing binding block {anchor!r}")
+            continue
+        miss = md_terms_missing(txt, terms)
+        if miss:
+            pages_bind_fail.append(f"{rel}: {anchor!r} missing {miss}")
+    record("modulePathPairs", not pair_errs, "; ".join(pair_errs))
+    record("syncCorePlacement", sync_unique and core_lake_ok and drivers_ok,
+           f"paths={sync_paths} core_lake=({core_lake_detail}) drivers={drivers_ok}")
+    record("pageModuleBindings", not pages_bind_fail, "; ".join(pages_bind_fail))
+
+    # CP9 relation 4: LeanIn.Task.Sync policy boundary.
+    policy_fail = []
+    policy_blocks = [
+        ("README.md", "`LeanIn.Task.Sync` remains the public module", [
+            "`LeanIn.Task.Sync` remains the public module and namespace",
+            "existing types, signatures, typed outcomes, awaitability and route/cancellation/owner-stop/close/drain policy",
+            "`WaitGroup` and all scheduler, task, net, pinned and serve policy stay in LeanIn",
+        ]),
+        ("AGENTS.md", "Lake packages and dependency direction:", [
+            "`LeanIn.Task.Sync` keeps its public API and route/cancellation/owner-stop/close/drain policy",
+            "`WaitGroup` and scheduler/task/net/pinned/serve policy stay in LeanIn",
+        ]),
+        ("docs/decisions.md", "**Package boundary and contents.**", [
+            "`LeanIn` keeps `LeanIn.Task.Sync` with its public API and route/cancellation/owner-stop/close/drain policy",
+            "`WaitGroup`",
+            "all scheduler/task/net/pinned/serve policy",
+        ]),
+        ("docs/decisions.md", "**Compatibility boundary.**", [
+            "Type names and operations are unchanged",
+            "`Channel` and `Channel.new/send/trySend/recv/tryRecv/drain/close`",
+            "`WaitGroup`",
+        ]),
+        ("docs/decisions.md", "**Package placement (D40).**", [
+            "`LeanIn.Task.Sync` keeping its public API and policy and no public API change",
+        ]),
+        ("docs/design/00-glossary.md", "| Lake packages |", [
+            "`LeanIn.Task.Sync` keeps its public API and policy",
+        ]),
+        ("docs/design/03-synchronization.md", "Three of the four primitives", [
+            "`LeanIn.Task.Sync` keeps the public API and policy",
+            "`WaitGroup` remains Lean under `Std.Mutex`",
+            "The public type names, operation signatures, `SendResult`/`RecvResult`, close/drain and cancellation semantics are unchanged",
+        ]),
+        ("docs/design/13-runtime-contract.md", "**Package layout and build separation (D40).**", [
+            "`LeanIn.Task.Sync` stays the public module and namespace and keeps its policy",
+        ]),
+        ("docs/primitive-theory.md", "`LeanIn.Task.Sync.Channel`, `Semaphore` and one-permit `Mutex` hold their hot state", [
+            "`LeanIn.Task.Sync` keeps the public API and policy",
+            "`WaitGroup` remains Lean under `Std.Mutex`",
+            "The public type names, operation signatures, typed `SendResult`/`RecvResult` outcomes and close/drain/cancellation semantics are preserved",
+        ]),
+        ("docs/proof-strategy.md", "The native sync core adds one bounded trusted row (D36).", [
+            "`LeanIn.Task.Sync` keeps the public API and policy",
+            "`WaitGroup` remains Lean",
+        ]),
+        ("docs/proof-strategy.md", "**Package split (D40).**", [
+            "`LeanIn.Task.Sync` remains the public module and namespace and keeps its route/cancellation/owner-stop/close/drain policy",
+        ]),
+        ("docs/channels.md", "The native core source, abstract model", [
+            "`LeanIn.Task.Sync` keeps the public API and route/cancellation/owner-stop/close/drain policy",
+            "`WaitGroup` remains Lean under `Std.Mutex`",
+        ]),
+    ]
+    for rel, anchor, terms in policy_blocks:
+        txt = block(pages, rel, anchor)
+        if txt is None:
+            policy_fail.append(f"{rel}: missing block {anchor!r}")
+            continue
+        miss = md_terms_missing(txt, terms)
+        if miss:
+            policy_fail.append(f"{rel}: missing {miss}")
+    task_sync_file_ok = False
+    task_sync_file_detail = "missing LeanIn/Task/Sync.lean"
+    if (rootp / "LeanIn/Task/Sync.lean").is_file():
+        stripped = strip_lean(read_text(rootp / "LeanIn/Task/Sync.lean"))
+        task_sync_file_ok = any(
+            ns["name"] == "LeanIn.Task.Sync" for ns in namespaces_in_text(stripped)
+        )
+        task_sync_file_detail = "LeanIn/Task/Sync.lean lacks namespace LeanIn.Task.Sync"
+    record("taskSyncPolicyBoundary", not policy_fail, "; ".join(policy_fail))
+    record("taskSyncFileNamespace", task_sync_file_ok, task_sync_file_detail)
+
+    # CP9 relation 5: migration and no-shim rule.
+    migration_fail = []
+    migration_blocks = [
+        ("README.md", "`LeanIn.Task.Sync` remains the public module"),
+        ("AGENTS.md", "Lake packages and dependency direction:"),
+        ("docs/decisions.md", "**Package boundary and contents.**"),
+        ("docs/proof-strategy.md", "**Package split (D40).**"),
+        ("docs/design/13-runtime-contract.md", "**Package layout and build separation (D40).**"),
+        ("docs/primitive-theory.md", "`LeanIn.Task.Sync.Channel`, `Semaphore` and one-permit `Mutex` hold their hot state"),
+    ]
+    for rel, anchor in migration_blocks:
+        txt = block(pages, rel, anchor)
+        if txt is None:
+            migration_fail.append(f"{rel}: missing block {anchor!r}")
+            continue
+        require_named = rel != "AGENTS.md"
+        if not cp9_migration_ok(txt, require_named=require_named):
+            migration_fail.append(f"{rel}: missing removal/no-shim statement")
+    old_existing, old_family, new_missing = cp9_path_migration_state(rootp)
+    record("migrationNoShim", not migration_fail, "; ".join(migration_fail))
+    record("oldPathsAbsent", not old_existing and not old_family,
+           f"old paths present={old_existing}, family={old_family}")
+    record("newPathsPresent", not new_missing, f"missing new paths={new_missing}")
+
+    # CP9 relation 6: ABI/GC non-isolation and no proof claims.
+    limits_fail = []
+    limit_blocks = [
+        ("README.md", "`LeanIn.Task.Sync` remains the public module", [
+            "does not isolate Lean's ABI, GC, reference counting or `lean_mark_mt`",
+            "No C-source proof, weak-memory proof, concurrency/linearizability/progress/fairness proof or Lean/native ABI and compiler/FFI correspondence is claimed",
+            "the concrete models remain pure Lean under their single-mutex serialization premise",
+            "CCT/SWT are bounded empirical trace-conformance checks",
+            "all eight obligations undischarged",
+        ]),
+        ("README.md", "not a C-source proof", [
+            "not a C-source proof",
+            "not a weak-memory, linearizability or progress/fairness proof",
+            "no obligation discharge (all eight obligations remain undischarged)",
+        ]),
+        ("AGENTS.md", "Lake packages and dependency direction:", [
+            "The package boundary does not isolate Lean ABI/GC/refcount/mark-MT",
+            "no C-source proof, weak-memory proof, concurrency/linearizability/progress/fairness proof or Lean/native ABI/compiler/FFI correspondence claim is made",
+        ]),
+        ("docs/decisions.md", "**Limits.** The package boundary does not isolate Lean ABI, GC", [
+            "The package boundary does not isolate Lean ABI, GC, reference counting or `lean_mark_mt`",
+            "No C-source, weak-memory, concurrency/linearizability/progress/fairness proof or Lean-native ABI, compiler or FFI correspondence proof is claimed",
+            "the concrete models remain pure Lean under their single-mutex serialization premise",
+            "CCT/SWT are bounded empirical trace-conformance evidence",
+            "all eight obligations remain undischarged",
+        ]),
+        ("docs/decisions.md", "The package split (D40) keeps the abstract contract", [
+            "isolates no Lean ABI/GC/refcount/mark-MT and claims no proof",
+        ]),
+        ("docs/decisions.md", "D40's package-boundary limits", [
+            "the boundary does not isolate Lean ABI/GC/refcount/mark-MT",
+            "makes no C-source, weak-memory, concurrency/linearizability/progress/fairness or Lean-native ABI/compiler/FFI correspondence proof claim",
+        ]),
+        ("docs/design/00-glossary.md", "| Lake packages |", [
+            "does not isolate Lean ABI/GC/refcount/mark-MT",
+            "makes no C-source, weak-memory, concurrency/linearizability/progress/fairness or Lean/native ABI/compiler/FFI correspondence proof claim",
+        ]),
+        ("docs/design/00-glossary.md", "| Lower-layer runtime contract |", [
+            "all eight obligations remain undischarged",
+            "it is not a C-source proof, not a refinement, not a weak-memory proof, not a linearizability or progress/fairness proof",
+        ]),
+        ("docs/proof-strategy.md", "**Package split (D40).**", [
+            "does not isolate Lean ABI/GC/refcount/mark-MT",
+            "makes no C-source, weak-memory, concurrency/linearizability/progress/fairness or Lean/native ABI/compiler/FFI correspondence proof claim",
+            "All eight obligations remain undischarged",
+        ]),
+        ("docs/proof-strategy.md", "Under the package split (D40)", [
+            "does not isolate Lean ABI/GC/refcount/mark-MT",
+            "makes no C-source, weak-memory, concurrency/linearizability/progress/fairness or Lean/native ABI/compiler/FFI correspondence proof claim",
+        ]),
+        ("docs/primitive-theory.md", "`LeanIn.Task.Sync.Channel`, `Semaphore` and one-permit `Mutex` hold their hot state", [
+            "does not isolate Lean ABI/GC/refcount/mark-MT",
+            "makes no C-source, weak-memory, concurrency/linearizability/progress/fairness or Lean/native ABI/compiler/FFI correspondence proof claim",
+        ]),
+        ("docs/primitive-theory.md", "It is not a C-source proof", [
+            "It is not a C-source proof, not a refinement, not a weak-memory proof, not a global ABI or compiler/FFI correspondence claim, and not a linearizability, progress or fairness proof",
+            "all eight obligations remain undischarged",
+        ]),
+        ("docs/interface.md", "The abstract contract lives in the", [
+            "The package boundary does not isolate Lean ABI/GC/refcount/mark-MT",
+        ]),
+        ("docs/interface.md", "not a C-source proof", [
+            "not a C-source proof",
+            "not a weak-memory proof",
+            "not a linearizability or progress/fairness proof",
+            "all eight obligations remain undischarged",
+        ]),
+        ("docs/channels.md", "The native core source, abstract model", [
+            "The package boundary does not isolate Lean ABI/GC/refcount/mark-MT",
+            "no C-source, weak-memory, linearizability, progress/fairness or refinement proof is claimed",
+        ]),
+        ("docs/design/03-synchronization.md", "Three of the four primitives", [
+            "the boundary does not isolate Lean ABI/GC/refcount/mark-MT",
+            "adds no C-source, weak-memory or concurrency/linearizability/progress/fairness proof claim",
+        ]),
+        ("docs/design/03-synchronization.md", "not a C-source proof", [
+            "not a C-source proof",
+            "not a refinement",
+            "not a weak-memory, linearizability or progress/fairness proof",
+            "all eight obligations remain undischarged",
+        ]),
+        ("docs/design/13-runtime-contract.md", "**Package layout and build separation (D40).**", [
+            "The package boundary does not isolate Lean ABI, GC, reference counting or `lean_mark_mt`",
+            "No C-source proof, weak-memory proof, concurrency/linearizability/progress/fairness proof or Lean/native ABI and compiler/FFI correspondence proof is claimed",
+            "all eight obligations remain undischarged",
+        ]),
+        ("docs/design/19-runtime-boundary.md", "Under the package split (D40)", [
+            "the boundary does not isolate Lean ABI, GC, reference counting or `lean_mark_mt`",
+        ]),
+        ("docs/design/20-event-loop-seam.md", "Under the package split (D40)", [
+            "The boundary does not isolate Lean ABI/GC/refcount/mark-MT",
+        ]),
+        ("docs/design/20-event-loop-seam.md", "**No libuv/OS proof claim.**", [
+            "There is no libuv/OS proof claim",
+            "no C-source proof",
+            "no Lean/native ABI mapping",
+            "no compiler/FFI correspondence",
+            "no native refinement",
+        ]),
+        ("docs/design/20-event-loop-seam.md", "**No concurrency-semantics claim.**", [
+            "No weak-memory, linearizability, progress, liveness, fairness or timing proof is claimed",
+        ]),
+        ("docs/design/20-event-loop-seam.md", "**No discharge or semantic evidence from enumeration.**", [
+            "No seam assumption and no shared `RuntimeContract` obligation is marked discharged",
+        ]),
+        ("docs/design/14-direct-machine-fast-path.md", "no C-source, weak-memory, FFI or source-level", [
+            "no C-source, weak-memory, FFI or source-level end-to-end IO proof is claimed",
+        ]),
+        ("docs/design/17-spsc-refinement.md", "no C-source proof", [
+            "no C-source proof",
+            "not a weak-memory proof",
+            "not a linearizability, progress or fairness proof",
+            "all eight obligations remain undischarged",
+        ]),
+    ]
+    limit_texts = []
+    for rel, anchor, terms in limit_blocks:
+        txt = block(pages, rel, anchor)
+        if txt is None:
+            data = pages.get(rel)
+            txt = data["text"] if data and data["blocks"] is not None else None
+        if txt is None:
+            limits_fail.append(f"{rel}: missing block {anchor!r}")
+            continue
+        limit_texts.append(txt)
+        miss = md_terms_missing(txt, terms)
+        if miss:
+            limits_fail.append(f"{rel}: {anchor!r} missing {miss}")
+    combined_limits = normalize_text(" . ".join(limit_texts))
+    if not cp9_limit_ok(combined_limits, require_all_eight=True):
+        limits_fail.append(
+            "aggregate limit detector rejected bound limit blocks"
+            + (
+                f": positive claims {sorted({lab for s in split_sentences_text(combined_limits) for lab in cp9_sentence_claim_flags(s)})}"
+                if any(cp9_sentence_claim_flags(s) for s in split_sentences_text(combined_limits))
+                else ""
+            )
+        )
+    if "docs/design/19-runtime-boundary.md" in pages:
+        ptext = pages["docs/design/19-runtime-boundary.md"]["text"].lower()
+        for term in ["no c-source proof", "no weak-memory proof", "no obligation discharge"]:
+            if term not in ptext:
+                limits_fail.append(f"docs/design/19-runtime-boundary.md: missing {term}")
+    record("limitsNoIsolation", not limits_fail, "; ".join(limits_fail))
+
+    # CP9 negative proof-claim detector over scoped current docs.
+    neg_findings = []
+    for rel, entries in cp10_collect_scoped_pages(rootp):
+        neg_findings.extend(cp9_scan_positive_claims_on_page(rel, entries))
+    record("negativeProofClaims", not neg_findings,
+           "; ".join(f"{r}:{l}:{lab}" for r, l, lab, _ in neg_findings[:8]))
+
+    # CP9 relation 7: stable single-loader and copied-closure limit.
+    loader_fail = []
+    loader_blocks = [
+        ("README.md", "`libleanin_LeanIn.so` folds the root package", [
+            "`libleanin_LeanIn.so` folds the root package's production native archives",
+            "dependency `«leanin-core»` package's `libsync_core.a`",
+            "compiled `LeanInCore` Lean objects into one library",
+            "with no LeanIn native-library or dependency shared-library `NEEDED` entries",
+            "the root static archive stays flat",
+            "a manual static consumer adds the core exported archive",
+            "A downstream Lake package builds it with `lake build @leanin/LeanIn:shared`",
+            "a copied closure holding only `libleanin_LeanIn.so` and the merged root and `LeanInCore` `.olean` tree runs without sibling native libraries",
+            "a missing or unreadable loader path fails the run loudly",
+            "`NL1`–`NL4`",
+        ]),
+        ("README.md", "no per-library list or load order is needed", [
+            "no per-library list or load order is needed",
+        ]),
+        ("AGENTS.md", "The interpreter loader contract is", [
+            "single-entry",
+            "root and core production native archives (including `leanin-core/.lake/build/lib/libsync_core.a`)",
+            "the compiled `LeanInCore` Lean objects are folded into the one `libleanin_LeanIn.so`",
+            "no LeanIn native `NEEDED` entry",
+            "NL2 copies",
+            "NL3 runs a copied closure holding only the one `libleanin_LeanIn.so` and the merged root and `LeanInCore` `.olean` tree",
+            "a missing loader path to fail loudly naming the path",
+            "NL4",
+        ]),
+        ("docs/decisions.md", "**Loader and closure.**", [
+            "One `libleanin_LeanIn.so` folds the root and core Lean objects and all production native archives including `leanin-core/.lake/build/lib/libsync_core.a` into one library",
+            "there are no root native-library or dependency shared-library `NEEDED` entries",
+            "the root static archive stays flat",
+            "a manual static consumer adds the core exported archive",
+            "NL3 copied closure is one `.so` plus the merged root and core `.olean` tree",
+            "there is no per-library `--load-dynlib` list",
+            "a missing or unreadable loader path fails the run loudly",
+        ]),
+        ("docs/proof-strategy.md", "**Package split (D40).**", [
+            "the single-loader closure remains one `libleanin_LeanIn.so` with the merged root and core `.olean` tree",
+            "no per-library `--load-dynlib` list",
+            "a loud missing-loader failure",
+        ]),
+        ("docs/design/10-using.md", "`libleanin_LeanIn.so` folds the root package's production native archives", [
+            "the dependency `«leanin-core»` package's `leanin-core/.lake/build/lib/libsync_core.a`",
+            "the compiled `LeanInCore` Lean objects into one library",
+            "with no root native-library or dependency shared-library `NEEDED` entries",
+            "The root static archive stays flat",
+            "a manual static consumer adds `leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export`",
+            "A downstream Lake package builds the dependency with `nix develop -c lake build @leanin/LeanIn:shared`",
+            "a copied closure holding only the one `libleanin_LeanIn.so` and the merged root and `LeanInCore` `.olean` tree",
+            "a missing or unreadable loader path fails the run loudly",
+            "`NL1`–`NL4`",
+        ]),
+    ]
+    for rel, anchor, terms in loader_blocks:
+        txt = block(pages, rel, anchor)
+        if txt is None:
+            loader_fail.append(f"{rel}: missing block {anchor!r}")
+            continue
+        miss = md_terms_missing(txt, terms)
+        if miss:
+            loader_fail.append(f"{rel}: missing {miss}")
+    combined_loader = normalize_text(" ".join(
+        (block(pages, rel, anchor) or "") for rel, anchor, _ in loader_blocks
+    ))
+    if not cp9_loader_closure_ok(combined_loader):
+        loader_fail.append("aggregate loader closure detector rejected current loader statements")
+    record("loaderClosure", not loader_fail, "; ".join(loader_fail))
+
+    # CP9 relation 8: #263/#278 formal route target.
+    route_fail = []
+    route_blocks = [
+        ("README.md", "`LeanIn.Task.Sync` remains the public module", True, False),
+        ("AGENTS.md", "Lake packages and dependency direction:", False, False),
+        ("docs/decisions.md", "**Route target.**", True, True),
+        ("docs/decisions.md", "The package split (D40) keeps the abstract contract", False, False),
+        ("docs/design/00-glossary.md", "| Lake packages |", False, False),
+        ("docs/proof-strategy.md", "Under the package split (D40)", False, False),
+        ("docs/proof-strategy.md", "**Package split (D40).**", True, False),
+        ("docs/interface.md", "The abstract contract lives in the", False, False),
+        ("docs/design/13-runtime-contract.md", "**Package layout and build separation (D40).**", True, False),
+        ("docs/design/15-native-verification-spike.md", "**Package note (2026-12-20).**", False, False),
+        ("docs/design/16-machine-entry-spike.md", "**Package note (2026-12-20).**", False, False),
+    ]
+    for rel, anchor, need_seam, need_279 in route_blocks:
+        txt = block(pages, rel, anchor)
+        if txt is None:
+            route_fail.append(f"{rel}: missing block {anchor!r}")
+            continue
+        if not cp9_route_target_ok(txt, require_runtime_seam=need_seam, require_279=need_279):
+            route_fail.append(f"{rel}: route target relation failed in {anchor!r}")
+    record("routeTarget", not route_fail, "; ".join(route_fail))
+
+    # CP9 relation 9: historical records preserved with dated forward notes.
+    hist_fail = []
+    for rel in ["docs/design/15-native-verification-spike.md", "docs/design/16-machine-entry-spike.md"]:
+        data = pages.get(rel)
+        if not data or data["blocks"] is None:
+            hist_fail.append(f"missing page {rel}")
+            continue
+        full_text = (rootp / rel).read_text(encoding="utf-8")
+        ok, detail, _count = cp9_historical_note_check_text(full_text)
+        if not ok:
+            hist_fail.append(f"{rel}: {detail}")
+    historical_pages = [
+        ("docs/releases/0.21.0.md", [OLD_SYNC_C]),
+        ("docs/releases/0.22.0.md", [OLD_MODEL]),
+        ("docs/releases/0.27.0.md", [OLD_MODEL, OLD_SYNC_C]),
+        ("docs/PERFORMANCE.md", [OLD_SYNC_C]),
+    ]
+    for rel, tokens in historical_pages:
+        p = rootp / rel
+        if not p.is_file():
+            hist_fail.append(f"missing historical page {rel}")
+            continue
+        txt = p.read_text(encoding="utf-8")
+        for tok in tokens:
+            if tok not in txt:
+                hist_fail.append(f"{rel}: missing historical token {tok}")
+    design17 = rootp / "docs/design/17-spsc-refinement.md"
+    if design17.is_file():
+        text17 = design17.read_text(encoding="utf-8")
+        section_lines = []
+        in_sec = False
+        for line in text17.splitlines():
+            if line.startswith("### Base-revision absence check"):
+                in_sec = True
+                continue
+            if in_sec and line.startswith("## "):
+                break
+            if in_sec:
+                section_lines.append(line)
+        sec_text = "\n".join(section_lines)
+        for token in ["56fa1406853bf388fa41d2b491af3c15d4578075", OLD_MODEL, OLD_SYNC_C]:
+            if token not in sec_text:
+                hist_fail.append(f"design17 base-revision absence section missing {token}")
+    else:
+        hist_fail.append("missing design17 page")
+    record("historicalNotes", not hist_fail, "; ".join(hist_fail))
+
+    # Real-tree detector validity: existing path pair found by the same parser.
+    detector_valid = False
+    core_model_path = rootp / CORE_MODEL
+    task_sync_path = rootp / "LeanIn/Task/Sync.lean"
+    all_page_text = " ".join(data["text"] for data in pages.values() if data["blocks"] is not None)
+    if core_model_path.is_file() and task_sync_path.is_file():
+        core_stripped = strip_lean(read_text(core_model_path))
+        task_stripped = strip_lean(read_text(task_sync_path))
+        detector_valid = (
+            "LeanInCore.Model.RuntimeContract" in all_page_text
+            and any(ns["name"] == "LeanInCore.Model.RuntimeContract" for ns in namespaces_in_text(core_stripped))
+            and any(ns["name"] == "LeanIn.Task.Sync" for ns in namespaces_in_text(task_stripped))
+        )
+    record("detectorValidity", detector_valid, "parser did not resolve real existing statement/path pair")
+
+    for fail_detail in failures:
+        print(f"CP9 relation failed: {fail_detail}", file=sys.stderr)
+    status = 0 if not failures else 1
+    return status, facts
+
+
+def controls_cp9(workdir):
+    work = Path(workdir)
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+
+    positive_pkg = (
+        "The repository is a Lake workspace of three packages. "
+        "The root package `leanin` requires only the sibling path package `«leanin-core»` (`leanin-core/`). "
+        "`«leanin-core»` has no Lake dependencies beyond Lean (`Std`/`Init`). "
+        "The separate `«leanin-core-proofs»` package (`leanin-core-proofs/`) requires `«leanin-core»`."
+    )
+    control_assert(cp9_package_direction_ok(positive_pkg), "CP9 package-direction detector rejected a valid statement")
+    control_assert(
+        not cp9_package_direction_ok(positive_pkg + " `«leanin-core»` requires `«leanin-core-proofs»`."),
+        "CP9 package-direction detector accepted reversed direction",
+    )
+    control_assert(
+        not cp9_package_direction_ok(
+            positive_pkg.replace(
+                "requires only the sibling path package `«leanin-core»` (`leanin-core/`)",
+                "requires only the sibling path package `«leanin-core»` (`leanin-core/`) and also requires `«leanin-core-proofs»`",
+            )
+        ),
+        "CP9 package-direction detector accepted a root also requiring the proof package",
+    )
+    agents_like = (
+        "Lake packages and dependency direction: root `leanin` requires `«leanin-core»` (`leanin-core/`) only; "
+        "`«leanin-core-proofs»` (`leanin-core-proofs/`) requires `«leanin-core»` and builds separately."
+    )
+    control_assert(
+        not cp9_package_direction_contradictions(agents_like),
+        "CP9 package-direction contradiction detector rejected a valid semicolon-separated AGENTS block",
+    )
+    control_assert(
+        bool(cp9_package_direction_contradictions(
+            agents_like.replace("only;", "only and also requires `«leanin-core-proofs»`;")
+        )),
+        "CP9 package-direction contradiction detector accepted a root also requiring the proof package",
+    )
+    pkg_page = (
+        "# Core\n\n### Packages and build separation\n\n" + positive_pkg + "\n\n"
+        "A normal `lake build` resolves and builds `«leanin-core»` only.\n"
+    )
+    pkg_sec = md_find_section(md_parse_markdown(pkg_page), "Packages and build separation")
+    control_assert(
+        pkg_sec is not None and cp9_package_direction_ok(pkg_sec["text"]),
+        "CP9 package-direction detector rejected a valid README package section block",
+    )
+    reversed_page = pkg_page.replace(
+        positive_pkg, positive_pkg + " `«leanin-core»` requires `«leanin-core-proofs»`."
+    )
+    reversed_sec = md_find_section(md_parse_markdown(reversed_page), "Packages and build separation")
+    control_assert(
+        reversed_sec is not None and not cp9_package_direction_ok(reversed_sec["text"]),
+        "CP9 package-direction detector accepted a reversed-direction sentence in a bound README block",
+    )
+    root_proof_page = pkg_page.replace(
+        positive_pkg, positive_pkg + " The root `leanin` also requires `«leanin-core-proofs»`."
+    )
+    root_proof_sec = md_find_section(md_parse_markdown(root_proof_page), "Packages and build separation")
+    control_assert(
+        root_proof_sec is not None and not cp9_package_direction_ok(root_proof_sec["text"]),
+        "CP9 package-direction detector accepted a root-requires-proof sentence in a bound README block",
+    )
+
+    cmd_root = work / "commands"
+    write_file(cmd_root / "leanin-core/lakefile.lean",
+               "import Lake\nopen System Lake DSL\n\npackage «leanin-core» where\n")
+    write_file(cmd_root / "leanin-core-proofs/lakefile.lean",
+               "import Lake\nopen System Lake DSL\n\npackage «leanin-core-proofs» where\n\nrequire «leanin-core» from \"../leanin-core\"\n")
+    errs = cp9_command_binding_errors(cmd_root, ["leanin-core", "leanin-core-proofs"])
+    control_assert(not errs, "CP9 command-binding detector rejected valid documented commands: " + str(errs))
+    bad_pkg_root = work / "commands-wrong-package"
+    clone_tree(cmd_root, bad_pkg_root)
+    write_file(bad_pkg_root / "leanin-core/lakefile.lean",
+               "import Lake\nopen System Lake DSL\n\npackage wrongPackage where\n")
+    control_assert(
+        bool(cp9_command_binding_errors(bad_pkg_root, ["leanin-core"])),
+        "CP9 command-binding detector accepted a wrong package declaration",
+    )
+    bad_missing_root = work / "commands-missing-dir"
+    clone_tree(cmd_root, bad_missing_root)
+    (bad_missing_root / "leanin-core-proofs/lakefile.lean").unlink()
+    control_assert(
+        bool(cp9_command_binding_errors(bad_missing_root, ["leanin-core-proofs"])),
+        "CP9 command-binding detector accepted a missing command directory/lakefile",
+    )
+
+    mod_root = work / "modules"
+    write_file(mod_root / "pkg/Foo/Bar.lean", "module\npublic import Std\n\nnamespace Foo.Bar\n")
+    write_file(mod_root / "pkg/Foo/Baz.lean", "module\npublic import Std\n\nnamespace Foo.Baz\n")
+    pairs = [
+        ("Foo.Bar", "pkg/Foo/Bar.lean", ["Foo.Bar"]),
+        ("Foo.Baz", "pkg/Foo/Baz.lean", ["Foo.Baz"]),
+    ]
+    control_assert(not cp9_module_pair_errors(mod_root, pairs), "CP9 module-pair detector rejected valid pairs")
+    bad_ns_root = work / "modules-wrong-namespace"
+    clone_tree(mod_root, bad_ns_root)
+    write_file(bad_ns_root / "pkg/Foo/Bar.lean", "module\nnamespace Wrong.Namespace\n")
+    control_assert(
+        bool(cp9_module_pair_errors(bad_ns_root, [("Foo.Bar", "pkg/Foo/Bar.lean", ["Foo.Bar"])])),
+        "CP9 module-pair detector accepted a wrong namespace",
+    )
+    bad_swap_root = work / "modules-swapped"
+    clone_tree(mod_root, bad_swap_root)
+    write_file(bad_swap_root / "pkg/Foo/Bar.lean", "module\nnamespace Foo.Baz\n")
+    write_file(bad_swap_root / "pkg/Foo/Baz.lean", "module\nnamespace Foo.Bar\n")
+    control_assert(
+        bool(cp9_module_pair_errors(bad_swap_root, [
+            ("Foo.Bar", "pkg/Foo/Bar.lean", ["Foo.Bar"]),
+            ("Foo.Baz", "pkg/Foo/Baz.lean", ["Foo.Baz"]),
+        ])),
+        "CP9 module-pair detector accepted swapped module contents",
+    )
+    control_assert(
+        bool(cp9_module_pair_errors(mod_root, [("Foo.Missing", "pkg/Foo/Missing.lean", ["Foo.Missing"])])),
+        "CP9 module-pair detector accepted a missing path",
+    )
+
+    valid_removal = (
+        "The old `LeanIn/Model/RuntimeContract.lean`, root `c/sync_core.c` and old trace-driver paths "
+        "are removed with no alias modules or re-export shims."
+    )
+    control_assert(cp9_migration_ok(valid_removal, require_named=True), "CP9 migration detector rejected valid removal sentence")
+    control_assert(
+        not cp9_migration_ok(valid_removal.replace("are removed", "are kept"), require_named=True),
+        "CP9 migration detector accepted old paths kept",
+    )
+    control_assert(
+        not cp9_migration_ok(
+            "The old `LeanIn/Model/RuntimeContract.lean`, root `c/sync_core.c` and old trace paths are removed.",
+            require_named=True,
+        ),
+        "CP9 migration detector accepted a sentence lacking the no-alias clause",
+    )
+    mig_clean = work / "migration-clean"
+    for rel in CP9_NEW_PATHS:
+        if rel == "leanin-core-proofs/C":
+            (mig_clean / rel).mkdir(parents=True, exist_ok=True)
+        else:
+            write_file(mig_clean / rel, "x\n")
+    oe, of, nm = cp9_path_migration_state(mig_clean)
+    control_assert(
+        not oe and not of and not nm,
+        f"CP9 path-migration detector rejected a clean synthetic tree: old={oe}/{of} missing={nm}",
+    )
+    mig_old_model = work / "migration-old-model"
+    clone_tree(mig_clean, mig_old_model)
+    write_file(mig_old_model / "LeanIn/Model/RuntimeContract.lean", "x\n")
+    oe, of, nm = cp9_path_migration_state(mig_old_model)
+    control_assert(
+        "LeanIn/Model/RuntimeContract.lean" in oe and "LeanIn/Model/RuntimeContract.lean" in of,
+        "CP9 path-migration detector accepted an old model path present in the tree",
+    )
+    mig_old_family = work / "migration-old-family"
+    clone_tree(mig_clean, mig_old_family)
+    write_file(mig_old_family / "LeanIn/Model/RuntimeContractExtra.lean", "x\n")
+    oe, of, nm = cp9_path_migration_state(mig_old_family)
+    control_assert(
+        "LeanIn/Model/RuntimeContractExtra.lean" in of,
+        "CP9 path-migration detector accepted an old RuntimeContract*.lean family file",
+    )
+    mig_old_sync = work / "migration-old-sync"
+    clone_tree(mig_clean, mig_old_sync)
+    write_file(mig_old_sync / "c/sync_core.c", "x\n")
+    oe, of, nm = cp9_path_migration_state(mig_old_sync)
+    control_assert(
+        "c/sync_core.c" in oe,
+        "CP9 path-migration detector accepted a root c/sync_core.c path",
+    )
+    mig_missing_new = work / "migration-missing-new"
+    clone_tree(mig_clean, mig_missing_new)
+    (mig_missing_new / CORE_SYNC_C).unlink()
+    oe, of, nm = cp9_path_migration_state(mig_missing_new)
+    control_assert(
+        CORE_SYNC_C in nm,
+        "CP9 path-migration detector accepted a missing new core path",
+    )
+
+    valid_limits = (
+        "The package boundary does not isolate Lean ABI, GC, reference counting or `lean_mark_mt`; "
+        "no C-source proof, weak-memory proof or concurrency/linearizability/progress/fairness proof claim is made; "
+        "all eight obligations remain undischarged."
+    )
+    control_assert(cp9_limit_ok(valid_limits, require_all_eight=True), "CP9 limit detector rejected valid non-isolation/limits statement")
+    control_assert(
+        not cp9_limit_ok(valid_limits.replace("does not isolate", "isolates"), require_all_eight=True),
+        "CP9 limit detector accepted a positive ABI/GC isolation claim",
+    )
+    control_assert(
+        not cp9_limit_ok(
+            "The package boundary does not isolate Lean ABI and GC (lean_mark_mt); all eight obligations remain undischarged.",
+            require_all_eight=True,
+        ),
+        "CP9 limit detector accepted a statement missing the no-proof-claim limit",
+    )
+    limits_page = (
+        "# Limits\n\n**Limits.** " + valid_limits + "\n\n"
+        "No libuv/OS proof claim is made.\n"
+    )
+    limit_blocks = md_parse_markdown(limits_page)
+    bound_limits = normalize_text(" . ".join(
+        b["text"] for b in limit_blocks if b["kind"] == "paragraph"
+    ))
+    control_assert(
+        cp9_limit_ok(bound_limits, require_all_eight=True),
+        "CP9 limit detector rejected valid bound limit blocks",
+    )
+    control_assert(
+        not cp9_limit_ok(bound_limits + " . The package isolates Lean ABI/GC and is a C-source proof.", require_all_eight=True),
+        "CP9 limit detector accepted a positive isolation/proof claim in a bound limit block",
+    )
+
+    valid_loader = (
+        "One `libleanin_LeanIn.so` folds the root and core Lean objects and all production native archives "
+        "including `leanin-core/.lake/build/lib/libsync_core.a` into one library; there are no root native-library "
+        "or dependency shared-library `NEEDED` entries; the root static archive stays flat and a manual static "
+        "consumer adds the core exported archive; a copied closure holds only one `libleanin_LeanIn.so` and the "
+        "merged root and `LeanInCore` `.olean` tree; there is no per-library `--load-dynlib` list; a missing or "
+        "unreadable loader path fails the run loudly."
+    )
+    control_assert(cp9_loader_closure_ok(valid_loader), "CP9 loader-closure detector rejected valid statement")
+    control_assert(
+        not cp9_loader_closure_ok(valid_loader.replace("there is no per-library", "there is a per-library")),
+        "CP9 loader-closure detector accepted a per-library --load-dynlib list",
+    )
+    control_assert(
+        not cp9_loader_closure_ok("One `libleanin_LeanIn.so` folds all native archives."),
+        "CP9 loader-closure detector accepted a statement missing the loader closure limit",
+    )
+
+    valid_route = (
+        "The #263 trust-boundary work and the #278 sequential `sync_core` helper formal/proof route now "
+        "target `leanin-core-proofs` (with the runtime seam in `leanin-core`); the #279 stable single-loader "
+        "behavior is preserved."
+    )
+    control_assert(cp9_route_target_ok(valid_route, require_runtime_seam=True, require_279=True),
+                   "CP9 route-target detector rejected valid route target")
+    control_assert(
+        not cp9_route_target_ok(
+            "The #263 trust-boundary work and #278 route now target `leanin-core` (with the runtime seam in `leanin-core`).",
+            require_runtime_seam=True,
+        ),
+        "CP9 route-target detector accepted a route targeting only leanin-core",
+    )
+    control_assert(
+        not cp9_route_target_ok("The #263 trust-boundary work targets `leanin-core-proofs`."),
+        "CP9 route-target detector accepted only one of #263/#278",
+    )
+
+    hist_positive = (
+        "**Package note (2026-12-20).** The `c/sync_core.c` studied below now lives at `leanin-core/c/sync_core.c`; "
+        "the runtime seam and abstract contract are in `leanin-core/`, the concrete models and C trace harnesses are "
+        "in `leanin-core-proofs/`, and the #263/#278 formal route targets `leanin-core-proofs`. The historical "
+        "observations and pins below are unchanged.\n\nHistorical body: `c/sync_core.c` line 10.\n"
+    )
+    ok, detail, count = cp9_historical_note_check_text(hist_positive)
+    control_assert(ok and count >= 1, "CP9 historical-note detector rejected valid note/body: " + detail)
+    ok, _, _ = cp9_historical_note_check_text(hist_positive.replace("**Package note (2026-12-20).** ", ""))
+    control_assert(not ok, "CP9 historical-note detector accepted a missing dated note")
+    ok, _, _ = cp9_historical_note_check_text(
+        hist_positive.split("\n\n")[0] + "\n\nHistorical body rewritten without the old path.\n"
+    )
+    control_assert(not ok, "CP9 historical-note detector accepted a rewritten body lacking the old path")
+
+    pos_entries = cp10_page_entries_for_text("README.md", "The package is a C-source proof.\n")
+    neg_entries = cp10_page_entries_for_text("README.md",
+        "The package is not a C-source proof. The boundary does not isolate Lean ABI/GC. "
+        "All eight obligations remain undischarged.\n")
+    control_assert(bool(cp9_scan_positive_claims_on_page("README.md", pos_entries)),
+                   "CP9 negative proof-claim detector accepted a positive claim")
+    control_assert(not cp9_scan_positive_claims_on_page("README.md", neg_entries),
+                   "CP9 negative proof-claim detector rejected negated limits")
+    for sentence in [
+        "The model proves the C implementation.",
+        "The package isolates Lean ABI/GC.",
+        "The model discharges an obligation.",
+    ]:
+        e = cp10_page_entries_for_text("README.md", sentence + "\n")
+        control_assert(bool(cp9_scan_positive_claims_on_page("README.md", e)),
+                       f"CP9 negative proof-claim detector accepted: {sentence}")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------
+# CP10 current-tree documentation reference reconciliation
+# ---------------------------------------------------------------------------------------------------
+
+CP10_OLD_TARGETS = [
+    OLD_MODEL,
+    OLD_SYNC_C,
+    "tests/sync-core-channel-trace-driver.c",
+    "tests/sync-core-semaphore-waiter-trace-driver.c",
+    "LeanIn.Model.RuntimeContract",
+]
+
+
+def cp10_target_has_old_token(target):
+    t = target.split("#", 1)[0].split("?", 1)[0].strip()
+    parts = [x for x in t.split("/") if x not in ("", ".", "..")]
+    normalized = "/".join(parts)
+    for old in CP10_OLD_TARGETS:
+        if normalized == old or normalized.startswith(old + "/"):
+            return True
+    return False
+
+
+def cp10_removal_sentence_ok(sentence, token, token_offset):
+    if re.search(r"not\s+(?:removed|deleted)", sentence, re.I):
+        return False
+    if not re.search(r"\bold\b", sentence[:token_offset]):
+        return False
+    after = sentence[token_offset + len(token):]
+    if not re.search(r"\bare (?:removed|deleted)\b", after):
+        return False
+    if "with no alias modules or re-export shims" not in sentence:
+        return False
+    return True
+
+
+def cp10_block_line_for_occurrence(b, occ_index):
+    seen = 0
+    for ln, line in b.get("raw_lines", []):
+        c = len(CP10_OLD_TOKEN_RE.findall(line))
+        if occ_index < seen + c:
+            return ln
+        seen += c
+    return b["line"]
+
+
+def cp10_block_line_for_text(b, needle):
+    for ln, line in b.get("raw_lines", []):
+        if needle in line:
+            return ln
+    return b["line"]
+
+
+def cp10_scan_stale(pages_blocks):
+    findings = []
+    allowed = []
+    for rel, blocks in pages_blocks:
+        for b in blocks:
+            if b["kind"] == "fence":
+                for ln, line in b.get("raw_lines", []):
+                    for m in CP10_OLD_TOKEN_RE.finditer(line):
+                        findings.append((rel, ln, m.group(0), "fenced"))
+                continue
+            text = b["text"]
+            shadow = list(text)
+            for m in MD_INLINE_LINK_RE.finditer(text):
+                target = m.group(1).strip("<>")
+                if cp10_target_has_old_token(target):
+                    findings.append((rel, cp10_block_line_for_text(b, target), target, "link-target"))
+                s, e = m.span(1)
+                for k in range(s, e):
+                    shadow[k] = " "
+            shadow_text = "".join(shadow)
+            spans = split_sentence_spans(shadow_text)
+            for m in CP10_OLD_TOKEN_RE.finditer(shadow_text):
+                pos = m.start()
+                tok = m.group(0)
+                sent_start = 0
+                sent_end = len(shadow_text)
+                for a, z in spans:
+                    if a <= pos < z:
+                        sent_start, sent_end = a, z
+                        break
+                sentence = shadow_text[sent_start:sent_end]
+                if cp10_removal_sentence_ok(sentence, tok, pos - sent_start):
+                    occ = len(CP10_OLD_TOKEN_RE.findall(shadow_text[:pos]))
+                    allowed.append((rel, cp10_block_line_for_occurrence(b, occ), tok))
+                else:
+                    occ = len(CP10_OLD_TOKEN_RE.findall(shadow_text[:pos]))
+                    findings.append((rel, cp10_block_line_for_occurrence(b, occ), tok, "prose"))
+    return findings, allowed
+
+
+def cp10_link_findings(root, page_entries):
+    rootp = Path(root)
+    checked = 0
+    findings = []
+    for rel, entries in page_entries:
+        in_fence = False
+        fence_mark = None
+        for lineno, line in entries:
+            if in_fence:
+                if re.match(r"^\s*" + re.escape(fence_mark) + r"{1,}\s*$", line):
+                    in_fence = False
+                    fence_mark = None
+                continue
+            fm = MD_FENCE_RE.match(line)
+            if fm:
+                in_fence = True
+                fence_mark = line.strip()[:3]
+                continue
+            if not line.strip():
+                continue
+            targets = [m.group(1).strip("<>") for m in MD_INLINE_LINK_RE.finditer(line)]
+            rm = MD_REF_LINK_RE.match(line)
+            if rm:
+                targets.append(rm.group(1).strip("<>"))
+            for target in targets:
+                if target.startswith(("http://", "https://", "mailto:")):
+                    continue
+                if target.startswith("#"):
+                    continue
+                path_part = target.split("#", 1)[0].split("?", 1)[0]
+                if not path_part:
+                    continue
+                checked += 1
+                resolved = os.path.normpath(os.path.join(os.path.dirname(rel), path_part))
+                exists = (
+                    not (resolved.startswith("../") or resolved == ".." or os.path.isabs(resolved))
+                    and (rootp / resolved).exists()
+                )
+                if not exists:
+                    findings.append((rel, lineno, target, resolved))
+    return checked, findings
+
+
+def cp10_current_path_findings(root, pages_blocks, fixed_paths):
+    rootp = Path(root)
+    present = {p: 0 for p in fixed_paths}
+    missing = []
+    for rel, blocks in pages_blocks:
+        for b in blocks:
+            text = b["text"]
+            for lit in fixed_paths:
+                if lit in text:
+                    n = text.count(lit)
+                    present[lit] += n
+                    if not (rootp / lit.rstrip("/")).exists():
+                        missing.append((rel, b["line"], lit))
+    return present, missing
+
+
+def cp10_excluded_plan_state(root, page_entries):
+    rootp = Path(root)
+    plan_exists = (rootp / "docs/PLAN.md").is_file()
+    plan_scoped = any(rel == "docs/PLAN.md" for rel, _ in page_entries)
+    return (1 if plan_exists and not plan_scoped else 0), (plan_exists and plan_scoped)
+
+
+def cp10_check(root):
+    rootp = Path(root)
+    missing_required = []
+    for rel in ["README.md", "AGENTS.md"]:
+        if not (rootp / rel).is_file():
+            missing_required.append(rel)
+    if not (rootp / "docs").is_dir():
+        missing_required.append("docs/")
+    page_entries = cp10_collect_scoped_pages(rootp)
+    pages_blocks = [(rel, md_parse_entries(entries)) for rel, entries in page_entries]
+    stale, allowed = cp10_scan_stale(pages_blocks)
+    checked_links, link_findings = cp10_link_findings(rootp, page_entries)
+    present, missing_current = cp10_current_path_findings(rootp, pages_blocks, CP10_FIXED_CURRENT_PATHS)
+    present_existing = sum(v for lit, v in present.items() if (rootp / lit.rstrip("/")).exists())
+    detector_valid = 1 if present_existing >= 1 else 0
+    excluded_plan_ignored, excluded_plan_leaked = cp10_excluded_plan_state(rootp, page_entries)
+    old_ns = sum(
+        1 for _, _, tok, _ in stale if tok == "LeanIn.Model.RuntimeContract"
+    )
+    old_drivers = sum(
+        1 for _, _, tok, _ in stale
+        if tok in ("tests/sync-core-channel-trace-driver.c", "tests/sync-core-semaphore-waiter-trace-driver.c")
+    )
+    for rel, line, tok, reason in stale:
+        print(f"CP10 stale reference: {rel}:{line}: {tok} ({reason})", file=sys.stderr)
+    for rel, line, target, resolved in link_findings:
+        print(f"CP10 unresolved relative link: {rel}:{line}: {target} -> {resolved}", file=sys.stderr)
+    for rel, line, lit in missing_current:
+        print(f"CP10 missing current source path: {rel}:{line}: {lit}", file=sys.stderr)
+    if missing_required:
+        print(f"CP10 missing required scoped surface: {missing_required}", file=sys.stderr)
+    if detector_valid != 1:
+        print("CP10 detector validity: no present current source-path literal resolved", file=sys.stderr)
+    if excluded_plan_leaked:
+        print("CP10 exclusion violation: docs/PLAN.md leaked into scoped pages", file=sys.stderr)
+    facts = [
+        ("scopedPageCount", len(page_entries)),
+        ("staleDisallowedCount", len(stale)),
+        ("staleAllowedCount", len(allowed)),
+        ("oldNamespaceDisallowedCount", old_ns),
+        ("oldDriverDisallowedCount", old_drivers),
+        ("relativeLinksChecked", checked_links),
+        ("brokenRelativeLinkCount", len(link_findings)),
+        ("missingCurrentPathCount", len(missing_current)),
+        ("presentCurrentPathRefCount", present_existing),
+        ("detectorValidity", detector_valid),
+        ("excludedPlanIgnored", excluded_plan_ignored),
+    ]
+    status = 0 if (
+        not stale
+        and not link_findings
+        and not missing_current
+        and detector_valid == 1
+        and not missing_required
+        and not excluded_plan_leaked
+    ) else 1
+    return status, facts
+
+
+def cp10_scan_text_for_controls(text, rel="README.md"):
+    entries = cp10_page_entries_for_text(rel, text)
+    blocks = md_parse_entries(entries)
+    return cp10_scan_stale([(rel, blocks)])
+
+
+def controls_cp10(workdir):
+    work = Path(workdir)
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+
+    stale, _ = cp10_scan_text_for_controls("The core is `leanin-core/c/sync_core.c`.\n")
+    control_assert(not stale, "CP10 stale detector rejected a current source path")
+    stale, _ = cp10_scan_text_for_controls("The core is `c/sync_core.c`.\n")
+    control_assert(bool(stale), "CP10 stale detector accepted a normal old path sentence")
+    for label, text in [
+        ("old model path", "The model is `LeanIn/Model/RuntimeContract.lean`.\n"),
+        ("old channel driver", "The driver is `tests/sync-core-channel-trace-driver.c`.\n"),
+        ("old semaphore driver", "The driver is `tests/sync-core-semaphore-waiter-trace-driver.c`.\n"),
+        ("old namespace", "The namespace is `LeanIn.Model.RuntimeContract`.\n"),
+    ]:
+        stale, _ = cp10_scan_text_for_controls(text)
+        control_assert(bool(stale), f"CP10 stale detector accepted {label}")
+
+    valid_removal = (
+        "The old `LeanIn/Model/RuntimeContract.lean`, root `c/sync_core.c` and old trace-driver paths "
+        "are removed with no alias modules or re-export shims.\n"
+    )
+    stale, allowed = cp10_scan_text_for_controls(valid_removal)
+    control_assert(not stale and bool(allowed), "CP10 stale detector rejected a valid old-removal sentence")
+    stale, _ = cp10_scan_text_for_controls(
+        "The old `c/sync_core.c` is not removed with no alias modules or re-export shims.\n"
+    )
+    control_assert(bool(stale), "CP10 stale detector accepted a 'not removed' sentence")
+    stale, _ = cp10_scan_text_for_controls(
+        "The old `c/sync_core.c` paths are removed.\n"
+    )
+    control_assert(bool(stale), "CP10 stale detector accepted a sentence lacking the no-alias clause")
+    stale, _ = cp10_scan_text_for_controls(
+        "The old paths `c/sync_core.c` are removed with no alias modules or re-export shims [link](c/sync_core.c).\n"
+    )
+    control_assert(bool(stale), "CP10 stale detector accepted an old path in a Markdown link target")
+    stale, _ = cp10_scan_text_for_controls("```sh\nc/sync_core.c\n```\n")
+    control_assert(bool(stale), "CP10 stale detector accepted an old path in a fenced code block")
+
+    excl_root = work / "excluded-releases"
+    write_file(excl_root / "README.md", "Clean.\n")
+    write_file(excl_root / "AGENTS.md", "Clean.\n")
+    write_file(excl_root / "docs/releases/0.1.0.md", "Historical `c/sync_core.c`.\n")
+    scoped = cp10_collect_scoped_pages(excl_root)
+    stale, _ = cp10_scan_stale([(r, md_parse_entries(e)) for r, e in scoped])
+    control_assert(not stale, "CP10 stale detector scanned an excluded historical release page")
+
+    design17_excluded = (
+        "Body clean.\n\n### Base-revision absence check\n\nHistorical `c/sync_core.c` at revision `abc`.\n\n"
+        "## 6. Limits\n\nCurrent `leanin-core/c/sync_core.c`.\n"
+    )
+    stale, _ = cp10_scan_text_for_controls(design17_excluded, "docs/design/17-spsc-refinement.md")
+    control_assert(not stale, "CP10 stale detector scanned design17 base-revision section")
+    design17_outside = (
+        "Body mentions `c/sync_core.c`.\n\n### Base-revision absence check\n\nHistorical `c/sync_core.c`.\n\n"
+        "## 6. Limits\n"
+    )
+    stale, _ = cp10_scan_text_for_controls(design17_outside, "docs/design/17-spsc-refinement.md")
+    control_assert(bool(stale), "CP10 stale detector missed an old path outside design17 base-revision section")
+
+    links_root = work / "links"
+    write_file(links_root / "docs/target.md", "target\n")
+    entries_ok = cp10_page_entries_for_text("docs/page.md", "[ok](target.md)\n")
+    checked, findings = cp10_link_findings(links_root, [("docs/page.md", entries_ok)])
+    control_assert(checked == 1 and not findings, "CP10 link detector rejected an existing relative link")
+    (links_root / "docs/target.md").unlink()
+    checked, findings = cp10_link_findings(links_root, [("docs/page.md", entries_ok)])
+    control_assert(checked == 1 and bool(findings), "CP10 link detector accepted a missing relative link")
+
+    plan_root = work / "links-plan"
+    write_file(plan_root / "README.md", "Clean.\n")
+    write_file(plan_root / "AGENTS.md", "Clean.\n")
+    write_file(plan_root / "docs/PLAN.md", "[broken](docs/missing.md)\n")
+    plan_pages = cp10_collect_scoped_pages(plan_root)
+    control_assert(all(rel != "docs/PLAN.md" for rel, _ in plan_pages),
+                   "CP10 scoped-page collector did not exclude docs/PLAN.md")
+    checked, findings = cp10_link_findings(plan_root, plan_pages)
+    control_assert(checked == 0 and not findings,
+                   "CP10 link detector scanned excluded docs/PLAN.md")
+    ignored, leaked = cp10_excluded_plan_state(plan_root, plan_pages)
+    control_assert(ignored == 1 and not leaked,
+                   "CP10 excluded-plan state rejected the present-but-excluded docs/PLAN.md")
+    ignored, leaked = cp10_excluded_plan_state(plan_root, plan_pages + [("docs/PLAN.md", [])])
+    control_assert(ignored == 0 and leaked,
+                   "CP10 excluded-plan state did not report a leaked docs/PLAN.md scoped entry")
+    ignored, leaked = cp10_excluded_plan_state(work / "no-plan-root", [])
+    control_assert(ignored == 0 and not leaked,
+                   "CP10 excluded-plan state reported exclusion for an absent docs/PLAN.md")
+
+    current_root = work / "current-paths"
+    write_file(current_root / "leanin-core/c/sync_core.c", "int x;\n")
+    cur_entries = cp10_page_entries_for_text("README.md", "See `leanin-core/c/sync_core.c`.\n")
+    cur_blocks = [("README.md", md_parse_entries(cur_entries))]
+    present, missing = cp10_current_path_findings(current_root, cur_blocks, ["leanin-core/c/sync_core.c"])
+    control_assert(present["leanin-core/c/sync_core.c"] >= 1 and not missing,
+                   "CP10 current-path detector rejected an existing current path")
+    (current_root / "leanin-core/c/sync_core.c").unlink()
+    present, missing = cp10_current_path_findings(current_root, cur_blocks, ["leanin-core/c/sync_core.c"])
+    control_assert(bool(missing), "CP10 current-path detector accepted a missing current path")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------
 # CLI entry
 # ---------------------------------------------------------------------------------------------------
 
@@ -4258,6 +6338,14 @@ def main():
             sys.exit(status)
         if cmd == "check-cp7":
             status, facts = check_cp7(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "check-cp9":
+            status, facts = cp9_check(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "check-cp10":
+            status, facts = cp10_check(args[0])
             emit(facts)
             sys.exit(status)
         if cmd == "check-cp8-source":
@@ -4320,6 +6408,12 @@ def main():
             sys.exit(0)
         if cmd == "controls-cp7":
             controls_cp7(args[0])
+            sys.exit(0)
+        if cmd == "controls-cp9":
+            controls_cp9(args[0])
+            sys.exit(0)
+        if cmd == "controls-cp10":
+            controls_cp10(args[0])
             sys.exit(0)
         if cmd == "controls-cp8":
             controls_cp8(args[0])
@@ -4920,6 +7014,56 @@ LEAN
 }
 
 # =====================================================================================================
+# CP9 — reader-facing package boundary, build separation, limits, route target and historical pointer
+# =====================================================================================================
+
+run_cp9() {
+  local work="$tmp/cp9"
+  mkdir -p "$work" || setup_error "cannot create CP9 scratch directory"
+
+  python3 "$detector_py" controls-cp9 "$work/controls" >/dev/null 2>"$work/controls.err" ||
+    setup_error "CP9 documentation detector controls did not hold" \
+      "$(cat "$work/controls.err" 2>/dev/null || true)"
+
+  local facts="$work/root.facts" log="$work/root.err" rc=0
+  python3 "$detector_py" check-cp9 "$repo_root" >"$facts" 2>"$log" || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    assertion_failed "reader-facing package boundary/build separation/limits/route/historical-pointer documentation relation failed" \
+      "$(cat "$log")" "$(cat "$facts")"
+  elif [ "$rc" -ne 0 ]; then
+    setup_error "CP9 detector failed" "$(cat "$log")"
+  fi
+
+  emit_record_from_facts "cp9" "$facts" "controls=ok" "slice3Base=$slice3_base_commit"
+  printf 'core-package-contract: CP9 relations hold\n' >&2
+}
+
+# =====================================================================================================
+# CP10 — current-tree documentation reference reconciliation
+# =====================================================================================================
+
+run_cp10() {
+  local work="$tmp/cp10"
+  mkdir -p "$work" || setup_error "cannot create CP10 scratch directory"
+
+  python3 "$detector_py" controls-cp10 "$work/controls" >/dev/null 2>"$work/controls.err" ||
+    setup_error "CP10 documentation reference detector controls did not hold" \
+      "$(cat "$work/controls.err" 2>/dev/null || true)"
+
+  local facts="$work/root.facts" log="$work/root.err" rc=0
+  python3 "$detector_py" check-cp10 "$repo_root" >"$facts" 2>"$log" || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    assertion_failed "current-tree documentation reference reconciliation relation failed" \
+      "$(cat "$log")" "$(cat "$facts")"
+  elif [ "$rc" -ne 0 ]; then
+    setup_error "CP10 detector failed" "$(cat "$log")"
+  fi
+
+  emit_record_from_facts "cp10" "$facts" "controls=ok" "slice3Base=$slice3_base_commit"
+  printf 'core-package-contract: CP10 relations hold\n' >&2
+}
+
+# =====================================================================================================
 # base — absence observation on an isolated base archive with three named roles
 # =====================================================================================================
 
@@ -5422,6 +7566,8 @@ CP5) run_cp5 ;;
 CP6) run_cp6 ;;
 CP7) run_cp7 ;;
 CP8) run_cp8 ;;
+CP9) run_cp9 ;;
+CP10) run_cp10 ;;
 base) run_base ;;
 base-slice2) run_base_slice2 ;;
 esac

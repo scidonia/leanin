@@ -1512,7 +1512,7 @@ limit_descriptions_eval() {
   : >"$log"
   local req="$ddir/required-limit-descriptions.tsv"
   cat >"$req" <<'EOF'
-noCSourceProof	No C-source proof: the model does not prove `c/sync_core.c`, `c/lane_handoff_*.c`, `c/pinned_cell.c`, `c/netuv.c`, or any other C implementation.
+noCSourceProof	No C-source proof: the model does not prove `leanin-core/c/sync_core.c`, `c/lane_handoff_*.c`, `c/pinned_cell.c`, `c/netuv.c`, or any other C implementation.
 noNativeRuntimeProof	No native implementation proof: the model does not prove a native runtime, shell, external-class, reference-count, GC or finalizer implementation.
 noCompilerBoundaryProof	No Lean runtime/ABI/compiler/FFI semantics proof: the model does not prove Lean runtime ABI mapping, compiler lowering, wrapper refinement, or FFI semantics.
 noWeakMemoryProof	No weak-memory, linearizability, progress/fairness or concurrent-interleaving proof; atomic once-registration and mark-before-publication are model transitions under named assumptions.
