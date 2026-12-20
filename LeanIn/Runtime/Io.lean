@@ -8232,16 +8232,18 @@ route with `Conn.setDelivery` before the body's first step, so polling a group l
 directly is unsupported when the body's continuations must stay on the accepting loop's owner. An ordinary
 `.exclusive` listener keeps the shared route.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
-def tryAccept (l : Listener) : IO (Option Conn) :=
+def tryAccept (l : Listener) : IO (Option Conn) := do
   let li := l.toImpl
-  li.loop.atomically do
+  let id? ← li.loop.atomically do
     let t ← get
     match t.arrived with
     | id :: rest => do
-        let c ← connOf id li.loop li.ctx li.loopId li.route.pinsOwner
         set { t with arrived := rest }
-        return (some c)
+        return (some id)
     | []          => return none
+  match id? with
+  | some id => pure (some (← connOf id li.loop li.ctx li.loopId li.route.pinsOwner))
+  | none    => pure none
 
 /-- A one-shot gate used by the move's cancellation cleanup: the cleanup must not ask the source for the
 rollback/commit answer until the native submission exists (or is known refused), and registration necessarily
