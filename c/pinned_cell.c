@@ -599,3 +599,73 @@ LEAN_EXPORT lean_object *np_pinned_probe_release_submission(b_lean_obj_arg cell_
 }
 
 #endif /* PINNED_CELL_BENCH_ONLY */
+
+#ifdef PINNED_CELL_TEST
+
+/* Test-only read-only probes for the serialized trace driver. Compiled only with
+   -DPINNED_CELL_TEST; the production archive and the bench build define none of them. Each
+   takes a borrowed cell, allocates nothing, mutates nothing, takes no submission lock and runs
+   on the single-threaded test driver's thread. The `_at` probes return the borrowed payload
+   pointer at logical head-to-tail index or NULL when out of range; the caller must not retain,
+   mark or release it. */
+LEAN_EXPORT uint64_t np_pinned_test_closed(b_lean_obj_arg cell_arg) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  return cell->closed != 0 ? 1 : 0;
+}
+
+LEAN_EXPORT uint64_t np_pinned_test_destroyed(b_lean_obj_arg cell_arg) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  return atomic_load_explicit(&cell->destroyed, memory_order_acquire) != 0 ? 1 : 0;
+}
+
+static uint64_t pinned_cell_test_list_len(pinned_node *node) {
+  uint64_t n = 0;
+  while (node != NULL) {
+    n++;
+    node = node->next;
+  }
+  return n;
+}
+
+static pinned_node *pinned_cell_test_list_at(pinned_node *node, uint64_t index) {
+  while (node != NULL && index > 0) {
+    node = node->next;
+    index--;
+  }
+  return node;
+}
+
+LEAN_EXPORT uint64_t np_pinned_test_owner_len(b_lean_obj_arg cell_arg) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  return pinned_cell_test_list_len(cell->owner_head);
+}
+
+LEAN_EXPORT uint64_t np_pinned_test_foreign_len(b_lean_obj_arg cell_arg) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  return pinned_cell_test_list_len(cell->foreign_head);
+}
+
+LEAN_EXPORT uint64_t np_pinned_test_backlog_len(b_lean_obj_arg cell_arg) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  return pinned_cell_test_list_len(cell->foreign_backlog_head);
+}
+
+LEAN_EXPORT lean_object *np_pinned_test_owner_at(b_lean_obj_arg cell_arg, uint64_t index) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  pinned_node *node = pinned_cell_test_list_at(cell->owner_head, index);
+  return node == NULL ? NULL : node->item;
+}
+
+LEAN_EXPORT lean_object *np_pinned_test_foreign_at(b_lean_obj_arg cell_arg, uint64_t index) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  pinned_node *node = pinned_cell_test_list_at(cell->foreign_head, index);
+  return node == NULL ? NULL : node->item;
+}
+
+LEAN_EXPORT lean_object *np_pinned_test_backlog_at(b_lean_obj_arg cell_arg, uint64_t index) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  pinned_node *node = pinned_cell_test_list_at(cell->foreign_backlog_head, index);
+  return node == NULL ? NULL : node->item;
+}
+
+#endif /* PINNED_CELL_TEST */
