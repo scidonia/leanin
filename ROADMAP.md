@@ -145,6 +145,34 @@ Initial scope is the next unblocked native-verification/conformance slices: sync
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#user",
+      "reason": "A271 wiki found shared index omissions for new design chapter 19; authorize intro/README/glossary updates",
+      "changes": [
+        {
+          "item": "A271",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Model/RuntimeBoundary.lean",
+            "tests/runtime-boundary-contract.md",
+            "tests/runtime-boundary-contract.sh",
+            "docs/design/19-runtime-boundary.md"
+          ],
+          "to": [
+            "LeanIn/Model/RuntimeBoundary.lean",
+            "tests/runtime-boundary-contract.md",
+            "tests/runtime-boundary-contract.sh",
+            "docs/design/19-runtime-boundary.md",
+            "docs/introduction.md",
+            "README.md",
+            "docs/design/00-glossary.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.28",
@@ -253,7 +281,10 @@ Initial scope is the next unblocked native-verification/conformance slices: sync
         "LeanIn/Model/RuntimeBoundary.lean",
         "tests/runtime-boundary-contract.md",
         "tests/runtime-boundary-contract.sh",
-        "docs/design/19-runtime-boundary.md"
+        "docs/design/19-runtime-boundary.md",
+        "docs/introduction.md",
+        "README.md",
+        "docs/design/00-glossary.md"
       ],
       "overlap": "advisory",
       "order": 4,
