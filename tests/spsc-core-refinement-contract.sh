@@ -1083,7 +1083,7 @@ build_harness() {
   [ -s "$tmp/LaneHandoffSpsc.o" ] || setup_error "the concrete model object is empty"
 
   write_harness_source
-  LEAN_PATH="$repo_root/.lake/build/lib/lean" timeout "$build_watchdog" \
+  LEAN_PATH="$repo_root/.lake/build/lib/lean:$repo_root/leanin-core/.lake/build/lib/lean" timeout "$build_watchdog" \
     lake env lean --root="$tmp" -c "$tmp/SPRHarness.c" "$tmp/SPRHarness.lean" \
     >"$tmp/harness-lean.log" 2>&1 ||
     setup_error "the temporary Lean harness did not compile" "$(tail -n 30 "$tmp/harness-lean.log")"

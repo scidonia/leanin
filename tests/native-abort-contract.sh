@@ -119,9 +119,14 @@ build_library() {
 build_loader() {
   local label="$1" status=0
   local leanin_lib="$repo_root/.lake/build/lib/libleanin_LeanIn.a"
+  local core_lib="$repo_root/leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export"
+  local sync_lib="$repo_root/leanin-core/.lake/build/lib/libsync_core.a"
   local netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
   local pinned_lib="$repo_root/.lake/build/lib/libpinned_cell.a"
-  timeout "$build_watchdog_seconds" lake build LeanIn:static netuv pinned_cell \
+  local lane_common_lib="$repo_root/.lake/build/lib/liblane_handoff_common.a"
+  local lane_mpsc_lib="$repo_root/.lake/build/lib/liblane_handoff_mpsc.a"
+  local lane_spsc_lib="$repo_root/.lake/build/lib/liblane_handoff_spsc.a"
+  timeout "$build_watchdog_seconds" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core @leanin-core/LeanInCore:static.export \
     >"$tmp/loader-build.log" 2>&1 || status=$?
   if [ "$status" -eq 124 ]; then
     setup_error "$label: the loader's native dependencies did not finish within ${build_watchdog_seconds}s"
@@ -132,6 +137,10 @@ build_loader() {
   fi
   [ -f "$leanin_lib" ] ||
     setup_error "$label: missing library archive: $leanin_lib" "run: lake build LeanIn:static"
+  [ -f "$core_lib" ] ||
+    setup_error "$label: missing core exported archive: $core_lib" "run: lake build @leanin-core/LeanInCore:static.export"
+  [ -f "$sync_lib" ] ||
+    setup_error "$label: missing core sync archive: $sync_lib" "run: lake build sync_core"
   [ -f "$netuv_lib" ] ||
     setup_error "$label: missing socket shim archive: $netuv_lib" "run: lake build netuv"
   [ -f "$pinned_lib" ] ||
@@ -151,8 +160,8 @@ EOF
   loader_so="$tmp/lp-loader.so"
   status=0
   timeout 300 "${CC:-cc}" -shared -fPIC -o "$loader_so" \
-    -Wl,--whole-archive "$leanin_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" \
-    "$tmp/loader-init.c" -luv \
+    -Wl,--whole-archive "$leanin_lib" "$core_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" \
+    "$lane_common_lib" "$lane_mpsc_lib" "$lane_spsc_lib" "$sync_lib" "$tmp/loader-init.c" -luv \
     >"$tmp/loader-cc.log" 2>&1 || status=$?
   if [ "$status" -ne 0 ]; then
     setup_error "$label: the interpreter loader did not build" \

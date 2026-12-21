@@ -90,27 +90,36 @@ trap 'rm -rf "$tmp"' EXIT
 prepare_build() {
   local build_log="$tmp/build.log"
   local leanin_lib="$repo_root/.lake/build/lib/libleanin_LeanIn.a"
+  local core_lib="$repo_root/leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export"
+  local sync_lib="$repo_root/leanin-core/.lake/build/lib/libsync_core.a"
   local netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
   local pinned_lib="$repo_root/.lake/build/lib/libpinned_cell.a"
+  local lane_common_lib="$repo_root/.lake/build/lib/liblane_handoff_common.a"
+  local lane_mpsc_lib="$repo_root/.lake/build/lib/liblane_handoff_mpsc.a"
+  local lane_spsc_lib="$repo_root/.lake/build/lib/liblane_handoff_spsc.a"
   loader="$tmp/lp.so"
-  if ! timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell >"$build_log" 2>&1; then
+  if ! timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core @leanin-core/LeanInCore:static.export >"$build_log" 2>&1; then
     setup_error "LeanIn:static, netuv or pinned_cell did not build" "$(tail -n 20 "$build_log")"
   fi
   [ -f "$leanin_lib" ] ||
     setup_error "missing library archive: $leanin_lib" "run: lake build LeanIn:static"
+  [ -f "$core_lib" ] ||
+    setup_error "missing core exported archive: $core_lib" "run: lake build @leanin-core/LeanInCore:static.export"
+  [ -f "$sync_lib" ] ||
+    setup_error "missing core sync archive: $sync_lib" "run: lake build sync_core"
   [ -f "$netuv_lib" ] ||
     setup_error "missing socket shim archive: $netuv_lib" "run: lake build netuv"
   [ -f "$pinned_lib" ] ||
     setup_error "missing pinned-cell shim archive: $pinned_lib" "run: lake build pinned_cell"
   if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$loader" \
-      -Wl,--whole-archive "$leanin_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" -luv \
+      -Wl,--whole-archive "$leanin_lib" "$core_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" "$lane_common_lib" "$lane_mpsc_lib" "$lane_spsc_lib" "$sync_lib" -luv \
       >"$tmp/loader.log" 2>&1; then
     setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/loader.log")"
   fi
 }
 
 # The scratch modules live in $tmp; the built LeanIn library is the repository's .lake build directory.
-export LEAN_PATH="$tmp:$repo_root/.lake/build/lib/lean"
+export LEAN_PATH="$tmp:$repo_root/.lake/build/lib/lean:$repo_root/leanin-core/.lake/build/lib/lean"
 
 # --- shared compile/elaborate/run helpers ---------------------------------------------------------
 
