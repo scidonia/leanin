@@ -6218,9 +6218,11 @@ private def SingleOwnerBody.claim {cap : Nat} (b : SingleOwnerBody cap) : IO Boo
 /-- The single-owner body's terminal sequence, run once: a failing body first records the group terminal error
 and stops its listener's accept side (the same `groupReportFailure` order), then `Io.close` closes the
 connection with the same close-on-exit precedence as `Conn.serve` (a close refusal is the body outcome), and the
-resulting outcome is committed through the shared `serveBodyCommit`. -/
+resulting outcome is committed through the shared `serveBodyCommit`. The optional `afterClose` action runs
+immediately after the close attempt and before `serveBodyCommit`; it defaults to no-op so existing
+`serveSingleOwner` callers are unchanged, and rehomed bodies use it to schedule the target-owner close pump. -/
 private def singleOwnerTerminal {cap : Nat} (b : SingleOwnerBody cap)
-    (r : Except IO.Error Unit) : IO Unit := do
+    (r : Except IO.Error Unit) (afterClose : IO Unit := pure ()) : IO Unit := do
   match r with
   | .error err =>
       b.group.recordTerminalError err
@@ -6231,6 +6233,7 @@ private def singleOwnerTerminal {cap : Nat} (b : SingleOwnerBody cap)
       Io.close b.conn
       pure r
     catch closeError => pure (.error closeError)
+  afterClose
   serveBodyCommit b.e b.session b.stopCap b.ctx b.id b.slot outcome
 
 /-- Launch one admitted single-owner body inline on the accept loop's step (on the loop owner thread). It asks
@@ -6769,6 +6772,454 @@ def servePinned (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
     | some cleanupError =>
         throw (.userError
           s!"{err}; the post-bind listener rollback also failed: {cleanupError}")
+
+/-- **The typed reasons a rehomed serve call refuses or fails.** `.refused` carries a placement or lane refusal
+before a listener is bound or while a connection is being transferred; `.failed` carries an ordinary serving
+`IO.Error` with the precedence `Runtime.serveShared` reports. -/
+inductive RehomedServeFailure where
+  /-- A placement, target-list or stopped-lane refusal. -/
+  | refused (reason : WorkerPlacementRefusal)
+  /-- A serving failure: accept, rehome, launch, body, drain, stop or listener-close failure. -/
+  | failed (cause : IO.Error)
+deriving Inhabited
+
+instance : Repr RehomedServeFailure where
+  reprPrec value _ :=
+    match value with
+    | .refused reason => Repr.reprPrec reason 0
+    | .failed cause => Repr.reprPrec (toString cause) 0
+
+/-- Whether a duplicate value appears in `xs`. -/
+private def rehomedHasDuplicate {α : Type} [BEq α] (xs : List α) : Bool :=
+  match xs with
+  | [] => false
+  | x :: rest => rest.any (fun y => y == x) || rehomedHasDuplicate rest
+
+/-- The `n`-th entry of a non-empty target list, modulo its length. -/
+private def rehomedNth? : List (Nat × Io.CarrierLoop) → Nat → Option (Nat × Io.CarrierLoop)
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: rest, n + 1 => rehomedNth? rest n
+
+/-- Round-robin target selection by accepted ordinal over the non-empty ordered target list. -/
+private def rehomedPickAt (head : Nat × Io.CarrierLoop)
+    (tail : List (Nat × Io.CarrierLoop)) (n : Nat) : Nat × Io.CarrierLoop :=
+  let len := 1 + tail.length
+  let k := n % len
+  if k == 0 then
+    head
+  else
+    match rehomedNth? tail (k - 1) with
+    | some pair => pair
+    | none => head
+
+/-- Validate every `(worker, target)` pair in order. -/
+private def serveRehomedCheckPairs (e : Executor cap) (acceptor : Io.CarrierLoop)
+    (callerTid : Nat) : List (Nat × Io.CarrierLoop) →
+    IO (Except WorkerPlacementRefusal Unit)
+  | [] => do
+      if ← e.isStopping then
+        return .error .stoppedLane
+      else
+        return .ok ()
+  | (worker, target) :: rest => do
+      if worker >= e.workerCount || worker == 0 then
+        return .error .invalidWorker
+      match ← target.ownerTid? with
+      | none => return .error .invalidWorker
+      | some owner =>
+          match ← Sched.Executor.startedLoopHandle? e worker with
+          | none => return .error .invalidWorker
+          | some handle =>
+              if target.nativeHandle != handle then
+                return .error .foreignWorker
+              if target.nativeHandle == acceptor.nativeHandle || owner == callerTid then
+                return .error .foreignWorker
+              serveRehomedCheckPairs e acceptor callerTid rest
+
+/-- Typed preflight before any listener is bound, announced or served. -/
+private def serveRehomedPreflight (e : Executor cap) (acceptor : Io.CarrierLoop)
+    (targets : List (Nat × Io.CarrierLoop)) : IO (Except WorkerPlacementRefusal Unit) := do
+  let callerTid := (← IO.getTID).toNat
+  unless ← Io.ownsCarrierLoop do
+    return .error .foreignWorker
+  match ← acceptor.ownerTid? with
+  | none => return .error .foreignWorker
+  | some owner =>
+      unless owner == callerTid do
+        return .error .foreignWorker
+  if targets.isEmpty then
+    return .error .invalidWorker
+  let workers := targets.map (fun pair => pair.1)
+  let handles := targets.map (fun pair => pair.2.nativeHandle)
+  if rehomedHasDuplicate workers || rehomedHasDuplicate handles then
+    return .error .invalidWorker
+  serveRehomedCheckPairs e acceptor callerTid targets
+
+/-- Remember the first typed refusal recorded while serving. -/
+private def recordRehomedRefusal (cell : Std.Mutex (Option WorkerPlacementRefusal))
+    (reason : WorkerPlacementRefusal) : IO Unit :=
+  cell.atomically do
+    if (← get).isNone then
+      set (some reason)
+
+/-- Close a connection whose rehomed launch could not start, appending any close failure as context after the
+original failure. -/
+private def closeRehomedRefusal (c : Conn) (refusal : IO.Error) : IO IO.Error := do
+  let closeFailure? ← closeAcceptedConnection c
+  match closeFailure? with
+  | none => pure refusal
+  | some closeError =>
+      pure (.userError s!"{refusal}; closing the connection also failed: {closeError}")
+
+/-- Whether a target chosen at preflight is stopping or has been released. -/
+private def rehomedTargetStopped (e : Executor cap) (worker : Nat)
+    (target : Io.CarrierLoop) : IO Bool := do
+  if ← e.isStopping then
+    return true
+  match ← Sched.Executor.startedLoopHandle? e worker with
+  | none => return true
+  | some handle =>
+      if handle != target.nativeHandle then
+        return true
+      else
+        match ← target.ownerTid? with
+        | none => return true
+        | some _ => return false
+
+/-- The stop-safe delivery push published on a rehomed connection: target the chosen worker's home lane while
+admission is open, and offer a refused delivery to the serving route's live worker-0 owner-poll session instead
+of discarding it. -/
+private def rehomedDeliveryPush (e : Executor cap) (worker : Nat) (session : Nat) :
+    Task.Item → BaseIO Unit :=
+  fun it => do
+    match ← Sched.Executor.tryPushHomeRaw e worker (Task.Item.sendable it).val with
+    | .accepted => pure ()
+    | .refused  => Sched.Executor.offerOwnerItem e session (Task.Item.sendable it).val
+
+/-- Queue one best-effort close pump on the target worker's home lane after a target-loop close submission: a
+no-cancel `Task.Item.ofAction` whose action, wrapped in `try`/`catch` so it can never escape `Task.Item.fireWith`
+and end the target carrier, runs on the target owner and, when the thread still owns `target` and the started
+loop handle is `none` (a live cleared-handle fault) or matches `target.nativeHandle`, applies the loop's queued
+close submission with two non-blocking `npUvCtxRunNowait` calls. The item is pushed through
+`Sched.Executor.tryPushHomeRaw`; a refused push is ignored because the pump is auxiliary and best-effort. -/
+private def scheduleRehomedClosePump (e : Executor cap) (worker : Nat)
+    (target : Io.CarrierLoop) : IO Unit := do
+  let item := Task.Item.ofAction do
+    try
+      let here := (← IO.getTID).toNat
+      let ownerOk := (← target.ownerTid?) == some here
+      let handleOk ← do
+        match ← Sched.Executor.startedLoopHandle? e worker with
+        | none => pure true
+        | some handle => pure (handle == target.nativeHandle)
+      if ownerOk && handleOk then
+        let _ ← npUvCtxRunNowait target.nativeHandle
+        let _ ← npUvCtxRunNowait target.nativeHandle
+        pure ()
+      else
+        pure ()
+    catch _ => pure ()
+  let _ ← Sched.Executor.tryPushHomeRaw e worker (Task.Item.sendable item).val
+  pure ()
+
+/-- The buffered body run on the target worker's owner step. It verifies target-loop ownership before any body
+step; a mismatch records `.foreignWorker`, closes the moved connection once, schedules the target-owner close
+pump, commits the slot error and stops accepting without running the body. On a match it builds the direct-view
+plan before publishing the stop-safe serving delivery route on the original moved connection — the target
+worker's home lane while open, with a refused delivery offered to the worker-0 owner-poll session — as both
+route pushes, and runs the inline body with a first-wins terminal whose close and commit follow
+`serveSingleOwner`'s precedence; every first-claim terminal schedules the target-owner close pump right after
+the close attempt. A raw throw after the first terminal claim is recorded once as the group terminal error and
+stops accepting without overwriting the slot, closing or committing again; it does not rethrow to the target
+carrier. -/
+private def serveRehomedBodyAction (e : Executor cap) (session : Nat)
+    (stopCap : Sched.Executor.OwnerStop Task.Item) (group : GroupListeners)
+    (refusal : Std.Mutex (Option WorkerPlacementRefusal))
+    (worker : Nat) (target : Io.CarrierLoop)
+    (body : Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit)
+    (id : Nat) (slot : ServeBodySlot) (moved : Conn) (ctx : Task.Ctx) : IO Unit := do
+  let here := (← IO.getTID).toNat
+  let ownerOk := (← target.ownerTid?) == some here
+  let acceptedOk := (← Conn.acceptedLoopId? moved) == some here
+  let handleOk := (← Sched.Executor.startedLoopHandle? e worker) == some target.nativeHandle
+  if !(ownerOk && acceptedOk && handleOk) then
+    recordRehomedRefusal refusal .foreignWorker
+    let refusalErr : IO.Error :=
+      .userError
+        s!"Runtime.serveRehomed: the rehomed connection or its target loop did not belong to worker {worker} on the serving thread"
+    let outcome ← closeRehomedRefusal moved refusalErr
+    scheduleRehomedClosePump e worker target
+    group.recordTerminalError outcome
+    group.abortAccepts e none
+    serveBodyCommit e session stopCap ctx id slot (.error outcome)
+  else
+    let started ← Std.Mutex.new (false : Bool)
+    let b : SingleOwnerBody cap :=
+      { e := e, session := session, stopCap := stopCap, ctx := ctx, id := id, slot := slot,
+        group := group, conn := moved, started := started }
+    let pumpClose : IO Unit := scheduleRehomedClosePump e worker target
+    let terminal : Except IO.Error Unit → IO Unit := fun r =>
+      singleOwnerTerminal b r (afterClose := pumpClose)
+    let handleThrow : IO.Error → IO Unit := fun err => do
+      let first ← b.claim
+      if first then
+        terminal (.error err)
+      else
+        group.recordTerminalError err
+        group.abortAccepts e none
+    let completion : LeanIn.Async.CompletionOf IO.Error Unit :=
+      { done := fun () => do
+          let first ← b.claim
+          if first then terminal (.ok ()) else pure ()
+        fail := fun err => do
+          let first ← b.claim
+          if first then terminal (.error err) else pure () }
+    let plan := Io.directViewPlan moved handleThrow
+    let planned : Except IO.Error (Option Conn) ←
+      try
+        pure (.ok (← plan.run))
+      catch err => pure (.error err)
+    match planned with
+    | .error err => handleThrow err
+    | .ok view? =>
+        let published : Except IO.Error Unit ←
+          try
+            let push := rehomedDeliveryPush e worker session
+            Conn.setDelivery moved push push
+            pure (.ok ())
+          catch err => pure (.error err)
+        match published with
+        | .error err => handleThrow err
+        | .ok () =>
+            let c' : Conn :=
+              match view? with
+              | some direct => direct
+              | none => moved
+            try
+              body c' completion
+            catch err => handleThrow err
+
+/-- The body task launched on the chosen target worker's home lane. -/
+private def serveRehomedBodyTask (e : Executor cap) (session : Nat)
+    (stopCap : Sched.Executor.OwnerStop Task.Item) (group : GroupListeners)
+    (refusal : Std.Mutex (Option WorkerPlacementRefusal))
+    (worker : Nat) (target : Io.CarrierLoop)
+    (body : Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit)
+    (id : Nat) (slot : ServeBodySlot) (moved : Conn) : Task.Async Unit :=
+  ⟨fun k ctx => do
+    try
+      serveRehomedBodyAction e session stopCap group refusal worker target body id slot moved ctx
+    catch err =>
+      group.recordTerminalError err
+      group.abortAccepts e none
+    k () ctx⟩
+
+/-- Transfer one accepted connection to its round-robin target and launch the body task on that worker's home
+lane. A rehome or spawn refusal closes the connection exactly once, retires the slot's stop registration,
+commits the slot error and stops accepting; a refused target-worker spawn also schedules the best-effort
+target-owner close pump after the moved connection's close submission (a stopped lane may refuse that home push,
+which target teardown covers). Stopped-lane failures record closed admission so the route reports
+`.refused .stoppedLane`, while other launch failures record a terminal error or typed refusal and return `.ok`
+so the accept loop never closes the connection a second time and still drains the settled slot. -/
+private def serveRehomedLaunch (e : Executor cap) (session : Nat)
+    (stopCap : Sched.Executor.OwnerStop Task.Item) (group : GroupListeners)
+    (refusal : Std.Mutex (Option WorkerPlacementRefusal)) (ordinal : Std.Mutex Nat)
+    (targetHead : Nat × Io.CarrierLoop) (targetTail : List (Nat × Io.CarrierLoop))
+    (body : Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit)
+    (c : Conn) (id : Nat) (slot : ServeBodySlot) (stepCtx : Task.Ctx) :
+    Task.EAsync IO.Error (Except IO.Error Unit) := do
+  let n ← monadLift (show IO Nat from
+    ordinal.atomically do
+      let n ← get
+      set (n + 1)
+      return n)
+  let (worker, target) := rehomedPickAt targetHead targetTail n
+  let rehomed : Except IO.Error Conn ←
+    try
+      pure (.ok (← Conn.rehome c target))
+    catch err => pure (.error err)
+  match rehomed with
+  | .error cause =>
+      let failure ← monadLift (show IO IO.Error from closeRehomedRefusal c cause)
+      let stopped ← monadLift (show IO Bool from rehomedTargetStopped e worker target)
+      monadLift (Sched.Executor.OwnerStop.cancel stopCap id)
+      monadLift (serveBodyCommit e session stopCap stepCtx id slot (.error failure))
+      if stopped then
+        monadLift (group.recordClosedAdmission)
+      else
+        monadLift (group.recordTerminalError failure)
+      monadLift (group.abortAccepts e none)
+      pure (.ok ())
+  | .ok moved =>
+      let spawned : Except WorkerPlacementRefusal (Task.Task Unit) ←
+        monadLift (show IO (Except WorkerPlacementRefusal (Task.Task Unit)) from
+          Spawn.spawnOn e worker
+            (serveRehomedBodyTask e session stopCap group refusal worker target body id slot moved))
+      match spawned with
+      | .ok _ => pure (.ok ())
+      | .error reason =>
+          let launchFailure : IO.Error :=
+            .userError s!"Runtime.serveRehomed: worker {worker} refused the rehomed body launch"
+          let failure ← monadLift (show IO IO.Error from closeRehomedRefusal moved launchFailure)
+          monadLift (show IO Unit from scheduleRehomedClosePump e worker target)
+          monadLift (Sched.Executor.OwnerStop.cancel stopCap id)
+          monadLift (serveBodyCommit e session stopCap stepCtx id slot (.error failure))
+          match reason with
+          | .stoppedLane => monadLift (group.recordClosedAdmission)
+          | .foreignWorker => monadLift (recordRehomedRefusal refusal .foreignWorker)
+          | .invalidWorker => monadLift (recordRehomedRefusal refusal .invalidWorker)
+          monadLift (group.abortAccepts e none)
+          pure (.ok ())
+
+/-- The serving program for `Runtime.serveRehomed`: the shared serving core with pinned admission tagging, the
+worker-0 owner-poll session, a round-robin ordinal shared across accepted connections, and the rehome launcher. -/
+private def serveRehomedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (closeAttempt : IO.Ref Bool) (count? : Option Nat)
+    (targetHead : Nat × Io.CarrierLoop) (targetTail : List (Nat × Io.CarrierLoop))
+    (body : Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit)
+    (refusal : Std.Mutex (Option WorkerPlacementRefusal)) :
+    Task.EAsync IO.Error ServeOutcome := do
+  let ordinal ← (monadLift (show IO (Std.Mutex Nat) from Std.Mutex.new (0 : Nat)) :
+    Task.EAsync IO.Error (Std.Mutex Nat))
+  serveProgram e hooks l closeAttempt count? true
+    (fun group stopCap session =>
+      fun c id slot stepCtx =>
+        serveRehomedLaunch e session stopCap group refusal ordinal targetHead targetTail body c id
+          slot stepCtx)
+    none
+
+/-- **Serve one listener on the calling thread's carrier loop and rehome each accepted connection to a chosen
+worker's started carrier loop.** The caller creates, registers and owns `acceptor` through
+`Runtime.withCarrierLoop`; this route binds `addr` on that same loop, announces the bound address and route, and
+accepts on it while `Runtime.runOn acceptor e` drives the calling thread. It creates, registers, stops and frees
+no loop and starts no carriers.
+
+`targets` is an ordered, non-empty list of `(worker, loop)` pairs. The `n`-th accepted connection, counting
+accepted ordinals from zero, uses `targets[n % targets.length]` and moves with public `Conn.rehome` to that
+target loop; the moved connection's `Conn.acceptedLoopId?` names the target carrier's owner thread. The buffered
+body then runs inline on the target worker's owner lane through `Spawn.spawnOn`, launched non-blockingly so a
+parked body does not stop the accept loop from accepting further connections. Worker `0` is reserved for the
+acceptor driver on this route and is never a valid target; use `Runtime.serveSingleOwner` for worker-0 local
+serving.
+
+**Typed preflight refusals.** Before binding or announcing, the call checks, in order: the calling thread owns a
+registered carrier loop and `acceptor` is owned by it; the target list is non-empty with no duplicate worker
+index or native loop handle; every `(worker, loop)` has `worker < e.workerCount`, `worker ≠ 0`, a bound target
+owner, a started loop handle for that worker matching the target loop, and a target distinct from the acceptor
+and the caller's own loop; and the executor is not stopping. A refused call returns `.error (.refused ...)` as
+`.foreignWorker`, `.invalidWorker` or `.stoppedLane`, binds no listener, calls no announce and runs no body. A
+target loop released after preflight is refused at rehome or launch rather than woken on a freed handle.
+
+**Rehome, launch and body shape.** Each accepted connection gets the same private `ServeBodySlot`, stop-hook
+registration and worker-0 owner-poll session accounting as `Runtime.serveShared`; the serving owner capability
+remains worker `0`'s, so a target worker's terminal settle commits foreign to that capability and runs on worker
+`0`'s pinned lane or, after stop refused the commit, through the existing worker-0 owner-poll session. A body
+task verifies on the target owner thread that the target loop's owner is this thread, the moved connection names
+it in `Conn.acceptedLoopId?`, and the target still matches `Executor.startedLoopHandle?`; a mismatch records a
+first typed `.foreignWorker` refusal, closes the moved connection once, commits the slot error and stops
+accepting without running the body. The body is the inline buffered shape
+`Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit` (the same shape as `Runtime.serveSingleOwner`), not an
+asynchronous `Shared` handler: it runs on the target owner step and cannot suspend or await a `Task.Async`, and a
+body that returns without calling `done` or `fail` stays unsettled like a parked `serveSingleOwner` body. An
+asynchronous handler belongs on the existing `Runtime.servePinned`/`Runtime.serveShared` routes or on a
+caller-launched `Spawn.spawnOn` plus `Conn.rehome`.
+
+**Direct raw-slot admission and general fallback.** Before publishing any delivery route, the body task asks the
+internal `Io.directViewPlan` about the moved connection, so a fresh rehomed connection's empty route cell
+qualifies when it is non-pinned, ownerless, belongs to the target loop and the target thread is that loop's
+owner. On a direct view it publishes the stop-safe serving route on the original moved connection with
+`Conn.setDelivery` (the direct view shares that route cell): both pushes target the chosen worker's home lane
+through `Executor.tryPushHomeRaw` while admission is open and, on refusal, offer the item to the serving route's
+live worker-0 owner-poll session (`Executor.offerOwnerItem`), so a general-fallback completion is never silently
+discarded. It then runs the body on the direct view inline on the target owner lane; raw leaves `recvRaw`,
+`recvStallRaw`, `sendRaw` and `sendAllRaw` called from that owner step take the existing direct slot table and
+increment `CarrierLoop.directOpCounts` hits. Every other shape falls back to the unchanged general path with the
+same published route, including a cross-thread call, an occupied same-direction direct slot, the
+withdrawable/timeout/control raw forms, awaited `Conn` operations, a default context or a pinned connection;
+those calls increment the fallback counter. A direct view itself still refuses `Conn.setDelivery` as before.
+Per-connection accept, `ServeBodySlot`, `OwnerStop` registration and commit, and the accept loop remain on the
+general accounting path; this route claims no timing or throughput bound.
+
+**Stop, failure and close.** After a rehomed connection's terminal close is submitted on the target loop — from
+a body terminal, the target-owner pre-check mismatch close, or a refused target-worker spawn — the target owner
+lane runs a best-effort home-lane close pump (`npUvCtxRunNowait` twice) so the queued close submission is
+applied promptly and the peer observes EOF without waiting for another connection, wake, stop or loop teardown.
+A body failure or pre-terminal raw throw records the group terminal error and stops
+accepting before closing the connection once, then commits the resulting outcome through the shared slot. A raw
+throw after the first terminal claim — from the body or a direct-view callback — is caught at the body-task
+boundary, recorded once as the group terminal error (first-wins), and stops accepting without overwriting the
+slot terminal, closing the connection or committing again; the body task completes normally so the target
+carrier stays alive and usable, and the route reports `.failed` with the unchanged error unless an earlier
+failure or typed refusal took precedence. When the
+executor stops, an accepted connection that finds worker `0`'s admission closed is closed with no body and, after
+the admitted bodies drain, the call reports `.error (.refused .stoppedLane)`. A rehome refusal closes the
+original connection once, retires the registration, settles the slot and stops accepting; it is reported as
+`.refused .stoppedLane` when the executor or target loop is stopping or released and `.failed` otherwise. A
+refused target-worker spawn closes the moved connection once, settles the slot and reports `.refused .stoppedLane`
+for a closed lane or the typed target refusal otherwise. `count? = some n` admits at most `n` connections and
+`count? = none` accepts until a failure or accept stop; the listener is closed at most once after the drain,
+with its failure appended to a serving failure or reported alone, and bind, query or `announce` failures keep
+`Runtime.serveShared`'s at-most-once close and two-pump rollback with the original failure first and any cleanup
+failure after it. Every admitted body's actual terminal is drained before the call returns, so no accepted body
+is lost behind a stop.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def serveRehomed (e : Executor cap) (acceptor : Io.CarrierLoop)
+    (targets : List (Nat × Io.CarrierLoop))
+    (hooks : Hooks) (addr : Std.Net.SocketAddress) (count? : Option Nat)
+    (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
+    (body : Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit) :
+    IO (Except RehomedServeFailure Unit) := do
+  match ← serveRehomedPreflight e acceptor targets with
+  | .error reason => return .error (.refused reason)
+  | .ok () => pure ()
+  match targets with
+  | [] => return .error (.refused .invalidWorker)
+  | head :: tail =>
+      let l ← Listener.bind addr
+      let closeAttempt ← newServeCloseAttempt
+      let result ←
+        try
+          let boundAddr ← Listener.sockName l
+          let route ← Listener.routeOf l
+          announce boundAddr route
+          let refusal ← Std.Mutex.new (none : Option WorkerPlacementRefusal)
+          let outcome : Except IO.Error ServeOutcome ←
+            runOn acceptor e (serveRehomedProgram e hooks l closeAttempt count? head tail body refusal)
+          let refusal? ← refusal.atomically do pure (← get)
+          pure (match outcome with
+            | .ok .served =>
+                match refusal? with
+                | some reason => .error (.refused reason)
+                | none => .ok ()
+            | .ok .closedAdmission => .error (.refused .stoppedLane)
+            | .error cause =>
+                match refusal? with
+                | some reason => .error (.refused reason)
+                | none => .error (.failed cause))
+        catch err =>
+          let closeFailure? : Option IO.Error ←
+            try
+              closeListenerOnce closeAttempt l
+              pure none
+            catch closeError => pure (some closeError)
+          -- A close can queue part of its work and then fail, and a program that already attempted the close can
+          -- still leave submissions behind when the driver fails. Apply the queue twice, as `runOn` does on finish.
+          let pumpOnce : IO (Option IO.Error) :=
+            try
+              let _ ← Io.npUvRunNowait
+              pure none
+            catch pumpError => pure (some pumpError)
+          let firstPump ← pumpOnce
+          let secondPump ← pumpOnce
+          let cleanupFailure? :=
+            (closeFailure?.orElse (fun _ => firstPump)).orElse (fun _ => secondPump)
+          match cleanupFailure? with
+          | none => throw err
+          | some cleanupError =>
+              throw (.userError
+                s!"{err}; the post-bind listener rollback also failed: {cleanupError}")
+      pure result
 
 /-- **The loopback address a scenario binds**: `127.0.0.1` and a port. -/
 def loopback (port : UInt16 := 0) : Std.Net.SocketAddress :=
