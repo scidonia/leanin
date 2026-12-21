@@ -154,16 +154,16 @@ def start {α : Type} (slot : AwaitSlot α) (ctx : LeanIn.Task.Ctx) (op : LeanIn
   let some cap := ctx.ownerStop
     | return .error .noOwnerCapability
   let impl := AwaitSlot.toImpl slot
-  let claim ← impl.state.atomically do
+  let claim : Except AwaitSlotRefusal Nat ← impl.state.atomically do
     match ← get with
     | .idle nextGen =>
         set (AwaitSlotState.active nextGen abort)
-        return .ok nextGen
-    | .active _ _ => return .error .busy
-    | .retired _ => return .error .closed
+        return Except.ok nextGen
+    | .active _ _ => return Except.error AwaitSlotRefusal.busy
+    | .retired _ => return Except.error AwaitSlotRefusal.closed
   let claimedGen ← match claim with
-    | .error refusal => return .error refusal
-    | .ok gen => pure gen
+    | Except.error refusal => return .error refusal
+    | Except.ok gen => pure gen
   match ← LeanIn.Sched.Executor.OwnerStop.register cap impl.closedItem with
   | none =>
       impl.state.atomically do
