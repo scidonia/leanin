@@ -24,6 +24,12 @@
 # scratch and linked with the unchanged in-process loopback peer; the shell parses the caller's single
 # structured record and owns the assertions.
 #
+# OWN9 and OWN10 drive the public `Runtime.PinnedConn.sendOnDeliverRoute`,
+# `sendAllOnDeliverRoute`, `send`, `sendAll`, `close`, `liftIO`, `awaitLeaf`, `Pinned.start`/`spawn`/
+# `cancel` from temporary public-API-only callers linked with the same peer fixture, and run the
+# public-API-only `OWN9-measure` executable in fresh processes under Valgrind callgrind for deterministic
+# lock/allocation/symbol assertions and the same-run eager fast-path probe.
+#
 # Exit: 0 when the scenario's record holds; 1 when the scenario's own Then fails; 2 on a setup error (usage,
 # missing repository file or built tree, build/compile/link failure, peer/route startup failure, watchdog
 # timeout, caller nonzero exit, missing/repeated/extra/malformed record or field, or record-loader self-test
@@ -559,11 +565,12 @@ OWN8_FIELDS_EOF
 fi
 readonly watchdog="${LEANIN_PINNED_OWNER_LANE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG:-1800}"
+readonly measure_watchdog="${LEANIN_PINNED_OWNER_LANE_MEASURE_WATCHDOG:-600}"
 
 case "$scenario" in
-  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7) ;;
+  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7 | OWN9 | OWN10) ;;
   *)
-    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8\n' "$0" >&2
+    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8|OWN9|OWN10\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -717,6 +724,44 @@ readonly -a OWN7_KEYS=(
   nativeParentResume nativeParentResumeTid nativePeerLen nativePeerHeadHex
   nativePeerTailHex nativePeerUniform nativeLateFence nativeCountFinal nativeDone done
 )
+readonly -a OWN9_KEYS=(
+  ownerTid metric0Tid foreignSettlement foreignCallerTid foreignBodyTid foreignCount
+  foreignNonEmptyResult foreignNonEmptyErrKind foreignNonEmptyDetailLen
+  foreignEmptyByteResult foreignEmptyByteErrKind foreignEmptyByteDetailLen
+  foreignVectoredResult foreignVectoredErrKind foreignVectoredDetailLen
+  foreignEmptyChunksResult foreignEmptyChunksErrKind foreignEmptyChunksDetailLen
+  zeroChunkResult zeroChunkCount zeroChunkContTid
+  emptyByteResult emptyByteCount emptyByteContTid
+  directSendResult directSendCount directSendContTid directSendHex directSendLen
+  directSendAllResult directSendAllCount directSendAllContTid directSendAllHex
+  directSendAllLen pinnedSendResult pinnedSendCount pinnedSendContTid pinnedSendHex
+  pinnedSendLen pinnedSendAllResult pinnedSendAllCount pinnedSendAllContTid
+  pinnedSendAllHex pinnedSendAllLen peerHex peerLen peerEof
+  directSendCountAfterLater directSendAllCountAfterLater
+  pinnedSendCountAfterLater pinnedSendAllCountAfterLater done
+)
+readonly -a OWN10_KEYS=(
+  ownerTid metric0Tid foreignSettlement foreignCallerTid foreignBodyTid foreignCount
+  foreignNonEmptyResult foreignNonEmptyErrKind foreignNonEmptyDetailLen
+  foreignEmptyByteResult foreignEmptyByteErrKind foreignEmptyByteDetailLen
+  foreignVectoredResult foreignVectoredErrKind foreignVectoredDetailLen
+  foreignEmptyChunksResult foreignEmptyChunksErrKind foreignEmptyChunksDetailLen
+  zeroChunkResult zeroChunkCount zeroChunkContTid
+  emptyByteResult emptyByteCount emptyByteContTid
+  vecResult vecCount vecContTid vecSentHex vecSentLen vecPeerHex vecPeerLen
+  vecPeerEof vecCountAfterLater
+  closeCallerTid closeOwnerTid
+  closeResult closeErrKind closeDetailLen
+  closeAllResult closeAllErrKind closeAllDetailLen
+  closeEmptyByteResult closeEmptyChunksResult closePeerHex closePeerLen closePeerEof
+  stopOwnerTid stopMetricTid stopSendStarted stopFence stopRouteKind stopRouteText
+  cancelOwnerTid cancelMetricTid
+  cancelResult cancelErrKind cancelDetailLen cancelCount cancelContTid
+  cancelSentLen cancelSentHeadHex cancelSentTailHex cancelSentUniform
+  cancelPeerLen cancelPeerHeadHex cancelPeerTailHex cancelPeerUniform
+  cancelParentResume cancelParentResumeTid cancelLateFence cancelCountFinal
+  cancelDone done
+)
 
 case "$scenario" in
   OWN1a) scenario_keys=("${OWN1A_KEYS[@]}") ;;
@@ -736,6 +781,8 @@ case "$scenario" in
   OWN5) scenario_keys=("${OWN5_KEYS[@]}") ;;
   OWN6) scenario_keys=("${OWN6_KEYS[@]}") ;;
   OWN7) scenario_keys=("${OWN7_KEYS[@]}") ;;
+  OWN9) scenario_keys=("${OWN9_KEYS[@]}") ;;
+  OWN10) scenario_keys=("${OWN10_KEYS[@]}") ;;
 esac
 
 check_nat() {
@@ -1082,6 +1129,74 @@ validate_fields() {
       check_hex closePeerHex
       check_done
       ;;
+    OWN9)
+      for key in ownerTid metric0Tid foreignCallerTid foreignBodyTid zeroChunkContTid \
+          emptyByteContTid directSendContTid directSendAllContTid pinnedSendContTid \
+          pinnedSendAllContTid; do
+        check_nat_or_none "$key"
+      done
+      check_settlement foreignSettlement
+      for key in foreignNonEmptyResult foreignEmptyByteResult foreignVectoredResult \
+          foreignEmptyChunksResult zeroChunkResult emptyByteResult directSendResult \
+          directSendAllResult pinnedSendResult pinnedSendAllResult; do
+        check_result "$key"
+      done
+      for key in foreignNonEmptyErrKind foreignEmptyByteErrKind foreignVectoredErrKind \
+          foreignEmptyChunksErrKind; do
+        check_err_kind "$key"
+      done
+      for key in foreignCount foreignNonEmptyDetailLen foreignEmptyByteDetailLen \
+          foreignVectoredDetailLen foreignEmptyChunksDetailLen zeroChunkCount \
+          emptyByteCount directSendCount directSendAllCount pinnedSendCount \
+          pinnedSendAllCount directSendLen directSendAllLen pinnedSendLen \
+          pinnedSendAllLen peerLen directSendCountAfterLater \
+          directSendAllCountAfterLater pinnedSendCountAfterLater \
+          pinnedSendAllCountAfterLater; do
+        check_nat "$key"
+      done
+      for key in directSendHex directSendAllHex pinnedSendHex pinnedSendAllHex peerHex; do
+        check_hex "$key"
+      done
+      check_bit peerEof
+      check_done
+      ;;
+    OWN10)
+      for key in ownerTid metric0Tid foreignCallerTid foreignBodyTid zeroChunkContTid \
+          emptyByteContTid vecContTid closeCallerTid closeOwnerTid stopOwnerTid \
+          stopMetricTid cancelOwnerTid cancelMetricTid cancelContTid \
+          cancelParentResumeTid; do
+        check_nat_or_none "$key"
+      done
+      check_settlement foreignSettlement
+      for key in foreignNonEmptyResult foreignEmptyByteResult foreignVectoredResult \
+          foreignEmptyChunksResult zeroChunkResult emptyByteResult vecResult \
+          closeResult closeAllResult closeEmptyByteResult closeEmptyChunksResult \
+          cancelResult; do
+        check_result "$key"
+      done
+      for key in foreignNonEmptyErrKind foreignEmptyByteErrKind foreignVectoredErrKind \
+          foreignEmptyChunksErrKind closeErrKind closeAllErrKind cancelErrKind; do
+        check_err_kind "$key"
+      done
+      for key in foreignCount foreignNonEmptyDetailLen foreignEmptyByteDetailLen \
+          foreignVectoredDetailLen foreignEmptyChunksDetailLen zeroChunkCount \
+          emptyByteCount vecCount vecSentLen vecPeerLen vecCountAfterLater \
+          closeDetailLen closeAllDetailLen closePeerLen cancelDetailLen \
+          cancelCount cancelSentLen cancelPeerLen cancelCountFinal; do
+        check_nat "$key"
+      done
+      for key in vecSentHex vecPeerHex closePeerHex cancelSentHeadHex \
+          cancelSentTailHex cancelPeerHeadHex cancelPeerTailHex; do
+        check_hex "$key"
+      done
+      for key in vecPeerEof stopSendStarted stopFence cancelSentUniform \
+          cancelPeerUniform cancelParentResume cancelLateFence cancelDone; do
+        check_bit "$key"
+      done
+      check_kind stopRouteKind
+      check_text stopRouteText
+      check_done
+      ;;
     OWN7)
       for key in vecCallerTid vecOwnerTid vecContTid dropOwnerTid dropMetricTid \
           dropContTid dropParentResumeTid nativeOwnerTid nativeMetricTid nativeContTid \
@@ -1265,6 +1380,8 @@ record_loader_selftest() {
       OWN5) keys=("${OWN5_KEYS[@]}") ;;
       OWN6) keys=("${OWN6_KEYS[@]}") ;;
       OWN7) keys=("${OWN7_KEYS[@]}") ;;
+      OWN9) keys=("${OWN9_KEYS[@]}") ;;
+      OWN10) keys=("${OWN10_KEYS[@]}") ;;
     esac
     ( load_record_file "$file" "$case_id" "${keys[@]}" ) >/dev/null 2>&1
     rc=$?
@@ -1321,13 +1438,15 @@ record_loader_selftest() {
   printf '%s\n' "${valid4/peerSlotClosed=1/peerSlotClosed=2}" >"$dir/new_bad_bit"
   selftest_new_case OWN2c "$dir/new_bad_bit" "an out-of-domain bit on a new case" reject
 
-  local nid newkeys valid5 valid6 valid7
+  local nid newkeys valid5 valid6 valid7 valid9 valid10
   local -a newkeys
-  for nid in OWN5 OWN6 OWN7; do
+  for nid in OWN5 OWN6 OWN7 OWN9 OWN10; do
     case "$nid" in
       OWN5) newkeys=("${OWN5_KEYS[@]}") ;;
       OWN6) newkeys=("${OWN6_KEYS[@]}") ;;
       OWN7) newkeys=("${OWN7_KEYS[@]}") ;;
+      OWN9) newkeys=("${OWN9_KEYS[@]}") ;;
+      OWN10) newkeys=("${OWN10_KEYS[@]}") ;;
     esac
     own2_mk_record "$nid" "${newkeys[@]}" >"$dir/valid_$nid"
     selftest_new_case "$nid" "$dir/valid_$nid" "a well-formed $nid record" accept
@@ -1335,6 +1454,8 @@ record_loader_selftest() {
   valid5="$(cat "$dir/valid_OWN5")"
   valid6="$(cat "$dir/valid_OWN6")"
   valid7="$(cat "$dir/valid_OWN7")"
+  valid9="$(cat "$dir/valid_OWN9")"
+  valid10="$(cat "$dir/valid_OWN10")"
 
   printf '%s\n' "${valid5/emptyByteResult=ok/emptyByteResult=bogus}" >"$dir/own5_bad_result"
   selftest_new_case OWN5 "$dir/own5_bad_result" "a wrong Result on OWN5" reject
@@ -1386,6 +1507,44 @@ record_loader_selftest() {
   selftest_new_case OWN7 "$dir/own7_repeated_key" "a repeated key on OWN7" reject
   printf '%s\n' "${valid7/vecPeerEof=1/vecPeerEof=2}" >"$dir/own7_bad_bit"
   selftest_new_case OWN7 "$dir/own7_bad_bit" "an out-of-domain bit on OWN7" reject
+
+  printf '%s\n' "${valid9/foreignNonEmptyResult=ok/foreignNonEmptyResult=bogus}" >"$dir/own9_bad_result"
+  selftest_new_case OWN9 "$dir/own9_bad_result" "a wrong Result on OWN9" reject
+  printf '%s\n' "${valid9/foreignNonEmptyErrKind=none/foreignNonEmptyErrKind=bogus}" >"$dir/own9_bad_err_kind"
+  selftest_new_case OWN9 "$dir/own9_bad_err_kind" "a wrong ErrKind on OWN9" reject
+  printf '%s\n' "${valid9/case=OWN9/case=OWN8}" >"$dir/own9_wrong_case"
+  selftest_new_case OWN9 "$dir/own9_wrong_case" "a wrong case id on OWN9" reject
+  printf '%s\n' "$valid9|extra=1" >"$dir/own9_extra_key"
+  selftest_new_case OWN9 "$dir/own9_extra_key" "an extra key on OWN9" reject
+  printf '%s\n' "${valid9/|directSendHex=4142/}" >"$dir/own9_missing_key"
+  selftest_new_case OWN9 "$dir/own9_missing_key" "a missing key on OWN9" reject
+  printf '%s\n' "${valid9/|directSendResult=ok/|directSendResult=ok|directSendResult=ok}" >"$dir/own9_repeated_key"
+  selftest_new_case OWN9 "$dir/own9_repeated_key" "a repeated key on OWN9" reject
+  printf '%s\n' "${valid9/|ownerTid=1|metric0Tid=1/|metric0Tid=1|ownerTid=1}" >"$dir/own9_reordered_key"
+  selftest_new_case OWN9 "$dir/own9_reordered_key" "out-of-order keys on OWN9" reject
+  printf '%s\n' "${valid9/peerEof=1/peerEof=2}" >"$dir/own9_bad_bit"
+  selftest_new_case OWN9 "$dir/own9_bad_bit" "an out-of-domain bit on OWN9" reject
+  printf '%s\n' "${valid9/directSendHex=4142/directSendHex=41zz}" >"$dir/own9_bad_hex"
+  selftest_new_case OWN9 "$dir/own9_bad_hex" "a non-hex digit on OWN9" reject
+
+  printf '%s\n' "${valid10/vecResult=ok/vecResult=bogus}" >"$dir/own10_bad_result"
+  selftest_new_case OWN10 "$dir/own10_bad_result" "a wrong Result on OWN10" reject
+  printf '%s\n' "${valid10/closeErrKind=none/closeErrKind=bogus}" >"$dir/own10_bad_err_kind"
+  selftest_new_case OWN10 "$dir/own10_bad_err_kind" "a wrong ErrKind on OWN10" reject
+  printf '%s\n' "${valid10/case=OWN10/case=OWN9}" >"$dir/own10_wrong_case"
+  selftest_new_case OWN10 "$dir/own10_wrong_case" "a wrong case id on OWN10" reject
+  printf '%s\n' "$valid10|extra=1" >"$dir/own10_extra_key"
+  selftest_new_case OWN10 "$dir/own10_extra_key" "an extra key on OWN10" reject
+  printf '%s\n' "${valid10/|cancelCount=1/}" >"$dir/own10_missing_key"
+  selftest_new_case OWN10 "$dir/own10_missing_key" "a missing key on OWN10" reject
+  printf '%s\n' "${valid10/|vecContTid=1/|vecContTid=1|vecContTid=1}" >"$dir/own10_repeated_key"
+  selftest_new_case OWN10 "$dir/own10_repeated_key" "a repeated key on OWN10" reject
+  printf '%s\n' "${valid10/|ownerTid=1|metric0Tid=1/|metric0Tid=1|ownerTid=1}" >"$dir/own10_reordered_key"
+  selftest_new_case OWN10 "$dir/own10_reordered_key" "out-of-order keys on OWN10" reject
+  printf '%s\n' "${valid10/cancelSentUniform=1/cancelSentUniform=2}" >"$dir/own10_bad_bit"
+  selftest_new_case OWN10 "$dir/own10_bad_bit" "an out-of-domain bit on OWN10" reject
+  printf '%s\n' "${valid10/foreignNonEmptyResult=ok/foreignNonEmptyResult=error}" >"$dir/own10_valid_error"
+  selftest_new_case OWN10 "$dir/own10_valid_error" "a valid error Result on OWN10" accept
 }
 
 assert_present() {
@@ -1472,6 +1631,309 @@ assert_hex_len() {
 
 expected_hex_of() {
   printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'
+}
+
+expected_len_of() {
+  printf '%s' "$1" | wc -c | tr -d ' '
+}
+
+assert_num_val_eq() {
+  local what="$1" got="$2" want="$3"
+  if [ "$got" = "" ] || ! is_nat "$got"; then
+    assertion_failed "$what (value [$got] is not a present decimal)"
+  fi
+  [ "$got" -eq "$want" ] ||
+    assertion_failed "$what (value $got, want $want)"
+}
+
+assert_str_val_eq() {
+  local what="$1" got="$2" want="$3"
+  [ "$got" = "$want" ] ||
+    assertion_failed "$what (value [$got], want [$want])"
+}
+
+# Exact callgrind symbol-family queries used by OWN9/OWN10. A symbol or arc absent from a well-formed .cg
+# file is the observed value 0, never a setup error; a missing, empty or malformed .cg file or an
+# unresolved callgrind function id is a setup error (exit 2).
+readonly -a CG_MUTEX_SYMBOLS=(
+  l_Std_Mutex_new___redArg lean_io_basemutex_new lean_io_basemutex_lock
+  lean_io_basemutex_unlock
+)
+readonly -a CG_CONDVAR_SYMBOLS=(
+  lean_io_condvar_new lean_io_condvar_wait lean_io_condvar_notify_all
+)
+readonly -a CG_LOCK_EXTRA_SYMBOLS=(
+  pthread_mutex_lock@@GLIBC_2.2.5 pthread_mutex_unlock@@GLIBC_2.2.5
+  uv_mutex_lock
+)
+readonly -a CG_RAW_REG_SYMBOLS=(
+  np_ctx_raw_register_t np_ctx_raw_register np_ctx_raw_take_t np_raw_take_t
+)
+readonly -a CG_DIRECT_SYMBOLS=(
+  np_uv_ctx_write_t np_uv_ctx_writev_t np_ctx_direct_write np_ctx_direct_writev
+  np_ctx_direct_register
+)
+readonly -a CG_STOP_SYMBOLS=(
+  lp_leanin_LeanIn_Sched_Executor_OwnerStop_register___boxed
+  lp_leanin_LeanIn_Sched_Executor_OwnerStop_commitOwner___boxed
+  lp_leanin_LeanIn_Sched_Executor_OwnerStop_identifies___redArg
+)
+readonly -a CG_JOIN_SYMBOLS=(
+  lp_leanin_LeanIn_Task_Join_new___redArg
+  lp_leanin_LeanIn_Task_Join_resolveFirst___redArg
+  lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_Join_deliverWaiters___redArg
+)
+
+cg_build_queries() {
+  local qfile="$1" sym caller callee
+  : >"$qfile" || setup_error "cannot create the callgrind query file: $qfile"
+  for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}" \
+      "${CG_LOCK_EXTRA_SYMBOLS[@]}" "${CG_RAW_REG_SYMBOLS[@]}" \
+      "${CG_DIRECT_SYMBOLS[@]}" "${CG_STOP_SYMBOLS[@]}" "${CG_JOIN_SYMBOLS[@]}" \
+      np_ctx_owner_try_write np_ctx_owner_try_writev uv_try_write; do
+    printf 'total\t%s\n' "$sym" >>"$qfile"
+  done
+  for caller in np_ctx_owner_try_write np_ctx_owner_try_writev; do
+    for callee in malloc calloc realloc memcpy __memcpy_chk uv_mutex_lock uv_async_send; do
+      printf 'arc\t%s\t%s\n' "$caller" "$callee" >>"$qfile"
+    done
+  done
+}
+
+cg_parse_file() {
+  local cg="$1" qfile="$2" out="$3" rc
+  [ -f "$cg" ] || setup_error "callgrind output is absent: $cg"
+  [ -s "$cg" ] || setup_error "callgrind output is empty: $cg"
+  awk '
+    function parse_name(rest, id, rparen, tail) {
+      if (rest ~ /^\(/) {
+        rparen = index(rest, ")")
+        if (rparen == 0) { bad = 1; return "" }
+        id = substr(rest, 2, rparen - 2)
+        if (id !~ /^[0-9]+$/) { bad = 1; return "" }
+        tail = substr(rest, rparen + 1)
+        sub(/^[ \t]+/, "", tail)
+        if (tail != "") { name_by_id[id] = tail; return tail }
+        if (!(id in name_by_id)) { bad = 1; return "" }
+        return name_by_id[id]
+      }
+      return rest
+    }
+    FNR == NR {
+      if ($0 == "") next
+      nq++
+      split($0, q, "\t")
+      qk[nq] = q[1]; qa[nq] = q[2]; qb[nq] = q[3]
+      next
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^version:/) saw_version = 1
+      else if (line ~ /^events:/) saw_events = 1
+      else if (line ~ /^fn=/) {
+        name = parse_name(substr(line, 4))
+        if (bad) {
+          if (!bad_reported) print "malformed callgrind fn line: " line > "/dev/stderr"
+          bad_reported = 1
+          next
+        }
+        cur_fn = name; saw_fn = 1
+      } else if (line ~ /^cfn=/) {
+        name = parse_name(substr(line, 5))
+        if (bad) {
+          if (!bad_reported) print "malformed callgrind cfn line: " line > "/dev/stderr"
+          bad_reported = 1
+          next
+        }
+        cur_cfn = name
+      } else if (line ~ /^calls=/) {
+        val = substr(line, 7)
+        sub(/^[ \t]+/, "", val)
+        sub(/[ \t].*$/, "", val)
+        if (val !~ /^[0-9]+$/ || cur_fn == "" || cur_cfn == "") {
+          if (!bad_reported) print "malformed callgrind calls line: " line > "/dev/stderr"
+          bad = 1
+          bad_reported = 1
+          next
+        }
+        total[cur_cfn] += val
+        arc[cur_fn SUBSEP cur_cfn] += val
+      }
+    }
+    END {
+      if (bad) exit 2
+      if (!saw_version || !saw_events || !saw_fn) {
+        print "malformed callgrind file: missing version/events/fn header" > "/dev/stderr"
+        exit 2
+      }
+      for (i = 1; i <= nq; i++) {
+        if (qk[i] == "total") {
+          printf "total\t%s\t%.0f\n", qa[i], (qa[i] in total ? total[qa[i]] : 0)
+        } else if (qk[i] == "arc") {
+          key = qa[i] SUBSEP qb[i]
+          printf "arc\t%s\t%s\t%.0f\n", qa[i], qb[i], (key in arc ? arc[key] : 0)
+        }
+      }
+    }
+  ' "$qfile" "$cg" >"$out" 2>"$out.err"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    setup_error "malformed callgrind output: $cg" "$(cat "$out.err" 2>/dev/null)"
+  fi
+  [ -s "$out" ] || setup_error "callgrind parser produced no query output for: $cg"
+}
+
+# cg_get <parsed-file> <total|arc> <a> [b] — sets CG_VALUE to the parsed count (0 when absent).
+cg_get() {
+  local out="$1" kind="$2" a="$3" b="${4:-}" val rc
+  val="$(awk -F '\t' -v k="$kind" -v a="$a" -v b="$b" '
+    $1 == k && $2 == a && (k != "arc" || $3 == b) { print $NF; found = 1; exit }
+    END { if (!found) exit 2 }
+  ' "$out")"
+  rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$val" ]; then
+    setup_error "callgrind query result missing in $out: $kind $a $b"
+  fi
+  CG_VALUE="$val"
+}
+
+measure_load_record() {
+  local file="$1"
+  local -a lines tokens
+  local line
+  [ -f "$file" ] || setup_error "measurement record capture is absent: $file"
+  mapfile -t lines <"$file"
+  [ "${#lines[@]}" -eq 1 ] ||
+    setup_error "measurement expected exactly one stdout line, found ${#lines[@]}" \
+      "$(head -n 5 "$file" 2>/dev/null)"
+  line="${lines[0]}"
+  case "$line" in
+    '|'* | *'|' | *'||'*) setup_error "measurement record has an empty member" "record=[$line]" ;;
+  esac
+  IFS='|' read -r -a tokens <<<"$line"
+  [ "${#tokens[@]}" -eq 5 ] ||
+    setup_error "measurement record has ${#tokens[@]} members, expected 5" "record=[$line]"
+  [ "${tokens[0]}" = "pinnedSendMeasure" ] ||
+    setup_error "measurement record does not begin with pinnedSendMeasure" "record=[$line]"
+  case "${tokens[1]}" in
+    n=*) measure_n="${tokens[1]#n=}" ;;
+    *) setup_error "measurement member 1 is not n=<N>" "record=[$line]" ;;
+  esac
+  case "${tokens[2]}" in
+    mode=*) measure_mode="${tokens[2]#mode=}" ;;
+    *) setup_error "measurement member 2 is not mode=<mode>" "record=[$line]" ;;
+  esac
+  case "${tokens[3]}" in
+    sent=*) measure_sent="${tokens[3]#sent=}" ;;
+    *) setup_error "measurement member 3 is not sent=<N>" "record=[$line]" ;;
+  esac
+  [ "${tokens[4]}" = "done=1" ] ||
+    setup_error "measurement record does not end with done=1" "record=[$line]"
+  is_nat "$measure_n" || setup_error "measurement n is not decimal: [$measure_n]" "record=[$line]"
+  is_nat "$measure_sent" || setup_error "measurement sent is not decimal: [$measure_sent]" "record=[$line]"
+  case "$measure_mode" in
+    direct-byte | direct-vector | pinned-byte | pinned-vector | fallback-control) ;;
+    *) setup_error "measurement mode is not a known mode: [$measure_mode]" "record=[$line]" ;;
+  esac
+  measure_line="$line"
+}
+
+cg_parser_selftest() {
+  local dir="$tmp/cgselftest" q="$tmp/cgselftest/queries" rc
+  mkdir -p "$dir" || setup_error "cannot create the callgrind parser self-test directory"
+  cat >"$q" <<'CGQ_EOF'
+total	main
+total	callee
+total	absent_symbol
+arc	main	callee
+arc	main	absent_symbol
+CGQ_EOF
+  cat >"$dir/valid.cg" <<'CGV_EOF'
+version: 1
+creator: selftest
+positions: instr
+events: Ir
+summary: 10
+fl=(1) test.c
+fn=(1) main
+1 1
+cfn=(2) callee
+calls=3 5
+5 2
+fn=(2) callee
+2 1
+cfn=(1) main
+calls=1 7
+7 3
+CGV_EOF
+  cg_parse_file "$dir/valid.cg" "$q" "$dir/valid.out"
+  cg_get "$dir/valid.out" total main
+  [ "$CG_VALUE" = "1" ] ||
+    setup_error "callgrind parser self-test: main total is $CG_VALUE, want 1"
+  cg_get "$dir/valid.out" total callee
+  [ "$CG_VALUE" = "3" ] ||
+    setup_error "callgrind parser self-test: callee total is $CG_VALUE, want 3"
+  cg_get "$dir/valid.out" total absent_symbol
+  [ "$CG_VALUE" = "0" ] ||
+    setup_error "callgrind parser self-test: absent symbol parsed as $CG_VALUE, want 0"
+  cg_get "$dir/valid.out" arc main callee
+  [ "$CG_VALUE" = "3" ] ||
+    setup_error "callgrind parser self-test: main->callee arc is $CG_VALUE, want 3"
+  cg_get "$dir/valid.out" arc main absent_symbol
+  [ "$CG_VALUE" = "0" ] ||
+    setup_error "callgrind parser self-test: absent arc parsed as $CG_VALUE, want 0"
+
+  : >"$dir/empty.cg"
+  printf 'fn=main\n' >"$dir/no_header.cg"
+  sed 's/calls=3/calls=abc/' "$dir/valid.cg" >"$dir/bad_calls.cg"
+  sed 's/^cfn=(2) callee$/cfn=(9)/' "$dir/valid.cg" >"$dir/unresolved_id.cg"
+  local bad
+  for bad in empty no_header bad_calls unresolved_id; do
+    ( cg_parse_file "$dir/$bad.cg" "$q" "$dir/$bad.out" ) >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 2 ] ||
+      setup_error "callgrind parser self-test: malformed $bad.cg was not rejected with exit 2 (got $rc)"
+  done
+  ( assert_num_val_eq "callgrind parser self-test wrong count" 0 1 ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "callgrind parser self-test: a wrong count relation did not fail with exit 1 (got $rc)"
+
+  printf 'pinnedSendMeasure|n=1|mode=direct-byte|sent=1|done=1\n' >"$dir/m_valid"
+  ( measure_load_record "$dir/m_valid" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] ||
+    setup_error "measurement loader self-test: a well-formed record was rejected with exit $rc"
+  : >"$dir/m_missing"
+  ( measure_load_record "$dir/m_missing" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "measurement loader self-test: an empty record was not rejected with exit 2 (got $rc)"
+  printf 'pinnedSendMeasure|n=1|mode=direct-byte|sent=1|done=1\npinnedSendMeasure|n=1|mode=direct-byte|sent=1|done=1\n' >"$dir/m_repeated"
+  ( measure_load_record "$dir/m_repeated" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "measurement loader self-test: a repeated record was not rejected with exit 2 (got $rc)"
+  printf 'pinnedSendMeasure|n=1|mode=direct-byte|sent=1|done=1|extra=1\n' >"$dir/m_extra"
+  ( measure_load_record "$dir/m_extra" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "measurement loader self-test: an extra field was not rejected with exit 2 (got $rc)"
+  printf 'pinnedSendMeasure|mode=direct-byte|n=1|sent=1|done=1\n' >"$dir/m_reordered"
+  ( measure_load_record "$dir/m_reordered" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "measurement loader self-test: reordered fields were not rejected with exit 2 (got $rc)"
+  printf 'pinnedSendMeasure|n=1|mode=direct-byte|sent=abc|done=1\n' >"$dir/m_bad_nat"
+  ( measure_load_record "$dir/m_bad_nat" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "measurement loader self-test: a non-decimal sent was not rejected with exit 2 (got $rc)"
+  ( measure_load_record "$dir/m_valid"; assert_num_val_eq "measurement self-test sent" "$measure_sent" 0 ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "measurement loader self-test: a wrong sent relation did not fail with exit 1 (got $rc)"
 }
 
 assert_own1a() {
@@ -2065,6 +2527,339 @@ assert_own7() {
   assert_eq nativeDone 1 "the native episode did not complete"
 }
 
+assert_own9() {
+  local key expected_hex
+  assert_present ownerTid "the handler owner identity is absent"
+  assert_present metric0Tid "worker 0's carrier identity is absent"
+  assert_same_num ownerTid metric0Tid "the handler owner identity differs from worker 0's carrier identity"
+  assert_present foreignCallerTid "the foreign caller identity is absent"
+  assert_present foreignBodyTid "the foreign body identity is absent"
+  assert_same_num foreignBodyTid foreignCallerTid "the foreign body ran on a different identity than the foreign caller"
+  assert_num_ne ownerTid foreignBodyTid "the owner and foreign body identities are not distinct"
+  assert_eq foreignSettlement completed "the foreign pinned entry did not settle completed"
+  assert_num_eq foreignCount 4 "the foreign body did not record four operation outcomes"
+  for key in foreignNonEmpty foreignEmptyByte foreignVectored foreignEmptyChunks; do
+    assert_eq "${key}Result" error "the foreign $key call did not fail"
+    assert_eq "${key}ErrKind" io "the foreign $key refusal error is not io"
+    assert_num_gt "${key}DetailLen" 0 "the foreign $key refusal detail is empty"
+  done
+  assert_eq zeroChunkResult ok "the zero-length non-empty vector send did not return ok"
+  assert_num_eq zeroChunkCount 1 "the zero-length non-empty vector send did not settle exactly once"
+  assert_same_num zeroChunkContTid ownerTid "the zero-length vector continuation ran on a different identity"
+  assert_eq emptyByteResult ok "the empty ByteArray send did not return ok"
+  assert_num_eq emptyByteCount 1 "the empty ByteArray send did not settle exactly once"
+  assert_same_num emptyByteContTid ownerTid "the empty ByteArray continuation ran on a different identity"
+  for key in directSend directSendAll pinnedSend pinnedSendAll; do
+    assert_eq "${key}Result" ok "the owner-lane $key send did not return ok"
+    assert_num_eq "${key}Count" 1 "the owner-lane $key send did not settle exactly once"
+    assert_same_num "${key}ContTid" ownerTid "the owner-lane $key continuation ran on a different identity"
+  done
+  expected_hex="$(expected_hex_of $'owner9-direct\n')"
+  assert_eq directSendHex "$expected_hex" "the direct single send recorded unexpected bytes"
+  assert_num_eq directSendLen 14 "the direct single send length is not 14"
+  assert_hex_len directSendHex directSendLen "the direct single send hex length does not match directSendLen"
+  expected_hex="$(expected_hex_of $'owner9-da\nowner9-db\n')"
+  assert_eq directSendAllHex "$expected_hex" "the direct vector send recorded unexpected bytes"
+  assert_num_eq directSendAllLen 20 "the direct vector send length is not 20"
+  assert_hex_len directSendAllHex directSendAllLen "the direct vector send hex length does not match directSendAllLen"
+  expected_hex="$(expected_hex_of $'owner9-pinned\n')"
+  assert_eq pinnedSendHex "$expected_hex" "the pinned single send recorded unexpected bytes"
+  assert_num_eq pinnedSendLen 14 "the pinned single send length is not 14"
+  assert_hex_len pinnedSendHex pinnedSendLen "the pinned single send hex length does not match pinnedSendLen"
+  expected_hex="$(expected_hex_of $'owner9-pa\nowner9-pb\n')"
+  assert_eq pinnedSendAllHex "$expected_hex" "the pinned vector send recorded unexpected bytes"
+  assert_num_eq pinnedSendAllLen 20 "the pinned vector send length is not 20"
+  assert_hex_len pinnedSendAllHex pinnedSendAllLen "the pinned vector send hex length does not match pinnedSendAllLen"
+  expected_hex="$(expected_hex_of $'owner9-direct\nowner9-da\nowner9-db\nowner9-pinned\nowner9-pa\nowner9-pb\n')"
+  assert_eq peerHex "$expected_hex" "the peer received unexpected bytes"
+  assert_num_eq peerLen 68 "the peer did not receive 68 bytes"
+  assert_hex_len peerHex peerLen "the peer hex length does not match peerLen"
+  assert_eq peerEof 1 "the peer did not observe end of stream after the route closed the connection"
+  for key in directSendCountAfterLater directSendAllCountAfterLater \
+      pinnedSendCountAfterLater pinnedSendAllCountAfterLater; do
+    assert_num_eq "$key" 1 "the owner-lane send settled again or resent after later calls ($key)"
+  done
+}
+
+assert_own10() {
+  local key expected_hex head tail head_len tail_len expected_len
+  assert_present ownerTid "the handler owner identity is absent"
+  assert_present metric0Tid "worker 0's carrier identity is absent"
+  assert_same_num ownerTid metric0Tid "the handler owner identity differs from worker 0's carrier identity"
+  assert_present foreignCallerTid "the foreign caller identity is absent"
+  assert_present foreignBodyTid "the foreign body identity is absent"
+  assert_same_num foreignBodyTid foreignCallerTid "the foreign body ran on a different identity than the foreign caller"
+  assert_num_ne ownerTid foreignBodyTid "the owner and foreign body identities are not distinct"
+  assert_eq foreignSettlement completed "the foreign pinned entry did not settle completed"
+  assert_num_eq foreignCount 4 "the foreign body did not record four operation outcomes"
+  for key in foreignNonEmpty foreignEmptyByte foreignVectored foreignEmptyChunks; do
+    assert_eq "${key}Result" error "the foreign $key call did not fail"
+    assert_eq "${key}ErrKind" io "the foreign $key refusal error is not io"
+    assert_num_gt "${key}DetailLen" 0 "the foreign $key refusal detail is empty"
+  done
+  assert_eq zeroChunkResult ok "the zero-length non-empty vector send did not return ok"
+  assert_num_eq zeroChunkCount 1 "the zero-length non-empty vector send did not settle exactly once"
+  assert_same_num zeroChunkContTid ownerTid "the zero-length vector continuation ran on a different identity"
+  assert_eq emptyByteResult ok "the empty ByteArray send did not return ok"
+  assert_num_eq emptyByteCount 1 "the empty ByteArray send did not settle exactly once"
+  assert_same_num emptyByteContTid ownerTid "the empty ByteArray continuation ran on a different identity"
+  assert_eq vecResult ok "the owner-lane vector send did not return ok"
+  assert_num_eq vecCount 1 "the owner-lane vector send did not settle exactly once"
+  assert_same_num vecContTid ownerTid "the owner-lane vector continuation ran on a different identity"
+  expected_hex="$(expected_hex_of $'OWN10-zero\nOWN10-va\nOWN10-vb\n')"
+  assert_eq vecSentHex "$expected_hex" "the owner episode recorded unexpected sent bytes"
+  assert_num_eq vecSentLen 29 "the owner episode sent length is not 29"
+  assert_hex_len vecSentHex vecSentLen "the owner episode sent hex length does not match vecSentLen"
+  assert_eq vecPeerHex "$expected_hex" "the peer received unexpected bytes"
+  assert_num_eq vecPeerLen 29 "the peer did not receive 29 bytes"
+  assert_hex_len vecPeerHex vecPeerLen "the peer hex length does not match vecPeerLen"
+  assert_field_eq vecPeerHex vecSentHex "the peer bytes differ from the recorded owner episode bytes"
+  assert_eq vecPeerEof 1 "the peer did not observe end of stream after episode A"
+  assert_num_eq vecCountAfterLater 1 "the owner-lane vector send settled again or resent after later calls"
+
+  assert_present closeCallerTid "the close caller identity is absent"
+  assert_present closeOwnerTid "the close owner identity is absent"
+  assert_same_num closeCallerTid closeOwnerTid "the close body owner identity differs from the caller identity"
+  assert_eq closeResult error "the post-close single send did not fail"
+  assert_eq closeErrKind io "the post-close single send error is not io"
+  assert_num_gt closeDetailLen 0 "the post-close single send error detail is empty"
+  assert_eq closeAllResult error "the post-close vectored send did not fail"
+  assert_eq closeAllErrKind io "the post-close vectored send error is not io"
+  assert_num_gt closeAllDetailLen 0 "the post-close vectored send error detail is empty"
+  assert_eq closeEmptyByteResult ok "the post-close empty ByteArray send did not return ok"
+  assert_eq closeEmptyChunksResult ok "the post-close empty chunks send did not return ok"
+  assert_hex_len closePeerHex closePeerLen "the close episode peer hex length does not match closePeerLen"
+  assert_num_eq closePeerLen 0 "the explicit-close episode delivered bytes to the peer"
+  assert_eq closePeerHex "" "the explicit-close episode delivered peer bytes"
+  assert_eq closePeerEof 1 "the peer did not observe end of stream after explicit close"
+
+  assert_present stopOwnerTid "the stop owner identity is absent"
+  assert_present stopMetricTid "the stop worker 0 identity is absent"
+  assert_same_num stopOwnerTid stopMetricTid "the stop handler owner identity differs from worker 0's carrier identity"
+  assert_eq stopSendStarted 1 "the parked stop handler did not record that its send started"
+  assert_eq stopFence 1 "the parked stop owner-lane fence did not run"
+  assert_eq stopRouteKind userError "the owner-stop route outcome is not a userError"
+  assert_eq stopRouteText "OWN10-stop:err:closed" "the parked owner-stop send did not settle .error .closed"
+
+  assert_present cancelOwnerTid "the cancel owner identity is absent"
+  assert_present cancelMetricTid "the cancel worker 0 identity is absent"
+  assert_same_num cancelOwnerTid cancelMetricTid "the cancel handler owner identity differs from worker 0's carrier identity"
+  assert_eq cancelResult error "the cancelled child send did not fail"
+  assert_eq cancelErrKind cancelled "the cancelled child send error is not cancelled"
+  assert_num_eq cancelDetailLen 0 "the cancelled child send carried an error detail"
+  assert_num_eq cancelCount 1 "the cancelled child send did not settle exactly once"
+  assert_same_num cancelContTid cancelOwnerTid "the cancelled child send continuation ran on a different identity"
+  head="OWN10-cancel-head-"
+  tail="-OWN10-cancel-tail"
+  head_len="$(expected_len_of "$head")"
+  tail_len="$(expected_len_of "$tail")"
+  expected_len=$((head_len + 16 * 1024 * 1024 + tail_len))
+  assert_num_eq cancelSentLen "$expected_len" "the fixed chunk set sent length differs from its exact total"
+  expected_hex="$(expected_hex_of "$head")"
+  assert_eq cancelSentHeadHex "$expected_hex" "the cancelled send head hex differs"
+  expected_hex="$(expected_hex_of "$tail")"
+  assert_eq cancelSentTailHex "$expected_hex" "the cancelled send tail hex differs"
+  assert_eq cancelSentUniform 1 "the cancelled send middle region is not uniform"
+  assert_same_num cancelPeerLen cancelSentLen "the cancelled peer byte count differs from the sent byte count"
+  expected_hex="$(expected_hex_of "$head")"
+  assert_eq cancelPeerHeadHex "$expected_hex" "the cancelled peer head hex differs"
+  assert_field_eq cancelPeerHeadHex cancelSentHeadHex "the cancelled peer head differs from the sent head"
+  expected_hex="$(expected_hex_of "$tail")"
+  assert_eq cancelPeerTailHex "$expected_hex" "the cancelled peer tail hex differs"
+  assert_field_eq cancelPeerTailHex cancelSentTailHex "the cancelled peer tail differs from the sent tail"
+  assert_eq cancelPeerUniform 1 "the cancelled peer middle region is not uniform"
+  assert_eq cancelParentResume 1 "the cancel parent awaitLeaf was not resumed"
+  assert_same_num cancelParentResumeTid cancelOwnerTid "the cancel parent resume ran on a different identity"
+  assert_eq cancelLateFence 1 "the cancel late owner-lane fence did not run"
+  assert_num_eq cancelCountFinal 1 "the cancelled send settled again or resent"
+  assert_eq cancelDone 1 "the cancel episode did not complete"
+}
+
+declare -A MEASURE_N=() MEASURE_MODE=() MEASURE_SENT=() MEASURE_LINE=() CG_OUT=()
+
+run_callgrind_measure() {
+  local tag="$1" mode="$2" n="$3"
+  local cg="$tmp/cg-$tag.cg" log="$tmp/cg-$tag.log" err="$tmp/cg-$tag.err"
+  local parsed="$tmp/cg-$tag.parsed" rc
+  timeout "$measure_watchdog" valgrind --tool=callgrind --quiet \
+    --callgrind-out-file="$cg" "$tmp/OWN9-measure" measure "$n" "$mode" \
+    >"$log" 2>"$err"
+  rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    setup_error "callgrind measurement $tag did not finish within ${measure_watchdog}s" \
+      "$(tail -n 20 "$log" 2>/dev/null)" "$(tail -n 20 "$err" 2>/dev/null)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    setup_error "callgrind measurement $tag exited $rc" \
+      "$(tail -n 20 "$log" 2>/dev/null)" "$(tail -n 20 "$err" 2>/dev/null)"
+  fi
+  [ -s "$cg" ] || setup_error "callgrind produced no dump for $tag: $cg"
+  measure_load_record "$log"
+  MEASURE_N["$tag"]="$measure_n"
+  MEASURE_MODE["$tag"]="$measure_mode"
+  MEASURE_SENT["$tag"]="$measure_sent"
+  MEASURE_LINE["$tag"]="$measure_line"
+  cg_parse_file "$cg" "$cg_queries" "$parsed"
+  CG_OUT["$tag"]="$parsed"
+  if [ -n "$scratch_dir" ]; then
+    mkdir -p "$scratch_dir" || setup_error "cannot create scratch retention directory: $scratch_dir"
+    cp "$cg" "$log" "$err" "$parsed" "$scratch_dir/" ||
+      setup_error "cannot retain scratch files for $tag"
+  fi
+}
+
+assert_measure_record() {
+  local tag="$1" mode="$2" n="$3" sent="$4"
+  assert_str_val_eq "measurement mode for $tag" "${MEASURE_MODE[$tag]}" "$mode"
+  assert_num_val_eq "measurement n for $tag" "${MEASURE_N[$tag]}" "$n"
+  assert_num_val_eq "measurement sent for $tag" "${MEASURE_SENT[$tag]}" "$sent"
+}
+
+cg_any_positive_increment() {
+  local out0="$1" out1="$2" what="$3"
+  shift 3
+  local sym v0 v1 inc
+  for sym in "$@"; do
+    cg_get "$out0" total "$sym"; v0="$CG_VALUE"
+    cg_get "$out1" total "$sym"; v1="$CG_VALUE"
+    inc=$((v1 - v0))
+    if [ "$inc" -gt 0 ]; then return 0; fi
+  done
+  assertion_failed "$what has no positive N=1 minus N=0 increment (detector saw no non-fast path)"
+}
+
+assert_slope_zero() {
+  local out0="$1" out1="$2" what="$3" sym="$4" v0 v1 inc
+  cg_get "$out0" total "$sym"; v0="$CG_VALUE"
+  cg_get "$out1" total "$sym"; v1="$CG_VALUE"
+  inc=$((v1 - v0))
+  [ "$inc" -eq 0 ] ||
+    assertion_failed "$what per-send increment for $sym is nonzero (N=0=$v0, N=1000=$v1, delta=$inc)"
+}
+
+assert_slope_eq() {
+  local out0="$1" out1="$2" what="$3" sym="$4" want="$5" v0 v1 inc
+  cg_get "$out0" total "$sym"; v0="$CG_VALUE"
+  cg_get "$out1" total "$sym"; v1="$CG_VALUE"
+  inc=$((v1 - v0))
+  [ "$inc" -eq "$want" ] ||
+    assertion_failed "$what per-send increment for $sym is $inc, want $want (N=0=$v0, N=1000=$v1)"
+}
+
+assert_arcs_zero() {
+  local out="$1" what="$2" fast="$3" callee v
+  for callee in malloc calloc realloc memcpy __memcpy_chk uv_mutex_lock uv_async_send; do
+    cg_get "$out" arc "$fast" "$callee"; v="$CG_VALUE"
+    [ "$v" -eq 0 ] ||
+      assertion_failed "$what has nonzero call arc $fast -> $callee ($v)"
+  done
+}
+
+fast_forbidden_sum() {
+  local out="$1" fast="$2" callee sum=0
+  for callee in malloc calloc realloc memcpy __memcpy_chk uv_mutex_lock uv_async_send; do
+    cg_get "$out" arc "$fast" "$callee"
+    sum=$((sum + CG_VALUE))
+  done
+  FAST_FORBIDDEN_SUM="$sum"
+}
+
+assert_mode_slopes() {
+  local tag0="$1" tag1000="$2" mode="$3" fast="$4" other="$5"
+  local out0 out1 sym
+  assert_measure_record "$tag0" "$mode" 0 0
+  assert_measure_record "$tag1000" "$mode" 1000 1000
+  out0="${CG_OUT[$tag0]}"
+  out1="${CG_OUT[$tag1000]}"
+  for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}" "${CG_LOCK_EXTRA_SYMBOLS[@]}"; do
+    assert_slope_zero "$out0" "$out1" "$mode forbidden lock" "$sym"
+  done
+  for sym in "${CG_RAW_REG_SYMBOLS[@]}" "${CG_DIRECT_SYMBOLS[@]}" \
+      "${CG_STOP_SYMBOLS[@]}" "${CG_JOIN_SYMBOLS[@]}"; do
+    assert_slope_zero "$out0" "$out1" "$mode forbidden raw/direct/stop/join" "$sym"
+  done
+  assert_slope_eq "$out0" "$out1" "$mode fast export" "$fast" 1000
+  assert_slope_eq "$out0" "$out1" "$mode other fast export" "$other" 0
+  assert_slope_eq "$out0" "$out1" "$mode uv_try_write" uv_try_write 1000
+  assert_arcs_zero "$out0" "$mode N=0" "$fast"
+  assert_arcs_zero "$out1" "$mode N=1000" "$fast"
+}
+
+collect_own9_measurements() {
+  cg_build_queries "$cg_queries"
+  run_callgrind_measure fb0 fallback-control 0
+  run_callgrind_measure fb1 fallback-control 1
+  run_callgrind_measure probe_db direct-byte 1
+  run_callgrind_measure probe_dv direct-vector 1
+  run_callgrind_measure db0 direct-byte 0
+  run_callgrind_measure db1000 direct-byte 1000
+  run_callgrind_measure dv0 direct-vector 0
+  run_callgrind_measure dv1000 direct-vector 1000
+  run_callgrind_measure pb0 pinned-byte 0
+  run_callgrind_measure pb1000 pinned-byte 1000
+  run_callgrind_measure pv0 pinned-vector 0
+  run_callgrind_measure pv1000 pinned-vector 1000
+}
+
+assert_own9_measure() {
+  local out0 out1 v
+  assert_measure_record fb0 fallback-control 0 0
+  assert_measure_record fb1 fallback-control 1 0
+  out0="${CG_OUT[fb0]}"
+  out1="${CG_OUT[fb1]}"
+  cg_any_positive_increment "$out0" "$out1" "fallback-control mutex family" "${CG_MUTEX_SYMBOLS[@]}"
+  cg_any_positive_increment "$out0" "$out1" "fallback-control condvar family" "${CG_CONDVAR_SYMBOLS[@]}"
+  cg_any_positive_increment "$out0" "$out1" "fallback-control raw registry family" "${CG_RAW_REG_SYMBOLS[@]}"
+  cg_any_positive_increment "$out0" "$out1" "fallback-control stop registration family" "${CG_STOP_SYMBOLS[@]}"
+  assert_slope_eq "$out0" "$out1" "fallback-control fast single export" np_ctx_owner_try_write 0
+  assert_slope_eq "$out0" "$out1" "fallback-control fast vector export" np_ctx_owner_try_writev 0
+
+  assert_measure_record probe_db direct-byte 1 1
+  out1="${CG_OUT[probe_db]}"
+  cg_get "$out1" total np_ctx_owner_try_write
+  assert_num_val_eq "fast single probe fastWriteCalls" "$CG_VALUE" 1
+  cg_get "$out1" total uv_try_write
+  assert_num_val_eq "fast single probe uvTryWriteCalls" "$CG_VALUE" 1
+  cg_get "$out1" total np_ctx_owner_try_writev
+  assert_num_val_eq "fast single probe fastWritevCalls" "$CG_VALUE" 0
+  assert_arcs_zero "$out1" "fast single probe" np_ctx_owner_try_write
+
+  assert_measure_record probe_dv direct-vector 1 1
+  out1="${CG_OUT[probe_dv]}"
+  cg_get "$out1" total np_ctx_owner_try_writev
+  assert_num_val_eq "fast vector probe fastWritevCalls" "$CG_VALUE" 1
+  cg_get "$out1" total uv_try_write
+  assert_num_val_eq "fast vector probe uvTryWriteCalls" "$CG_VALUE" 1
+  cg_get "$out1" total np_ctx_owner_try_write
+  assert_num_val_eq "fast vector probe fastWriteCalls" "$CG_VALUE" 0
+  assert_arcs_zero "$out1" "fast vector probe" np_ctx_owner_try_writev
+
+  assert_mode_slopes db0 db1000 direct-byte np_ctx_owner_try_write np_ctx_owner_try_writev
+  assert_mode_slopes dv0 dv1000 direct-vector np_ctx_owner_try_writev np_ctx_owner_try_write
+  assert_mode_slopes pb0 pb1000 pinned-byte np_ctx_owner_try_write np_ctx_owner_try_writev
+  assert_mode_slopes pv0 pv1000 pinned-vector np_ctx_owner_try_writev np_ctx_owner_try_write
+}
+
+collect_own10_probe() {
+  cg_build_queries "$cg_queries"
+  run_callgrind_measure own10probe direct-byte 1
+}
+
+assert_own10_probe() {
+  local out probe_exact=0
+  out="${CG_OUT[own10probe]}"
+  if [ "${MEASURE_LINE[own10probe]:-}" = "pinnedSendMeasure|n=1|mode=direct-byte|sent=1|done=1" ]; then
+    probe_exact=1
+  fi
+  assert_num_val_eq "probeRecordExact" "$probe_exact" 1
+  cg_get "$out" total np_ctx_owner_try_write
+  assert_num_val_eq "OWN10 eager probe fastWriteCalls" "$CG_VALUE" 1
+  cg_get "$out" total uv_try_write
+  assert_num_val_eq "OWN10 eager probe uvTryWriteCalls" "$CG_VALUE" 1
+  fast_forbidden_sum "$out" np_ctx_owner_try_write
+  assert_num_val_eq "OWN10 eager probe fastToForbiddenArcs" "$FAST_FORBIDDEN_SUM" 0
+}
+
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
 [[ -f LeanIn/Runtime/Net.lean ]] || setup_error "LeanIn/Runtime/Net.lean is absent"
@@ -2080,8 +2875,13 @@ fi
 
 tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
 trap 'rm -rf "$tmp"' EXIT
+scratch_dir="${LEANIN_PINNED_OWNER_LANE_SCRATCH:-}"
+cg_queries="$tmp/cg-queries"
 
 record_loader_selftest
+case "$scenario" in
+  OWN9 | OWN10) cg_parser_selftest ;;
+esac
 
 readonly loader_so="$tmp/lp-atomic.so"
 readonly atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
@@ -2210,10 +3010,80 @@ build_own5_driver() {
   [ -x "$tmp/caller" ] || setup_error "the OWN5 caller was not produced"
 }
 
+prepare_own9_common() {
+  local tag="$1" rsp="$repo_root/.lake/build/bin/controls.rsp"
+  local link="$tmp/${tag}-link.rsp" obj name
+  bounded_build lake build controls >"$tmp/${tag}-build.log" 2>&1 ||
+    setup_error "the controls executable did not build" "$(tail -n 20 "$tmp/${tag}-build.log")"
+  [ -f "$rsp" ] ||
+    setup_error "missing link response file: $rsp" "run: nix develop -c lake build controls"
+  [ -f "$atomic_obj" ] ||
+    setup_error "missing interpreter object: $atomic_obj" "run: nix develop -c lake build controls"
+  [ -f "$netuv_lib" ] ||
+    setup_error "missing socket shim archive: $netuv_lib" "run: nix develop -c lake build controls"
+  bounded_build cc -shared -fPIC -o "$loader_so" "$atomic_obj" "$netuv_lib" -luv \
+    >"$tmp/${tag}-loader.log" 2>&1 ||
+    setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/${tag}-loader.log")"
+
+  grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$rsp" >"$link" ||
+    setup_error "could not read the link response file: $rsp"
+  for name in Runtime/Basic Runtime/Io Runtime/Multi Runtime/VM Runtime/Leaf Runtime/Clock \
+    Runtime/Time Runtime/Net Task/Basic Task/Send Task/Error Sched/Basic Sched/Executor; do
+    if ! grep -q "LeanIn/$name\.c\.o\.export" "$link"; then
+      obj="$repo_root/.lake/build/ir/LeanIn/$name.c.o.export"
+      [ -f "$obj" ] ||
+        setup_error "the $name object is absent from the link response and the build tree" "$obj"
+      printf '"%s"\n' "$obj" >>"$link"
+    fi
+  done
+
+  bounded_build cc -c -O2 -I"$(lean --print-prefix)/include" -o "$tmp/${tag}-peer.o" \
+    tests/pinned-owner-lane/OWN1-peer.c >"$tmp/${tag}-peer.log" 2>&1 ||
+    setup_error "the loopback peer fixture did not compile" "$(tail -n 30 "$tmp/${tag}-peer.log")"
+}
+
+build_own9_driver() {
+  prepare_own9_common own9-caller
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN9-caller.c" \
+    <tests/pinned-owner-lane/OWN9-caller.lean >"$tmp/own9-caller-lean.log" 2>&1 ||
+    setup_error "the OWN9 caller did not compile" "$(tail -n 60 "$tmp/own9-caller-lean.log")"
+  [ -s "$tmp/OWN9-caller.c" ] || setup_error "the OWN9 caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/caller" "$tmp/OWN9-caller.c" \
+    "$tmp/own9-caller-peer.o" "@$tmp/own9-caller-link.rsp" >"$tmp/own9-caller-link.log" 2>&1 ||
+    setup_error "the OWN9 caller did not link" "$(tail -n 40 "$tmp/own9-caller-link.log")"
+  [ -x "$tmp/caller" ] || setup_error "the OWN9 caller was not produced"
+}
+
+build_own10_driver() {
+  prepare_own9_common own10-caller
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN10-caller.c" \
+    <tests/pinned-owner-lane/OWN10-caller.lean >"$tmp/own10-caller-lean.log" 2>&1 ||
+    setup_error "the OWN10 caller did not compile" "$(tail -n 60 "$tmp/own10-caller-lean.log")"
+  [ -s "$tmp/OWN10-caller.c" ] || setup_error "the OWN10 caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/caller" "$tmp/OWN10-caller.c" \
+    "$tmp/own10-caller-peer.o" "@$tmp/own10-caller-link.rsp" >"$tmp/own10-caller-link.log" 2>&1 ||
+    setup_error "the OWN10 caller did not link" "$(tail -n 40 "$tmp/own10-caller-link.log")"
+  [ -x "$tmp/caller" ] || setup_error "the OWN10 caller was not produced"
+}
+
+build_own9_measure() {
+  prepare_own9_common own9-measure
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN9-measure.c" \
+    <tests/pinned-owner-lane/OWN9-measure.lean >"$tmp/own9-measure-lean.log" 2>&1 ||
+    setup_error "the OWN9 measurement executable did not compile" "$(tail -n 60 "$tmp/own9-measure-lean.log")"
+  [ -s "$tmp/OWN9-measure.c" ] || setup_error "the OWN9 measurement executable produced no C output"
+  bounded_build lake env leanc -o "$tmp/OWN9-measure" "$tmp/OWN9-measure.c" \
+    "$tmp/own9-measure-peer.o" "@$tmp/own9-measure-link.rsp" >"$tmp/own9-measure-link.log" 2>&1 ||
+    setup_error "the OWN9 measurement executable did not link" "$(tail -n 40 "$tmp/own9-measure-link.log")"
+  [ -x "$tmp/OWN9-measure" ] || setup_error "the OWN9 measurement executable was not produced"
+}
+
 case "$scenario" in
   OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f) build_driver ;;
   OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b) build_own2_driver ;;
   OWN5 | OWN6 | OWN7) build_own5_driver ;;
+  OWN9) build_own9_driver; build_own9_measure ;;
+  OWN10) build_own10_driver; build_own9_measure ;;
 esac
 
 timeout "$watchdog" "$tmp/caller" "$scenario" >"$tmp/run.log" 2>"$tmp/run.err"
@@ -2247,6 +3117,8 @@ case "$scenario" in
   OWN5) assert_own5 ;;
   OWN6) assert_own6 ;;
   OWN7) assert_own7 ;;
+  OWN9) assert_own9; collect_own9_measurements; assert_own9_measure ;;
+  OWN10) assert_own10; collect_own10_probe; assert_own10_probe ;;
 esac
 
 printf '%s\n' "$record"

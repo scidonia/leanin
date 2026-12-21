@@ -2784,6 +2784,51 @@ private structure SendAsyncArbState where
   /-- The operation-context cancellation token and its observer identity, once registered. -/
   cancelWatch : Option (Task.Cancel × Nat) := none
 
+/-- The strictly lock-free eager-send gate: route live, operation context not cancelled, explicit close flag
+not set. It reads only atomic values and never touches the connection lifecycle mutex or any registry lock. -/
+private def eagerSendGateOpen (pc : PinnedConn) (env : PinnedEnv) (ctx : Task.Ctx) : IO Bool := do
+  if !(← env.routeLive) then return false
+  if ← Task.Cancel.isSet ctx.cancel then return false
+  if ← PinnedConn.isClosed pc then return false
+  return true
+
+/-- The total byte count of a chunk array, in array order. -/
+private def chunksTotalBytes (chunks : Array ByteArray) : Nat := Id.run do
+  let mut total := 0
+  for c in chunks do
+    total := total + c.size
+  return total
+
+/-- The exact remainder of `chunks` after its first `written` bytes: the remaining zero-length chunks are kept
+and only the chunk the prefix ended inside is sliced. -/
+private def chunksAfterPrefix (chunks : Array ByteArray) (written : Nat) : Array ByteArray := Id.run do
+  let mut rest : Array ByteArray := #[]
+  let mut skip := written
+  let mut cutting := true
+  for c in chunks do
+    let n := c.size
+    if cutting then
+      if skip >= n then
+        skip := skip - n
+      else
+        cutting := false
+        rest := rest.push (c.extract skip n)
+        skip := 0
+    else
+      rest := rest.push c
+  return rest
+
+/-- The typed refusal of the owner-lane check for a direct pinned send, with the same text the existing engine
+reports. -/
+private def ownerLaneRefusalError (pc : PinnedConn) (what : String)
+    (lane? : Option (Sched.Executor.OwnerToken × Nat)) : Option LeanIn.Net.Error :=
+  let env := PinnedConn.envOf pc
+  match lane? with
+  | none => some (.io (toString (laneRefusal what none env.owner)))
+  | some lane =>
+      if laneOwns (some lane) env.executorToken env.owner then none
+      else some (.io (toString (laneRefusal what (some lane) env.owner)))
+
 /-- The shared arbitration for one plain machine-awaitable pinned write: owner-lane check, empty-payload
 no-op, stopped-owner registration, one ticketed write submission through `submit`, and first-wins
 settlement of write completion, owner close and context cancellation on the connection owner lane. -/
@@ -3060,10 +3105,34 @@ no general weak-memory proof.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def sendOnDeliverRoute (pc : PinnedConn) (data : ByteArray) :
     Pinned (Except LeanIn.Net.Error Unit) :=
-  Pinned.ofRun fun _ => ⟨fun k ctx =>
-    (sendAsyncCore pc "PinnedConn.sendOnDeliverRoute" (data.size == 0)
-      (fun resume => Io.sendWithdrawable (PinnedConn.raw pc) data resume)).step
-      (fun outcome ctx' => k (.ok outcome) ctx') ctx⟩
+  Pinned.ofRun fun _ => ⟨fun k ctx => do
+    let env := PinnedConn.envOf pc
+    match ownerLaneRefusalError pc "PinnedConn.sendOnDeliverRoute" ctx.currentOwnerLane? with
+    | some err => k (.ok (.error err)) ctx
+    | none =>
+        if data.size == 0 then
+          k (.ok (.ok ())) ctx
+        else if ← eagerSendGateOpen pc env ctx then
+          let plan := Io.ownerWritePlan (PinnedConn.raw pc)
+          match ← plan.runBytes data with
+          | .declined =>
+              (sendAsyncCore pc "PinnedConn.sendOnDeliverRoute" false
+                (fun resume => Io.sendWithdrawable (PinnedConn.raw pc) data resume)).step
+                (fun outcome ctx' => k (.ok outcome) ctx') ctx
+          | .failed e =>
+              k (.ok (.error (.io (toString e)))) ctx
+          | .written n =>
+              if n == data.size then
+                k (.ok (.ok ())) ctx
+              else
+                let rest := data.extract n data.size
+                (sendAsyncCore pc "PinnedConn.sendOnDeliverRoute" false
+                  (fun resume => Io.sendWithdrawable (PinnedConn.raw pc) rest resume)).step
+                  (fun outcome ctx' => k (.ok outcome) ctx') ctx
+        else
+          (sendAsyncCore pc "PinnedConn.sendOnDeliverRoute" false
+            (fun resume => Io.sendWithdrawable (PinnedConn.raw pc) data resume)).step
+            (fun outcome ctx' => k (.ok outcome) ctx') ctx⟩
 
 /-- **Send several buffers as one write, directly in a pinned step.** Runs inline in the calling `Pinned` step
 on the connection's owner lane — no `placeOn`, no compiled machine, no `awaitOp` and no `Join` cell or task
@@ -3097,10 +3166,34 @@ avoidance in this change, and no general weak-memory proof.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def sendAllOnDeliverRoute (pc : PinnedConn) (chunks : Array ByteArray) :
     Pinned (Except LeanIn.Net.Error Unit) :=
-  Pinned.ofRun fun _ => ⟨fun k ctx =>
-    (sendAsyncCore pc "PinnedConn.sendAllOnDeliverRoute" (chunks.size == 0)
-      (fun resume => Io.sendAllWithdrawable (PinnedConn.raw pc) chunks resume)).step
-      (fun outcome ctx' => k (.ok outcome) ctx') ctx⟩
+  Pinned.ofRun fun _ => ⟨fun k ctx => do
+    let env := PinnedConn.envOf pc
+    match ownerLaneRefusalError pc "PinnedConn.sendAllOnDeliverRoute" ctx.currentOwnerLane? with
+    | some err => k (.ok (.error err)) ctx
+    | none =>
+        if chunks.size == 0 then
+          k (.ok (.ok ())) ctx
+        else if ← eagerSendGateOpen pc env ctx then
+          let plan := Io.ownerWritePlan (PinnedConn.raw pc)
+          match ← plan.runChunks chunks with
+          | .declined =>
+              (sendAsyncCore pc "PinnedConn.sendAllOnDeliverRoute" false
+                (fun resume => Io.sendAllWithdrawable (PinnedConn.raw pc) chunks resume)).step
+                (fun outcome ctx' => k (.ok outcome) ctx') ctx
+          | .failed e =>
+              k (.ok (.error (.io (toString e)))) ctx
+          | .written n =>
+              if n == chunksTotalBytes chunks then
+                k (.ok (.ok ())) ctx
+              else
+                let rest := chunksAfterPrefix chunks n
+                (sendAsyncCore pc "PinnedConn.sendAllOnDeliverRoute" false
+                  (fun resume => Io.sendAllWithdrawable (PinnedConn.raw pc) rest resume)).step
+                  (fun outcome ctx' => k (.ok outcome) ctx') ctx
+        else
+          (sendAsyncCore pc "PinnedConn.sendAllOnDeliverRoute" false
+            (fun resume => Io.sendAllWithdrawable (PinnedConn.raw pc) chunks resume)).step
+            (fun outcome ctx' => k (.ok outcome) ctx') ctx⟩
 
 /-- **Receive on the connection's delivery route, pinned.** End of stream is `none`, which is not a failure. The completion follows the
 connection's recorded delivery route (`Conn.deliver`): the accepting worker's pinned lane for a
@@ -3183,16 +3276,48 @@ def peerAddr (pc : PinnedConn) : Pinned (Option Std.Net.SocketAddress) :=
 /-- Send one buffer on the connection, pinned.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def send (pc : PinnedConn) (data : ByteArray) : Pinned Unit :=
-  Pinned.ofRun fun _ => do
-    PinnedConn.requireOwner pc "PinnedConn.send"
-    Io.send (PinnedConn.raw pc) data
+  Pinned.ofRun fun _ => ⟨fun k ctx => do
+    let env := PinnedConn.envOf pc
+    match ctx.currentOwnerLane? with
+    | none => k (.error (laneRefusal "PinnedConn.send" none env.owner)) ctx
+    | some lane =>
+        if !laneOwns (some lane) env.executorToken env.owner then
+          k (.error (laneRefusal "PinnedConn.send" (some lane) env.owner)) ctx
+        else if ← eagerSendGateOpen pc env ctx then
+          let plan := Io.ownerWritePlan (PinnedConn.raw pc)
+          match ← plan.runBytes data with
+          | .declined => (Io.send (PinnedConn.raw pc) data).step k ctx
+          | .failed e => k (.error e) ctx
+          | .written n =>
+              if n == data.size then
+                k (.ok ()) ctx
+              else
+                (Io.send (PinnedConn.raw pc) (data.extract n data.size)).step k ctx
+        else
+          (Io.send (PinnedConn.raw pc) data).step k ctx⟩
 
 /-- Send several buffers **as one write** on the connection, pinned.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def sendAll (pc : PinnedConn) (data : Array ByteArray) : Pinned Unit :=
-  Pinned.ofRun fun _ => do
-    PinnedConn.requireOwner pc "PinnedConn.sendAll"
-    Io.sendAll (PinnedConn.raw pc) data
+  Pinned.ofRun fun _ => ⟨fun k ctx => do
+    let env := PinnedConn.envOf pc
+    match ctx.currentOwnerLane? with
+    | none => k (.error (laneRefusal "PinnedConn.sendAll" none env.owner)) ctx
+    | some lane =>
+        if !laneOwns (some lane) env.executorToken env.owner then
+          k (.error (laneRefusal "PinnedConn.sendAll" (some lane) env.owner)) ctx
+        else if ← eagerSendGateOpen pc env ctx then
+          let plan := Io.ownerWritePlan (PinnedConn.raw pc)
+          match ← plan.runChunks data with
+          | .declined => (Io.sendAll (PinnedConn.raw pc) data).step k ctx
+          | .failed e => k (.error e) ctx
+          | .written n =>
+              if n == chunksTotalBytes data then
+                k (.ok ()) ctx
+              else
+                (Io.sendAll (PinnedConn.raw pc) (chunksAfterPrefix data n)).step k ctx
+        else
+          (Io.sendAll (PinnedConn.raw pc) data).step k ctx⟩
 
 /-- Shut down the write side of the connection, pinned. This is the owner-gated, idempotent write-side
 half-close inherited from `Io.shutdown`'s per-connection lifecycle: the first call submits the native shutdown
