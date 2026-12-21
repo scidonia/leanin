@@ -11,6 +11,9 @@
 #
 #   nix develop -c bash tests/owner-origin-commit-contract.sh OO1
 #   nix develop -c bash tests/owner-origin-commit-contract.sh OO2
+#   nix develop -c bash tests/owner-origin-commit-contract.sh OO3
+#   nix develop -c bash tests/owner-origin-commit-contract.sh OO4
+#   nix develop -c bash tests/owner-origin-commit-contract.sh OO4-base
 #
 # OO1: a compiled public-API Lean caller serves one same-host loopback connection through
 # `Runtime.serveGroupCarriers` on a fresh two-worker, one-carrier executor with a counting carrier wake
@@ -29,9 +32,27 @@
 # `OwnerStop.register`/`commitOwner` controls. Each arm reads its wake delta from the same fixture counter
 # around the exact commit window and prints one strict `oz2` record.
 #
+# OO3: seven arms extend the contract to the owner-lane push fast path and raw delivery. Five bare-executor
+# arms install a counting carrier wake and exercise a foreign push, a worker-1 push from lane 0, owner and
+# foreign post-stop pushes, and an owner-lane push (the owner-lane push arm expects no wake). Two connection
+# arms serve a loopback peer through the group route and exercise `PinnedConn.recvOnDeliverRoute` on the owner
+# lane and `PinnedConn.recvTimeoutAfterSubmit` fired from the unregistered main thread; each prints one strict
+# `oz3` record.
+#
+# OO4: nine arms drive bare two-worker executors through the additive per-worker wake seam
+# (`Executor.setWorkerWake`, `Executor.wakeOwnerLanes`), the preserved public `Executor.setCarrierWake`
+# fallback, foreign and owner-origin pushes and commits, owner-poll offers, and stop; each prints one strict
+# `oz4` record. The OO4 caller is compiled only for OO4 so the OO1-OO3 caller keeps compiling on revisions
+# without the seam.
+#
+# OO4-base: extracts the isolated base revision into a temporary tree, copies both contract files into it,
+# builds `controls`, prints the absence-evidence, detector-validity-control and equivalent-exposure-check
+# role records, and exits 3.
+#
 # Exit: 0 when the selected scenario's record satisfies every stated relation; 1 when the scenario's own
 # relation fails; 2 on a setup error (build, compile, link, caller, peer, watchdog, or absent/repeated/
-# malformed record).
+# malformed record), including the OO4 caller compile on a tree without the additive seam; 3 only for the
+# OO4-base base-observation role records.
 
 set -uo pipefail
 
@@ -44,11 +65,12 @@ cd "$repo_root" || {
 readonly scenario="${1:-}"
 readonly watchdog="${LEANIN_OWNER_ORIGIN_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_OWNER_ORIGIN_BUILD_WATCHDOG:-1800}"
+readonly base_commit="260dfda1988fcfa342b0ff178bab494389675663"
 
 case "$scenario" in
-  OO1 | OO2) ;;
+  OO1 | OO2 | OO3 | OO4 | OO4-base) ;;
   *)
-    printf 'setup error: usage: %s OO1|OO2\n' "$0" >&2
+    printf 'setup error: usage: %s OO1|OO2|OO3|OO4|OO4-base\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -118,6 +140,7 @@ import LeanIn.Runtime.Clock
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
 import LeanIn.Net.Error
+import LeanIn.Sched.LaneProvenance
 
 open LeanIn
 
@@ -242,6 +265,30 @@ private def startServing (e : Sched.Executor LeanIn.Task.Item 256) (p : Nat)
 
 private def mockSleepUnit : LeanIn.Task.Async Unit :=
   (default : LeanIn.Task.Async Unit)
+
+private def pinnedIO {α : Type} (act : IO α) : Runtime.Pinned α :=
+  Runtime.Pinned.awaitShared
+    (Runtime.Shared.ofEAsync
+      (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)))
+
+private def admissionWord : Sched.Executor.PinnedAdmission → String
+  | .accepted => "accepted"
+  | .refused  => "refused"
+
+private def someWord {α : Type} : Option α → String
+  | some _ => "some"
+  | none   => "none"
+
+private def takenFields {α : Type} [Inhabited α] (o : Option α) : String × α :=
+  match o with
+  | some v => ("some", v)
+  | none   => ("none", Inhabited.default)
+
+private def rawOutcome (r : Except IO.Error (Option ByteArray)) : String × Nat × String :=
+  match r with
+  | .ok (some d) => ("data", d.size, hexBytes d)
+  | .ok none     => ("eof", 0, "")
+  | .error _     => ("error", 0, "")
 
 private def runOO1 : IO UInt32 := do
   let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
@@ -1254,6 +1301,214 @@ private def runPostCloseAdmittedOwner : IO UInt32 := do
     s!"|foreignWakeDelta={foreignWakeDelta}|done=1")
   return 0
 
+private def runOO3ForeignPush : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 1
+  let counter ← IO.mkRef (0 : Nat)
+  let tid ← tidNow
+  e.setCarrierWake (do counter.modify (· + 1))
+  let before ← counter.get
+  let snapBefore ← e.snapshot
+  let adm ← e.tryPushPinnedRaw 0 (32 : Nat)
+  let after ← counter.get
+  let snapAfter ← e.snapshot
+  let (taken, takenValue) := takenFields (← e.takePinned 0)
+  let takenAgain := someWord (← e.takePinned 0)
+  say (s!"oz3|case=OO3|arm=foreignPush|tid={tid}|admission={admissionWord adm}" ++
+    s!"|wakeDelta={after - before}|broadcastDelta={snapAfter.pinnedBroadcasts - snapBefore.pinnedBroadcasts}" ++
+    s!"|taken={taken}|takenValue={takenValue}|takenAgain={takenAgain}|done=1")
+  return 0
+
+private def runOO3OwnerSibling : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let counter ← IO.mkRef (0 : Nat)
+  e.setCarrierWake (do counter.modify (· + 1))
+  let (tid, adm, wakeDelta, broadcastDelta) ←
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+      let tid ← tidNow
+      let before ← counter.get
+      let snapBefore ← e.snapshot
+      let adm ← e.tryPushPinnedRaw 1 (35 : Nat)
+      let after ← counter.get
+      let snapAfter ← e.snapshot
+      pure (tid, adm, after - before,
+        snapAfter.pinnedBroadcasts - snapBefore.pinnedBroadcasts)
+  let (taken, takenValue) := takenFields (← e.takePinned 1)
+  let takenAgain := someWord (← e.takePinned 1)
+  let lane0Taken := someWord (← e.takePinned 0)
+  say (s!"oz3|case=OO3|arm=ownerSibling|tid={tid}|admission={admissionWord adm}" ++
+    s!"|wakeDelta={wakeDelta}|broadcastDelta={broadcastDelta}|taken={taken}" ++
+    s!"|takenValue={takenValue}|takenAgain={takenAgain}|lane0Taken={lane0Taken}|done=1")
+  return 0
+
+private def runOO3PostStop (armName : String) (ownerBound : Bool) : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 1
+  e.stop
+  let counter ← IO.mkRef (0 : Nat)
+  e.setCarrierWake (do counter.modify (· + 1))
+  let push : IO (Nat × Sched.Executor.PinnedAdmission × Nat × Nat) := do
+    let tid ← tidNow
+    let before ← counter.get
+    let snapBefore ← e.snapshot
+    let adm ← e.tryPushPinnedRaw 0 (33 : Nat)
+    let after ← counter.get
+    let snapAfter ← e.snapshot
+    pure (tid, adm, after - before,
+      snapAfter.pinnedBroadcasts - snapBefore.pinnedBroadcasts)
+  let (tid, adm, wakeDelta, broadcastDelta) ←
+    if ownerBound then
+      LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 push
+    else push
+  let (taken, takenValue) := takenFields (← e.takePinned 0)
+  let takenAgain := someWord (← e.takePinned 0)
+  say (s!"oz3|case=OO3|arm={armName}|tid={tid}|admission={admissionWord adm}" ++
+    s!"|wakeDelta={wakeDelta}|broadcastDelta={broadcastDelta}|taken={taken}" ++
+    s!"|takenValue={takenValue}|takenAgain={takenAgain}|done=1")
+  return 0
+
+private def runOO3OwnerPush : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 1
+  let counter ← IO.mkRef (0 : Nat)
+  e.setCarrierWake (do counter.modify (· + 1))
+  let (tid, adm, wakeDelta, broadcastDelta) ←
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+      let tid ← tidNow
+      let before ← counter.get
+      let snapBefore ← e.snapshot
+      let adm ← e.tryPushPinnedRaw 0 (31 : Nat)
+      let after ← counter.get
+      let snapAfter ← e.snapshot
+      pure (tid, adm, after - before,
+        snapAfter.pinnedBroadcasts - snapBefore.pinnedBroadcasts)
+  let (taken, takenValue) := takenFields (← e.takePinned 0)
+  let takenAgain := someWord (← e.takePinned 0)
+  say (s!"oz3|case=OO3|arm=ownerPush|tid={tid}|admission={admissionWord adm}" ++
+    s!"|wakeDelta={wakeDelta}|broadcastDelta={broadcastDelta}|taken={taken}" ++
+    s!"|takenValue={takenValue}|takenAgain={takenAgain}|done=1")
+  return 0
+
+private def runOO3OwnerRawRead : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let counter ← IO.mkRef (0 : Nat)
+  let ownerTidCell ← lockNew (none : Option Nat)
+  let beforeCell ← lockNew (none : Option Nat)
+  let contTidCell ← lockNew (none : Option Nat)
+  let wakeDeltaCell ← lockNew (none : Option Nat)
+  let resultCell ← lockNew (none : Option String)
+  let bytesLenCell ← lockNew (none : Option Nat)
+  let bytesHexCell ← lockNew (none : Option String)
+  let countCell ← lockNew (none : Option Nat)
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+      resume (.value ())
+      let ownerTid ← tidNow
+      let before ← counter.get
+      lockSet ownerTidCell (some ownerTid)
+      lockSet beforeCell (some before))
+    let res ← Runtime.Pinned.handle
+      (do
+        let d ← Runtime.PinnedConn.recvOnDeliverRoute pc (4096 : UInt64)
+        pure (.ok d : Except IO.Error (Option ByteArray)))
+      (fun err => pure (.error err : Except IO.Error (Option ByteArray)))
+    let after ← pinnedIO counter.get
+    let contTid ← pinnedIO tidNow
+    let (word, len, hex) := rawOutcome res
+    pinnedIO do
+      let before ← optNatDefault beforeCell
+      lockSet wakeDeltaCell (some (after - before))
+      lockSet contTidCell (some contTid)
+      lockSet resultCell (some word)
+      lockSet bytesLenCell (some len)
+      lockSet bytesHexCell (some hex)
+      let c ← optNatDefault countCell
+      lockSet countCell (some (c + 1))
+    pure ()
+  let route ← startServing e 1 counter body
+  say s!"ooo|ready=127.0.0.1:{route.port}"
+  let _ ← IO.wait route.task
+  let ownerTid ← optNatDefault ownerTidCell
+  let contTid ← optNatDefault contTidCell
+  let wakeDelta ← optNatDefault wakeDeltaCell
+  let result ← optStrDefault resultCell "error"
+  let bytesLen ← optNatDefault bytesLenCell
+  let bytesHex ← optStrDefault bytesHexCell ""
+  let count ← optNatDefault countCell
+  say (s!"oz3|case=OO3|arm=ownerRawRead|ownerTid={ownerTid}|contTid={contTid}" ++
+    s!"|wakeDelta={wakeDelta}|result={result}|bytesLen={bytesLen}|bytesHex={bytesHex}" ++
+    s!"|count={count}|done=1")
+  return 0
+
+private def runOO3ForeignRawTimer : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let counter ← IO.mkRef (0 : Nat)
+  let fireTidCell ← lockNew (none : Option Nat)
+  let ownerTidCell ← lockNew (none : Option Nat)
+  let contTidCell ← lockNew (none : Option Nat)
+  let wakeDeltaCell ← lockNew (none : Option Nat)
+  let resultCell ← lockNew (none : Option String)
+  let countCell ← lockNew (none : Option Nat)
+  let fireCell ← lockNew (none : Option (IO Unit))
+  let armedEv ← Event.new
+  let releaseEv ← Event.new
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let ownerTid ← pinnedIO tidNow
+    pinnedIO (lockSet ownerTidCell (some ownerTid))
+    let schedule : Std.Time.Millisecond.Offset → LeanIn.Task.Cancel → IO Unit → IO Unit :=
+      fun _ _ fire => do
+        lockSet fireCell (some fire)
+        Event.signal armedEv
+    let res ← Runtime.Pinned.handle
+      (do
+        let r ← Runtime.PinnedConn.recvTimeoutAfterSubmit pc schedule
+          (Std.Time.Millisecond.Offset.ofNat 1000) (4096 : UInt64)
+        pure (.ok r : Except IO.Error (Option (Option ByteArray))))
+      (fun err => pure (.error err : Except IO.Error (Option (Option ByteArray))))
+    let _ ← pinnedIO (Event.wait releaseEv)
+    let contTid ← pinnedIO tidNow
+    let word := match res with
+      | .ok none => "deadline"
+      | .ok (some none) => "eof"
+      | .ok (some (some _)) => "data"
+      | .error _ => "error"
+    pinnedIO do
+      lockSet contTidCell (some contTid)
+      lockSet resultCell (some word)
+      let c ← optNatDefault countCell
+      lockSet countCell (some (c + 1))
+    pure ()
+  let route ← startServing e 1 counter body
+  say s!"ooo|ready=127.0.0.1:{route.port}"
+  Event.wait armedEv
+  let before ← counter.get
+  let some fire ← lockGet fireCell
+    | throw (IO.userError "owner-origin-commit-contract: the OO3 timer clock stored no fire closure")
+  let ftid ← tidNow
+  fire
+  let after ← counter.get
+  lockSet fireTidCell (some ftid)
+  lockSet wakeDeltaCell (some (after - before))
+  Event.signal releaseEv
+  let _ ← IO.wait route.task
+  let fireTid ← optNatDefault fireTidCell
+  let ownerTid ← optNatDefault ownerTidCell
+  let contTid ← optNatDefault contTidCell
+  let wakeDelta ← optNatDefault wakeDeltaCell
+  let result ← optStrDefault resultCell "error"
+  let count ← optNatDefault countCell
+  say (s!"oz3|case=OO3|arm=foreignRawTimer|fireTid={fireTid}|ownerTid={ownerTid}" ++
+    s!"|contTid={contTid}|wakeDelta={wakeDelta}|result={result}|count={count}|done=1")
+  return 0
+
+private def runOO3Arm (arm : String) : IO UInt32 := do
+  match arm with
+  | "foreignPush" => runOO3ForeignPush
+  | "ownerSibling" => runOO3OwnerSibling
+  | "ownerPostStop" => runOO3PostStop "ownerPostStop" true
+  | "foreignPostStop" => runOO3PostStop "foreignPostStop" false
+  | "ownerRawRead" => runOO3OwnerRawRead
+  | "foreignRawTimer" => runOO3ForeignRawTimer
+  | "ownerPush" => runOO3OwnerPush
+  | _ => throw (IO.userError s!"owner-origin-commit-contract: unknown arm {arm}")
+
 private def runOO2Arm (arm : String) : IO UInt32 := do
   match arm with
   | "awaitLeafFirstWins" => runAwaitLeafFirstWins
@@ -1283,8 +1538,9 @@ public def main (args : List String) : IO UInt32 := do
   | "OO2" :: "recvAsyncCancelForeign" :: flag :: ack :: _ =>
       runRecvAsyncCancelForeign flag ack
   | "OO2" :: arm :: _ => runOO2Arm arm
+  | "OO3" :: arm :: _ => runOO3Arm arm
   | _ =>
-      say "ooo|usage=OO1|OO2"
+      say "ooo|usage=OO1|OO2|OO3"
       return 2
 LEAN
 }
@@ -1350,7 +1606,369 @@ finally:
 PY
 }
 
-build_driver() {
+oo4_helper_source() {
+  cat >"$tmp/OO4Contract.lean" <<'LEAN'
+module
+
+import LeanIn.Sched.Executor
+import LeanIn.Sched.LaneProvenance
+
+open LeanIn
+
+private def say (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+private def wakeOf (r : IO.Ref Nat) : BaseIO Unit := do
+  r.modify (· + 1)
+
+private def admissionWord : Sched.Executor.PinnedAdmission → String
+  | .accepted => "accepted"
+  | .refused  => "refused"
+
+private def optWord {α : Type} : Option α → String
+  | some _ => "some"
+  | none   => "none"
+
+private def read2 (r0 r1 : IO.Ref Nat) : IO (Nat × Nat) := do
+  pure (← r0.get, ← r1.get)
+
+private def read3 (r0 r1 r2 : IO.Ref Nat) : IO (Nat × Nat × Nat) := do
+  pure (← r0.get, ← r1.get, ← r2.get)
+
+private def runOO4WorkerPush : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let w0 ← IO.mkRef (0 : Nat)
+  let w1 ← IO.mkRef (0 : Nat)
+  let prev0 ← e.setWorkerWake 0 (some (wakeOf w0))
+  let prev1 ← e.setWorkerWake 1 (some (wakeOf w1))
+  let (b0, b1) ← read2 w0 w1
+  let pushAdm ← e.tryPushPinnedRaw 0 (41 : Nat)
+  let (a0, a1) ← read2 w0 w1
+  let pushTaken := optWord (← e.takePinned 0)
+  let (ownerAdm, ownerW0, ownerW1) ←
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+      let (ob0, ob1) ← read2 w0 w1
+      let adm ← e.tryPushPinnedRaw 0 (42 : Nat)
+      let (oa0, oa1) ← read2 w0 w1
+      pure (adm, oa0 - ob0, oa1 - ob1)
+  let ownerTaken := optWord (← e.takePinned 0)
+  say (s!"oz4|case=OO4|arm=workerPush|prev0={optWord prev0}|prev1={optWord prev1}" ++
+    s!"|pushAdmission={admissionWord pushAdm}|pushW0={a0 - b0}|pushW1={a1 - b1}" ++
+    s!"|pushTaken={pushTaken}|ownerAdmission={admissionWord ownerAdm}" ++
+    s!"|ownerW0={ownerW0}|ownerW1={ownerW1}|ownerTaken={ownerTaken}|done=1")
+  return 0
+
+private def runOO4WorkerCommit : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let w0 ← IO.mkRef (0 : Nat)
+  let w1 ← IO.mkRef (0 : Nat)
+  let _ ← e.setWorkerWake 0 (some (wakeOf w0))
+  let _ ← e.setWorkerWake 1 (some (wakeOf w1))
+  let os0 := e.ownerStop (e.workerId 0)
+  let reg1? ← os0.register (43 : Nat)
+  let id1 ← match reg1? with
+    | some id => pure id
+    | none => throw (IO.userError "OO4 workerCommit: foreign register returned none")
+  let (b0, b1) ← read2 w0 w1
+  let commitAdm ← os0.commitOwner id1 (43 : Nat)
+  let (a0, a1) ← read2 w0 w1
+  let commitTaken := optWord (← e.takePinned 0)
+  let (ownerAdm, ownerW0, ownerW1) ←
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+      let reg2? ← os0.register (44 : Nat)
+      let id2 ← match reg2? with
+        | some id => pure id
+        | none => throw (IO.userError "OO4 workerCommit: owner register returned none")
+      let (ob0, ob1) ← read2 w0 w1
+      let adm ← os0.commitOwner id2 (44 : Nat)
+      let (oa0, oa1) ← read2 w0 w1
+      pure (adm, oa0 - ob0, oa1 - ob1)
+  let ownerTaken := optWord (← e.takePinned 0)
+  say (s!"oz4|case=OO4|arm=workerCommit|commitAdmission={admissionWord commitAdm}" ++
+    s!"|commitW0={a0 - b0}|commitW1={a1 - b1}|commitTaken={commitTaken}" ++
+    s!"|ownerAdmission={admissionWord ownerAdm}|ownerW0={ownerW0}|ownerW1={ownerW1}" ++
+    s!"|ownerTaken={ownerTaken}|done=1")
+  return 0
+
+private def runOO4WorkerSibling : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let w0 ← IO.mkRef (0 : Nat)
+  let w1 ← IO.mkRef (0 : Nat)
+  let _ ← e.setWorkerWake 0 (some (wakeOf w0))
+  let _ ← e.setWorkerWake 1 (some (wakeOf w1))
+  let (pushAdm, pushW0, pushW1) ←
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+      let (b0, b1) ← read2 w0 w1
+      let adm ← e.tryPushPinnedRaw 1 (46 : Nat)
+      let (a0, a1) ← read2 w0 w1
+      pure (adm, a0 - b0, a1 - b1)
+  let pushTaken := optWord (← e.takePinned 1)
+  let (commitAdm, commitW0, commitW1) ←
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+      let os1 := e.ownerStop (e.workerId 1)
+      let reg? ← os1.register (47 : Nat)
+      let id ← match reg? with
+        | some id => pure id
+        | none => throw (IO.userError "OO4 workerSibling: register returned none")
+      let (b0, b1) ← read2 w0 w1
+      let adm ← os1.commitOwner id (47 : Nat)
+      let (a0, a1) ← read2 w0 w1
+      pure (adm, a0 - b0, a1 - b1)
+  let commitTaken := optWord (← e.takePinned 1)
+  say (s!"oz4|case=OO4|arm=workerSibling|pushAdmission={admissionWord pushAdm}" ++
+    s!"|pushW0={pushW0}|pushW1={pushW1}|pushTaken={pushTaken}" ++
+    s!"|commitAdmission={admissionWord commitAdm}|commitW0={commitW0}|commitW1={commitW1}" ++
+    s!"|commitTaken={commitTaken}|done=1")
+  return 0
+
+private def runOO4PollOffer : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let w0 ← IO.mkRef (0 : Nat)
+  let w1 ← IO.mkRef (0 : Nat)
+  let _ ← e.setWorkerWake 0 (some (wakeOf w0))
+  let _ ← e.setWorkerWake 1 (some (wakeOf w1))
+  let key ← e.beginOwnerPoll
+  let (b0, b1) ← read2 w0 w1
+  e.offerOwnerItem key (51 : Nat)
+  let (a0, a1) ← read2 w0 w1
+  let items ← e.endOwnerPoll key
+  let itemsCount := items.length
+  let itemsValue := match items with
+    | x :: _ => x
+    | [] => 0
+  let (sb0, sb1) ← read2 w0 w1
+  e.offerOwnerItem key (52 : Nat)
+  let (sa0, sa1) ← read2 w0 w1
+  let staleCount := (← e.snapshot).ownerPoll.length
+  say (s!"oz4|case=OO4|arm=pollOffer|offerW0={a0 - b0}|offerW1={a1 - b1}" ++
+    s!"|itemsCount={itemsCount}|itemsValue={itemsValue}" ++
+    s!"|staleW0={sa0 - sb0}|staleW1={sa1 - sb1}|staleCount={staleCount}|done=1")
+  return 0
+
+private def runOO4WorkerStop : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let w0 ← IO.mkRef (0 : Nat)
+  let w1 ← IO.mkRef (0 : Nat)
+  let _ ← e.setWorkerWake 0 (some (wakeOf w0))
+  let _ ← e.setWorkerWake 1 (some (wakeOf w1))
+  let (b0, b1) ← read2 w0 w1
+  e.stop
+  let (a0, a1) ← read2 w0 w1
+  say (s!"oz4|case=OO4|arm=workerStop|stopW0={a0 - b0}|stopW1={a1 - b1}|done=1")
+  return 0
+
+private def runOO4BothInstalled : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let w0 ← IO.mkRef (0 : Nat)
+  let w1 ← IO.mkRef (0 : Nat)
+  let c ← IO.mkRef (0 : Nat)
+  let _ ← e.setWorkerWake 0 (some (wakeOf w0))
+  let _ ← e.setWorkerWake 1 (some (wakeOf w1))
+  e.setCarrierWake (wakeOf c)
+  let (pb0, pb1, pb2) ← read3 w0 w1 c
+  let pushAdm ← e.tryPushPinnedRaw 0 (61 : Nat)
+  let (pa0, pa1, pa2) ← read3 w0 w1 c
+  let pushTaken := optWord (← e.takePinned 0)
+  let os0 := e.ownerStop (e.workerId 0)
+  let reg1? ← os0.register (62 : Nat)
+  let id1 ← match reg1? with
+    | some id => pure id
+    | none => throw (IO.userError "OO4 bothInstalled: foreign register returned none")
+  let (cb0, cb1, cb2) ← read3 w0 w1 c
+  let commitAdm ← os0.commitOwner id1 (62 : Nat)
+  let (ca0, ca1, ca2) ← read3 w0 w1 c
+  let commitTaken := optWord (← e.takePinned 0)
+  let key ← e.beginOwnerPoll
+  let (qb0, qb1, qb2) ← read3 w0 w1 c
+  e.offerOwnerItem key (63 : Nat)
+  let (qa0, qa1, qa2) ← read3 w0 w1 c
+  let pollItems := (← e.endOwnerPoll key).length
+  let (opAdm, opW0, opW1, opC) ←
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+      let (r0, r1, r2) ← read3 w0 w1 c
+      let adm ← e.tryPushPinnedRaw 0 (64 : Nat)
+      let (s0, s1, s2) ← read3 w0 w1 c
+      pure (adm, s0 - r0, s1 - r1, s2 - r2)
+  let ownerPushTaken := optWord (← e.takePinned 0)
+  let (ocAdm, ocW0, ocW1, ocC) ←
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+      let reg2? ← os0.register (65 : Nat)
+      let id2 ← match reg2? with
+        | some id => pure id
+        | none => throw (IO.userError "OO4 bothInstalled: owner register returned none")
+      let (r0, r1, r2) ← read3 w0 w1 c
+      let adm ← os0.commitOwner id2 (65 : Nat)
+      let (s0, s1, s2) ← read3 w0 w1 c
+      pure (adm, s0 - r0, s1 - r1, s2 - r2)
+  let ownerCommitTaken := optWord (← e.takePinned 0)
+  let (sb0, sb1, sb2) ← read3 w0 w1 c
+  e.stop
+  let (sa0, sa1, sa2) ← read3 w0 w1 c
+  say (s!"oz4|case=OO4|arm=bothInstalled|pushW0={pa0 - pb0}|pushW1={pa1 - pb1}" ++
+    s!"|pushC={pa2 - pb2}|pushAdmission={admissionWord pushAdm}|pushTaken={pushTaken}" ++
+    s!"|commitW0={ca0 - cb0}|commitW1={ca1 - cb1}|commitC={ca2 - cb2}" ++
+    s!"|commitAdmission={admissionWord commitAdm}|commitTaken={commitTaken}" ++
+    s!"|pollW0={qa0 - qb0}|pollW1={qa1 - qb1}|pollC={qa2 - qb2}|pollItems={pollItems}" ++
+    s!"|ownerPushW0={opW0}|ownerPushW1={opW1}|ownerPushC={opC}" ++
+    s!"|ownerPushAdmission={admissionWord opAdm}|ownerPushTaken={ownerPushTaken}" ++
+    s!"|ownerCommitW0={ocW0}|ownerCommitW1={ocW1}|ownerCommitC={ocC}" ++
+    s!"|ownerCommitAdmission={admissionWord ocAdm}|ownerCommitTaken={ownerCommitTaken}" ++
+    s!"|stopW0={sa0 - sb0}|stopW1={sa1 - sb1}|stopC={sa2 - sb2}|done=1")
+  return 0
+
+private def runOO4FallbackOnly : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let c ← IO.mkRef (0 : Nat)
+  e.setCarrierWake (wakeOf c)
+  let pb ← c.get
+  let pushAdm ← e.tryPushPinnedRaw 0 (71 : Nat)
+  let pa ← c.get
+  let pushTaken := optWord (← e.takePinned 0)
+  let os0 := e.ownerStop (e.workerId 0)
+  let reg1? ← os0.register (72 : Nat)
+  let id1 ← match reg1? with
+    | some id => pure id
+    | none => throw (IO.userError "OO4 fallbackOnly: foreign register returned none")
+  let cb ← c.get
+  let commitAdm ← os0.commitOwner id1 (72 : Nat)
+  let ca ← c.get
+  let commitTaken := optWord (← e.takePinned 0)
+  let key ← e.beginOwnerPoll
+  let qb ← c.get
+  e.offerOwnerItem key (73 : Nat)
+  let qa ← c.get
+  let pollItems := (← e.endOwnerPoll key).length
+  let (opAdm, opC) ←
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+      let rb ← c.get
+      let adm ← e.tryPushPinnedRaw 0 (74 : Nat)
+      let ra ← c.get
+      pure (adm, ra - rb)
+  let ownerPushTaken := optWord (← e.takePinned 0)
+  let (ocAdm, ocC) ←
+    LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
+      let reg2? ← os0.register (75 : Nat)
+      let id2 ← match reg2? with
+        | some id => pure id
+        | none => throw (IO.userError "OO4 fallbackOnly: owner register returned none")
+      let rb ← c.get
+      let adm ← os0.commitOwner id2 (75 : Nat)
+      let ra ← c.get
+      pure (adm, ra - rb)
+  let ownerCommitTaken := optWord (← e.takePinned 0)
+  let sb ← c.get
+  e.stop
+  let sa ← c.get
+  say (s!"oz4|case=OO4|arm=fallbackOnly|pushC={pa - pb}" ++
+    s!"|pushAdmission={admissionWord pushAdm}|pushTaken={pushTaken}" ++
+    s!"|commitC={ca - cb}|commitAdmission={admissionWord commitAdm}" ++
+    s!"|commitTaken={commitTaken}|pollC={qa - qb}|pollItems={pollItems}" ++
+    s!"|ownerPushC={opC}|ownerPushAdmission={admissionWord opAdm}" ++
+    s!"|ownerPushTaken={ownerPushTaken}|ownerCommitC={ocC}" ++
+    s!"|ownerCommitAdmission={admissionWord ocAdm}|ownerCommitTaken={ownerCommitTaken}" ++
+    s!"|stopC={sa - sb}|done=1")
+  return 0
+
+private def runOO4SeamSetReturn : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let a ← IO.mkRef (0 : Nat)
+  let b ← IO.mkRef (0 : Nat)
+  let prev0 ← e.setWorkerWake 0 (some (wakeOf a))
+  let prev2 ← e.setWorkerWake 2 (some (wakeOf b))
+  let (ab0, bb0) ← read2 a b
+  match prev2 with
+  | some wake => wake
+  | none => pure ()
+  let (ab1, bb1) ← read2 a b
+  let aAfterPrev2 := ab1 - ab0
+  let bAfterPrev2 := bb1 - bb0
+  let (pb0, pbb0) ← read2 a b
+  let pushAdm ← e.tryPushPinnedRaw 0 (44 : Nat)
+  let (pb1, pbb1) ← read2 a b
+  let pushA := pb1 - pb0
+  let pushB := pbb1 - pbb0
+  let pushTaken := optWord (← e.takePinned 0)
+  let prevClear ← e.setWorkerWake 0 none
+  let (cb0, cbb0) ← read2 a b
+  match prevClear with
+  | some wake => wake
+  | none => pure ()
+  let (cb1, cbb1) ← read2 a b
+  let clearB := cbb1 - cbb0
+  let (qb0, qbb0) ← read2 a b
+  let push2Adm ← e.tryPushPinnedRaw 0 (45 : Nat)
+  let (qb1, qbb1) ← read2 a b
+  let push2A := qb1 - qb0
+  let push2B := qbb1 - qbb0
+  let push2Taken := optWord (← e.takePinned 0)
+  say (s!"oz4|case=OO4|arm=seamSetReturn|prev0={optWord prev0}|prev2={optWord prev2}" ++
+    s!"|prevClear={optWord prevClear}|aAfterPrev2={aAfterPrev2}" ++
+    s!"|bAfterPrev2={bAfterPrev2}|pushA={pushA}|pushB={pushB}" ++
+    s!"|pushAdmission={admissionWord pushAdm}|pushTaken={pushTaken}" ++
+    s!"|clearB={clearB}|push2A={push2A}|push2B={push2B}" ++
+    s!"|push2Admission={admissionWord push2Adm}|push2Taken={push2Taken}|done=1")
+  return 0
+
+private def runOO4WakeLanesDirect : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 2
+  let w0 ← IO.mkRef (0 : Nat)
+  let w1 ← IO.mkRef (0 : Nat)
+  let prev0 ← e.setWorkerWake 0 (some (wakeOf w0))
+  let prev1 ← e.setWorkerWake 1 (some (wakeOf w1))
+  let (f0b, f1b) ← read2 w0 w1
+  e.wakeOwnerLanes
+  let (f0a, f1a) ← read2 w0 w1
+  let firstW0 := f0a - f0b
+  let firstW1 := f1a - f1b
+  let prev1Clear ← e.setWorkerWake 1 none
+  let (s0b, s1b) ← read2 w0 w1
+  e.wakeOwnerLanes
+  let (s0a, s1a) ← read2 w0 w1
+  let secondW0 := s0a - s0b
+  let secondW1 := s1a - s1b
+  let (pb0, pb1) ← read2 w0 w1
+  match prev1Clear with
+  | some wake => wake
+  | none => pure ()
+  let (pa0, pa1) ← read2 w0 w1
+  let prevW1 := pa1 - pb1
+  let prev0Clear ← e.setWorkerWake 0 none
+  let (t0b, t1b) ← read2 w0 w1
+  e.wakeOwnerLanes
+  let (t0a, t1a) ← read2 w0 w1
+  let thirdW0 := t0a - t0b
+  let thirdW1 := t1a - t1b
+  say (s!"oz4|case=OO4|arm=wakeLanesDirect|prev0={optWord prev0}" ++
+    s!"|prev1={optWord prev1}|prev1Clear={optWord prev1Clear}" ++
+    s!"|firstW0={firstW0}|firstW1={firstW1}|secondW0={secondW0}|secondW1={secondW1}" ++
+    s!"|prevW1={prevW1}|thirdW0={thirdW0}|thirdW1={thirdW1}" ++
+    s!"|prev0Clear={optWord prev0Clear}|done=1")
+  return 0
+
+private def runOO4Arm (arm : String) : IO UInt32 := do
+  match arm with
+  | "workerPush" => runOO4WorkerPush
+  | "workerCommit" => runOO4WorkerCommit
+  | "workerSibling" => runOO4WorkerSibling
+  | "pollOffer" => runOO4PollOffer
+  | "workerStop" => runOO4WorkerStop
+  | "bothInstalled" => runOO4BothInstalled
+  | "fallbackOnly" => runOO4FallbackOnly
+  | "seamSetReturn" => runOO4SeamSetReturn
+  | "wakeLanesDirect" => runOO4WakeLanesDirect
+  | _ => throw (IO.userError s!"owner-origin-commit-contract: unknown OO4 arm {arm}")
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "OO4" :: arm :: _ => runOO4Arm arm
+  | _ =>
+      say "ooo|usage=OO4"
+      return 2
+LEAN
+}
+
+prepare_link_rsp() {
   local rsp="$repo_root/.lake/build/bin/controls.rsp"
   local link="$tmp/link.rsp" obj name
   bounded_build lake build controls >"$tmp/build.log" 2>&1 ||
@@ -1360,7 +1978,7 @@ build_driver() {
   grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$rsp" >"$link" ||
     setup_error "could not read the link response file: $rsp"
   for name in Runtime/Basic Runtime/Io Runtime/Multi Runtime/VM Runtime/Leaf Runtime/Clock \
-    Runtime/Time Task/Basic Task/Send Task/Error Sched/Basic Sched/Executor; do
+    Runtime/Time Task/Basic Task/Send Task/Error Sched/Basic Sched/Executor Sched/LaneProvenance; do
     if ! grep -q "LeanIn/$name\.c\.o\.export" "$link"; then
       obj="$repo_root/.lake/build/ir/LeanIn/$name.c.o.export"
       [ -f "$obj" ] ||
@@ -1368,17 +1986,42 @@ build_driver() {
       printf '"%s"\n' "$obj" >>"$link"
     fi
   done
+}
+
+build_driver() {
+  prepare_link_rsp
   helper_source
   peer_source
   bounded_build lake env lean --stdin -c "$tmp/OwnerOriginContract.c" \
     <"$tmp/OwnerOriginContract.lean" >"$tmp/lean.log" 2>&1 ||
     setup_error "the scenario caller did not compile" "$(tail -n 60 "$tmp/lean.log")"
   [ -s "$tmp/OwnerOriginContract.c" ] || setup_error "the scenario caller produced no C output"
-  bounded_build lake env leanc -o "$tmp/ownerOrigin" "$tmp/OwnerOriginContract.c" "@$link" \
+  bounded_build lake env leanc -o "$tmp/ownerOrigin" "$tmp/OwnerOriginContract.c" "@$tmp/link.rsp" \
     >"$tmp/link.log" 2>&1 ||
     setup_error "the scenario caller did not link" "$(tail -n 40 "$tmp/link.log")"
   [ -x "$tmp/ownerOrigin" ] || setup_error "the scenario caller was not produced"
   driver="$tmp/ownerOrigin"
+}
+
+build_oo4_driver() {
+  prepare_link_rsp
+  oo4_helper_source
+  if ! bounded_build lake env lean --stdin -c "$tmp/OO4Contract.c" \
+      <"$tmp/OO4Contract.lean" >"$tmp/oo4-lean.log" 2>&1; then
+    if grep -Eq 'setWorkerWake|wakeOwnerLanes|wakeOwnerLanesMatches' "$tmp/oo4-lean.log"; then
+      setup_error "the OO4 caller did not compile: the additive per-worker wake seam (Executor.setWorkerWake / Executor.wakeOwnerLanes) is absent from this tree; use OO4-base for the base observation" \
+        "$(tail -n 40 "$tmp/oo4-lean.log")"
+    else
+      setup_error "the OO4 caller did not compile (run OO4-base for a tree without the additive per-worker wake seam)" \
+        "$(tail -n 60 "$tmp/oo4-lean.log")"
+    fi
+  fi
+  [ -s "$tmp/OO4Contract.c" ] || setup_error "the OO4 caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/ownerOriginOO4" "$tmp/OO4Contract.c" "@$tmp/link.rsp" \
+    >"$tmp/oo4-link.log" 2>&1 ||
+    setup_error "the OO4 caller did not link" "$(tail -n 40 "$tmp/oo4-link.log")"
+  [ -x "$tmp/ownerOriginOO4" ] || setup_error "the OO4 caller was not produced"
+  driver="$tmp/ownerOriginOO4"
 }
 
 wait_for_line() {
@@ -1535,6 +2178,45 @@ capture_driver() {
   [ "$(field "$peer_report" mode)" = "$base_mode" ] ||
     setup_error "$tag: the peer reported mode [$(field "$peer_report" mode)], expected [$base_mode]" \
       "peer report: [$peer_report]"
+}
+
+capture_bare_driver() {
+  local tag="$1" prefix="$2"
+  shift 2
+  local log="$tmp/$tag.log" err="$tmp/$tag.err"
+  : >"$log"
+  : >"$err"
+  timeout -k 5 "$watchdog" env \
+    LD_LIBRARY_PATH="$repo_root/.lake/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    "$driver" "$@" >"$log" 2>"$err" &
+  driver_pid=$!
+  local drc=0
+  wait "$driver_pid"
+  drc=$?
+  driver_pid=""
+  [ "$drc" -ne 124 ] ||
+    setup_error "$tag: the caller did not finish within ${watchdog}s" \
+      "output: $(head -n 8 "$log" | tr '\n' ' ')" "stderr: $(tail -n 10 "$err" | tr '\n' ' ')"
+  [ "$drc" -eq 0 ] ||
+    setup_error "$tag: the caller exited $drc" \
+      "output: $(tail -n 10 "$log" | tr '\n' ' ')" "stderr: $(tail -n 10 "$err" | tr '\n' ' ')"
+  [ ! -s "$err" ] ||
+    setup_error "$tag: the caller wrote to stderr" "$(tail -n 10 "$err" | tr '\n' ' ')"
+  local -a records=()
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    if printf '%s\n' "$line" | grep -Eq "$prefix"; then
+      records+=("$line")
+    else
+      setup_error "$tag: unrecognized caller output line" "line: [$line]"
+    fi
+  done <"$log"
+  [ "${#records[@]}" -eq 1 ] ||
+    setup_error "$tag: expected exactly one record, found ${#records[@]}" \
+      "output: $(tail -n 8 "$log" | tr '\n' ' ')"
+  arm_record="${records[0]}"
+  peer_report=""
 }
 
 assert_eq() {
@@ -1841,9 +2523,446 @@ run_oo2() {
   printf 'owner-origin-commit-contract|OO2|arms=18|ok=1\n'
 }
 
-build_driver
+check_oo3_arm() {
+  local arm="$1" rec="$2" peer="$3"
+  local -a specs=("=oz3" "=case=OO3" "=arm=$arm")
+  case "$arm" in
+    foreignPush | ownerPostStop | foreignPostStop | ownerPush)
+      specs+=("tid:nat" "admission:word:accepted|refused" "wakeDelta:nat" \
+        "broadcastDelta:nat" "taken:word:some|none" "takenValue:nat" \
+        "takenAgain:word:some|none")
+      ;;
+    ownerSibling)
+      specs+=("tid:nat" "admission:word:accepted|refused" "wakeDelta:nat" \
+        "broadcastDelta:nat" "taken:word:some|none" "takenValue:nat" \
+        "takenAgain:word:some|none" "lane0Taken:word:some|none")
+      ;;
+    ownerRawRead)
+      specs+=("ownerTid:nat" "contTid:nat" "wakeDelta:nat" \
+        "result:word:ok|data|deadline|cancelled|eof|error" \
+        "bytesLen:nat" "bytesHex:hex" "count:nat")
+      ;;
+    foreignRawTimer)
+      specs+=("fireTid:nat" "ownerTid:nat" "contTid:nat" "wakeDelta:nat" \
+        "result:word:ok|data|deadline|cancelled|eof|error" "count:nat")
+      ;;
+  esac
+  specs+=("=done=1")
+  strict_record "$rec" "${specs[@]}"
+
+  case "$arm" in
+    foreignPush)
+      assert_eq "$arm" "$rec" admission accepted "the foreign push was not accepted"
+      assert_eq "$arm" "$rec" wakeDelta 1 "the foreign push did not run the installed wake once"
+      assert_eq "$arm" "$rec" broadcastDelta 0 "the foreign push counted a broadcast with no parked waiter"
+      assert_eq "$arm" "$rec" taken some "the foreign push did not place the item on the lane"
+      assert_eq "$arm" "$rec" takenValue 32 "the foreign push item was not 32"
+      assert_eq "$arm" "$rec" takenAgain none "the foreign push placed a second item"
+      ;;
+    ownerSibling)
+      assert_eq "$arm" "$rec" admission accepted "the sibling push was not accepted"
+      assert_eq "$arm" "$rec" wakeDelta 1 "the sibling push did not run the installed wake once"
+      assert_eq "$arm" "$rec" broadcastDelta 0 "the sibling push counted a broadcast with no parked waiter"
+      assert_eq "$arm" "$rec" taken some "the sibling push did not place the item on worker 1's lane"
+      assert_eq "$arm" "$rec" takenValue 35 "the sibling push item was not 35"
+      assert_eq "$arm" "$rec" takenAgain none "the sibling push placed a second item on worker 1's lane"
+      assert_eq "$arm" "$rec" lane0Taken none "the sibling push placed an item on worker 0's lane"
+      ;;
+    ownerPostStop | foreignPostStop)
+      assert_eq "$arm" "$rec" admission refused "the post-stop push was not refused"
+      assert_eq "$arm" "$rec" wakeDelta 0 "the refused post-stop push ran the installed wake"
+      assert_eq "$arm" "$rec" broadcastDelta 0 "the refused post-stop push counted a broadcast"
+      assert_eq "$arm" "$rec" taken none "the refused post-stop push appended an item"
+      assert_eq "$arm" "$rec" takenValue 0 "the refused post-stop push reported a taken value"
+      assert_eq "$arm" "$rec" takenAgain none "the refused post-stop push appended a second item"
+      ;;
+    ownerRawRead)
+      assert_field_eq_field "$arm" "$rec" contTid ownerTid \
+        "the raw receive continuation did not run on the owner lane"
+      assert_eq "$arm" "$rec" wakeDelta 0 "the owner raw receive ran the installed carrier wake"
+      assert_eq "$arm" "$rec" result data "the owner raw receive result was not data"
+      assert_eq "$arm" "$rec" bytesLen 4 "the owner raw receive byte length was not 4"
+      assert_eq "$arm" "$rec" bytesHex 6f7a3231 "the owner raw receive bytes did not match the peer send"
+      assert_eq "$arm" "$rec" count 1 "the owner raw receive settled more than once"
+      assert_eq "$arm" "$peer" sentHex 6f7a3231 "the peer did not send the fixed owner raw read bytes"
+      assert_eq "$arm" "$peer" sentLen 4 "the peer send length was not 4"
+      ;;
+    foreignRawTimer)
+      assert_ne "$arm" "$rec" fireTid ownerTid "the timer fire did not run on an unregistered thread"
+      assert_field_eq_field "$arm" "$rec" contTid ownerTid \
+        "the timer continuation did not run on the owner lane"
+      assert_eq "$arm" "$rec" wakeDelta 1 "the foreign timer completion did not run the installed wake once"
+      assert_eq "$arm" "$rec" result deadline "the timer outcome was not deadline"
+      assert_eq "$arm" "$rec" count 1 "the timer continuation did not run exactly once"
+      ;;
+    ownerPush)
+      assert_eq "$arm" "$rec" admission accepted "the owner-lane push was not accepted"
+      assert_eq "$arm" "$rec" wakeDelta 0 "the owner-lane push ran the installed wake"
+      assert_eq "$arm" "$rec" broadcastDelta 0 "the owner-lane push counted a broadcast with no parked waiter"
+      assert_eq "$arm" "$rec" taken some "the owner-lane push did not place the item on the lane"
+      assert_eq "$arm" "$rec" takenValue 31 "the owner-lane push item was not 31"
+      assert_eq "$arm" "$rec" takenAgain none "the owner-lane push placed a second item"
+      ;;
+  esac
+}
+
+run_oo3() {
+  local -a arms=(
+    foreignPush ownerSibling ownerPostStop foreignPostStop ownerRawRead foreignRawTimer ownerPush
+  )
+  local arm
+  for arm in "${arms[@]}"; do
+    case "$arm" in
+      ownerRawRead)
+        capture_driver "$arm" "^oz3\|case=OO3\|arm=$arm\|" "send:6f7a3231" "" "" OO3 "$arm"
+        check_oo3_arm "$arm" "$arm_record" "$peer_report"
+        ;;
+      foreignRawTimer)
+        capture_driver "$arm" "^oz3\|case=OO3\|arm=$arm\|" "hold" "" "" OO3 "$arm"
+        check_oo3_arm "$arm" "$arm_record" "$peer_report"
+        ;;
+      *)
+        capture_bare_driver "$arm" "^oz3\|case=OO3\|arm=$arm\|" OO3 "$arm"
+        check_oo3_arm "$arm" "$arm_record" ""
+        ;;
+    esac
+  done
+  printf 'owner-origin-commit-contract|OO3|arms=7|ok=1\n'
+}
+
+check_oo4_arm() {
+  local arm="$1" rec="$2"
+  local -a specs=("=oz4" "=case=OO4" "=arm=$arm")
+  local wprev="word:none|some"
+  local wadm="word:accepted|refused"
+  local wtaken="word:some|none"
+  case "$arm" in
+    workerPush)
+      specs+=("prev0:$wprev" "prev1:$wprev" "pushAdmission:$wadm" "pushW0:nat" \
+        "pushW1:nat" "pushTaken:$wtaken" "ownerAdmission:$wadm" "ownerW0:nat" \
+        "ownerW1:nat" "ownerTaken:$wtaken")
+      ;;
+    workerCommit)
+      specs+=("commitAdmission:$wadm" "commitW0:nat" "commitW1:nat" \
+        "commitTaken:$wtaken" "ownerAdmission:$wadm" "ownerW0:nat" \
+        "ownerW1:nat" "ownerTaken:$wtaken")
+      ;;
+    workerSibling)
+      specs+=("pushAdmission:$wadm" "pushW0:nat" "pushW1:nat" "pushTaken:$wtaken" \
+        "commitAdmission:$wadm" "commitW0:nat" "commitW1:nat" "commitTaken:$wtaken")
+      ;;
+    pollOffer)
+      specs+=("offerW0:nat" "offerW1:nat" "itemsCount:nat" "itemsValue:nat" \
+        "staleW0:nat" "staleW1:nat" "staleCount:nat")
+      ;;
+    workerStop)
+      specs+=("stopW0:nat" "stopW1:nat")
+      ;;
+    bothInstalled)
+      specs+=("pushW0:nat" "pushW1:nat" "pushC:nat" "pushAdmission:$wadm" \
+        "pushTaken:$wtaken" "commitW0:nat" "commitW1:nat" "commitC:nat" \
+        "commitAdmission:$wadm" "commitTaken:$wtaken" "pollW0:nat" "pollW1:nat" \
+        "pollC:nat" "pollItems:nat" "ownerPushW0:nat" "ownerPushW1:nat" \
+        "ownerPushC:nat" "ownerPushAdmission:$wadm" "ownerPushTaken:$wtaken" \
+        "ownerCommitW0:nat" "ownerCommitW1:nat" "ownerCommitC:nat" \
+        "ownerCommitAdmission:$wadm" "ownerCommitTaken:$wtaken" "stopW0:nat" \
+        "stopW1:nat" "stopC:nat")
+      ;;
+    fallbackOnly)
+      specs+=("pushC:nat" "pushAdmission:$wadm" "pushTaken:$wtaken" "commitC:nat" \
+        "commitAdmission:$wadm" "commitTaken:$wtaken" "pollC:nat" "pollItems:nat" \
+        "ownerPushC:nat" "ownerPushAdmission:$wadm" "ownerPushTaken:$wtaken" \
+        "ownerCommitC:nat" "ownerCommitAdmission:$wadm" "ownerCommitTaken:$wtaken" \
+        "stopC:nat")
+      ;;
+    seamSetReturn)
+      specs+=("prev0:$wprev" "prev2:$wprev" "prevClear:$wprev" "aAfterPrev2:nat" \
+        "bAfterPrev2:nat" "pushA:nat" "pushB:nat" "pushAdmission:$wadm" \
+        "pushTaken:$wtaken" "clearB:nat" "push2A:nat" "push2B:nat" \
+        "push2Admission:$wadm" "push2Taken:$wtaken")
+      ;;
+    wakeLanesDirect)
+      specs+=("prev0:$wprev" "prev1:$wprev" "prev1Clear:$wprev" "firstW0:nat" \
+        "firstW1:nat" "secondW0:nat" "secondW1:nat" "prevW1:nat" \
+        "thirdW0:nat" "thirdW1:nat" "prev0Clear:$wprev")
+      ;;
+  esac
+  specs+=("=done=1")
+  strict_record "$rec" "${specs[@]}"
+
+  case "$arm" in
+    workerPush)
+      assert_eq "$arm" "$rec" prev0 none "the first worker wake slot was not initially empty"
+      assert_eq "$arm" "$rec" prev1 none "the second worker wake slot was not initially empty"
+      assert_eq "$arm" "$rec" pushAdmission accepted "the foreign worker-0 push was not accepted"
+      assert_eq "$arm" "$rec" pushW0 1 "the foreign worker-0 push did not run worker 0's wake once"
+      assert_eq "$arm" "$rec" pushW1 0 "the foreign worker-0 push ran worker 1's wake"
+      assert_eq "$arm" "$rec" pushTaken some "the foreign worker-0 push did not enqueue the item"
+      assert_eq "$arm" "$rec" ownerAdmission accepted "the owner worker-0 push was not accepted"
+      assert_eq "$arm" "$rec" ownerW0 0 "the owner worker-0 push ran worker 0's wake"
+      assert_eq "$arm" "$rec" ownerW1 0 "the owner worker-0 push ran worker 1's wake"
+      assert_eq "$arm" "$rec" ownerTaken some "the owner worker-0 push did not enqueue the item"
+      ;;
+    workerCommit)
+      assert_eq "$arm" "$rec" commitAdmission accepted "the foreign worker-0 commit was not accepted"
+      assert_eq "$arm" "$rec" commitW0 1 "the foreign worker-0 commit did not run worker 0's wake once"
+      assert_eq "$arm" "$rec" commitW1 0 "the foreign worker-0 commit ran worker 1's wake"
+      assert_eq "$arm" "$rec" commitTaken some "the foreign worker-0 commit did not enqueue the item"
+      assert_eq "$arm" "$rec" ownerAdmission accepted "the owner worker-0 commit was not accepted"
+      assert_eq "$arm" "$rec" ownerW0 0 "the owner worker-0 commit ran worker 0's wake"
+      assert_eq "$arm" "$rec" ownerW1 0 "the owner worker-0 commit ran worker 1's wake"
+      assert_eq "$arm" "$rec" ownerTaken some "the owner worker-0 commit did not enqueue the item"
+      ;;
+    workerSibling)
+      assert_eq "$arm" "$rec" pushAdmission accepted "the lane-0 push to worker 1 was not accepted"
+      assert_eq "$arm" "$rec" pushW0 0 "the lane-0 push to worker 1 ran worker 0's wake"
+      assert_eq "$arm" "$rec" pushW1 1 "the lane-0 push to worker 1 did not run worker 1's wake once"
+      assert_eq "$arm" "$rec" pushTaken some "the lane-0 push to worker 1 did not enqueue the item"
+      assert_eq "$arm" "$rec" commitAdmission accepted "the lane-0 commit to worker 1 was not accepted"
+      assert_eq "$arm" "$rec" commitW0 0 "the lane-0 commit to worker 1 ran worker 0's wake"
+      assert_eq "$arm" "$rec" commitW1 1 "the lane-0 commit to worker 1 did not run worker 1's wake once"
+      assert_eq "$arm" "$rec" commitTaken some "the lane-0 commit to worker 1 did not enqueue the item"
+      ;;
+    pollOffer)
+      assert_eq "$arm" "$rec" offerW0 1 "the live owner-poll offer did not run worker 0's wake once"
+      assert_eq "$arm" "$rec" offerW1 0 "the live owner-poll offer ran worker 1's wake"
+      assert_eq "$arm" "$rec" itemsCount 1 "the live owner-poll session returned the wrong item count"
+      assert_eq "$arm" "$rec" itemsValue 51 "the live owner-poll session returned the wrong item"
+      assert_eq "$arm" "$rec" staleW0 0 "the stale owner-poll offer ran worker 0's wake"
+      assert_eq "$arm" "$rec" staleW1 0 "the stale owner-poll offer ran worker 1's wake"
+      assert_eq "$arm" "$rec" staleCount 0 "the stale owner-poll offer left a pending item"
+      ;;
+    workerStop)
+      assert_eq "$arm" "$rec" stopW0 1 "stop did not run worker 0's wake once"
+      assert_eq "$arm" "$rec" stopW1 1 "stop did not run worker 1's wake once"
+      ;;
+    bothInstalled)
+      assert_eq "$arm" "$rec" pushW0 1 "the foreign push did not run worker 0's wake once"
+      assert_eq "$arm" "$rec" pushW1 0 "the foreign push ran worker 1's wake"
+      assert_eq "$arm" "$rec" pushC 1 "the foreign push did not run the carrier wake once"
+      assert_eq "$arm" "$rec" pushAdmission accepted "the foreign push was not accepted"
+      assert_eq "$arm" "$rec" pushTaken some "the foreign push did not enqueue the item"
+      assert_eq "$arm" "$rec" commitW0 1 "the foreign commit did not run worker 0's wake once"
+      assert_eq "$arm" "$rec" commitW1 0 "the foreign commit ran worker 1's wake"
+      assert_eq "$arm" "$rec" commitC 1 "the foreign commit did not run the carrier wake once"
+      assert_eq "$arm" "$rec" commitAdmission accepted "the foreign commit was not accepted"
+      assert_eq "$arm" "$rec" commitTaken some "the foreign commit did not enqueue the item"
+      assert_eq "$arm" "$rec" pollW0 1 "the owner-poll offer did not run worker 0's wake once"
+      assert_eq "$arm" "$rec" pollW1 0 "the owner-poll offer ran worker 1's wake"
+      assert_eq "$arm" "$rec" pollC 1 "the owner-poll offer did not run the carrier wake once"
+      assert_eq "$arm" "$rec" pollItems 1 "the owner-poll session did not return its item"
+      assert_eq "$arm" "$rec" ownerPushW0 0 "the owner push ran worker 0's wake"
+      assert_eq "$arm" "$rec" ownerPushW1 0 "the owner push ran worker 1's wake"
+      assert_eq "$arm" "$rec" ownerPushC 0 "the owner push ran the carrier wake"
+      assert_eq "$arm" "$rec" ownerPushAdmission accepted "the owner push was not accepted"
+      assert_eq "$arm" "$rec" ownerPushTaken some "the owner push did not enqueue the item"
+      assert_eq "$arm" "$rec" ownerCommitW0 0 "the owner commit ran worker 0's wake"
+      assert_eq "$arm" "$rec" ownerCommitW1 0 "the owner commit ran worker 1's wake"
+      assert_eq "$arm" "$rec" ownerCommitC 0 "the owner commit ran the carrier wake"
+      assert_eq "$arm" "$rec" ownerCommitAdmission accepted "the owner commit was not accepted"
+      assert_eq "$arm" "$rec" ownerCommitTaken some "the owner commit did not enqueue the item"
+      assert_eq "$arm" "$rec" stopW0 1 "stop did not run worker 0's wake once"
+      assert_eq "$arm" "$rec" stopW1 1 "stop did not run worker 1's wake once"
+      assert_eq "$arm" "$rec" stopC 1 "stop did not run the carrier wake once"
+      ;;
+    fallbackOnly)
+      assert_eq "$arm" "$rec" pushC 1 "the foreign push did not run the carrier wake once"
+      assert_eq "$arm" "$rec" pushAdmission accepted "the foreign push was not accepted"
+      assert_eq "$arm" "$rec" pushTaken some "the foreign push did not enqueue the item"
+      assert_eq "$arm" "$rec" commitC 1 "the foreign commit did not run the carrier wake once"
+      assert_eq "$arm" "$rec" commitAdmission accepted "the foreign commit was not accepted"
+      assert_eq "$arm" "$rec" commitTaken some "the foreign commit did not enqueue the item"
+      assert_eq "$arm" "$rec" pollC 1 "the owner-poll offer did not run the carrier wake once"
+      assert_eq "$arm" "$rec" pollItems 1 "the owner-poll session did not return its item"
+      assert_eq "$arm" "$rec" ownerPushC 0 "the owner push ran the carrier wake"
+      assert_eq "$arm" "$rec" ownerPushAdmission accepted "the owner push was not accepted"
+      assert_eq "$arm" "$rec" ownerPushTaken some "the owner push did not enqueue the item"
+      assert_eq "$arm" "$rec" ownerCommitC 0 "the owner commit ran the carrier wake"
+      assert_eq "$arm" "$rec" ownerCommitAdmission accepted "the owner commit was not accepted"
+      assert_eq "$arm" "$rec" ownerCommitTaken some "the owner commit did not enqueue the item"
+      assert_eq "$arm" "$rec" stopC 1 "stop did not run the carrier wake once"
+      ;;
+    seamSetReturn)
+      assert_eq "$arm" "$rec" prev0 none "the first setWorkerWake returned a previous wake"
+      assert_eq "$arm" "$rec" prev2 some "the index-2 setWorkerWake did not return the aliased slot wake"
+      assert_eq "$arm" "$rec" prevClear some "the clearing setWorkerWake did not return the previous wake"
+      assert_eq "$arm" "$rec" aAfterPrev2 1 "invoking the returned wake did not run wake a once"
+      assert_eq "$arm" "$rec" bAfterPrev2 0 "invoking the returned wake ran wake b"
+      assert_eq "$arm" "$rec" pushA 0 "the foreign push ran the replaced wake a"
+      assert_eq "$arm" "$rec" pushB 1 "the foreign push did not run the aliased wake b once"
+      assert_eq "$arm" "$rec" pushAdmission accepted "the foreign push was not accepted"
+      assert_eq "$arm" "$rec" pushTaken some "the foreign push did not enqueue the item"
+      assert_eq "$arm" "$rec" clearB 1 "invoking the cleared wake did not run wake b once"
+      assert_eq "$arm" "$rec" push2A 0 "the cleared-slot push ran wake a"
+      assert_eq "$arm" "$rec" push2B 0 "the cleared-slot push ran wake b"
+      assert_eq "$arm" "$rec" push2Admission accepted "the cleared-slot push was not accepted"
+      assert_eq "$arm" "$rec" push2Taken some "the cleared-slot push did not enqueue the item"
+      ;;
+    wakeLanesDirect)
+      assert_eq "$arm" "$rec" prev0 none "the first worker wake slot was not initially empty"
+      assert_eq "$arm" "$rec" prev1 none "the second worker wake slot was not initially empty"
+      assert_eq "$arm" "$rec" prev1Clear some "clearing worker 1's wake did not return the previous wake"
+      assert_eq "$arm" "$rec" firstW0 1 "wakeOwnerLanes did not run worker 0's wake once"
+      assert_eq "$arm" "$rec" firstW1 1 "wakeOwnerLanes did not run worker 1's wake once"
+      assert_eq "$arm" "$rec" secondW0 1 "wakeOwnerLanes did not run worker 0's wake once after clearing worker 1"
+      assert_eq "$arm" "$rec" secondW1 0 "wakeOwnerLanes ran the cleared worker 1 wake"
+      assert_eq "$arm" "$rec" prevW1 1 "invoking the returned worker 1 wake did not run it once"
+      assert_eq "$arm" "$rec" thirdW0 0 "wakeOwnerLanes ran the cleared worker 0 wake"
+      assert_eq "$arm" "$rec" thirdW1 0 "wakeOwnerLanes ran the cleared worker 1 wake"
+      assert_eq "$arm" "$rec" prev0Clear some "clearing worker 0's wake did not return the previous wake"
+      ;;
+  esac
+}
+
+run_oo4() {
+  local -a arms=(
+    workerPush workerCommit workerSibling pollOffer workerStop
+    bothInstalled fallbackOnly seamSetReturn wakeLanesDirect
+  )
+  local arm
+  for arm in "${arms[@]}"; do
+    capture_bare_driver "$arm" "^oz4\|case=OO4\|arm=$arm\|" OO4 "$arm"
+    check_oo4_arm "$arm" "$arm_record"
+  done
+  printf 'owner-origin-commit-contract|OO4|arms=9|ok=1\n'
+}
+
+count_leanin_matches() {
+  local tree="$1" pattern="$2"
+  grep -rE --include='*.lean' "\\b${pattern}\\b" "$tree/LeanIn" 2>/dev/null | wc -l | tr -d ' '
+}
+
+run_oo4_base() {
+  git -C "$repo_root" cat-file -e "${base_commit}^{commit}" 2>/dev/null ||
+    setup_error "base commit $base_commit is not available in this checkout"
+  local base_tree="$tmp/base-tree"
+  mkdir -p "$base_tree/tests" &&
+    git -C "$repo_root" archive "$base_commit" | tar -x -C "$base_tree" ||
+    setup_error "could not extract the isolated base tree at $base_commit"
+  cp "$repo_root/tests/owner-origin-commit-contract.sh" \
+    "$base_tree/tests/owner-origin-commit-contract.sh" ||
+    setup_error "could not copy the contract script into the isolated base tree"
+  cp "$repo_root/tests/owner-origin-commit-contract.md" \
+    "$base_tree/tests/owner-origin-commit-contract.md" ||
+    setup_error "could not copy the contract page into the isolated base tree"
+  mkdir -p "$base_tree/.lake/packages" ||
+    setup_error "cannot create the isolated base package directory"
+  (cd "$base_tree" && bounded_build lake build controls) \
+    >"$tmp/oo4-base-build.log" 2>&1 ||
+    setup_error "the controls executable did not build in the isolated base tree" \
+      "$(tail -n 40 "$tmp/oo4-base-build.log")"
+
+  local absence_rc=0
+  cat >"$tmp/oo4-base-absence.lean" <<'LEAN'
+module
+
+import LeanIn.Sched.Executor
+
+#check LeanIn.Sched.Executor.setWorkerWake
+#check LeanIn.Sched.Executor.wakeOwnerLanes
+LEAN
+  (cd "$base_tree" && bounded_build lake env lean --stdin -c "$tmp/oo4-base-absence.c" \
+    <"$tmp/oo4-base-absence.lean" >"$tmp/oo4-base-absence.log" 2>&1) || absence_rc=$?
+  [ "$absence_rc" -ne 124 ] ||
+    setup_error "the absence compile probe did not finish before the build watchdog"
+  [ "$absence_rc" -ne 0 ] ||
+    setup_error "the absence compile probe accepted the new seam names at base"
+  grep -Eiq 'unknown (identifier|constant)' "$tmp/oo4-base-absence.log" ||
+    setup_error "the absence compile probe refused without an unknown-identifier diagnostic" \
+      "$(tail -n 30 "$tmp/oo4-base-absence.log")"
+  ! grep -Eiq 'unknown module|module not found|object file .* does not exist' "$tmp/oo4-base-absence.log" ||
+    setup_error "the absence compile probe failed on a missing module rather than the absent names" \
+      "$(tail -n 30 "$tmp/oo4-base-absence.log")"
+  local m_setworkerwake m_wakeownerlanes m_workerwakes m_workerwakeslot m_runworkerwake
+  m_setworkerwake="$(count_leanin_matches "$base_tree" setWorkerWake)"
+  m_wakeownerlanes="$(count_leanin_matches "$base_tree" wakeOwnerLanes)"
+  m_workerwakes="$(count_leanin_matches "$base_tree" workerWakes)"
+  m_workerwakeslot="$(count_leanin_matches "$base_tree" workerWakeSlot)"
+  m_runworkerwake="$(count_leanin_matches "$base_tree" runWorkerWake)"
+  [ "$m_setworkerwake" -eq 0 ] || setup_error "the absence grep detector found setWorkerWake ($m_setworkerwake) at base"
+  [ "$m_wakeownerlanes" -eq 0 ] || setup_error "the absence grep detector found wakeOwnerLanes ($m_wakeownerlanes) at base"
+  [ "$m_workerwakes" -eq 0 ] || setup_error "the absence grep detector found workerWakes ($m_workerwakes) at base"
+  [ "$m_workerwakeslot" -eq 0 ] || setup_error "the absence grep detector found workerWakeSlot ($m_workerwakeslot) at base"
+  [ "$m_runworkerwake" -eq 0 ] || setup_error "the absence grep detector found runWorkerWake ($m_runworkerwake) at base"
+  printf 'oz4|role=absence-evidence|baseCommit=%s|compileRefused=1|absenceDiagnosticUnknown=1|setWorkerWakeMatches=0|wakeOwnerLanesMatches=0|workerWakesMatches=0|workerWakeSlotMatches=0|runWorkerWakeMatches=0|done=1\n' \
+    "$base_commit"
+
+  cat >"$tmp/oo4-base-control.lean" <<'LEAN'
+module
+
+import LeanIn.Sched.Executor
+import LeanIn.Sched.LaneProvenance
+import LeanIn.Runtime.Basic
+
+#check LeanIn.Sched.Executor.setCarrierWake
+#check LeanIn.Sched.Executor.tryPushPinnedRaw
+#check LeanIn.Sched.Executor.stop
+#check LeanIn.Sched.Executor.takePinned
+#check LeanIn.Sched.Executor.ownerStop
+#check LeanIn.Sched.LaneProvenance.withLane
+#check LeanIn.Runtime.wakeOwnerLoops
+LEAN
+  local control_rc=0
+  (cd "$base_tree" && bounded_build lake env lean --stdin -c "$tmp/oo4-base-control.c" \
+    <"$tmp/oo4-base-control.lean" >"$tmp/oo4-base-control.log" 2>&1) || control_rc=$?
+  [ "$control_rc" -ne 124 ] ||
+    setup_error "the detector-validity compile control did not finish before the build watchdog"
+  [ "$control_rc" -eq 0 ] ||
+    setup_error "the detector-validity compile control failed at base" \
+      "$(tail -n 30 "$tmp/oo4-base-control.log")"
+  local m_setcarrierwake m_trypushpinnedraw m_stop m_takepinned m_ownerstop m_withlane m_wakeownerloops
+  m_setcarrierwake="$(count_leanin_matches "$base_tree" setCarrierWake)"
+  m_trypushpinnedraw="$(count_leanin_matches "$base_tree" tryPushPinnedRaw)"
+  m_stop="$(count_leanin_matches "$base_tree" stop)"
+  m_takepinned="$(count_leanin_matches "$base_tree" takePinned)"
+  m_ownerstop="$(count_leanin_matches "$base_tree" ownerStop)"
+  m_withlane="$(count_leanin_matches "$base_tree" withLane)"
+  m_wakeownerloops="$(count_leanin_matches "$base_tree" wakeOwnerLoops)"
+  [ "$m_setcarrierwake" -gt 0 ] || setup_error "the detector-validity grep found no setCarrierWake at base"
+  [ "$m_trypushpinnedraw" -gt 0 ] || setup_error "the detector-validity grep found no tryPushPinnedRaw at base"
+  [ "$m_stop" -gt 0 ] || setup_error "the detector-validity grep found no stop at base"
+  [ "$m_takepinned" -gt 0 ] || setup_error "the detector-validity grep found no takePinned at base"
+  [ "$m_ownerstop" -gt 0 ] || setup_error "the detector-validity grep found no ownerStop at base"
+  [ "$m_withlane" -gt 0 ] || setup_error "the detector-validity grep found no withLane at base"
+  [ "$m_wakeownerloops" -gt 0 ] || setup_error "the detector-validity grep found no wakeOwnerLoops at base"
+  printf 'oz4|role=detector-validity-control|baseCommit=%s|compileAccepted=1|setCarrierWakeMatches=%s|tryPushPinnedRawMatches=%s|stopMatches=%s|takePinnedMatches=%s|ownerStopMatches=%s|withLaneMatches=%s|wakeOwnerLoopsMatches=%s|done=1\n' \
+    "$base_commit" "$m_setcarrierwake" "$m_trypushpinnedraw" "$m_stop" "$m_takepinned" "$m_ownerstop" \
+    "$m_withlane" "$m_wakeownerloops"
+
+  local m_carrierwake m_wakecarrierloops m_installownerwake m_new
+  m_carrierwake="$(count_leanin_matches "$base_tree" carrierWake)"
+  m_wakecarrierloops="$(count_leanin_matches "$base_tree" wakeCarrierLoops)"
+  m_installownerwake="$(count_leanin_matches "$base_tree" installOwnerWake)"
+  m_new=$((m_setworkerwake + m_wakeownerlanes + m_workerwakes + m_workerwakeslot + m_runworkerwake))
+  [ "$m_carrierwake" -gt 0 ] || setup_error "the equivalent-exposure check found no carrierWake at base"
+  [ "$m_wakecarrierloops" -gt 0 ] || setup_error "the equivalent-exposure check found no wakeCarrierLoops at base"
+  [ "$m_installownerwake" -gt 0 ] || setup_error "the equivalent-exposure check found no installOwnerWake at base"
+  [ "$m_new" -eq 0 ] ||
+    setup_error "the equivalent-exposure check found $m_new per-worker wake seam names at base"
+  printf 'oz4|role=equivalent-exposure-check|baseCommit=%s|carrierWakeMatches=%s|setCarrierWakeMatches=%s|wakeOwnerLoopsMatches=%s|wakeCarrierLoopsMatches=%s|installOwnerWakeMatches=%s|newNameMatches=0|done=1\n' \
+    "$base_commit" "$m_carrierwake" "$m_setcarrierwake" "$m_wakeownerloops" "$m_wakecarrierloops" \
+    "$m_installownerwake"
+  return 3
+}
 
 case "$scenario" in
-  OO1) run_oo1 ;;
-  OO2) run_oo2 ;;
+  OO1)
+    build_driver
+    run_oo1
+    ;;
+  OO2)
+    build_driver
+    run_oo2
+    ;;
+  OO3)
+    build_driver
+    run_oo3
+    ;;
+  OO4)
+    build_oo4_driver
+    run_oo4
+    ;;
+  OO4-base)
+    run_oo4_base
+    ;;
 esac
