@@ -5660,7 +5660,9 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) (idleWaitMs : Option 
       -- A single-carrier driver must return to its executor: its program can finish on another carrier,
       -- and a stop arrives from another thread, neither of which a poll blocked until a far timer would
       -- observe. Bound its park; socket events and the wheel wake still cut it short.
-      let capMs : Nat := if ownedWorkOnly then 100 else 60000
+      let capMs : Nat := match idleWaitMs with
+        | some ms => min (if ownedWorkOnly then 100 else 60000) (max 1 ms)
+        | none => if ownedWorkOnly then 100 else 60000
       let timeoutMs : UInt32 := match nextDue with
         | .at d => if d > now then (min capMs (max 1 ((d - now) / 1000000))).toUInt32 else 1
         -- With no deadline but raw work outstanding, block until an event: a raw completion is delivered by the
@@ -5904,7 +5906,9 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) (idleWaitMs :
             | none => pure ()
             l.notePoll
             return active != 2
-      let capMs : Nat := if ownedWorkOnly then 100 else 60000
+      let capMs : Nat := match idleWaitMs with
+        | some ms => min (if ownedWorkOnly then 100 else 60000) (max 1 ms)
+        | none => if ownedWorkOnly then 100 else 60000
       let timeoutMs : UInt32 := match nextDue with
         | .at d => if d > now then (min capMs (max 1 ((d - now) / 1000000))).toUInt32 else 1
         | .none => if nothing then 0 else (min capMs 1000).toUInt32

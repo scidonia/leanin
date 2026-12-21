@@ -861,10 +861,11 @@ working tree/index and untracked nonignored files.
     byte-identical at base and final except `recvStallRaw`, whose base differs only in the L256 stall-mirror
     lines (`defaultLoopMirrors`/`defaultStallInsert`/`defaultStallErase`) while its direct dispatch lines are
     unchanged, and `CarrierLoop.driveOnce`, whose base differs in the E276 `drainAcceptRegs` result return and
-    whose A294 loop-decision trim reworks the `npCtxDirectPoll` outcome, the optional `idleWaitMs` idle branch and
-    the `NextDue`/`DirectDue` handoff; the other caller/dispatch/completion blocks remain byte-identical at base
+    whose A294 loop-decision trim reworks the `npCtxDirectPoll` outcome, the optional `idleWaitMs` idle branch,
+    the `idleWaitMs`-clamped stopping-wait poll cap on native poll paths and the `NextDue`/`DirectDue` handoff;
+    the other caller/dispatch/completion blocks remain byte-identical at base
     `c4373a6` and final, and each pinned hash is the final full block (`CarrierLoop.driveOnce` is pinned at
-    `48fcecb7d268c5de2ff71fc5e3afb2b09b6d44237380c4db70d4514142940050`). The Lean
+    `8b420f28ec6e22acc9aee2d6963296f9b963b85a321e4272872e81d943c85ccd`). The Lean
     direct-route block `drainDirectOn` in the list above changed for #286 teardown aggregation and is likewise
     pinned to its final bytes.
     Token-free caller-arm mutations (for example `recvRaw`
