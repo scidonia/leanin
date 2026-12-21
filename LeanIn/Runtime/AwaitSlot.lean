@@ -32,7 +32,10 @@ own steps.
 **Closed settlement and limits.** The preallocated closed item takes the pending abort callback from the
 slot state (`active → retired none` or `retired (some abort) → retired none`) outside the lock and invokes
 it with `AwaitSlot.closedError`; a refused completion commit transitions `active` to
-`retired (some abort)` so the stop's queued item runs the abort exactly once. A synchronous throw from
+`retired (some abort)` so the stop's queued item runs the abort exactly once. Each start claims a fresh
+generation, and the completion, refused-registration and synchronous-throw cleanup paths change the state
+only while that generation is still active, so a late cleanup from an earlier await cannot clear or retire
+a later active await. A synchronous throw from
 `op.step` retires the registration, returns the slot to idle and rethrows. A raw asynchronous throw from
 a suspended operation has no settlement channel here: it leaves the slot active and its abort callback
 pending until the owner stops, which then runs the closed settlement. `start` returns `.ok ()` once
@@ -57,11 +60,12 @@ inductive AwaitSlotRefusal where
   | closed
   deriving Inhabited, BEq, Repr
 
-/-- The private single-flight state of an await slot: idle, one active await with its abort callback, or
-a retired slot that may still hold a pending abort for the stop's queued closed item. -/
+/-- The private single-flight state of an await slot: idle with the next generation number, one active
+await carrying its generation and abort callback, or a retired slot that may still hold a pending abort
+for the stop's queued closed item. -/
 private inductive AwaitSlotState where
-  | idle
-  | active (abort : IO.Error → IO Unit)
+  | idle (nextGen : Nat)
+  | active (gen : Nat) (abort : IO.Error → IO Unit)
   | retired (abort : Option (IO.Error → IO Unit))
 
 /-- The private representation of an await slot: its state lock and the one reusable closed item. -/
@@ -103,18 +107,18 @@ settlement item whose action takes a pending abort callback from the slot state 
 `AwaitSlot.closedError` outside the lock.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def new {α : Type} : IO (AwaitSlot α) := do
-  let state ← Std.Mutex.new (AwaitSlotState.idle : AwaitSlotState)
+  let state ← Std.Mutex.new (AwaitSlotState.idle 0 : AwaitSlotState)
   let closedItem : LeanIn.Task.Item := LeanIn.Task.Item.ofAction do
     let abort? ← state.atomically do
       match ← get with
-      | .active abort =>
+      | .active _ abort =>
           set (AwaitSlotState.retired none)
           return some abort
       | .retired (some abort) =>
           set (AwaitSlotState.retired none)
           return some abort
       | .retired none => return none
-      | .idle => return none
+      | .idle _ => return none
     match abort? with
     | some abort => abort closedError
     | none => pure ()
@@ -127,7 +131,10 @@ The caller's context must carry an `OwnerStop` capability; without one the call 
 active slot refuses with `.error .busy`, a retired slot refuses with `.error .closed`, and an idle slot
 becomes active with `abort` recorded. The reusable closed item is registered through that capability;
 if registration answers `none` the slot becomes retired with no pending abort and this returns
-`.error .closed` without calling `abort` because nothing was started.
+`.error .closed` without calling `abort` because nothing was started. The idle claim records the next
+generation as the claimed generation; the refusal, completion and synchronous-throw paths update the slot
+only while that claimed generation is still active, so they cannot clear or retire a later await after an
+earlier await completed and yielded the slot.
 
 The operation runs under a fresh `Task.Cancel` token and a rebuilt context preserving the caller's
 routes, owner capability, firing identity, executor token, worker metadata, owner wake and ambient
@@ -149,19 +156,23 @@ def start {α : Type} (slot : AwaitSlot α) (ctx : LeanIn.Task.Ctx) (op : LeanIn
   let impl := AwaitSlot.toImpl slot
   let claim ← impl.state.atomically do
     match ← get with
-    | .idle =>
-        set (AwaitSlotState.active abort)
-        return none
-    | .active _ => return some .busy
-    | .retired _ => return some .closed
-  match claim with
-  | some refusal => return .error refusal
-  | none => pure ()
+    | .idle nextGen =>
+        set (AwaitSlotState.active nextGen abort)
+        return .ok nextGen
+    | .active _ _ => return .error .busy
+    | .retired _ => return .error .closed
+  let claimedGen ← match claim with
+    | .error refusal => return .error refusal
+    | .ok gen => pure gen
   match ← LeanIn.Sched.Executor.OwnerStop.register cap impl.closedItem with
   | none =>
       impl.state.atomically do
         match ← get with
-        | .active _ => set (AwaitSlotState.retired none)
+        | .active g _ =>
+            if g == claimedGen then
+              set (AwaitSlotState.retired none)
+            else
+              pure ()
         | _ => pure ()
       return .error .closed
   | some stopId =>
@@ -176,12 +187,20 @@ def start {α : Type} (slot : AwaitSlot α) (ctx : LeanIn.Task.Ctx) (op : LeanIn
           | .accepted =>
               impl.state.atomically do
                 match ← get with
-                | .active _ => set AwaitSlotState.idle
+                | .active g _ =>
+                    if g == claimedGen then
+                      set (AwaitSlotState.idle (claimedGen + 1))
+                    else
+                      pure ()
                 | _ => pure ()
           | .refused =>
               impl.state.atomically do
                 match ← get with
-                | .active abort => set (AwaitSlotState.retired (some abort))
+                | .active g abort =>
+                    if g == claimedGen then
+                      set (AwaitSlotState.retired (some abort))
+                    else
+                      pure ()
                 | _ => pure ()
         op.step (fun v _ => finish v) opCtx
         return .ok ()
@@ -189,7 +208,11 @@ def start {α : Type} (slot : AwaitSlot α) (ctx : LeanIn.Task.Ctx) (op : LeanIn
         LeanIn.Sched.Executor.OwnerStop.cancel cap stopId
         impl.state.atomically do
           match ← get with
-          | .active _ => set AwaitSlotState.idle
+          | .active g _ =>
+              if g == claimedGen then
+                set (AwaitSlotState.idle (claimedGen + 1))
+              else
+                pure ()
           | _ => pure ()
         throw e
 

@@ -25,15 +25,17 @@ naming the capacity, then creates the ring with `capacity` data slots and one co
 registers a fresh slot and id in the outstanding list before offering a `Job` with `Mpsc.tryOffer`;
 an accepted offer returns `.submitted ticket` and keeps the entry outstanding, while `.full` and
 `.closed` remove the entry and return the refusal. `submit` is the parking form over `Mpsc.offer`: it
-registers the outstanding entry before the offer, watches the submitting token so cancellation before
-admission removes the entry and enqueues nothing without calling the continuation, and unwatches on the
-offer continuation. An accepted offer returns `.submitted ticket` without removing the outstanding
-entry; a `.closed` or defensive `.full` outcome removes the entry and returns that refusal. Cancellation
-that races acceptance follows `Mpsc.offer`'s first-wins behavior: acceptance wins and the continuation
-returns the ticket, and a cancellation action that ran before that continuation unwatched may already
-have removed the outstanding entry, so such a ticket is settled by its owner's `Job.complete` rather
-than by a later close or cancel. `Job.complete result` calls `Task.Slot.complete` first-wins and then
-removes the job's id from the outstanding list, returning whether this call won; it may run on the owner
+registers the outstanding entry and marks its id pending before the offer, watches the submitting token
+so cancellation before admission removes the pending entry and enqueues nothing without calling the
+continuation, and unwatches on the offer continuation. Cancellation before admission removes the pending
+entry and enqueues nothing; an accepted ticket stays outstanding across a cancellation-watch race (the
+accepted continuation clears pending and re-inserts `(id, slot)` in outstanding unless cancellation has
+already claimed the mailbox or the slot is already settled by the owner's `Job.complete`) and is settled
+by `cancel`/`destroy` or by the owner's `Job.complete` exactly once; cancellation after acceptance does
+not retract the accepted job. An accepted offer returns
+`.submitted ticket`; `.closed` or defensive `.full` removes both the pending and outstanding entries and
+returns that refusal. `Job.complete result` calls `Task.Slot.complete` first-wins and then
+removes the job's id from the outstanding and pending lists, returning whether this call won; it may run on the owner
 lane or another thread, and `Task.Slot.complete` delivers waiting tickets through each waiter's captured
 shared route. `Ticket.await` delegates to `Task.Slot.await` (inline when the slot is already settled,
 deferred otherwise) and `Ticket.value?` reads the slot synchronously.
@@ -50,8 +52,9 @@ moves an `open` phase to `sealed` (leaving a `cancelled` phase alone) and calls 
 seal remain drainable by the owner, and their tickets remain pending until `Job.complete` or an explicit
 `cancel`/`destroy` settles them. There is no automatic ticket settlement on seal. `cancel` and `destroy`
 are the same abrupt, idempotent cancellation: under the state lock the first call claims cancellation,
-sets the phase to `cancelled` and takes the outstanding list; a repeated call returns without redoing
-the work. Outside the lock the ring is destroyed (sealing admission, dropping queued jobs, waking parked
+sets the phase to `cancelled` and takes the outstanding list while clearing both the outstanding and
+pending lists; a repeated call returns without redoing the work. Outside the lock the ring is destroyed
+(sealing admission, dropping queued jobs, waking parked
 producers `.closed` and the owner) and every taken slot is completed first-wins with
 `StreamMailbox.closedError`; no state lock is held across the `Mpsc` or `Task.Slot` calls. Every entry
 is removed from the outstanding list on refusal, `Job.complete` or cancellation, and every accepted
@@ -59,8 +62,8 @@ ticket is settled by its owner or by cancellation exactly once.
 
 **Limits.** Capacity is an exact bound `>= 1` (`Mpsc` enforces its `1..UInt64.max` bound). Per-submit
 allocation of one `Task.Slot` and its ticket remains, and a parked `submit` uses `Mpsc.offer`'s own
-waiter machinery; the outstanding list uses O(n) filtering for removal on `Job.complete` and O(n)
-claim on `cancel`/`destroy`. There is no `ParkedLane.Home`, `Task.Sync.Channel` or serve-route
+waiter machinery; the outstanding and pending lists use O(n) filtering for removal on `Job.complete`
+and O(n) claim on `cancel`/`destroy`. There is no `ParkedLane.Home`, `Task.Sync.Channel` or serve-route
 integration here, and no throughput, fairness, progress or ordering claim beyond the existing `Mpsc`
 ring semantics: this primitive makes no proof claim.
 -/
@@ -75,12 +78,14 @@ private inductive MailboxPhase where
   | sealed
   | cancelled
 
-/-- The private mailbox state guarded by one mutex: the next job id, the phase and the outstanding
-`(id, slot)` entries still eligible for close/cancel settlement. -/
+/-- The private mailbox state guarded by one mutex: the next job id, the phase, the outstanding
+`(id, slot)` entries still eligible for close/cancel settlement, and the ids of `submit` entries not
+yet admitted or refused. -/
 private structure MailboxState (β : Type) where
   nextId : Nat := 0
   phase : MailboxPhase := .open
   outstanding : List (Nat × LeanIn.Task.Slot (Except IO.Error β)) := []
+  pending : List Nat := []
 
 /-- The private representation of a ticket: its completion slot. -/
 private structure TicketImpl (β : Type) where
@@ -185,17 +190,30 @@ inductive SubmitResult (β : Type) where
   | full
   | closed
 
-/-- Remove one outstanding entry by id, leaving the list unchanged when no entry carries it. -/
+/-- Remove one entry by id from both the outstanding and pending lists, leaving them unchanged when
+the id is absent. -/
 private def removeOutstanding {β : Type} (state : Std.Mutex (MailboxState β)) (id : Nat) : IO Unit := do
   state.atomically do
     let st ← get
     let kept := st.outstanding.filter fun entry => entry.1 != id
-    if kept.length != st.outstanding.length then
-      set { st with outstanding := kept }
+    let pending' := st.pending.filter fun x => x != id
+    if kept.length != st.outstanding.length || pending'.length != st.pending.length then
+      set { st with outstanding := kept, pending := pending' }
 
-/-- Under the state lock, check that the phase is open and register a fresh `(id, slot)` entry.
-Returns `none` when the mailbox is sealed or cancelled. -/
-private def registerOutstanding {β : Type} (state : Std.Mutex (MailboxState β)) :
+/-- Remove a not-yet-admitted submission from `pending`; only when the id was still pending is it also
+removed from `outstanding`, so a watch action that races admission is a no-op once admission has
+cleared `pending`. -/
+private def removePending {β : Type} (state : Std.Mutex (MailboxState β)) (id : Nat) : IO Unit := do
+  state.atomically do
+    let st ← get
+    if st.pending.contains id then
+      set { st with pending := st.pending.filter fun x => x != id,
+                    outstanding := st.outstanding.filter fun entry => entry.1 != id }
+
+/-- Under the state lock, check that the phase is open and register a fresh `(id, slot)` entry,
+adding the id to `pending` when `markPending` is set. Returns `none` when the mailbox is sealed or
+cancelled. -/
+private def registerEntry {β : Type} (state : Std.Mutex (MailboxState β)) (markPending : Bool) :
     IO (Option (Nat × LeanIn.Task.Slot (Except IO.Error β))) := do
   state.atomically do
     let st ← get
@@ -203,7 +221,8 @@ private def registerOutstanding {β : Type} (state : Std.Mutex (MailboxState β)
     | .open =>
         let slot ← liftM (LeanIn.Task.Slot.new : IO (LeanIn.Task.Slot (Except IO.Error β)))
         let id := st.nextId
-        set { st with nextId := id + 1, outstanding := (id, slot) :: st.outstanding }
+        set { st with nextId := id + 1, outstanding := (id, slot) :: st.outstanding,
+                      pending := if markPending then id :: st.pending else st.pending }
         return some (id, slot)
     | .sealed => return none
     | .cancelled => return none
@@ -241,7 +260,7 @@ handle is allocated; an accepted job's ticket is settled later by `Job.complete`
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def trySubmit {α β : Type} (mb : StreamMailbox α β) (payload : α) : IO (SubmitResult β) := do
   let impl := toImpl mb
-  match ← registerOutstanding impl.state with
+  match ← registerEntry impl.state false with
   | none => return .closed
   | some (id, slot) =>
       let job := mkJob impl id slot payload
@@ -257,24 +276,32 @@ def trySubmit {α β : Type} (mb : StreamMailbox α β) (payload : α) : IO (Sub
 /-- **Submit one job, parking the submitting computation when the ring is full.**
 
 The step first checks the phase under the state lock: a non-open mailbox calls `k .closed ctx` without
-offering. Otherwise it allocates the slot and id and registers the outstanding entry before the offer,
-so cancellation cannot miss an accepted job. It then registers a cancellation watch on `ctx.cancel`
-whose action removes the outstanding entry; when the watch is refused because the token is already set,
-the entry is removed and the step returns without offering or calling `k`. Otherwise the step runs
-`Mpsc.offer` for the job. The offer continuation unwatches `ctx.cancel` and maps `.accepted` to
-`.submitted ticket` without removing the outstanding entry, and `.closed` or the defensive `.full` to
-that refusal after removing the entry. Cancellation before admission enqueues nothing; cancellation
-after acceptance follows `Mpsc.offer`'s first-wins behavior as documented in the module overview.
+offering. Otherwise it allocates the slot and id and registers the outstanding entry together with the
+id in `pending` before the offer, so cancellation cannot miss an accepted job. It then registers a
+cancellation watch on `ctx.cancel` whose action removes the pending entry and, only while the id is
+still pending, also removes its outstanding entry; when the watch is refused because the token is
+already set, the pending entry is removed and the step returns without offering or calling `k`.
+Otherwise the step runs `Mpsc.offer` for the job. The offer continuation unwatches `ctx.cancel`, then
+under the state lock clears the pending id and inspects the phase: when the phase is not `cancelled`
+it keeps `(id, slot)` in outstanding, or re-inserts it only when the watch race removed it and the slot
+is not already settled by the owner, and calls `k .submitted` with the ticket; when the phase is
+`cancelled` it ensures the entry is not in outstanding, completes the slot first-wins with `closedError`
+outside the lock and calls `k .closed`. An already owner-completed slot is therefore never resurrected
+as a stale outstanding entry. A `.closed` or defensive `.full` outcome removes both entries and returns
+that refusal. Cancellation
+before admission enqueues nothing; cancellation after acceptance follows `Mpsc.offer`'s first-wins
+behavior and never retracts the accepted job, and the accepted ticket remains settleable by `cancel`/
+`destroy` or the owner's `Job.complete` exactly once.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def submit {α β : Type} (mb : StreamMailbox α β) (payload : α) :
     LeanIn.Task.Async (SubmitResult β) :=
   ⟨fun k ctx => do
     let impl := toImpl mb
-    match ← registerOutstanding impl.state with
+    match ← registerEntry impl.state true with
     | none => k .closed ctx
     | some (id, slot) =>
         let job := mkJob impl id slot payload
-        let remove : IO Unit := removeOutstanding impl.state id
+        let remove : IO Unit := removePending impl.state id
         match ← LeanIn.Task.Cancel.watch ctx.cancel remove with
         | none =>
             remove
@@ -284,12 +311,38 @@ def submit {α β : Type} (mb : StreamMailbox α β) (payload : α) :
               (fun outcome ctx' => do
                 LeanIn.Task.Cancel.unwatch ctx.cancel watchId
                 match outcome with
-                | .accepted => k (.submitted (mkTicket slot)) ctx'
+                | .accepted =>
+                    let keep ← impl.state.atomically do
+                      let st ← get
+                      let pending' := st.pending.filter fun x => x != id
+                      match st.phase with
+                      | .cancelled =>
+                          let outstanding' := st.outstanding.filter fun entry => entry.1 != id
+                          set { st with pending := pending', outstanding := outstanding' }
+                          return false
+                      | _ =>
+                          let present := st.outstanding.any fun entry => entry.1 == id
+                          let outstanding' ←
+                            if present then
+                              pure st.outstanding
+                            else do
+                              match ← liftM
+                                (LeanIn.Task.Slot.value? slot :
+                                  IO (Option (Except IO.Error β))) with
+                              | some _ => pure st.outstanding
+                              | none => pure ((id, slot) :: st.outstanding)
+                          set { st with pending := pending', outstanding := outstanding' }
+                          return true
+                    if keep then
+                      k (.submitted (mkTicket slot)) ctx'
+                    else
+                      let _ ← LeanIn.Task.Slot.complete slot (.error closedError)
+                      k .closed ctx'
                 | .full =>
-                    remove
+                    removeOutstanding impl.state id
                     k .full ctx'
                 | .closed =>
-                    remove
+                    removeOutstanding impl.state id
                     k .closed ctx') ctx⟩
 
 /-- **Wait for the owner to have work, a seal or a close.** Delegates to `LaneHandoff.Mpsc.awaitOwner`
@@ -345,8 +398,9 @@ def close {α β : Type} (mb : StreamMailbox α β) : IO Unit :=
 /-- **Abruptly cancel the mailbox and settle every unfinished ticket.**
 
 Under the state lock the first call claims cancellation: an already `cancelled` mailbox returns
-without redoing any work, and otherwise the phase becomes `cancelled` and the outstanding list is
-taken and cleared. Outside the lock the ring is destroyed, which seals admission, drops queued jobs,
+without redoing any work, and otherwise the phase becomes `cancelled`, the outstanding list is taken
+and both the outstanding and pending lists are cleared. Outside the lock the ring is destroyed, which
+seals admission, drops queued jobs,
 wakes parked producers `.closed` and wakes the owner, and every taken slot is completed first-wins
 with `StreamMailbox.closedError`. Repeated calls are idempotent; no state lock is held across the
 `Mpsc` or `Task.Slot` calls, and no outstanding ticket is left unsettled.
@@ -358,7 +412,7 @@ def cancel {α β : Type} (mb : StreamMailbox α β) : IO Unit := do
     match st.phase with
     | .cancelled => return none
     | _ =>
-        set { st with phase := .cancelled, outstanding := ([] : List (Nat × LeanIn.Task.Slot (Except IO.Error β))) }
+        set { st with phase := .cancelled, pending := ([] : List Nat), outstanding := ([] : List (Nat × LeanIn.Task.Slot (Except IO.Error β))) }
         return some st.outstanding
   match taken with
   | none => pure ()
@@ -402,8 +456,8 @@ def payload {α β : Type} (j : Job α β) : α :=
 
 Calls `Task.Slot.complete` with `result` under the slot lock, which returns whether this call won and
 delivers any taken waiters through each waiter's captured shared route when it wins. After the slot
-call returns, the job's id is removed from the mailbox outstanding list under the state lock
-(idempotent when absent, including when a concurrent cancellation already claimed the list). That
+call returns, the job's id is removed from the mailbox outstanding and pending lists under the state
+lock (idempotent when absent, including when a concurrent cancellation already claimed the lists). That
 order makes a concurrent `cancel` and `Job.complete` race first-wins on the slot: the first settlement
 publishes its value and the second returns `false` or is ignored. `Job.complete` may run on the owner
 lane or any other thread; waiters are delivered through their own captured route, not the caller's.

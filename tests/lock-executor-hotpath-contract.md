@@ -861,10 +861,10 @@ working tree/index and untracked nonignored files.
     byte-identical at base and final except `recvStallRaw`, whose base differs only in the L256 stall-mirror
     lines (`defaultLoopMirrors`/`defaultStallInsert`/`defaultStallErase`) while its direct dispatch lines are
     unchanged, and `CarrierLoop.driveOnce`, whose base differs in the E276 `drainAcceptRegs` result return and
-    whose A294 loop-decision trim reworks the `npCtxDirectPoll` outcome and `NextDue`/`DirectDue` handoff; the
-    other caller/dispatch/completion blocks remain byte-identical at base `c4373a6` and final, and each pinned
-    hash is the final full block (`CarrierLoop.driveOnce` is pinned at
-    `317beee6bf082b1a861c3762bd75f1420345b83e9c27b0849cd53cc9303348d1`). The Lean
+    whose A294 loop-decision trim reworks the `npCtxDirectPoll` outcome, the optional `idleWaitMs` idle branch and
+    the `NextDue`/`DirectDue` handoff; the other caller/dispatch/completion blocks remain byte-identical at base
+    `c4373a6` and final, and each pinned hash is the final full block (`CarrierLoop.driveOnce` is pinned at
+    `48fcecb7d268c5de2ff71fc5e3afb2b09b6d44237380c4db70d4514142940050`). The Lean
     direct-route block `drainDirectOn` in the list above changed for #286 teardown aggregation and is likewise
     pinned to its final bytes.
     Token-free caller-arm mutations (for example `recvRaw`
@@ -878,12 +878,12 @@ working tree/index and untracked nonignored files.
   `LeanIn/Runtime/Basic.lean` and `LeanIn/Runtime/Driver.lean` are pinned at the A294
   async/executor-primitives digests
   `1d4d25fa095532d52940cda62b4ee2456976511e7153ed947e3d73f92cf0c769` and
-  `1198b031357e7373bf00b5030b3518cc2220d231ba45e39ed5a2313543f19b13`):
+  `70ed149333601b81bc257658535c03840306aa23c326fd88cfd973fe2cb35704`):
   `LeanIn/Runtime/Basic.lean` `1d4d25fa095532d52940cda62b4ee2456976511e7153ed947e3d73f92cf0c769`;
   `LeanIn/Task/Sync.lean` `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`;
   `LeanIn/Sched/OwnerCell.lean` `cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5`;
   `LeanIn/Sched/Pool.lean` `739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804`;
-  `LeanIn/Runtime/Driver.lean` `1198b031357e7373bf00b5030b3518cc2220d231ba45e39ed5a2313543f19b13`;
+  `LeanIn/Runtime/Driver.lean` `70ed149333601b81bc257658535c03840306aa23c326fd88cfd973fe2cb35704`;
   `LeanIn/Async.lean` `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`;
   `LeanIn/Task/Basic.lean` `b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388`;
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;

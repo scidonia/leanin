@@ -31,18 +31,18 @@ The measured campaign and its limits are in [`docs/PERFORMANCE.md`](../PERFORMAN
 
 ### Condition-variable and cell waits (condvar wait)
 
-The targeted wait loops no longer read a flag after `IO.sleep 1`. They wait on the executor's
-existing condition variables and parked accounting, so every existing completion wake still
-releases them without adding a per-push signal hook:
+The targeted wait loops no longer read a flag after `IO.sleep 1`: there is no `IO.sleep` polling on
+the targeted paths, and no new per-push signal hook is added. They wait on the executor's existing
+condition variables and parked accounting, or use bounded native idle-wait polling where the driver
+must keep servicing the native loop:
 
 - `LeanIn/Sched/Executor.lean`: `Executor.waitFinished` awaits its own `finishedCv` under the shared
   cell's lock, and `noteFinished` sets `finished` and notifies `finishedCv` in the same section, so
-  a parallel caller never competes for a carrier's `notifyOne` wake. New `Executor.waitForDrainWork`
-  and `Executor.waitForOwnerPollDrain` are the stopping-drain waits for the driver loops and
-  `Executor.drainAfterStop`; they record themselves in `parked`, consume one wake token like
-  `waitForWork`, and release on ready work, a wake token, the completion level, an owner-poll prompt
-  or worker `0`'s readiness — never on `stopping` alone. They are runtime plumbing, not public
-  boundary operations.
+  a parallel caller never competes for a carrier's `notifyOne` wake. `Executor.waitForOwnerPollDrain`
+  is the owner-poll condvar wait used by `Executor.drainAfterStop`; it records itself in `parked`,
+  consumes one wake token like `waitForWork`, and releases on an owner-poll prompt, a closed
+  owner-poll sink, ready work, a wake token or worker `0`'s readiness — never on `stopping` alone.
+  These are runtime plumbing, not public boundary operations.
 - Carrier exit is an executor cell: `carrierExitState`/`carrierExitCv` with `Executor.noteCarrierExit`,
   `notifyCarrierWaiters`, `resetCarrierExit`, `carrierExited` and `waitCarrierExitOrReady`. The
   narrow [`LeanIn/Runtime/Basic.lean`](../../LeanIn/Runtime/Basic.lean) edit calls
@@ -51,11 +51,15 @@ releases them without adding a per-push signal hook:
   waits on that condition with `done` as its ready predicate and observes `Carriers.anyFinished`,
   `Executor.carrierExited` and the completion cell, so a carrier that leaves without a completion
   still ends the wait and returns the existing no-result error.
-- `LeanIn/Runtime/Driver.lean`: `blockOnWith` waits via `waitForDrainWork` after its completion
-  recheck; `blockOnIo` and `blockOnCarrierLoop` use `waitForDrainWork` while stopping and
-  `waitForWork` otherwise. `LeanIn/Runtime/Net.lean`'s `blockOnPinnedCarrierLoop` keeps its
-  nonblocking native pump (`npUvCtxRunNowait`) and uses `waitForDrainWork` when the executor is
-  stopping. No new per-push notification hook or WaitCell field is added.
+- Stopping-drain driver waits in `Driver.blockOnWith`, `blockOnIo`, `blockOnCarrierLoop` and
+  `Net.blockOnPinnedCarrierLoop` use bounded native idle-wait polling via the existing
+  `Io.driveOnce`/`CarrierLoop.driveOnce` optional `idleWaitMs := some 5` (a 5 ms cap): raw
+  submissions wake immediately on their async wake, while executor-only completions are rechecked
+  within the cap. `Executor.drainAfterStop` remains the owner-poll condvar (`waitForOwnerPollDrain`)
+  exception. `blockOnWith` runs `Io.driveOnce false (idleWaitMs := some 5)` after its completion
+  recheck; `blockOnIo`, `blockOnCarrierLoop` and `blockOnPinnedCarrierLoop` drive with
+  `idleWaitMs := some 5` when the executor is stopping and otherwise wait on `waitForWork`. No new
+  per-push notification hook or WaitCell field is added.
 
 **Residual limit.** `LeanIn/Runtime/Io.lean`'s `CarrierLoop.beginStopAndDrainRehomeDeliveries`
 keeps its bounded 1 ms `IO.sleep 1` cadence. Only the loop's owning thread may service the
@@ -123,15 +127,20 @@ otherwise registers a cancellation watch and one deferred waiter).
 closed-settlement item and starts in the idle state; `AwaitSlot.start` requires the caller context's
 `OwnerStop` capability (else `.noOwnerCapability` before any state or registration change), refuses
 an active slot with `.busy` and a retired or stopped slot with `.closed`, registers the preallocated
-closed item through that capability, and runs the operation under a fresh `Task.Cancel` and a
-rebuilt immutable `Task.Ctx` preserving the caller's routes, owner capability, firing identity,
-executor token, worker metadata, owner wake, shared-admission route and ambient local.
+closed item through that capability, and runs the operation under a fresh `Task.Cancel`, a claimed
+fresh generation and a rebuilt immutable `Task.Ctx` preserving the caller's routes, owner
+capability, firing identity, executor token, worker metadata, owner wake, shared-admission route and
+ambient local.
 
 An accepted completion commit delivers the caller's continuation as an owner-lane item carrying the
 caller's token (so cancelling the caller skips the continuation) and returns the slot to idle for
 sequential reuse; a refused commit transitions the slot to retired with the abort pending for the
-stop's queued closed item, which invokes the abort exactly once with `closedError`. A synchronous
-throw from the operation's step retires that registration, returns the slot to idle and rethrows.
+stop's queued closed item, which invokes the abort exactly once with `closedError`. Cleanup is
+**generation-scoped**: the completion, refused-registration and synchronous-throw paths update the
+slot state only while the start's claimed generation is still active, so a synchronous throw's
+cleanup cannot reset a newer active await after an earlier await completed and yielded the slot; a
+synchronous throw from the operation's step cancels its registration, returns its generation to
+idle when still current and rethrows.
 A raw asynchronous throw after suspension has no settlement channel here and leaves the slot active
 with its abort pending until the owner stops; that limit is stated rather than given a new channel.
 Sequential reuse is the supported pattern; concurrent awaits on one slot are refused with `.busy`.
@@ -224,11 +233,17 @@ no `Task.Sync.Channel`, `Task.Task` handle per request or per-request owner-lane
 - **Submission.** `trySubmit mb payload` registers the outstanding `(id, slot)` entry before offering
   the job, returns `.submitted ticket` when `Mpsc.tryOffer` accepts it, and removes the entry on
   `.full` or `.closed`. `submit mb payload : Task.Async (SubmitResult β)` is the parking form over
-  `Mpsc.offer`: it checks the phase, registers the entry before offering, watches `ctx.cancel` so
-  cancellation before admission removes the entry and enqueues nothing without calling the
-  continuation, and unwatches on the offer continuation. Cancellation racing acceptance follows
-  `Mpsc.offer`'s first-wins behavior; a ticket whose entry was already removed by cancellation is
-  settled by its owner's `Job.complete` rather than by a later close or cancel.
+  `Mpsc.offer`: it checks the phase, registers the outstanding entry and marks its id pending before
+  offering, watches `ctx.cancel` so cancellation before admission removes the pending entry and
+  enqueues nothing without calling the continuation, and unwatches on the offer continuation. The
+  pending/outstanding entry synchronization keeps an accepted ticket outstanding across a
+  cancellation-watch race and avoids stale entries: when the offer continuation wins it clears the
+  pending id and re-inserts `(id, slot)` only if the watch race removed it and the slot is not
+  already owner-settled, so cancellation before admission enqueues nothing, an accepted job is not
+  retracted, and its ticket is settled exactly once by `Job.complete` or by `cancel`/`destroy`. The
+  concurrent `accepted-vs-cancel` interleaving remains a public-API race and is not deterministically forced
+  by AP8: AP8 covers deterministic queued/in-flight settlement, parked pre-admission cancellation and
+  completion/cancel orders.
 - **Completion and tickets.** `Job.payload` is the producer payload. `Job.complete result` calls
   `Task.Slot.complete` first-wins and then removes the job's id from the outstanding list
   (idempotent when absent), so it may run on the owner lane or another thread and delivers waiting

@@ -6593,11 +6593,11 @@ private def servePinnedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
     (some session)
 
 /-- **Drive worker `0`'s executor loop on the calling thread with a caller-owned loop.** The driver loop matches
-`Driver.blockOnCarrierLoop`, plus a nonblocking native pump and the executor's stopping drain wait when an idle
-`driveOnce` reports nothing to drive while the executor is stopping: a close queued during the drain (for example
-a refused connection accepted after close) is then applied while the serving program is still draining, instead of
-waiting for the finish pumps. The stopping wait is on the executor condition (no timed poll); the finish path
-applies the loop's queue twice as before. -/
+`Driver.blockOnCarrierLoop`, plus a bounded native poll when an idle `driveOnce` reports nothing to drive while
+the executor is stopping: a close queued during the drain (for example a refused connection accepted after close)
+or a raw submission is then observed while the serving program is still draining, instead of waiting for the
+finish pumps. A raw submission's async wake ends the bounded poll at once, while its timeout bounds
+executor-only completion latency; the finish path applies the loop's queue twice as before. -/
 private def blockOnPinnedCarrierLoop (e : Executor cap) (lp : Io.CarrierLoop) (now : IO Nat)
     (finished : IO Bool) : IO Unit :=
   LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
@@ -6622,8 +6622,7 @@ private def blockOnPinnedCarrierLoop (e : Executor cap) (lp : Io.CarrierLoop) (n
           let drove ← lp.driveOnce true
           if !drove then
             if ← e.isStopping then
-              let _ ← npUvCtxRunNowait lp.nativeHandle
-              e.waitForDrainWork
+              let _ ← lp.driveOnce true (idleWaitMs := some 5)
             else
               e.waitForWork
 

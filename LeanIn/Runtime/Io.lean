@@ -5571,7 +5571,8 @@ bound listener.
 The outcome keeps a loop the shim has stopped apart from one with nothing to drive. Both end a driver's turn,
 but the pump's exit handoff must recheck for work behind an idle loop and must not recheck behind a stopped one,
 which no later iteration could drive. -/
-private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutcome := do
+private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) (idleWaitMs : Option Nat := none) :
+    IO DefaultDriveOutcome := do
   let now ← IO.monoNanosNow
   match ← loopRef.get with
   | some table => retryCleanupKills 0 table
@@ -5643,7 +5644,19 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
       let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
       let nothing := nothingOne && !rawLive && resolveLive == 0
       if nothing && nextDue.isNone then
-        return .idle
+        match idleWaitMs with
+        | none => return .idle
+        | some ms =>
+            -- One bounded native poll so a raw submission's async wake can end a stopping driver's wait;
+            -- the timeout bounds executor-only completion latency.
+            let timeoutMs : UInt32 := (max 1 ms).toUInt32
+            let table? ← loopRef.get
+            let active ← npUvRunOnceTimeout timeoutMs
+            match table? with
+            | some table => dispatch 0 table signalWaiterRef none (← npUvCtxEventsTicketed 0)
+            | none => pure ()
+            noteDefaultDispatchPass
+            return (if active == 2 then .stopped else .drove)
       -- A single-carrier driver must return to its executor: its program can finish on another carrier,
       -- and a stop arrives from another thread, neither of which a poll blocked until a far timer would
       -- observe. Bound its park; socket events and the wheel wake still cut it short.
@@ -5666,8 +5679,8 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
 /-- `driveOnceDefaultOutcome` as the `Bool` `Io.driveOnce` returns: `true` after a drive that did something,
 `false` when there was nothing to drive or the shim reported the loop stopped, so a driver with its own park
 falls back to it in either case. -/
-private def driveOnceDefault (ownedWorkOnly : Bool) : IO Bool := do
-  match ← driveOnceDefaultOutcome ownedWorkOnly with
+private def driveOnceDefault (ownedWorkOnly : Bool) (idleWaitMs : Option Nat := none) : IO Bool := do
+  match ← driveOnceDefaultOutcome ownedWorkOnly idleWaitMs with
   | .drove => pure true
   | .idle | .stopped => pure false
 
@@ -5773,9 +5786,12 @@ that a context is driven on one thread (`c/netuv.c:26-34`).
 `ownedWorkOnly` is the carrier's shape: with no parked operation the loop has nothing to serve, so the call
 returns instead of parking. `false` is the pump shape, which keeps serving while a listener is bound. Returns
 `true` when it drove the loop and `false` when there is nothing to drive, so the carrier can fall back to its
-executor's own park.
+executor's own park. With `idleWaitMs = some ms`, the idle branch runs one bounded native poll for at least one
+millisecond instead of returning immediately, so a raw submission's async wake can end a stopping driver's wait
+while the timeout bounds executor-only completion latency.
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
-def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := do
+def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) (idleWaitMs : Option Nat := none) :
+    IO Bool := do
   l.requireOwner
   -- Foreign accept registrations are claimed here, on the owner, before every drive path (including the
   -- due-timer early returns and the no-wait poll branch below). The claim either parks the accept in the
@@ -5875,7 +5891,19 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
       let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
       let nothing := nothingOne && !rawLive && resolveLive == 0 && !directLive
       if nothing && nextDue.isNone then
-        return false
+        match idleWaitMs with
+        | none => return false
+        | some ms =>
+            -- One bounded native poll so a raw submission's async wake can end a stopping driver's wait;
+            -- the timeout bounds executor-only completion latency.
+            let timeoutMs : UInt32 := (max 1 ms).toUInt32
+            let table? ← l.tableRef.get
+            let active ← npUvCtxRunOnceTimeout l.handle timeoutMs
+            match table? with
+            | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle) (some l.signalWaiterArmed)
+            | none => pure ()
+            l.notePoll
+            return active != 2
       let capMs : Nat := if ownedWorkOnly then 100 else 60000
       let timeoutMs : UInt32 := match nextDue with
         | .at d => if d > now then (min capMs (max 1 ((d - now) / 1000000))).toUInt32 else 1
@@ -5960,10 +5988,10 @@ shape; that path takes the default context's driver lease for the call, re-enter
 already holds it (a `blockOnIo` driver does, from `takeover` to `releaseDriver`). The signature and the default
 fallback are unchanged.
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
-def driveOnce (ownedWorkOnly : Bool) : IO Bool := do
+def driveOnce (ownedWorkOnly : Bool) (idleWaitMs : Option Nat := none) : IO Bool := do
   match ← currentCarrierLoop? with
-  | some l => l.driveOnce ownedWorkOnly
-  | none   => withDefaultLease (driveOnceDefault ownedWorkOnly)
+  | some l => l.driveOnce ownedWorkOnly idleWaitMs
+  | none   => withDefaultLease (driveOnceDefault ownedWorkOnly idleWaitMs)
 
 /-- **Bring the loop's native context up before any work can use it.** A fresh shim context has no uv loop until
 something drives it, and a signal watch submitted before then is refused. The owner runs one non-blocking

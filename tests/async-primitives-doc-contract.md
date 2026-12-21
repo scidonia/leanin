@@ -55,9 +55,12 @@ The detector requires:
    `spawnBlockingE`, `ParkedLane`, `owner-lane batching`, `gettid`, `rejected`, `deferred`, `custom`
    and `unsupported`.
 4. **Limits.** The design page and the PERFORMANCE campaign section each contain the literal phrases
-   `no general scheduler/progress proof claim`, `no integrated serve-route claim` and
-   `AwaitSlot throughput is omitted`, plus `beginStopAndDrainRehomeDeliveries`, `per-submit` and
-   `not wired into routes`.
+   `no general scheduler/progress proof claim`, `no integrated serve-route claim`,
+   `AwaitSlot throughput is omitted`, `bounded native idle-wait polling` and `5 ms cap`, plus
+   `beginStopAndDrainRehomeDeliveries`, `per-submit`, `not wired into routes`, `idleWaitMs`,
+   `drainAfterStop`, `generation-scoped`, `accepted-vs-cancel`, `not deterministically forced` and
+   `owner-poll condvar`. The literal phrases are matched case-sensitively over normalized prose
+   whitespace; identifier and prose tokens use the case-insensitive literal matcher.
 5. **PERFORMANCE heading and provenance.** Within the campaign section are the full commit
    `0a295a9c66317cc1e21aa9dcf69091522dad7075`, a `2026-MM-DD` date token, host
    `Ryzen 9 7950X3D`, kernel `6.18.68`, pinning `0-31`, command anchors
@@ -78,8 +81,12 @@ The detector requires:
    malformed/reordered record is a setup error (exit `2`).
 8. **Sidecar.** The campaign sidecar carries the full commit, a `2026-MM-DD` date token, host,
    kernel, pinning, script command with `--scenario all` and `--repeat 3` (or the documented alias),
-   raw path, `load`, bounded arm tokens, noisy `take-empty` limit and the same limit/non-claim
-   anchors.
+   raw path, `load`, bounded arm tokens, noisy `take-empty` limit and the existing sidecar
+   provenance/limits anchors (`no general scheduler/progress proof claim`,
+   `no integrated serve-route claim`, `AwaitSlot throughput is omitted`,
+   `beginStopAndDrainRehomeDeliveries`, `per-submit` and `not wired into routes`). The expanded
+   bounded-wait and race-limit anchors in item 4 apply to the design page and PERFORMANCE campaign
+   section.
 9. **Interface rows.** Each of the 25 required symbols appears in `docs/interface.md` on a line
    that also names an awaitability class (`task-op`, `io`, `plumbing`, `driver`, `machine-op` or
    `pure`, case-insensitive). The distinct matched count is `25`. The required symbols are

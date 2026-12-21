@@ -6397,6 +6397,14 @@ All values are `nsPerOp`, in repeat order 1–3 (ranges are min–max, medians a
   pre-created outside the timed span, while the timed `runCarriers` calls still include per-run
   carrier startup/stop/join and the wait path; and the residual 1 ms native-drive cadence remains
   only in `Io.CarrierLoop.beginStopAndDrainRehomeDeliveries`.
+- **Wait and concurrency limits:** stopping-drain driver waits in `blockOnWith`/`blockOnIo`/
+  `blockOnCarrierLoop`/`blockOnPinnedCarrierLoop` use bounded native idle-wait polling via the
+  existing `Io.driveOnce`/`CarrierLoop.driveOnce` optional `idleWaitMs := some 5` (a 5 ms cap);
+  `Executor.drainAfterStop` remains the owner-poll condvar exception; the residual 1 ms native-drive
+  cadence remains only in `Io.CarrierLoop.beginStopAndDrainRehomeDeliveries`. `AwaitSlot` cleanup is
+  generation-scoped, and the StreamMailbox `accepted-vs-cancel` concurrent interleaving remains a
+  public-API race not deterministically forced by AP8 (AP8 covers deterministic settlement only:
+  queued/in-flight cancellation, parked pre-admission cancellation and completion/cancel orders).
 - **Evaluated/rejected/deferred:** reusing `Task.Cancel` or mutating `Task.Ctx` across awaits is
   rejected as unsafe; `PinnedConn` integration of `AwaitSlot` is rejected/deferred (the `OwnerStop`
   stop-hook list append and fresh `Ctx`/`Cancel` semantics remain); owner-lane event batching is

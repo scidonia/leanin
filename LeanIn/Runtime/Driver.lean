@@ -120,13 +120,13 @@ def blockOnWith (e : Sched.Executor Task.Item cap) (now : IO Nat) (idle : IO Boo
           -- take or with the value the caller is waiting for. The bound on a drain that cannot finish is a
           -- deadline, which is the caller's to impose and W7's to make cheap.
           --
-          -- **Await the drain on the executor condition, not a timed poll.** A program can finish on another
-          -- carrier while this driver is the one waiting; the one completion token `noteFinished` records is
-          -- consumed by whichever wait releases first. `finished` is level-triggered and rechecked here, and
-          -- when it is false `waitForDrainWork` parks until work, a wake, an owner-poll prompt, the completion
-          -- level, or worker `0`'s readiness arrives; `stopping` alone is not its readiness predicate, so an
-          -- unfinished drain does not spin.
-          unless (← finished) do e.waitForDrainWork
+          -- **Bounded native wait keeps a stopping drain live.** A program can finish on another carrier while
+          -- this driver is the one waiting, and a raw submission during the drain wakes the native loop without
+          -- touching the executor condition. `Io.driveOnce false (idleWaitMs := some 5)` runs one bounded native
+          -- poll so those submissions end the wait at once; executor-only completions are rechecked within the
+          -- bound, and the next loop iteration rechecks `finished` and takes queued work. No timer sleeps here.
+          unless (← finished) do
+            let _ ← Io.driveOnce false (idleWaitMs := some 5)
 
 /-- **Drive worker `0`'s loop on the caller's thread, and the I/O loop with it**, bound to worker `0` for the
 whole call.
@@ -162,16 +162,16 @@ def blockOnIo (e : Sched.Executor Task.Item cap) (now : IO Nat) (finished : IO B
           | some it => fireAt e now it
           | none   =>
             -- Always pump when the queues are empty, stopping or not: a stop is a *drain*, and the in-flight
-            -- completions that finish it arrive only if the loop is still being driven. Parking on the condvar
-            -- here instead is the hang the two-thread shape avoided by keeping its loop thread alive through the
-            -- drain. Only when the pump reports the loop stopped or nothing to drive does the driver re-enter
-            -- its wait on the executor condition below.
+            -- completions that finish it arrive only if the loop is still being driven. Only when the pump
+            -- reports the loop stopped or nothing to drive does the driver take its wait below.
             let drove ← Io.driveOnce true
             if !drove then
-              -- **The stopping drain waits on the executor condition, not a timed poll.** `waitForDrainWork`
-              -- releases on ready work, a wake token, the completion level, or worker `0`'s readiness, and never
-              -- on `stopping` alone; before the close the park is the ordinary unbounded `waitForWork`.
-              if ← e.isStopping then e.waitForDrainWork else e.waitForWork
+              -- **A stopping driver bounds a native poll instead of parking on the executor condition.** The
+              -- bounded poll wakes at once on a raw submission's async wake, while the timeout bounds
+              -- executor-only completion latency; before the close the park is the ordinary `waitForWork`.
+              if ← e.isStopping then
+                let _ ← Io.driveOnce true (idleWaitMs := some 5)
+              else e.waitForWork
     finally
       Io.releaseDriver
 
@@ -201,9 +201,11 @@ def blockOnCarrierLoop (e : Sched.Executor Task.Item cap) (lp : Io.CarrierLoop) 
         | none   =>
           let drove ← lp.driveOnce true
           if !drove then
-            -- The same stopping drain wait as `blockOnIo`: ready work, a completion wake, an owner-poll prompt
-            -- or worker `0`'s readiness releases the park, never `stopping` alone.
-            if ← e.isStopping then e.waitForDrainWork else e.waitForWork
+            -- The same stopping bounded native poll as `blockOnIo`: a raw submission's async wake ends it at
+            -- once, while the timeout bounds executor-only completion latency.
+            if ← e.isStopping then
+              let _ ← lp.driveOnce true (idleWaitMs := some 5)
+            else e.waitForWork
 
 end Driver
 end LeanIn.Runtime

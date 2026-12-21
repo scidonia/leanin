@@ -101,15 +101,29 @@ readonly -a DESIGN_DECISIONS=(
   PinnedConn Task.Cancel spawnShared spawnBlockingE ParkedLane "owner-lane batching" gettid
   rejected deferred custom unsupported
 )
-readonly -a LIMIT_EXACT=(
+readonly -a LIMIT_EXACT_BASE=(
   "no general scheduler/progress proof claim"
   "no integrated serve-route claim"
   "AwaitSlot throughput is omitted"
 )
-readonly -a LIMIT_TOKENS=(
+readonly -a LIMIT_TOKENS_BASE=(
   beginStopAndDrainRehomeDeliveries
   per-submit
   "not wired into routes"
+)
+readonly -a LIMIT_EXACT=(
+  "${LIMIT_EXACT_BASE[@]}"
+  "bounded native idle-wait polling"
+  "5 ms cap"
+)
+readonly -a LIMIT_TOKENS=(
+  "${LIMIT_TOKENS_BASE[@]}"
+  idleWaitMs
+  drainAfterStop
+  generation-scoped
+  accepted-vs-cancel
+  "not deterministically forced"
+  "owner-poll condvar"
 )
 readonly -a BOUNDED_TOKENS=(
   drain-settle blocking-submit wait-finished run-carriers take-empty slot-lifecycle inline-spawn
@@ -202,6 +216,17 @@ check_limit_group() {
   return 0
 }
 
+check_sidecar_limit_group() {
+  local hay="$1" phrase tok
+  for phrase in "${LIMIT_EXACT_BASE[@]}"; do
+    contains_exact "$hay" "$phrase" || return 1
+  done
+  for tok in "${LIMIT_TOKENS_BASE[@]}"; do
+    contains_ci "$hay" "$tok" || return 1
+  done
+  return 0
+}
+
 report_missing_ci() {
   local label="$1" hay="$2" tok
   shift 2
@@ -270,7 +295,7 @@ check_sidecar_text() {
   contains_exact "$hay" "$RAW_REL" || return 1
   contains_ci "$hay" "load" || return 1
   check_text_ci_group "$hay" "${BOUNDED_TOKENS[@]}" || return 1
-  check_limit_group "$hay" || return 1
+  check_sidecar_limit_group "$hay" || return 1
   contains_ci "$hay" "noisy" || return 1
   contains_ci "$hay" "take-empty" || return 1
   return 0
