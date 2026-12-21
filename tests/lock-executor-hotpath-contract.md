@@ -789,8 +789,10 @@ working tree/index and untracked nonignored files.
   `LeanIn/Runtime/Io.lean` (absent in `c/netuv.c`), plus full-function block hashes for all direct-route
   helper declarations (including the direct teardown-gate helpers) and their caller/dispatch/completion blocks.
   `A255` codegen/allocation: the protected
-  hashes of `LeanIn/Async.lean` (the merged release/0.28.0 W283 value; the other eight protected files are at
-  their `c4373a6` base hashes, and `LeanIn/Runtime/Basic.lean` is at the E276 digest),
+  hashes of `LeanIn/Async.lean` (the merged release/0.28.0 W283 value; four protected files are at
+  their `c4373a6` base hashes, `LeanIn/Runtime/Basic.lean` and `LeanIn/Runtime/Driver.lean` are at
+  their A294 async/executor-primitives digests, and the `sync_core`/refinement/core files keep their
+  package digests),
   `LeanIn/Task/Basic.lean`, `LeanIn/Exe/DefuncEcho.lean` (and the remaining protected library/core files). Submission wakes: `uv_async_send` line set in `c/netuv.c`, zero occurrences in
   `LeanIn/Runtime/Io.lean`, and complete function-block hashes for `push_submit` and `np_uv_ctx_writev_t` in
   `c/netuv.c` so a conditional wrap inside either wake site cannot pass on a count alone.
@@ -798,10 +800,11 @@ working tree/index and untracked nonignored files.
   - `c/netuv.c` `uv_async_send`: 23 lines, `1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
   - `c/netuv.c` `direct`: 295 lines, `2e447e7097bdeeafd9d106c976d1b8d1d1b042158ab2a4686bdbdfd1164ff138`;
-    `LeanIn/Runtime/Io.lean` `direct`: 215 lines, `927ab6a8630b53e62b9f3218f1b41be3594762df41a488265419acdfe92aeda9`
+    `LeanIn/Runtime/Io.lean` `direct`: 217 lines, `cbb705c589fcd2167e18725157bf5b616de5ee470d23aeddbaef405b9d7fe5bb`
     (includes the merged D254 doc-comment lines plus the #287 direct teardown-gate comments and helpers,
-    including the direct drain-done publication in `c/netuv.c`, and the #286 teardown-aggregation lines in
-    `LeanIn/Runtime/Io.lean`; the #287 gate edits and
+    including the direct drain-done publication in `c/netuv.c`, the #286 teardown-aggregation lines in
+    `LeanIn/Runtime/Io.lean` and the A294 loop-decision `DirectDue`/`NextDue` lines and updated
+    `CarrierLoop.driveOnce` combined-poll call; the #287 gate edits and
     #286 `drainDirectOn` edit changed those direct-route bodies, and their final bytes are pinned below while
     the untouched bodies stay byte-identical).
   - `LeanIn/Runtime/Io.lean` `setDelivery`: 15 lines,
@@ -809,7 +812,8 @@ working tree/index and untracked nonignored files.
   - `c/netuv.c` `direct_entry_t`: 12 lines,
     `a914c2d8a9fdb95430f66d17828603b73d7b3a50bdcf30abf18064a226166e44`.
   - `LeanIn/Runtime/Io.lean` `npCtxDirectPoll`: 2 lines,
-    `b8f57fbce1ba70dee6891e23af7f2741b5896db16ae51de4cdadd1569edf4340`.
+    `38cebff6e530c1d10505dca8dd4d72b927ee98ea089862d04577db1126bb5b57`
+    (includes the A294 `CarrierLoop.driveOnce` combined-poll call).
 * **Submission-wake function blocks.** Extracted by brace-depth `awk` from the `push_submit` definition
   (discarding its forward declaration) and the `LEAN_EXPORT ... np_uv_ctx_writev_t` definition in `c/netuv.c`;
   raw block SHA-256: `push_submit` `72e7eb8f3e8d876985fd34f49a4b17f76cf4bcf79676d783b66849f1baca0739`,
@@ -856,26 +860,30 @@ working tree/index and untracked nonignored files.
     (`directReadAttempt`/`directWriteAttempt` dispatch arms including `.taken`/`.fallback`). All added blocks are
     byte-identical at base and final except `recvStallRaw`, whose base differs only in the L256 stall-mirror
     lines (`defaultLoopMirrors`/`defaultStallInsert`/`defaultStallErase`) while its direct dispatch lines are
-    unchanged, and `CarrierLoop.driveOnce`, whose base differs only in the E276 `drainAcceptRegs` result return
-    while its direct call and poll-result handoff lines are unchanged; these caller/dispatch/completion blocks
-    remain byte-identical at base `c4373a6` and final, and each pinned hash is the final full block. The Lean
+    unchanged, and `CarrierLoop.driveOnce`, whose base differs in the E276 `drainAcceptRegs` result return and
+    whose A294 loop-decision trim reworks the `npCtxDirectPoll` outcome and `NextDue`/`DirectDue` handoff; the
+    other caller/dispatch/completion blocks remain byte-identical at base `c4373a6` and final, and each pinned
+    hash is the final full block (`CarrierLoop.driveOnce` is pinned at
+    `317beee6bf082b1a861c3762bd75f1420345b83e9c27b0849cd53cc9303348d1`). The Lean
     direct-route block `drainDirectOn` in the list above changed for #286 teardown aggregation and is likewise
     pinned to its final bytes.
     Token-free caller-arm mutations (for example `recvRaw`
     `.taken` → `.fallback`) fail in both git and no-git modes because these block checks run before the git
     branch.
-* **Protected file hashes.** The SHA-256 digest of each file equals its pinned digest (seven equal the
+* **Protected file hashes.** The SHA-256 digest of each file equals its pinned digest (four equal the
   `c4373a6` base digest; `LeanIn/Task/Sync.lean` is pinned at the `sync_core` package-migration digest
   `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`; `LeanIn/Async.lean` is pinned at the
   merged `release/0.28.0` W283 digest
   `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`, and L256 does not modify it;
-  `LeanIn/Runtime/Basic.lean` is pinned at the E276 digest
-  `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`):
-  `LeanIn/Runtime/Basic.lean` `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`;
+  `LeanIn/Runtime/Basic.lean` and `LeanIn/Runtime/Driver.lean` are pinned at the A294
+  async/executor-primitives digests
+  `1d4d25fa095532d52940cda62b4ee2456976511e7153ed947e3d73f92cf0c769` and
+  `1198b031357e7373bf00b5030b3518cc2220d231ba45e39ed5a2313543f19b13`):
+  `LeanIn/Runtime/Basic.lean` `1d4d25fa095532d52940cda62b4ee2456976511e7153ed947e3d73f92cf0c769`;
   `LeanIn/Task/Sync.lean` `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`;
   `LeanIn/Sched/OwnerCell.lean` `cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5`;
   `LeanIn/Sched/Pool.lean` `739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804`;
-  `LeanIn/Runtime/Driver.lean` `b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc`;
+  `LeanIn/Runtime/Driver.lean` `1198b031357e7373bf00b5030b3518cc2220d231ba45e39ed5a2313543f19b13`;
   `LeanIn/Async.lean` `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`;
   `LeanIn/Task/Basic.lean` `b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388`;
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;
@@ -891,7 +899,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 202-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the `raw-vm-multi-carrier` release paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 234-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the 32 A294 async/executor-primitives paths, the `raw-vm-multi-carrier` release paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git

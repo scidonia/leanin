@@ -542,7 +542,7 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
     existing cell+`RawCell.await` path under the immediate-only collapse rule, and
     `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
-  - `docs/interface.md` §4 awaitability table has 10 class headings and 598 table rows, including
+  - `docs/interface.md` §4 awaitability table has 10 class headings and 623 table rows, including
     the owner-lane arms rows `LeanIn.Runtime.Submitted.start` and `LeanIn.Runtime.selectOwner`
     (`task-op`) and `LeanIn.Runtime.Submitted.take?` and `LeanIn.Runtime.Submitted.waiterCount`
     (`io`), the worker and owner-lane observation `task-op` rows `LeanIn.Task.Async.currentOwnerLane?` and
@@ -555,9 +555,11 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `LeanIn.Runtime.Pinned.startShared`, `LeanIn.Runtime.Pinned.startOnShared`,
     `LeanIn.Runtime.PinnedEntry.await`, `LeanIn.Runtime.PinnedEntry.awaitShared`,
     `LeanIn.Runtime.PinnedEntry.cancel` and `LeanIn.Runtime.PinnedEntry.cancelShared`
-    (re-pinned on 2026-12-20 with the CIG4/DM6 extraction
+    (re-pinned on 2026-12-21 with the CIG4/DM6 extraction
     `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
-    from the withdrawn 591-row / `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`
+    from the withdrawn 598-row / `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9`
+    value after the 25 A294 async/executor primitive rows were added, the earlier re-pin from the
+    withdrawn 591-row / `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`
     value, the prior 582-row / `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8`
     value and the earlier 578-row /
     `0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf`,
@@ -565,11 +567,11 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     580-row / `a655a3cd4f5abbbf92310af316b7f8968a4c202d227bb7e1affee3da871d9aaa` pins, the earlier
     576-row / `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d` pin and the withdrawn
     590-row / `ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f` pin, now hashing to
-    `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9`), the
+    `637b6b9b9cb5e7ca9a4808d68982df35e78ae1e15c4fd99648e6929c99dfdb3f`), the
     machine-awaitable pinned send `machine-op` rows `LeanIn.Runtime.PinnedConn.sendAsync` and
     `LeanIn.Runtime.PinnedConn.sendAllAsync` beside C224's `LeanIn.Runtime.PinnedConn.recvAsync` row
     and the retained classes and rows, including `machine-op`, `machine-direct`, `cps-only` and `io`;
-    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (598 rows, 10 headings, the same
+    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (623 rows, 10 headings, the same
     21 machine-direct rows and the 82-row refusal table/hash unchanged); the machine-direct rows are
     exactly the same 21 existing
     rows (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
@@ -602,9 +604,15 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D40.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 215`, `M2 = 228`, `M3a = 731`, `M3b = 453`, the page's pinned table and sum carry the
-    same four values and sum `1627` (205 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for the 2026-12-20 owner-lane
+    `M1 = 236`, `M2 = 242`, `M3a = 764`, `M3b = 479`, the page's pinned table and sum carry the
+    same four values and sum `1721` (215 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-21 A294
+    async/executor primitives re-pin (the four new Lean contract fixtures
+    `tests/await-slot-contract.lean` `9/3/9/11`, `tests/direct-blocking-contract.lean` `2/1/8/3`,
+    `tests/inline-start-contract.lean` `8/2/6/9` and `tests/stream-mailbox-contract.lean` `2/8/10/3`
+    add M1 +21, M2 +14, M3a +33 and M3b +26; six new shell fixtures add `0/0/0/0` and bring the
+    scope to 215 files; totals `215/228/731/453` -> `236/242/764/479`, sum `1627` -> `1721`, with
+    the withdrawn values retained), the 2026-12-20 owner-lane
     wait-any-of arms fixture re-pin (`tests/owner-lane-arms-contract.lean` contributes `4/4/20/20`
     adding M1 +4, M2 +4, M3a +20 and M3b +20; new `tests/owner-lane-arms-contract.sh` `0/0/0/0`
     adds the 201st scope file; other changed scope fixtures add no marker lines; totals

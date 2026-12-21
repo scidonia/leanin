@@ -27,8 +27,8 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 202-entry union of the 11 original L256 paths plus
-# LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
+# path allowlist against the base commit (the exact 234-entry union of the 11 original L256 paths plus
+# LeanIn/Runtime/Basic.lean, the 32 A294 async/executor-primitives paths, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths
 # already changed at base eece636, the 14 E276 evidence paths, the 14 P280 evidence paths, the
 # 2 machine-await documentation paths and the leanin-core/leanin-core-proofs package split); without `.git`
@@ -1099,11 +1099,11 @@ run_scope_pin() {
     "leanin-core/c/sync_core.c"
   )
   local -a protected_hashes=(
-    "3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede"
+    "1d4d25fa095532d52940cda62b4ee2456976511e7153ed947e3d73f92cf0c769"
     "3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db"
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
-    "b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc"
+    "1198b031357e7373bf00b5030b3518cc2220d231ba45e39ed5a2313543f19b13"
     "83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660"
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
@@ -1169,14 +1169,14 @@ run_scope_pin() {
     "1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8" "submission wake uv_async_send"
   scope_expect_lineset "$scope_netuv" "direct" 295 \
     "2e447e7097bdeeafd9d106c976d1b8d1d1b042158ab2a4686bdbdfd1164ff138" "D254 direct token"
-  scope_expect_lineset "$scope_io" "direct" 215 \
-    "927ab6a8630b53e62b9f3218f1b41be3594762df41a488265419acdfe92aeda9" "D254 direct token"
+  scope_expect_lineset "$scope_io" "direct" 217 \
+    "cbb705c589fcd2167e18725157bf5b616de5ee470d23aeddbaef405b9d7fe5bb" "D254 direct token"
   scope_expect_lineset "$scope_io" "setDelivery" 15 \
     "bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed" "D254 setDelivery token"
   scope_expect_lineset "$scope_netuv" "direct_entry_t" 12 \
     "a914c2d8a9fdb95430f66d17828603b73d7b3a50bdcf30abf18064a226166e44" "D254 direct_entry_t token"
   scope_expect_lineset "$scope_io" "npCtxDirectPoll" 2 \
-    "b8f57fbce1ba70dee6891e23af7f2741b5896db16ae51de4cdadd1569edf4340" "D254 npCtxDirectPoll token"
+    "38cebff6e530c1d10505dca8dd4d72b927ee98ea089862d04577db1126bb5b57" "D254 npCtxDirectPoll token"
   scope_expect_zero_with_control "$scope_io" "uv_async_send" "withDefaultLease" \
     "submission wake uv_async_send absence"
   scope_expect_zero_with_control "$scope_netuv" "setDelivery" "uv_async_send" \
@@ -1285,7 +1285,7 @@ npCtxDirectPoll|0cb57f1e6da7da3d054ab938423d8cebcd4e014f5799fe0d7bb4a6968aa568da
 rawRegistrySelfTest|0b287ba7d5f23bd7ce6509d4c8ccf2e2ba6566f6b78e6514d778f15f597c2de4
 readDone|6fe9b0f80860bfa3a331ce7d13569f98e7855bf41289415fd4dc845de327d49e
 opDone|ea25f33ba26c1c9a20f81d1a3e141058f685a03de1b2ed27f2e28bf5c59c7c3d
-CarrierLoop.driveOnce|d5865763a550b00337db3b8abf770139f0e1e8d106a9bd23ddf292d06f1a0889
+CarrierLoop.driveOnce|317beee6bf082b1a861c3762bd75f1420345b83e9c27b0849cd53cc9303348d1
 connectPipePinnedAttempt|3b7195beaefb264f96c3a0a185e4f1a4ccd0ad6f509381edaf5f6b41a711fb82
 connectPinnedAttempt|0c68acbb99888f094eb268bbd43081634989e7a0dad58be5674b75c72aa98978
 recvRaw|276da1f7949cd7d447b5da16262f6f03dffaa525cf9240370636af7f6fb00960
@@ -1533,6 +1533,39 @@ IODIRECTCALLERS
     # Machine-await documentation paths updated for the D40 last-entry pin.
     scope_allow[tests/machine-await-contract.sh]=1
     scope_allow[tests/machine-await-contract.md]=1
+    # A294 async/executor-primitives paths.
+    scope_allow[LeanIn.lean]=1
+    scope_allow[LeanIn/Runtime/AwaitSlot.lean]=1
+    scope_allow[LeanIn/Runtime/Blocking.lean]=1
+    scope_allow[LeanIn/Runtime/Driver.lean]=1
+    scope_allow[LeanIn/Runtime/InlineStart.lean]=1
+    scope_allow[LeanIn/Runtime/Scope.lean]=1
+    scope_allow[LeanIn/Runtime/StreamMailbox.lean]=1
+    scope_allow[LeanIn/Sched/LaneProvenance.lean]=1
+    scope_allow[LeanIn/Sched/PoolStep.lean]=1
+    scope_allow[LeanIn/Task/Slot.lean]=1
+    scope_allow[bench/async-primitives.sh]=1
+    scope_allow[bench/async-primitives/ExistingBench.lean]=1
+    scope_allow[bench/async-primitives/NewPrimitivesBench.lean]=1
+    scope_allow[bench/results/async-primitives-0a295a9c66317cc1e21aa9dcf69091522dad7075.txt]=1
+    scope_allow[bench/results/campaign-0a295a9c66317cc1e21aa9dcf69091522dad7075.md]=1
+    scope_allow[docs/design/21-async-executor-primitives.md]=1
+    scope_allow[tests/async-primitives-doc-contract.md]=1
+    scope_allow[tests/async-primitives-doc-contract.sh]=1
+    scope_allow[tests/async-wait-contract.md]=1
+    scope_allow[tests/async-wait-contract.sh]=1
+    scope_allow[tests/await-slot-contract.lean]=1
+    scope_allow[tests/await-slot-contract.md]=1
+    scope_allow[tests/await-slot-contract.sh]=1
+    scope_allow[tests/direct-blocking-contract.lean]=1
+    scope_allow[tests/direct-blocking-contract.md]=1
+    scope_allow[tests/direct-blocking-contract.sh]=1
+    scope_allow[tests/inline-start-contract.lean]=1
+    scope_allow[tests/inline-start-contract.md]=1
+    scope_allow[tests/inline-start-contract.sh]=1
+    scope_allow[tests/stream-mailbox-contract.lean]=1
+    scope_allow[tests/stream-mailbox-contract.md]=1
+    scope_allow[tests/stream-mailbox-contract.sh]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
