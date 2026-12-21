@@ -3096,11 +3096,11 @@ withdraws the Lean write registration, detaches the cancellation observer, retir
 settles once on the connection owner lane; late write completions, late close candidates and late cancellation
 are inert and never cause a second settlement or a resend.
 
-**Limit:** withdrawing this operation's Lean registration cannot recall a native libuv write request already
-accepted by a loop; the shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after
-submission, and a peer may still receive bytes submitted before close or cancellation; there is no
-lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and
-no general weak-memory proof.
+**Limit:** the owner-lane eager path uses one synchronous owner-thread borrowed `uv_try_write` with no copy
+on full eager success, no per-send stop registration/mutex/wake, and any decline or partial-prefix remainder
+falls back to the existing shim-owned copy path (WH7 unchanged); accepted native bytes or prefixes are
+non-recallable and a peer may still receive submitted bytes before close or cancellation; there is no
+lossless-cancelable write promise, no general zero-copy or async-borrow promise and no general weak-memory proof.
 
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def sendOnDeliverRoute (pc : PinnedConn) (data : ByteArray) :
@@ -3157,11 +3157,11 @@ withdraws the Lean write registration, detaches the cancellation observer, retir
 settles once on the connection owner lane; late write completions, late close candidates and late cancellation
 are inert and never cause a second settlement or a resend.
 
-**Limit:** withdrawing this operation's Lean registration cannot recall a native libuv write request already
-accepted by a loop; the chunks are borrowed at the call and copied natively once at submission, so the caller's
-buffers may be dropped after submission, and a peer may still receive bytes submitted before close or
-cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc
-avoidance in this change, and no general weak-memory proof.
+**Limit:** the owner-lane eager path uses one synchronous owner-thread borrowed `uv_try_writev` with no copy
+on full eager success, no per-send stop registration/mutex/wake, and any decline or partial-prefix remainder
+falls back to the existing shim-owned copy path (WH7 unchanged); accepted native bytes or prefixes are
+non-recallable and a peer may still receive submitted bytes before close or cancellation; there is no
+lossless-cancelable write promise, no general zero-copy or async-borrow promise and no general weak-memory proof.
 
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def sendAllOnDeliverRoute (pc : PinnedConn) (chunks : Array ByteArray) :

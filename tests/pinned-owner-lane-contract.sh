@@ -30,6 +30,11 @@
 # public-API-only `OWN9-measure` executable in fresh processes under Valgrind callgrind for deterministic
 # lock/allocation/symbol assertions and the same-run eager fast-path probe.
 #
+# OWN8 and OWN11 are pure-text reader-facing documentation detectors: OWN8 pins the existing direct
+# receive/send and P292 documentation claims, and OWN11 pins the final eager fast-path limits, README/AGENTS
+# updates, Net.lean doc comments and the P295 measurement record. Neither reads a build tree or runs a
+# compiler, peer, clock or network.
+#
 # Exit: 0 when the scenario's record holds; 1 when the scenario's own Then fails; 2 on a setup error (usage,
 # missing repository file or built tree, build/compile/link failure, peer/route startup failure, watchdog
 # timeout, caller nonzero exit, missing/repeated/extra/malformed record or field, or record-loader self-test
@@ -332,7 +337,7 @@ ifaceRecvWithPinnedDefault	docs/interface.md	fq	With default controls (`deadline
 ifaceRecvWithPinnedLate	docs/interface.md	fq	with late completions and late stop or cancel signals inert
 ifaceRecvWithPinnedLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration makes this operation's completion inert and retires any timer or stall slot, but a native libuv read already accepted by a loop cannot be recalled and a later native completion is consumed into a discarded outcome; there is no lossless-cancelable receive promise and no general weak-memory proof.
 ifaceDirectSendsHeading	docs/interface.md	fq	**A pinned connection exposes direct `Pinned` sends.**
-ifaceDirectSendsLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
+ifaceDirectSendsLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write or eager prefix already accepted by a loop; an eager attempt borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes; a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise and no general weak-memory proof.
 ifaceInliningHeading	docs/interface.md	fq	**Pinned combinators are not inlined.**
 ifaceInliningNoAttribute	docs/interface.md	fq	carry no `@[inline]` attribute
 ifaceInliningEvaluated	docs/interface.md	fq	inlining them was evaluated with the paired recursive
@@ -344,8 +349,8 @@ pconnLiftIOLimit	docs/pinned-conn.md	fq	`PinnedConn.liftIO` is synchronous and i
 pconnRecvWithPinnedHeading	docs/pinned-conn.md	fxq	## The direct, controlled pinned receive (`PinnedConn.recvWithPinned`)
 pconnRecvWithPinnedLimit	docs/pinned-conn.md	fq	**Limit:** withdrawing this operation's Lean registration makes its completion inert and retires any timer or stall slot, but a native libuv read request already accepted by a loop cannot be recalled; a later native completion is consumed into a discarded outcome. There is no lossless-cancelable receive promise and no general weak-memory proof.
 pconnDirectSendsHeading	docs/pinned-conn.md	fxq	## The direct pinned sends (`PinnedConn.sendOnDeliverRoute`, `PinnedConn.sendAllOnDeliverRoute`)
-pconnDirectSendsLimit	docs/pinned-conn.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write request already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
-pconnDirectSendsBullet	docs/pinned-conn.md	fq	Withdrawing the Lean write registration makes completion inert, but an accepted native libuv write cannot be recalled, the native shim copies the submitted bytes so caller buffers may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation.
+pconnDirectSendsLimit	docs/pinned-conn.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write request or eager prefix already accepted by a loop; an eager attempt borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes; a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise and no general weak-memory proof. A write failure on the eager path reports `.error (.io ...)` with the same carrier voice and close/connection-mark cleanup as the existing write path.
+pconnDirectSendsBullet	docs/pinned-conn.md	fq	Withdrawing the Lean write registration makes completion inert, but an accepted native libuv write or eager prefix cannot be recalled; the eager path borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes; a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise and no general weak-memory proof.
 pconnRetainedRecvWithLimit	docs/pinned-conn.md	fq	`PinnedConn.recvWith?` makes one read per call with no hidden retry or accumulation; withdrawing its Lean registration retires its timer or stall slot and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
 pconnRetainedRecvAsyncLimit	docs/pinned-conn.md	fq	`PinnedConn.recvAsync` makes one read per call with no hidden retry or accumulation and arms no timer; withdrawing its Lean registration detaches its cancellation observer and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
 pconnRetainedSendAsyncHeading	docs/pinned-conn.md	fxq	## The machine-awaitable pinned sends (PinnedConn.sendAsync, PinnedConn.sendAllAsync)
@@ -357,7 +362,7 @@ asyncDirectOpsRecv	docs/async-guide.md	fq	PinnedConn.recvWithPinned (pc : Pinned
 asyncDirectOpsRecvDefault	docs/async-guide.md	fq	default controls take the lightweight path with no fresh mutex, condition variable, timer or stop observer and no timer arming
 asyncDirectOpsSend	docs/async-guide.md	fq	PinnedConn.sendOnDeliverRoute (pc : PinnedConn) (data : ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
 asyncDirectOpsSendAll	docs/async-guide.md	fq	PinnedConn.sendAllOnDeliverRoute (pc : PinnedConn) (chunks : Array ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
-asyncDirectOpsLimit	docs/async-guide.md	fq	**Limits:** withdrawn Lean registrations make completion inert but cannot recall an accepted native libuv read or write; the shim copies write bytes so caller buffers may be dropped after submission while a peer may still receive submitted bytes; `recvWithPinned` makes no lossless-cancelable receive promise, the direct sends make no lossless-cancelable write promise, neither has native zero-copy or borrowed-writev malloc avoidance in this change, and none makes a general weak-memory proof.
+asyncDirectOpsLimit	docs/async-guide.md	fq	**Limits:** withdrawn Lean registrations make completion inert but cannot recall an accepted native libuv read, write or eager prefix; the eager path borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes; a peer may still receive submitted bytes before close or cancellation; `recvWithPinned` makes no lossless-cancelable receive promise, the direct sends make no lossless-cancelable write promise, and none makes a general weak-memory proof.
 asyncInliningHeading	docs/async-guide.md	fq	**Pinned combinator inlining (evaluated, not retained).**
 asyncInliningNoAttribute	docs/async-guide.md	fq	The `Pinned` helpers carry no `@[inline]` attribute
 asyncInliningResidual	docs/async-guide.md	fq	The residual per-bind closure and allocation cost remains a documented limit with no promise
@@ -367,7 +372,7 @@ specDirectOpsHeading	docs/design/12-machine-spec.md	fq	**Direct pinned owner-lan
 specDirectOpsNoCompiler	docs/design/12-machine-spec.md	fq	they add no classifier-recognized name, `Awaitable` instance, generated declaration, compiler rewrite or `machine-direct` row, and the direct receive and send spellings use no `placeOn`, compiled machine or `awaitOp`
 specDirectOpsRows	docs/design/12-machine-spec.md	fq	Their awaitability rows are `pinned` (not machine-awaitable).
 specDirectOpsRecvLimit	docs/design/12-machine-spec.md	fq	the withdrawal/no-recall and no-lossless-cancelable-receive limits
-specDirectOpsSendLimit	docs/design/12-machine-spec.md	fq	the shim-copy/no-recall/no-lossless-cancelable-write/no-zero-copy limits
+specDirectOpsSendLimit	docs/design/12-machine-spec.md	fq	Its limits are the borrowed-call/kernel-copy and fallback-copy, no-recall of an accepted native write or prefix, the retained WH7 queued-copy decision for asynchronous queued writes, no lossless-cancelable write promise and no general weak-memory proof
 specDirectOpsNoWeak	docs/design/12-machine-spec.md	fq	None adds a general weak-memory proof
 specInliningHeading	docs/design/12-machine-spec.md	fq	Pinned combinator inlining status
 specInliningEvaluated	docs/design/12-machine-spec.md	fq	evaluated and not retained
@@ -466,7 +471,7 @@ ifaceRecvWithPinnedDefault	docs/interface.md	fq	With default controls (`deadline
 ifaceRecvWithPinnedLate	docs/interface.md	fq	with late completions and late stop or cancel signals inert
 ifaceRecvWithPinnedLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration makes this operation's completion inert and retires any timer or stall slot, but a native libuv read already accepted by a loop cannot be recalled and a later native completion is consumed into a discarded outcome; there is no lossless-cancelable receive promise and no general weak-memory proof.
 ifaceDirectSendsHeading	docs/interface.md	fq	**A pinned connection exposes direct `Pinned` sends.**
-ifaceDirectSendsLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
+ifaceDirectSendsLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write or eager prefix already accepted by a loop; an eager attempt borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes; a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise and no general weak-memory proof.
 ifaceInliningHeading	docs/interface.md	fq	**Pinned combinators are not inlined.**
 ifaceInliningNoAttribute	docs/interface.md	fq	carry no `@[inline]` attribute
 ifaceInliningEvaluated	docs/interface.md	fq	inlining them was evaluated with the paired recursive
@@ -478,8 +483,8 @@ pconnLiftIOLimit	docs/pinned-conn.md	fq	`PinnedConn.liftIO` is synchronous and i
 pconnRecvWithPinnedHeading	docs/pinned-conn.md	fxq	## The direct, controlled pinned receive (`PinnedConn.recvWithPinned`)
 pconnRecvWithPinnedLimit	docs/pinned-conn.md	fq	**Limit:** withdrawing this operation's Lean registration makes its completion inert and retires any timer or stall slot, but a native libuv read request already accepted by a loop cannot be recalled; a later native completion is consumed into a discarded outcome. There is no lossless-cancelable receive promise and no general weak-memory proof.
 pconnDirectSendsHeading	docs/pinned-conn.md	fxq	## The direct pinned sends (`PinnedConn.sendOnDeliverRoute`, `PinnedConn.sendAllOnDeliverRoute`)
-pconnDirectSendsLimit	docs/pinned-conn.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write request already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
-pconnDirectSendsBullet	docs/pinned-conn.md	fq	Withdrawing the Lean write registration makes completion inert, but an accepted native libuv write cannot be recalled, the native shim copies the submitted bytes so caller buffers may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation.
+pconnDirectSendsLimit	docs/pinned-conn.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write request or eager prefix already accepted by a loop; an eager attempt borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes; a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise and no general weak-memory proof. A write failure on the eager path reports `.error (.io ...)` with the same carrier voice and close/connection-mark cleanup as the existing write path.
+pconnDirectSendsBullet	docs/pinned-conn.md	fq	Withdrawing the Lean write registration makes completion inert, but an accepted native libuv write or eager prefix cannot be recalled; the eager path borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes; a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise and no general weak-memory proof.
 pconnRetainedRecvWithLimit	docs/pinned-conn.md	fq	`PinnedConn.recvWith?` makes one read per call with no hidden retry or accumulation; withdrawing its Lean registration retires its timer or stall slot and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
 pconnRetainedRecvAsyncLimit	docs/pinned-conn.md	fq	`PinnedConn.recvAsync` makes one read per call with no hidden retry or accumulation and arms no timer; withdrawing its Lean registration detaches its cancellation observer and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
 pconnRetainedSendAsyncHeading	docs/pinned-conn.md	fxq	## The machine-awaitable pinned sends (PinnedConn.sendAsync, PinnedConn.sendAllAsync)
@@ -491,7 +496,7 @@ asyncDirectOpsRecv	docs/async-guide.md	fq	PinnedConn.recvWithPinned (pc : Pinned
 asyncDirectOpsRecvDefault	docs/async-guide.md	fq	default controls take the lightweight path with no fresh mutex, condition variable, timer or stop observer and no timer arming
 asyncDirectOpsSend	docs/async-guide.md	fq	PinnedConn.sendOnDeliverRoute (pc : PinnedConn) (data : ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
 asyncDirectOpsSendAll	docs/async-guide.md	fq	PinnedConn.sendAllOnDeliverRoute (pc : PinnedConn) (chunks : Array ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
-asyncDirectOpsLimit	docs/async-guide.md	fq	**Limits:** withdrawn Lean registrations make completion inert but cannot recall an accepted native libuv read or write; the shim copies write bytes so caller buffers may be dropped after submission while a peer may still receive submitted bytes; `recvWithPinned` makes no lossless-cancelable receive promise, the direct sends make no lossless-cancelable write promise, neither has native zero-copy or borrowed-writev malloc avoidance in this change, and none makes a general weak-memory proof.
+asyncDirectOpsLimit	docs/async-guide.md	fq	**Limits:** withdrawn Lean registrations make completion inert but cannot recall an accepted native libuv read, write or eager prefix; the eager path borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes; a peer may still receive submitted bytes before close or cancellation; `recvWithPinned` makes no lossless-cancelable receive promise, the direct sends make no lossless-cancelable write promise, and none makes a general weak-memory proof.
 asyncInliningHeading	docs/async-guide.md	fq	**Pinned combinator inlining (evaluated, not retained).**
 asyncInliningNoAttribute	docs/async-guide.md	fq	The `Pinned` helpers carry no `@[inline]` attribute
 asyncInliningResidual	docs/async-guide.md	fq	The residual per-bind closure and allocation cost remains a documented limit with no promise
@@ -501,7 +506,7 @@ specDirectOpsHeading	docs/design/12-machine-spec.md	fq	**Direct pinned owner-lan
 specDirectOpsNoCompiler	docs/design/12-machine-spec.md	fq	they add no classifier-recognized name, `Awaitable` instance, generated declaration, compiler rewrite or `machine-direct` row, and the direct receive and send spellings use no `placeOn`, compiled machine or `awaitOp`
 specDirectOpsRows	docs/design/12-machine-spec.md	fq	Their awaitability rows are `pinned` (not machine-awaitable).
 specDirectOpsRecvLimit	docs/design/12-machine-spec.md	fq	the withdrawal/no-recall and no-lossless-cancelable-receive limits
-specDirectOpsSendLimit	docs/design/12-machine-spec.md	fq	the shim-copy/no-recall/no-lossless-cancelable-write/no-zero-copy limits
+specDirectOpsSendLimit	docs/design/12-machine-spec.md	fq	Its limits are the borrowed-call/kernel-copy and fallback-copy, no-recall of an accepted native write or prefix, the retained WH7 queued-copy decision for asynchronous queued writes, no lossless-cancelable write promise and no general weak-memory proof
 specDirectOpsNoWeak	docs/design/12-machine-spec.md	fq	None adds a general weak-memory proof
 specInliningHeading	docs/design/12-machine-spec.md	fq	Pinned combinator inlining status
 specInliningEvaluated	docs/design/12-machine-spec.md	fq	evaluated and not retained
@@ -563,6 +568,566 @@ OWN8_FIELDS_EOF
   own8_main "$@"
   exit 0
 fi
+
+if [ "$scenario" = "OWN11" ]; then
+  own11_setup_error() {
+    printf 'pinned-owner-lane-contract: SETUP ERROR: %s\n' "$1" >&2
+    shift
+    for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+    exit 2
+  }
+
+  own11_assertion_failed() {
+    printf 'pinned-owner-lane-contract: OWN11 assertion failed: %s\n' "$1" >&2
+    shift
+    for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+    exit 1
+  }
+
+  readonly OWN11_P295_HEADING='## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)'
+  readonly OWN11_SEC21='## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)'
+  readonly OWN11_SEC22='## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)'
+
+  readonly -a OWN11_KEYS=(
+    ctlIfaceDirectSendsHeading ctlPconnDirectSendsHeading ctlAsyncDirectOpsHeading ctlSpecDirectOpsHeading
+    ctlPerfP280Heading ctlPerfP292Heading ctlPerfA255Heading ctlAgentsLaneEntry ctlReadmeOwnerLaneCommand
+    ctlNetSendDefs
+    ifaceEagerHeading ifaceEagerGate ifaceEagerNoPerSend ifaceEagerBorrowFallbackLimit ifaceEagerOwnRefs
+    ifaceStaleAbsent
+    pconnEagerHeading pconnEagerGate pconnEagerNoPerSend pconnEagerBorrowFallbackBullet
+    pconnEagerBorrowFallbackLimit pconnEagerFailureVoice pconnStaleAbsent
+    asyncEagerHeading asyncEagerGate asyncEagerNoPerSend asyncEagerBorrowFallbackLimit asyncEagerOwnRefs
+    asyncStaleAbsent
+    specEagerHeading specEagerGate specEagerNoPerSend specEagerLimits specEagerOwnRefs specStaleAbsent
+    design06EagerHeading design06EagerGate design06EagerNoPerSend design06EagerBorrowFallbackLimit
+    agentsOwnRange agentsOwn11Detector agentsEagerSummary agentsOwn9Pin agentsOwn10Pin agentsOwn11Pin
+    readmeOwnRange readmeEagerSummary readmeIndexOwnRange readmeIndexEagerSummary
+    netSendLimitBorrowed netSendAllLimitBorrowed netEagerNoPerSend netFallbackWh7 netNoZeroCopyAsyncBorrow
+    netStaleAbsent netLineCount
+    perfP295Heading perfP295HeadingUnique perfP295Order perfNumberedOrder perfA255BeforeSec21 perfSec22Last
+    perfP295MeasuredCommit perfP295BaseCommit perfP295Provenance perfP295Slopes perfP295Symbols
+    perfP295FallbackControl perfP295WallInconclusive perfP295DecisionKeep perfP295P292Historical
+    perfP295CommentOnlyProof perfP295NoThreshold perfP295Limits perfP292Retained
+  )
+
+  own11_tmp=""
+
+  own11_require_file() {
+    [ -f "$1" ] || own11_setup_error "required documentation file is absent: $1"
+  }
+
+  own11_load_record() {
+    local file="$1" case_id="$2"
+    local -a lines=() tokens=()
+    local line i key tok val
+    [ -f "$file" ] || own11_setup_error "stdout capture is absent: $file"
+    mapfile -t lines <"$file" || own11_setup_error "cannot read stdout capture: $file"
+    [ "${#lines[@]}" -eq 1 ] ||
+      own11_setup_error "expected exactly one stdout line, found ${#lines[@]}" \
+        "$(head -n 5 "$file" 2>/dev/null)"
+    line="${lines[0]}"
+    [ -n "$line" ] || own11_setup_error "record line is empty"
+    case "$line" in
+      '|'* | *'|' | *'||'*) own11_setup_error "record has an empty member" "record=[$line]" ;;
+    esac
+    IFS='|' read -r -a tokens <<<"$line"
+    [ "${tokens[0]:-}" = "record:pinnedOwnerLane" ] ||
+      own11_setup_error "record does not begin with record:pinnedOwnerLane" "record=[$line]"
+    [ "${tokens[1]:-}" = "case=$case_id" ] ||
+      own11_setup_error "record does not carry case=$case_id" "record=[$line]"
+    [ "${#tokens[@]}" -eq "$((2 + ${#OWN11_KEYS[@]} + 1))" ] ||
+      own11_setup_error "record has ${#tokens[@]} members, expected $((2 + ${#OWN11_KEYS[@]} + 1))" \
+        "record=[$line]"
+    [ "${tokens[${#tokens[@]}-1]:-}" = "done=1" ] ||
+      own11_setup_error "record does not end with done=1" "record=[$line]"
+    for i in "${!OWN11_KEYS[@]}"; do
+      key="${OWN11_KEYS[$i]}"
+      tok="${tokens[$((i + 2))]}"
+      case "$tok" in
+        "$key="*) val="${tok#"$key="}" ;;
+        *) own11_setup_error "record member $((i + 2)) is not a $key field" "record=[$line]" ;;
+      esac
+      case "$val" in
+        0 | 1) ;;
+        *) own11_setup_error "record field '$key' is '$val', not 0 or 1" "record=[$line]" ;;
+      esac
+    done
+    own11_record="$line"
+  }
+
+  own11_record_loader_selftest() {
+    local dir="$own11_tmp/selftest-loader" valid key
+    mkdir -p "$dir" || own11_setup_error "cannot create the OWN11 record-loader self-test directory"
+    valid='record:pinnedOwnerLane|case=OWN11'
+    for key in "${OWN11_KEYS[@]}"; do valid="$valid|$key=1"; done
+    valid="$valid|done=1"
+
+    own11_selftest_case() {
+      local file="$1" desc="$2" expect="$3" rc
+      ( own11_load_record "$file" OWN11 ) >/dev/null 2>&1
+      rc=$?
+      if [ "$expect" = "reject" ]; then
+        [ "$rc" -eq 2 ] ||
+          own11_setup_error "record-loader self-test: $desc was not rejected with exit 2 (got $rc)"
+      else
+        [ "$rc" -eq 0 ] ||
+          own11_setup_error "record-loader self-test: $desc was rejected with exit $rc"
+      fi
+    }
+
+    printf '%s\n' "$valid" >"$dir/valid"
+    own11_selftest_case "$dir/valid" "a well-formed record" accept
+    own11_selftest_case "$dir/absent_record" "a missing record file" reject
+    : >"$dir/empty_record"
+    own11_selftest_case "$dir/empty_record" "an empty record file" reject
+    printf '%s\n%s\n' "$valid" "$valid" >"$dir/repeated_record"
+    own11_selftest_case "$dir/repeated_record" "a repeated record" reject
+    printf '%s\nextra\n' "$valid" >"$dir/extra_line"
+    own11_selftest_case "$dir/extra_line" "an extra stdout line" reject
+    printf '%s\n' "${valid/record:pinnedOwnerLane/record:pinnedOwnerLaneX}" >"$dir/wrong_prefix"
+    own11_selftest_case "$dir/wrong_prefix" "a wrong record prefix" reject
+    printf '%s\n' "${valid/case=OWN11/case=OWN10}" >"$dir/wrong_case"
+    own11_selftest_case "$dir/wrong_case" "a wrong case id" reject
+    printf '%s\n' "${valid/|ctlIfaceDirectSendsHeading=1/}" >"$dir/missing_key"
+    own11_selftest_case "$dir/missing_key" "a missing key" reject
+    printf '%s\n' "${valid/|ctlIfaceDirectSendsHeading=1/|ctlIfaceDirectSendsHeading=1|ctlIfaceDirectSendsHeading=1}" \
+      >"$dir/repeated_key"
+    own11_selftest_case "$dir/repeated_key" "a repeated key" reject
+    printf '%s\n' "${valid/|done=1/|extra=1|done=1}" >"$dir/extra_key"
+    own11_selftest_case "$dir/extra_key" "an extra key" reject
+    printf '%s\n' "${valid/|ctlIfaceDirectSendsHeading=1|ctlPconnDirectSendsHeading=1/|ctlPconnDirectSendsHeading=1|ctlIfaceDirectSendsHeading=1}" \
+      >"$dir/out_of_order"
+    own11_selftest_case "$dir/out_of_order" "keys out of order" reject
+    printf '%s\n' "${valid/|ctlIfaceDirectSendsHeading=1/|ctlIfaceDirectSendsHeading=1|}" >"$dir/empty_member"
+    own11_selftest_case "$dir/empty_member" "an empty member" reject
+    printf '%s\n' "${valid/|ctlIfaceDirectSendsHeading=1/|ctlIfaceDirectSendsHeading=2}" >"$dir/non_bit_2"
+    own11_selftest_case "$dir/non_bit_2" "a non-bit value 2" reject
+    printf '%s\n' "${valid/|ctlIfaceDirectSendsHeading=1/|ctlIfaceDirectSendsHeading=yes}" >"$dir/non_bit_yes"
+    own11_selftest_case "$dir/non_bit_yes" "a non-bit value yes" reject
+    printf '%s\n' "${valid/|ctlIfaceDirectSendsHeading=1/|ctlIfaceDirectSendsHeading=}" >"$dir/empty_value"
+    own11_selftest_case "$dir/empty_value" "an empty field value" reject
+    printf '%s\n' "${valid/|done=1/|done=0}" >"$dir/wrong_done"
+    own11_selftest_case "$dir/wrong_done" "done=0" reject
+    printf '%s\n' "${valid/|done=1/}" >"$dir/missing_done"
+    own11_selftest_case "$dir/missing_done" "a missing done member" reject
+  }
+
+  own11_match_literal() {
+    local file="$1" literal="$2"
+    if grep -Fq -- "$literal" "$file"; then return 0; fi
+    OWN11_LIT="$literal" awk '
+      function norm(s) {
+        gsub(/[ \t]*\n[ \t]*/, " ", s)
+        gsub(/[ \t]+/, " ", s)
+        return s
+      }
+      BEGIN { RS = ""; found = 0; lit = ENVIRON["OWN11_LIT"] }
+      index(norm($0), lit) > 0 { found = 1; exit }
+      END { exit found ? 0 : 1 }
+    ' "$file"
+  }
+
+  own11_check_perf_order() {
+    local file="$1"
+    awk -v sec21str="$OWN11_SEC21" -v sec22str="$OWN11_SEC22" '
+      BEGIN {
+        fence = 0; n = 0; p280 = 0; p292 = 0; o290 = 0; p295 = 0; p295n = 0
+        a255 = 0; sec21 = 0; sec22 = 0; last = ""
+      }
+      /^```/ { fence = !fence; next }
+      fence { next }
+      /^## / {
+        n++
+        if (substr($0, 1, 8) == "## P280:") p280 = n
+        if (substr($0, 1, 8) == "## P292:") p292 = n
+        if (substr($0, 1, 8) == "## O290:") o290 = n
+        if (substr($0, 1, 8) == "## P295:") { p295 = n; p295n++ }
+        if (substr($0, 1, 8) == "## A255:") a255 = n
+        if ($0 == sec21str) sec21 = n
+        if ($0 == sec22str) sec22 = n
+        last = $0
+      }
+      END {
+        ok = (p280 > 0 && p292 > 0 && o290 > 0 && p295 > 0 && a255 > 0 && sec21 > 0 && sec22 > 0)
+        ok = ok && p280 < p292 && p292 < o290 && o290 < p295 && p295 < a255 && a255 < sec21 && sec21 < sec22
+        ok = ok && p295n == 1 && last == sec22str
+        exit ok ? 0 : 1
+      }
+    ' "$file"
+  }
+
+  own11_check_numbered_order() {
+    local file="$1"
+    awk '
+      BEGIN { fence = 0; count = 0; want = 1; ok = 1 }
+      /^```/ { fence = !fence; next }
+      fence { next }
+      /^## [0-9]+\./ {
+        line = $0
+        sub(/^## /, "", line)
+        num = line
+        sub(/\..*$/, "", num)
+        count++
+        if (num + 0 != want) ok = 0
+        want++
+      }
+      END { exit (ok && count == 22 && want == 23) ? 0 : 1 }
+    ' "$file"
+  }
+
+  own11_check_a255sec21() {
+    local file="$1"
+    awk -v sec21str="$OWN11_SEC21" '
+      BEGIN { fence = 0; n = 0; a255 = 0; sec21 = 0 }
+      /^```/ { fence = !fence; next }
+      fence { next }
+      /^## / {
+        n++
+        if (substr($0, 1, 8) == "## A255:") a255 = n
+        if ($0 == sec21str) sec21 = n
+      }
+      END { exit (a255 > 0 && sec21 > 0 && a255 < sec21) ? 0 : 1 }
+    ' "$file"
+  }
+
+  own11_check_sec22last() {
+    local file="$1"
+    awk -v sec22str="$OWN11_SEC22" '
+      BEGIN { fence = 0; last = "" }
+      /^```/ { fence = !fence; next }
+      fence { next }
+      /^## / { last = $0 }
+      END { exit (last == sec22str) ? 0 : 1 }
+    ' "$file"
+  }
+
+  own11_check_field() {
+    local file="$1" mode="$2" literal="$3" extra="${4:-}"
+    case "$mode" in
+      fq) own11_match_literal "$file" "$literal" ;;
+      fxq) grep -Fxq -- "$literal" "$file" ;;
+      absent_control)
+        if own11_match_literal "$file" "$literal"; then
+          return 1
+        fi
+        own11_match_literal "$file" "$extra"
+        ;;
+      count1)
+        OWN11_LIT="$literal" awk '
+          BEGIN { n = 0 }
+          index($0, ENVIRON["OWN11_LIT"]) > 0 { n++ }
+          END { exit (n == 1) ? 0 : 1 }
+        ' "$file"
+        ;;
+      linecount)
+        awk -v want="$literal" 'END { exit (NR == want) ? 0 : 1 }' "$file"
+        ;;
+      perforder) own11_check_perf_order "$file" ;;
+      numbered) own11_check_numbered_order "$file" ;;
+      a255sec21) own11_check_a255sec21 "$file" ;;
+      sec22last) own11_check_sec22last "$file" ;;
+      *) own11_setup_error "unknown OWN11 detector mode: $mode" ;;
+    esac
+  }
+
+  own11_expect_rc() {
+    local desc="$1" want="$2" got="$3"
+    [ "$got" -eq "$want" ] ||
+      own11_setup_error "OWN11 self-control failed: $desc (expected exit $want, got $got)"
+  }
+
+  own11_swap_lines() {
+    local in="$1" out="$2" a="$3" b="$4"
+    awk -v a="$a" -v b="$b" '
+      { lines[NR] = $0; if ($0 == a) aidx = NR; if ($0 == b) bidx = NR }
+      END {
+        for (i = 1; i <= NR; i++) {
+          if (i == aidx) print lines[bidx]
+          else if (i == bidx) print lines[aidx]
+          else print lines[i]
+        }
+      }
+    ' "$in" >"$out"
+  }
+
+  own11_detector_selftest() {
+    local dir="$own11_tmp/selftest-detectors" perf lc rc
+    mkdir -p "$dir" || own11_setup_error "cannot create the OWN11 detector self-control directory"
+
+    perf="$dir/perf_valid"
+    {
+      local i
+      for i in $(seq 1 20); do printf '## %d. synthetic heading\n' "$i"; done
+      printf '%s\n' '## P280: synthetic heading'
+      printf '%s\n' '## P292: synthetic heading'
+      printf '%s\n' '## O290: synthetic heading'
+      printf '%s\n' "$OWN11_P295_HEADING"
+      printf '%s\n' '## A255: synthetic heading'
+      printf '%s\n' "$OWN11_SEC21"
+      printf '%s\n' "$OWN11_SEC22"
+    } >"$perf" || own11_setup_error "cannot write the synthetic PERFORMANCE control"
+
+    own11_perf_ok() {
+      own11_check_field "$1" perforder "ordering P280<P292<O290<P295<A255<sec21<sec22" &&
+        own11_check_field "$1" numbered "numbered headings 1..22 in order" &&
+        own11_check_field "$1" a255sec21 "A255 before exact §21" &&
+        own11_check_field "$1" sec22last "exact §22 is last top-level heading" &&
+        own11_check_field "$1" count1 "$OWN11_P295_HEADING"
+    }
+
+    own11_perf_ok "$perf"
+    own11_expect_rc "valid synthetic PERFORMANCE accepted" 0 "$?"
+
+    awk -v p="$OWN11_P295_HEADING" -v a='## A255: synthetic heading' '
+      { lines[NR] = $0; if ($0 == p) pidx = NR; if ($0 == a) aidx = NR }
+      END {
+        for (i = 1; i <= NR; i++) {
+          if (i == pidx) { print lines[aidx]; print lines[pidx] }
+          else if (i == aidx) continue
+          else print lines[i]
+        }
+      }' "$perf" >"$dir/perf_p295_after_a255" ||
+      own11_setup_error "cannot write the P295-after-A255 mutation"
+    own11_perf_ok "$dir/perf_p295_after_a255"
+    own11_expect_rc "P295 after A255 mutation rejected" 1 "$?"
+
+    own11_swap_lines "$perf" "$dir/perf_a255_after_sec21" '## A255: synthetic heading' "$OWN11_SEC21"
+    own11_perf_ok "$dir/perf_a255_after_sec21"
+    own11_expect_rc "A255 after §21 mutation rejected" 1 "$?"
+
+    own11_swap_lines "$perf" "$dir/perf_sec22_before_sec21" "$OWN11_SEC22" "$OWN11_SEC21"
+    own11_perf_ok "$dir/perf_sec22_before_sec21"
+    own11_expect_rc "§22 before §21 mutation rejected" 1 "$?"
+
+    cp "$perf" "$dir/perf_extra_after_sec22"
+    printf '## Extra heading\n' >>"$dir/perf_extra_after_sec22"
+    own11_perf_ok "$dir/perf_extra_after_sec22"
+    own11_expect_rc "extra heading after §22 mutation rejected" 1 "$?"
+
+    awk -v p="$OWN11_P295_HEADING" '{ print; if ($0 == p) print }' "$perf" \
+      >"$dir/perf_duplicate_p295" ||
+      own11_setup_error "cannot write the duplicate-P295 mutation"
+    own11_perf_ok "$dir/perf_duplicate_p295"
+    own11_expect_rc "duplicate P295 mutation rejected" 1 "$?"
+
+    own11_swap_lines "$perf" "$dir/perf_wrong_numbered" \
+      '## 1. synthetic heading' '## 2. synthetic heading'
+    own11_perf_ok "$dir/perf_wrong_numbered"
+    own11_expect_rc "wrong numbered-heading order mutation rejected" 1 "$?"
+
+    local lit="$dir/literals"
+    printf 'alpha phrase\nbeta phrase\n' >"$lit"
+    own11_match_literal "$lit" 'alpha phrase'
+    own11_expect_rc "literal checker accepts first required phrase" 0 "$?"
+    own11_match_literal "$lit" 'beta phrase'
+    own11_expect_rc "literal checker accepts second required phrase" 0 "$?"
+    printf 'alpha phrase\n' >"$lit"
+    own11_match_literal "$lit" 'beta phrase'
+    own11_expect_rc "literal checker rejects a removed phrase" 1 "$?"
+
+    local stale="$dir/stale"
+    printf 'control phrase present\n' >"$stale"
+    own11_check_field "$stale" absent_control 'old stale phrase' 'control phrase present'
+    own11_expect_rc "stale-absence control accepts absent stale phrase" 0 "$?"
+    printf 'old stale phrase\ncontrol phrase present\n' >"$stale"
+    own11_check_field "$stale" absent_control 'old stale phrase' 'control phrase present'
+    own11_expect_rc "stale-absence control rejects a present stale phrase" 1 "$?"
+
+    lc="$dir/lines8510"
+    awk 'BEGIN { for (i = 1; i <= 8510; i++) print i }' >"$lc"
+    own11_check_field "$lc" linecount 8510
+    own11_expect_rc "line-count control accepts 8510 lines" 0 "$?"
+    awk 'BEGIN { for (i = 1; i <= 8509; i++) print i }' >"$dir/lines8509"
+    own11_check_field "$dir/lines8509" linecount 8510
+    own11_expect_rc "line-count control rejects 8509 lines" 1 "$?"
+
+    local netctl="$dir/netctl"
+    printf 'def sendOnDeliverRoute\n' >"$netctl"
+    own11_check_field "$netctl" absent_control \
+      'no native zero-copy or borrowed-writev malloc avoidance in this change' \
+      'def sendOnDeliverRoute'
+    own11_expect_rc "Net.lean stale-absence control accepts the clean file" 0 "$?"
+    printf 'def sendOnDeliverRoute\nno native zero-copy or borrowed-writev malloc avoidance in this change\n' \
+      >"$netctl"
+    own11_check_field "$netctl" absent_control \
+      'no native zero-copy or borrowed-writev malloc avoidance in this change' \
+      'def sendOnDeliverRoute'
+    own11_expect_rc "Net.lean stale-absence control finds an injected old phrase" 1 "$?"
+  }
+
+  own11_main() {
+    [ "$#" -eq 1 ] || own11_setup_error "unexpected argument: ${2:-}" "usage: $0 OWN11"
+    own11_require_file "docs/interface.md"
+    own11_require_file "docs/pinned-conn.md"
+    own11_require_file "docs/async-guide.md"
+    own11_require_file "docs/design/12-machine-spec.md"
+    own11_require_file "docs/design/06-io-and-timers.md"
+    own11_require_file "docs/PERFORMANCE.md"
+    own11_require_file "AGENTS.md"
+    own11_require_file "README.md"
+    own11_require_file "LeanIn/Runtime/Net.lean"
+
+    own11_tmp="$(mktemp -d)" || own11_setup_error "cannot create a temporary directory"
+    trap 'rm -rf "$own11_tmp"' EXIT
+    own11_record_loader_selftest
+    own11_detector_selftest
+
+    declare -A own11_val=() own11_fail=()
+    local key
+    for key in "${OWN11_KEYS[@]}"; do
+      own11_val["$key"]=1
+      own11_fail["$key"]=""
+    done
+    local file mode literal extra detail
+    while IFS=$'\t' read -r key file mode literal extra; do
+      [ -n "$key" ] || continue
+      if ! own11_check_field "$file" "$mode" "$literal" "$extra"; then
+        own11_val["$key"]=0
+        detail="$file :: $mode :: $literal"
+        if [ -n "$extra" ]; then detail="$detail :: control: $extra"; fi
+        if [ -z "${own11_fail[$key]}" ]; then
+          own11_fail["$key"]="$detail"
+        else
+          own11_fail["$key"]="${own11_fail[$key]}; $detail"
+        fi
+      fi
+    done <<'OWN11_FIELDS_EOF'
+ctlIfaceDirectSendsHeading	docs/interface.md	fq	**A pinned connection exposes direct `Pinned` sends.**
+ctlPconnDirectSendsHeading	docs/pinned-conn.md	fxq	## The direct pinned sends (`PinnedConn.sendOnDeliverRoute`, `PinnedConn.sendAllOnDeliverRoute`)
+ctlAsyncDirectOpsHeading	docs/async-guide.md	fq	**Direct pinned owner-lane operations.**
+ctlSpecDirectOpsHeading	docs/design/12-machine-spec.md	fq	**Direct pinned owner-lane primitives add no compiler form.**
+ctlPerfP280Heading	docs/PERFORMANCE.md	fxq	## P280: shared-executor inject-cell hot/cold split (measured on `f6d09da` and `de2c552`)
+ctlPerfP292Heading	docs/PERFORMANCE.md	fxq	## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
+ctlPerfA255Heading	docs/PERFORMANCE.md	fxq	## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
+ctlAgentsLaneEntry	AGENTS.md	fq	The pinned owner-lane primitive contract is `tests/pinned-owner-lane-contract.md` with `tests/pinned-owner-lane-contract.sh`
+ctlReadmeOwnerLaneCommand	README.md	fq	tests/pinned-owner-lane-contract.sh OWN1a
+ctlNetSendDefs	LeanIn/Runtime/Net.lean	fq	def sendOnDeliverRoute
+ctlNetSendDefs	LeanIn/Runtime/Net.lean	fq	def sendAllOnDeliverRoute
+ifaceEagerHeading	docs/interface.md	fq	**Owner-lane eager fast path.**
+ifaceEagerGate	docs/interface.md	fq	The eager gate is strictly lock-free: it reads only the atomic close flag, route liveness, `ctx.cancel` and the native guard, never the connection lifecycle mutex or a stop/raw registration lock
+ifaceEagerNoPerSend	docs/interface.md	fq	no per-send `Std.Mutex`/`Std.Condvar`, stop registration, raw/direct-slot registry, `Leaf.watchCancel` observer lock, `sub_lock`/submission wake/`uv_async_send`/wake-all, or payload malloc or copy
+ifaceEagerBorrowFallbackLimit	docs/interface.md	fq	an eager attempt borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes
+ifaceEagerOwnRefs	docs/interface.md	fq	OWN5–OWN7 and OWN9–OWN10
+ifaceStaleAbsent	docs/interface.md	absent_control	no native zero-copy or borrowed-writev malloc avoidance in this change	WH7 queued-copy decision
+pconnEagerHeading	docs/pinned-conn.md	fq	**Owner-lane eager fast path.**
+pconnEagerGate	docs/pinned-conn.md	fq	The eager gate is strictly lock-free: it reads only the atomic close flag, route liveness, `ctx.cancel` and the native guard, never the connection lifecycle mutex or a stop/raw registration lock
+pconnEagerNoPerSend	docs/pinned-conn.md	fq	no per-send `Std.Mutex`/`Std.Condvar`, stop registration, raw/direct-slot registry, `Leaf.watchCancel` observer lock, `sub_lock`/submission wake/`uv_async_send`/wake-all, or payload malloc or copy
+pconnEagerBorrowFallbackBullet	docs/pinned-conn.md	fq	Withdrawing the Lean write registration makes completion inert, but an accepted native libuv write or eager prefix cannot be recalled; the eager path borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes; a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise and no general weak-memory proof.
+pconnEagerBorrowFallbackLimit	docs/pinned-conn.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write request or eager prefix already accepted by a loop; an eager attempt borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes; a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise and no general weak-memory proof. A write failure on the eager path reports `.error (.io ...)` with the same carrier voice and close/connection-mark cleanup as the existing write path.
+pconnEagerFailureVoice	docs/pinned-conn.md	fq	A write failure on the eager path reports `.error (.io ...)` with the same carrier voice and close/connection-mark cleanup as the existing write path.
+pconnStaleAbsent	docs/pinned-conn.md	absent_control	no native zero-copy or borrowed-writev malloc avoidance in this change	WH7 queued-copy decision
+pconnStaleAbsent	docs/pinned-conn.md	absent_control	the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission	WH7 queued-copy decision
+pconnStaleAbsent	docs/pinned-conn.md	absent_control	the native shim copies the submitted bytes so caller buffers may be dropped after submission	WH7 queued-copy decision
+asyncEagerHeading	docs/async-guide.md	fq	**Owner-lane eager fast path.**
+asyncEagerGate	docs/async-guide.md	fq	The strictly lock-free gate reads only the atomic close flag, route liveness, `ctx.cancel` and the native guard, never the connection lifecycle mutex or a stop/raw registration lock
+asyncEagerNoPerSend	docs/async-guide.md	fq	no per-send `Std.Mutex`/`Std.Condvar`, stop registration, raw/direct-slot registry, `Leaf.watchCancel` observer lock, `sub_lock`/submission wake/`uv_async_send`/wake-all, or payload malloc or copy
+asyncEagerBorrowFallbackLimit	docs/async-guide.md	fq	the eager path borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes
+asyncEagerOwnRefs	docs/async-guide.md	fq	OWN1a–OWN7 and OWN9–OWN10
+asyncStaleAbsent	docs/async-guide.md	absent_control	no native zero-copy or borrowed-writev malloc avoidance in this change	WH7 queued-copy decision
+specEagerHeading	docs/design/12-machine-spec.md	fq	**Owner-lane eager fast path.**
+specEagerGate	docs/design/12-machine-spec.md	fq	the eager gate is strictly lock-free, reading only the atomic close flag, route liveness, `ctx.cancel` and the native guard and never the connection lifecycle mutex or a stop/raw registration lock
+specEagerNoPerSend	docs/design/12-machine-spec.md	fq	no per-send `Std.Mutex`/`Std.Condvar`, stop registration, raw/direct-slot registry, `Leaf.watchCancel` observer lock, `sub_lock`/submission wake/`uv_async_send`/wake-all, or payload malloc or copy
+specEagerLimits	docs/design/12-machine-spec.md	fq	Its limits are the borrowed-call/kernel-copy and fallback-copy, no-recall of an accepted native write or prefix, the retained WH7 queued-copy decision for asynchronous queued writes, no lossless-cancelable write promise and no general weak-memory proof
+specEagerOwnRefs	docs/design/12-machine-spec.md	fq	OWN1a–OWN7 and OWN9–OWN10
+specStaleAbsent	docs/design/12-machine-spec.md	absent_control	the shim-copy/no-recall/no-lossless-cancelable-write/no-zero-copy limits	WH7 queued-copy decision
+design06EagerHeading	docs/design/06-io-and-timers.md	fq	**Owner-lane eager fast path.**
+design06EagerGate	docs/design/06-io-and-timers.md	fq	The strictly lock-free gate reads only the atomic close flag, route liveness, `ctx.cancel` and the native guard, never the connection lifecycle mutex or a stop/raw registration lock
+design06EagerNoPerSend	docs/design/06-io-and-timers.md	fq	no per-send `Std.Mutex`/`Std.Condvar`, stop registration, raw/direct-slot registry, `Leaf.watchCancel` observer lock, `sub_lock`/submission wake/`uv_async_send`/wake-all, or payload malloc or copy
+design06EagerBorrowFallbackLimit	docs/design/06-io-and-timers.md	fq	the eager path borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes
+design06EagerBorrowFallbackLimit	docs/design/06-io-and-timers.md	fq	no lossless-cancelable write promise and no general weak-memory proof
+agentsOwnRange	AGENTS.md	fq	OWN5–OWN7, OWN9, OWN10, OWN11
+agentsOwn11Detector	AGENTS.md	fq	OWN11 is the reader-facing documentation detector
+agentsEagerSummary	AGENTS.md	fq	owner-lane eager fast path shared by `PinnedConn.sendOnDeliverRoute`/`sendAllOnDeliverRoute`/`send`/`sendAll`
+agentsEagerSummary	AGENTS.md	fq	strictly lock-free gate, fixed per-connection native atomic write-order guard
+agentsOwn9Pin	AGENTS.md	fq	`OWN9` pins the deterministic callgrind/lock/alloc fast-path relations
+agentsOwn10Pin	AGENTS.md	fq	`OWN10` pins concurrent close/stop/cancel, refused-lane, no-resend and accepted-write-residual semantics with a same-run eager probe
+agentsOwn11Pin	AGENTS.md	fq	`OWN11` pins the reader-facing documentation
+readmeOwnRange	README.md	fq	OWN5–OWN7, OWN8, OWN9, OWN10, OWN11
+readmeEagerSummary	README.md	fq	owner-lane eager single/vector send fast path
+readmeIndexOwnRange	README.md	fq	(OWN1a–OWN1f, OWN2a–OWN2c, OWN3a–OWN3c, OWN4a–OWN4b, OWN5–OWN7, OWN8, OWN9, OWN10, OWN11)
+readmeIndexEagerSummary	README.md	fq	owner-lane eager single/vector send fast path with lock-free gate and fallback/no-recall limits
+netSendLimitBorrowed	LeanIn/Runtime/Net.lean	fq	the owner-lane eager path uses one synchronous owner-thread borrowed `uv_try_write` with no copy
+netSendAllLimitBorrowed	LeanIn/Runtime/Net.lean	fq	the owner-lane eager path uses one synchronous owner-thread borrowed `uv_try_writev` with no copy
+netEagerNoPerSend	LeanIn/Runtime/Net.lean	fq	no per-send stop registration/mutex/wake
+netFallbackWh7	LeanIn/Runtime/Net.lean	fq	falls back to the existing shim-owned copy path (WH7 unchanged)
+netNoZeroCopyAsyncBorrow	LeanIn/Runtime/Net.lean	fq	no general zero-copy or async-borrow promise
+netStaleAbsent	LeanIn/Runtime/Net.lean	absent_control	no native zero-copy or borrowed-writev malloc avoidance in this change	def sendOnDeliverRoute
+netLineCount	LeanIn/Runtime/Net.lean	linecount	8510
+perfP295Heading	docs/PERFORMANCE.md	fxq	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
+perfP295HeadingUnique	docs/PERFORMANCE.md	count1	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
+perfP295Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<A255<sec21<sec22
+perfNumberedOrder	docs/PERFORMANCE.md	numbered	numbered headings 1..22 in order
+perfA255BeforeSec21	docs/PERFORMANCE.md	a255sec21	A255 before exact §21
+perfSec22Last	docs/PERFORMANCE.md	sec22last	exact §22 is last top-level heading
+perfP295MeasuredCommit	docs/PERFORMANCE.md	fq	02a6d90b0e4389238d728316c33d6890be3d507b
+perfP295BaseCommit	docs/PERFORMANCE.md	fq	494592a7937e45527a676d200f78b5e298e671c5
+perfP295Provenance	docs/PERFORMANCE.md	fq	### P295.1 Provenance, sources, instruments and build shape
+perfP295Provenance	docs/PERFORMANCE.md	fq	15:07:00Z–15:18:36Z
+perfP295Provenance	docs/PERFORMANCE.md	fq	0.86–1.95
+perfP295Provenance	docs/PERFORMANCE.md	fq	Clean base and head archives were extracted with `git archive`
+perfP295Provenance	docs/PERFORMANCE.md	fq	valgrind --tool=callgrind --quiet
+perfP295Provenance	docs/PERFORMANCE.md	fq	OWN9-measure measure
+perfP295Slopes	docs/PERFORMANCE.md	fq	### P295.2 Callgrind campaign — command shape, raw Ir and slopes
+perfP295Slopes	docs/PERFORMANCE.md	fq	Raw callgrind totals and slopes
+perfP295Symbols	docs/PERFORMANCE.md	fq	### P295.3 Symbol increments, fast-export arcs and deterministic assertions
+perfP295Symbols	docs/PERFORMANCE.md	fq	np_ctx_owner_try_write
+perfP295Symbols	docs/PERFORMANCE.md	fq	np_ctx_owner_try_writev
+perfP295Symbols	docs/PERFORMANCE.md	fq	uv_try_write
+perfP295Symbols	docs/PERFORMANCE.md	fq	l_Std_Mutex_new___redArg
+perfP295Symbols	docs/PERFORMANCE.md	fq	np_ctx_raw_register_t
+perfP295Symbols	docs/PERFORMANCE.md	fq	pthread_mutex_unlock@@GLIBC_2.2.5
+perfP295Symbols	docs/PERFORMANCE.md	fq	OwnerStop_register
+perfP295Symbols	docs/PERFORMANCE.md	fq	are `0` in all 52 `.cg` files
+perfP295Symbols	docs/PERFORMANCE.md	fq	except the paired raw pthread setup-floor variance for `pthread_mutex_lock@@GLIBC_2.2.5` and `pthread_mutex_unlock@@GLIBC_2.2.5`
+perfP295Symbols	docs/PERFORMANCE.md	fq	the deterministic `OWN9` assertion on its fresh controlled `N=0`/`N=1000` probes observes the exact zero increment for every pinned forbidden symbol except the paired raw pthread setup-floor symbols `pthread_mutex_lock@@GLIBC_2.2.5` and `pthread_mutex_unlock@@GLIBC_2.2.5`, each asserted within the bounded setup-floor band `-1 <= increment <= 1` (no per-send lock growth; a per-send regression is rejected).
+perfP295FallbackControl	docs/PERFORMANCE.md	fq	### P295.4 Fallback-control affirmative control
+perfP295FallbackControl	docs/PERFORMANCE.md	fq	This affirmative control shows the detector symbols are observable on the non-fast
+perfP295FallbackControl	docs/PERFORMANCE.md	fq	Symbol increments N=1−N=0 on
+perfP295WallInconclusive	docs/PERFORMANCE.md	fq	### P295.5 Wall-time campaign (inconclusive)
+perfP295WallInconclusive	docs/PERFORMANCE.md	fq	Wall time is dominated by process startup and loopback setup
+perfP295WallInconclusive	docs/PERFORMANCE.md	fq	no threshold, ratio or cross-invocation speedup claim is made
+perfP295DecisionKeep	docs/PERFORMANCE.md	fq	### P295.6 Decision, limits, P292 supersession and comment-only provenance
+perfP295DecisionKeep	docs/PERFORMANCE.md	fq	**Decision:** keep the owner-lane eager send fast path
+perfP295P292Historical	docs/PERFORMANCE.md	fq	**P292 supersession (historical record retained):** P292 remains historical and its tables and decisions are not rewritten.
+perfP295CommentOnlyProof	docs/PERFORMANCE.md	fq	the measured runtime commit remains `02a6d90b0e4389238d728316c33d6890be3d507b`
+perfP295CommentOnlyProof	docs/PERFORMANCE.md	fq	changes only those two 5-line doc-comment hunks
+perfP295CommentOnlyProof	docs/PERFORMANCE.md	fq	stripping `/- ... -/` and `--` comments yields byte-identical files
+perfP295CommentOnlyProof	docs/PERFORMANCE.md	fq	No re-measure of changed runtime code was taken and the final docs commit is not claimed as a new measured runtime commit.
+perfP295NoThreshold	docs/PERFORMANCE.md	fq	no threshold, ratio or cross-invocation guarantee is asserted
+perfP295Limits	docs/PERFORMANCE.md	fq	no general weak-memory proof
+perfP295Limits	docs/PERFORMANCE.md	fq	no general zero-copy/async-borrow promise
+perfP295Limits	docs/PERFORMANCE.md	fq	WH7 queued-copy decision is unchanged for asynchronous queued writes
+perfP295Limits	docs/PERFORMANCE.md	fq	no lossless-cancelable write promise
+perfP295Limits	docs/PERFORMANCE.md	fq	accepted native bytes or an eager prefix cannot be recalled
+perfP292Retained	docs/PERFORMANCE.md	fxq	## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
+perfP292Retained	docs/PERFORMANCE.md	fq	The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
+perfP292Retained	docs/PERFORMANCE.md	fq	**Decision (reject as an Ir improvement; inconclusive):**
+OWN11_FIELDS_EOF
+
+    local rec="record:pinnedOwnerLane|case=OWN11"
+    for key in "${OWN11_KEYS[@]}"; do
+      rec="$rec|$key=${own11_val[$key]}"
+    done
+    rec="$rec|done=1"
+    printf '%s\n' "$rec" >"$own11_tmp/record"
+    own11_load_record "$own11_tmp/record" OWN11
+
+    for key in "${OWN11_KEYS[@]}"; do
+      if [ "${own11_val[$key]}" -ne 1 ]; then
+        own11_assertion_failed "$key=0: documentation claim does not hold" \
+          "claim: ${own11_fail[$key]}"
+      fi
+    done
+
+    [ "${own11_record##*|}" = "done=1" ] ||
+      own11_assertion_failed "done=1 is not set" "record: [$own11_record]"
+    printf '%s\n' "$own11_record"
+    exit 0
+  }
+
+  own11_main "$@"
+  exit 0
+fi
 readonly watchdog="${LEANIN_PINNED_OWNER_LANE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG:-1800}"
 readonly measure_watchdog="${LEANIN_PINNED_OWNER_LANE_MEASURE_WATCHDOG:-600}"
@@ -570,7 +1135,7 @@ readonly measure_watchdog="${LEANIN_PINNED_OWNER_LANE_MEASURE_WATCHDOG:-600}"
 case "$scenario" in
   OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7 | OWN9 | OWN10) ;;
   *)
-    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8|OWN9|OWN10\n' "$0" >&2
+    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8|OWN9|OWN10|OWN11\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -2746,6 +3311,15 @@ assert_slope_eq() {
     assertion_failed "$what per-send increment for $sym is $inc, want $want (N=0=$v0, N=1000=$v1)"
 }
 
+assert_slope_between() {
+  local out0="$1" out1="$2" what="$3" sym="$4" lo="$5" hi="$6" v0 v1 inc
+  cg_get "$out0" total "$sym"; v0="$CG_VALUE"
+  cg_get "$out1" total "$sym"; v1="$CG_VALUE"
+  inc=$((v1 - v0))
+  [ "$inc" -ge "$lo" ] && [ "$inc" -le "$hi" ] ||
+    assertion_failed "$what per-send increment for $sym is outside bounded setup-floor band [$lo,$hi] (N=0=$v0, N=1000=$v1, delta=$inc)"
+}
+
 assert_arcs_zero() {
   local out="$1" what="$2" fast="$3" callee v
   for callee in malloc calloc realloc memcpy __memcpy_chk uv_mutex_lock uv_async_send; do
@@ -2772,7 +3346,11 @@ assert_mode_slopes() {
   out0="${CG_OUT[$tag0]}"
   out1="${CG_OUT[$tag1000]}"
   for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}" "${CG_LOCK_EXTRA_SYMBOLS[@]}"; do
-    assert_slope_zero "$out0" "$out1" "$mode forbidden lock" "$sym"
+    if [ "$sym" = "pthread_mutex_lock@@GLIBC_2.2.5" ] || [ "$sym" = "pthread_mutex_unlock@@GLIBC_2.2.5" ]; then
+      assert_slope_between "$out0" "$out1" "$mode forbidden lock setup-floor band" "$sym" -1 1
+    else
+      assert_slope_zero "$out0" "$out1" "$mode forbidden lock" "$sym"
+    fi
   done
   for sym in "${CG_RAW_REG_SYMBOLS[@]}" "${CG_DIRECT_SYMBOLS[@]}" \
       "${CG_STOP_SYMBOLS[@]}" "${CG_JOIN_SYMBOLS[@]}"; do

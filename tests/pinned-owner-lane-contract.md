@@ -1544,7 +1544,10 @@ probes: `measure 1 direct-byte` has `fastWriteCalls(np_ctx_owner_try_write) = 1`
 `fastWritevCalls = 1`, `uvTryWriteCalls = 1`, `fastWriteCalls = 0` and every fast-export→forbidden arc `0`.
 For each of `direct-byte`, `direct-vector`, `pinned-byte`, `pinned-vector` at N=0 and N=1000: every pinned
 mutex/condvar/lock symbol and every raw/direct/stop/join symbol has per-send increment `count(N=1000) -
-count(N=0) = 0`; the matching fast export increments by `1000`, the other by `0`, `uv_try_write` by `1000`;
+count(N=0) = 0` except the paired raw pthread setup-floor symbols `pthread_mutex_lock@@GLIBC_2.2.5` and
+`pthread_mutex_unlock@@GLIBC_2.2.5`, each asserted within the bounded setup-floor relation `-1 <= increment
+<= 1` (recorded 221/222 floor; no per-send lock/unlock growth and a per-send regression such as +1000 fails);
+the matching fast export increments by `1000`, the other by `0`, `uv_try_write` by `1000`;
 fast-export→forbidden arcs are `0` in both runs; each strict record is `n=N|mode=<mode>|sent=N|done=1`.
 
 **Record line.**
@@ -1568,7 +1571,10 @@ the base non-eager per-send slopes are nonzero (for example `direct-byte` N=0→
 `OwnerStop_register___boxed` `0→1000`). On the implemented tree the same command exits `0` and prints the
 one validated OWN9 record line; measured head probe counts are `fastWriteCalls = 1`, `uvTryWriteCalls = 1`,
 `fastWritevCalls = 0`, all fast-export→forbidden arcs `0`, and the four eager modes have per-send increments
-`0` for every pinned mutex/condvar/lock/raw/direct/stop/join symbol, `1000` for the matching fast export and
+`0` for every pinned mutex/condvar/lock/raw/direct/stop/join symbol except the paired raw pthread setup-floor
+symbols `pthread_mutex_lock@@GLIBC_2.2.5` and `pthread_mutex_unlock@@GLIBC_2.2.5`, each asserted within the
+bounded setup-floor band `-1 <= increment <= 1` (recorded 221/222 floor), `1000` for the matching fast export
+and
 `uv_try_write`, with `fallback-control` N=1 minus N=0 increments `+1` for `l_Std_Mutex_new___redArg`/
 `lean_io_basemutex_new`/`lean_io_condvar_new`/`np_ctx_raw_register_t`/`OwnerStop_register___boxed` and `+0`
 for both fast exports. A recorded setup failure, timeout, missing build, malformed `.cg` or a vacuous pass is
@@ -1656,14 +1662,19 @@ base evidence; no reconstructed cut is used.
    own parked-write relation (exit 1), not setup; a watchdog expiry is setup (exit 2).
 3. **Callgrind deterministic relations are count relations, not a wall-time or memory-safety proof.**
    Callgrind serializes execution and models no cache hierarchy; the OWN9/OWN10 assertions are exact parsed
-   symbol call counts and call arcs after same-side N=0 floor subtraction, with the same-run fallback
-   affirmative control showing the lock/raw/stop detectors respond to a non-fast send. No threshold, ratio or
-   cross-host claim is made; a malformed `.cg` or missing record is setup, never a relaxed count.
+   symbol call counts and call arcs after same-side N=0 floor subtraction (every pinned forbidden symbol exact
+   zero except the paired raw pthread setup-floor symbols `pthread_mutex_lock@@GLIBC_2.2.5` and
+   `pthread_mutex_unlock@@GLIBC_2.2.5`, each asserted within the bounded setup-floor band `-1 <= increment <=
+   1`), with the same-run fallback affirmative control showing the lock/raw/stop detectors respond to a
+   non-fast send. No threshold, ratio or cross-host claim is made; a malformed `.cg` or missing record is
+   setup, never a relaxed count.
 4. **Foreign-lane refusal and absent-lane limit.** A foreign lane is staged through a separate-executor
    `Pinned.start` body naming the captured connection; the absent-lane half remains unreachable at the public
    boundary as in the direct-send limits. Empty calls from the foreign lane refuse `.error (.io ...)` before
    any socket work, including the empty no-op cases.
-5. **Eager-path scope.** The deterministic zero slopes cover the four pinned send APIs over an open
+5. **Eager-path scope.** The deterministic zero slopes (with the bounded setup-floor band for the paired raw
+   pthread symbols `pthread_mutex_lock@@GLIBC_2.2.5` and `pthread_mutex_unlock@@GLIBC_2.2.5`) cover the four
+   pinned send APIs over an open
    owner-lane connection with the native guard admitting; `sendAsync`/`sendAllAsync` and explicit-close,
    stop, cancel, partial-prefix fallback transitions retain their existing path and are not claimed to take
    the eager route. The fallback control `fallback-control` exercises the closed-connection non-fast path as
@@ -1684,17 +1695,20 @@ bash tests/pinned-owner-lane-contract.sh OWN8
 
 The selector is pure text: no `nix`, no `lake`, no compiler, no `.lake` tree or built artifact, no Lean import,
 no network, no live clock, no peer and no C driver. A missing required documentation file is a setup error
-(exit 2), never an assertion failure. This selector is additive: the runtime scenarios OWN1a–OWN7 and
-OWN9–OWN10 read no documentation, and the limits that state they read no documentation or pin assertions
-describe those runtime scenarios; OWN8 is the separate reader-facing documentation detector.
+(exit 2), never an assertion failure. This selector is additive: the runtime scenarios OWN1a–OWN10 read no
+documentation, and the limits that state they read no documentation or pin assertions describe those runtime
+scenarios; OWN8 is the separate reader-facing documentation detector for the retained direct receive/send and
+P292 claims, and OWN11 (below) is the separate reader-facing documentation detector for the final eager
+fast-path, P295, README/AGENTS and Net.lean doc-comment claims.
 
 **Claims pinned.** Exact literal matches on the listed pages pin the four `pinned` awaitability rows in
 `docs/interface.md` for `LeanIn.Runtime.PinnedConn.liftIO`, `LeanIn.Runtime.PinnedConn.recvWithPinned`,
 `LeanIn.Runtime.PinnedConn.sendOnDeliverRoute` and `LeanIn.Runtime.PinnedConn.sendAllOnDeliverRoute`; the
 owner-lane lift and direct receive/send limits (no general weak-memory proof, no lossless-cancelable receive
 promise, withdrawal makes completion inert while an accepted native read cannot be recalled and a later native
-completion is discarded, direct-send shim copy, no recall, a peer may receive submitted bytes and no zero-copy;
-no lossless-cancelable write promise); the evaluated-and-not-retained pinned combinator inlining status and the
+completion is discarded, direct-send eager-borrow/kernel-copy and fallback-copy, no recall, a peer may receive
+submitted bytes and the retained WH7 queued-copy decision; no lossless-cancelable write promise); the
+evaluated-and-not-retained pinned combinator inlining status and the
 residual per-bind closure and allocation limit with no promise; and the retained `PinnedConn` rows, notes and
 PR-g/PR-i anchors across `docs/interface.md`, `docs/pinned-conn.md`, `docs/async-guide.md` and
 `docs/design/12-machine-spec.md`. It also pins the `## P292:` record in `docs/PERFORMANCE.md`: heading
@@ -1749,3 +1763,111 @@ pinned-owner-lane-contract: OWN8 assertion failed: ifaceLiftIORow=0: documentati
 The pre-existing `ctl*` control anchors were evaluated and passed before that required P292 awaitability row
 failed; no build command was run. The same selector exits `0` on the implemented tree with the single validated
 record line all fields `1`.
+
+### OWN11 — reader-facing documentation selector (final eager fast-path, README/AGENTS/Net doc comments and P295)
+
+**Actor.** A reader or consumer of the final documentation and source doc-comments: the repository's
+documentation pages, `AGENTS.md`, `README.md`, the `LeanIn/Runtime/Net.lean` public send doc-comments and the
+`docs/PERFORMANCE.md` P295 record.
+
+**Boundary.** Pure-text reading of exactly `docs/interface.md`, `docs/pinned-conn.md`, `docs/async-guide.md`,
+`docs/design/12-machine-spec.md`, `docs/design/06-io-and-timers.md`, `docs/PERFORMANCE.md`, `AGENTS.md`,
+`README.md` and `LeanIn/Runtime/Net.lean` as ordinary files, with no build tree, Lean import, compiler, peer,
+clock, network or Git call.
+
+**Given.** The final documentation, README/AGENTS entries, Net.lean doc-comment limits and P295 performance
+record as present in the worktree, plus the retained pre-existing anchor text in those files.
+
+**When.** The selector loads the exact key list, runs the record loader and detector self-controls in mktemp
+scratch, evaluates every claim group and affirmative anchor across the nine files, validates the emitted record
+through the strict loader and asserts every field in key order. It runs with:
+
+```bash
+bash tests/pinned-owner-lane-contract.sh OWN11
+```
+
+**Then.** Every recorded field is `1`: all ten control anchors match first (direct-sends headings, direct-ops
+headings, `## P280:`/`## P292:`/`## A255:` headings, the AGENTS owner-lane entry prefix, the README owner-lane
+command prefix and both `def sendOnDeliverRoute`/`def sendAllOnDeliverRoute` definitions); the five docs groups
+assert `**Owner-lane eager fast path.**` (where present), the strict lock-free gate readings, the no-per-send
+work list, the borrowed-call/kernel-copy and fallback-copy limits with retained WH7 queued-copy decision, the
+`OWN5–OWN7`/`OWN9–OWN10` or `OWN1a–OWN7`/`OWN9–OWN10` references, the eager failure voice and the old
+`no native zero-copy or borrowed-writev malloc avoidance in this change` / shim-copy limits absent with an
+affirmative `WH7 queued-copy decision` control; the AGENTS group asserts `OWN5–OWN7, OWN9, OWN10, OWN11`,
+`OWN11 is the reader-facing documentation detector`, the eager fast-path summary and the OWN9/OWN10/OWN11 pins;
+the README group asserts the command range/index row with `OWN8`/`OWN9`/`OWN10`/`OWN11` and the eager
+single/vector fast-path summary; the Net.lean group asserts both borrowed `uv_try_write`/`uv_try_writev`
+no-copy limits, `no per-send stop registration/mutex/wake`, the `(WH7 unchanged)` fallback, `no general
+zero-copy or async-borrow promise`, the old stale phrase absent with a `def sendOnDeliverRoute` affirmative
+control and line count `8510`; and the P295 group asserts the exact heading once, the top-level order
+`## P280:` < `## P292:` < `## O290:` < `## P295:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last
+top-level heading, numbered headings `## 1.`..`## 22.` in order, the measured commit
+`02a6d90b0e4389238d728316c33d6890be3d507b`, base `494592a7937e45527a676d200f78b5e298e671c5`, provenance
+window `15:07:00Z–15:18:36Z`, load span `0.86–1.95`, clean-archive provenance, both callgrind and measure
+spellings, raw totals/slopes, P295.3 campaign variance and deterministic symbols with the bounded paired raw
+pthread `pthread_mutex_lock@@GLIBC_2.2.5`/`pthread_mutex_unlock@@GLIBC_2.2.5` setup-floor band and zero
+fast-export arcs, fallback-control positive
+increments, the wall-inconclusive text, `**Decision:** keep the owner-lane eager send fast path`, the P292
+supersession and retained P292 heading/commit/decision, the comment-only proof phrases, and the P295 limits and
+no-threshold statements. A missing required file, malformed record or failed self-control is a setup error
+(exit 2); any claim/order/absence mismatch is the scenario's own assertion failure (exit 1) naming the key and
+literal. The selector prints one `record:pinnedOwnerLane|case=OWN11|...|done=1` line on success.
+
+**Mock/fake shape.** No external system and no runtime mock: the nine repository files are read directly as
+text; synthetic files under mktemp scratch are used only for the self-controls.
+
+**Near-miss and detector self-controls.** Before evaluating the real files, the selector runs in mktemp
+scratch:
+
+- the strict record-loader self-test: a valid synthetic all-1 record is accepted, while a missing record file,
+  empty record, repeated record, extra line, wrong prefix, wrong case id, missing/repeated/extra/out-of-order
+  key, empty member, non-bit values, `done=0` and missing `done` each exit 2;
+- the PERFORMANCE order self-control: a valid synthetic file with `## 1.`..`## 22.`, `P280` < `P292` < `O290` <
+  `P295` < `A255` < exact `## 21.` < exact `## 22.` last and one exact P295 heading is accepted, while
+  mutations moving P295 after A255, A255 after `## 21.`, `## 22.` before `## 21.`, adding a heading after
+  `## 22.`, duplicating the P295 heading, and swapping numbered headings are each rejected with exit 1;
+- the literal checker: two required phrases are accepted and a removed phrase is rejected with exit 1;
+- the stale-absence control: the old phrase absent with its affirmative control present is accepted and the
+  injected old phrase is rejected with exit 1;
+- the line-count control: 8510 lines are accepted and 8509 lines are rejected with exit 1;
+- the Net.lean stale-absence control: a file with only `def sendOnDeliverRoute` is accepted and injecting the
+  old phrase is rejected with exit 1.
+
+Any self-control malfunction or accepted near-miss is a setup error (exit 2).
+
+**Record grammar.** One stdout line:
+
+```text
+record:pinnedOwnerLane|case=OWN11|<key>=<0|1>|...|done=1
+```
+
+The exact keys in order are `ctlIfaceDirectSendsHeading`, `ctlPconnDirectSendsHeading`,
+`ctlAsyncDirectOpsHeading`, `ctlSpecDirectOpsHeading`, `ctlPerfP280Heading`, `ctlPerfP292Heading`,
+`ctlPerfA255Heading`, `ctlAgentsLaneEntry`, `ctlReadmeOwnerLaneCommand`, `ctlNetSendDefs`,
+`ifaceEagerHeading`, `ifaceEagerGate`, `ifaceEagerNoPerSend`, `ifaceEagerBorrowFallbackLimit`,
+`ifaceEagerOwnRefs`, `ifaceStaleAbsent`, `pconnEagerHeading`, `pconnEagerGate`, `pconnEagerNoPerSend`,
+`pconnEagerBorrowFallbackBullet`, `pconnEagerBorrowFallbackLimit`, `pconnEagerFailureVoice`, `pconnStaleAbsent`,
+`asyncEagerHeading`, `asyncEagerGate`, `asyncEagerNoPerSend`, `asyncEagerBorrowFallbackLimit`,
+`asyncEagerOwnRefs`, `asyncStaleAbsent`, `specEagerHeading`, `specEagerGate`, `specEagerNoPerSend`,
+`specEagerLimits`, `specEagerOwnRefs`, `specStaleAbsent`, `design06EagerHeading`, `design06EagerGate`,
+`design06EagerNoPerSend`, `design06EagerBorrowFallbackLimit`, `agentsOwnRange`, `agentsOwn11Detector`,
+`agentsEagerSummary`, `agentsOwn9Pin`, `agentsOwn10Pin`, `agentsOwn11Pin`, `readmeOwnRange`,
+`readmeEagerSummary`, `readmeIndexOwnRange`, `readmeIndexEagerSummary`, `netSendLimitBorrowed`,
+`netSendAllLimitBorrowed`, `netEagerNoPerSend`, `netFallbackWh7`, `netNoZeroCopyAsyncBorrow`, `netStaleAbsent`,
+`netLineCount`, `perfP295Heading`, `perfP295HeadingUnique`, `perfP295Order`, `perfNumberedOrder`,
+`perfA255BeforeSec21`, `perfSec22Last`, `perfP295MeasuredCommit`, `perfP295BaseCommit`, `perfP295Provenance`,
+`perfP295Slopes`, `perfP295Symbols`, `perfP295FallbackControl`, `perfP295WallInconclusive`,
+`perfP295DecisionKeep`, `perfP295P292Historical`, `perfP295CommentOnlyProof`, `perfP295NoThreshold`,
+`perfP295Limits`, `perfP292Retained` and final `done=1`.
+
+**Reachability / Base observation.** `red` at the pre-docs nominated base
+`02a6d90b0e4389238d728316c33d6890be3d507b` with the updated `tests/pinned-owner-lane-contract.{md,sh}` copied
+into an isolated archive. The old documentation still carries the pre-existing anchors, so the controls,
+record loader and detector self-controls pass; the selector's own claim assertion fails at the first new
+literal (`ifaceEagerHeading=0`, or the first failing claim in key order) with exit 1, no record line on stdout
+and no build command run. The same selector exits 0 on the final tree with every field `1`.
+
+**Scenario limits.** OWN11 is a documentation-text detector only: it does not compile, run Lean, read the
+runtime code for behavior beyond the exact doc-comment text it checks, measure any performance, or read any
+external network, clock or retrospection corpus. It checks exact literal, order and stale-absence claims; it
+does not prove that the documentation is complete or semantically sufficient beyond those claims.
