@@ -38,6 +38,521 @@ cd "$repo_root" || {
 }
 
 readonly scenario="${1:-}"
+if [ "$scenario" = "OWN8" ]; then
+  own8_setup_error() {
+    printf 'pinned-owner-lane-contract: SETUP ERROR: %s\n' "$1" >&2
+    shift
+    for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+    exit 2
+  }
+
+  own8_assertion_failed() {
+    printf 'pinned-owner-lane-contract: OWN8 assertion failed: %s\n' "$1" >&2
+    shift
+    for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+    exit 1
+  }
+
+  readonly -a OWN8_KEYS=(
+    ctlIfaceRecvWithRow ctlIfaceRecvRow ctlAsyncPinnedBody ctlAsyncControlledHeading
+    ctlSpecOpRouteRow ctlSpecControlledRow ctlSpecPlainRow ctlSpecChannelMatrixExclusion
+    ctlPconnLimitsHeading ctlPconnRecvWithHeading ctlPconnRecvAsyncHeading
+    ctlPerfP280Heading ctlPerfA255Heading ctlPerfSection20
+    ifaceLiftIORow ifaceRecvWithPinnedRow ifaceSendAllOnDeliverRouteRow ifaceSendOnDeliverRouteRow
+    ifaceRetainedRecvAsyncRow ifaceRetainedSendRow ifaceRetainedSendAllRow ifaceRetainedTimeoutRow
+    ifaceRetainedAfterSubmitRow ifaceRetainedReceiveOps ifaceRetainedStreamNote
+    ifaceLiftIOHeading ifaceLiftIONoReg ifaceLiftIOPrecedence ifaceRecvWithPinnedHeading
+    ifaceRecvWithPinnedDefault ifaceRecvWithPinnedLate ifaceRecvWithPinnedLimit
+    ifaceDirectSendsHeading ifaceDirectSendsLimit ifaceInliningHeading ifaceInliningNoAttribute
+    ifaceInliningEvaluated ifaceInliningNotRetained ifaceInliningResidual ifaceInliningNoRepChange
+    pconnLiftIOSectionHeading pconnLiftIOLimit pconnRecvWithPinnedHeading pconnRecvWithPinnedLimit
+    pconnDirectSendsHeading pconnDirectSendsLimit pconnDirectSendsBullet
+    pconnRetainedRecvWithLimit pconnRetainedRecvAsyncLimit pconnRetainedSendAsyncHeading
+    pconnRetainedSendAsyncLimit
+    asyncDirectOpsHeading asyncDirectOpsLiftIO asyncDirectOpsNoReg asyncDirectOpsRecv
+    asyncDirectOpsRecvDefault asyncDirectOpsSend asyncDirectOpsSendAll asyncDirectOpsLimit
+    asyncInliningHeading asyncInliningNoAttribute asyncInliningResidual asyncRetainedLowering
+    asyncRetainedCloseText
+    specDirectOpsHeading specDirectOpsNoCompiler specDirectOpsRows specDirectOpsRecvLimit
+    specDirectOpsSendLimit specDirectOpsNoWeak specInliningHeading specInliningEvaluated
+    specInliningNoAttribute specInliningResidual specRetainedControlledStatus specRetainedPlainStatus
+    perfP292Heading perfP280BeforeP292 perfP292BeforeA255 perfCommit perfBaseS1 perfBaseS2 perfDate
+    perfHost perfLoad perfCleanArchive perfCommandShape perfCommandChunk perfCallgrind perfPaired
+    perfAlternating perfOrdered perfReversed perfSlopes perfPairedSlopes perfProgramTotalsSlopes
+    perfS1Decision perfS2Decision perfS3Decision perfS4Decision perfSliceLimits
+    perfCommonLimitsHeading perfCommonSharedHost perfCommonInstrument perfCommonPinnedNoWeak
+    perfCommonPinnedNoLossless perfCommonPinnedNativeCopy perfCommonPinnedPeer perfCommonCellLimits
+    perfCommonPairedThreshold perfNoThresholdS1 perfNoThresholdS2 perfNoThresholdS3 perfNoThresholdS4
+    perfNoThresholdCommon
+    agentsLaneEntry agentsCellEntry
+    perfA255Last perfNoSection21
+  )
+
+  own8_tmp=""
+
+  own8_require_file() {
+    [ -f "$1" ] || own8_setup_error "required documentation file is absent: $1"
+  }
+
+  own8_load_record() {
+    local file="$1" case_id="$2"
+    local -a lines=() tokens=()
+    local line i key tok val
+    [ -f "$file" ] || own8_setup_error "stdout capture is absent: $file"
+    mapfile -t lines <"$file" || own8_setup_error "cannot read stdout capture: $file"
+    [ "${#lines[@]}" -eq 1 ] ||
+      own8_setup_error "expected exactly one stdout line, found ${#lines[@]}" \
+        "$(head -n 5 "$file" 2>/dev/null)"
+    line="${lines[0]}"
+    [ -n "$line" ] || own8_setup_error "record line is empty"
+    case "$line" in
+      '|'* | *'|' | *'||'*) own8_setup_error "record has an empty member" "record=[$line]" ;;
+    esac
+    IFS='|' read -r -a tokens <<<"$line"
+    [ "${tokens[0]:-}" = "record:pinnedOwnerLane" ] ||
+      own8_setup_error "record does not begin with record:pinnedOwnerLane" "record=[$line]"
+    [ "${tokens[1]:-}" = "case=$case_id" ] ||
+      own8_setup_error "record does not carry case=$case_id" "record=[$line]"
+    [ "${#tokens[@]}" -eq "$((2 + ${#OWN8_KEYS[@]} + 1))" ] ||
+      own8_setup_error "record has ${#tokens[@]} members, expected $((2 + ${#OWN8_KEYS[@]} + 1))" \
+        "record=[$line]"
+    [ "${tokens[${#tokens[@]}-1]:-}" = "done=1" ] ||
+      own8_setup_error "record does not end with done=1" "record=[$line]"
+    for i in "${!OWN8_KEYS[@]}"; do
+      key="${OWN8_KEYS[$i]}"
+      tok="${tokens[$((i + 2))]}"
+      case "$tok" in
+        "$key="*) val="${tok#"$key="}" ;;
+        *) own8_setup_error "record member $((i + 2)) is not a $key field" "record=[$line]" ;;
+      esac
+      case "$val" in
+        0 | 1) ;;
+        *) own8_setup_error "record field '$key' is '$val', not 0 or 1" "record=[$line]" ;;
+      esac
+    done
+    own8_record="$line"
+  }
+
+  own8_record_loader_selftest() {
+    local dir="$own8_tmp/selftest" valid key
+    mkdir -p "$dir" || own8_setup_error "cannot create the record-loader self-test directory"
+    valid='record:pinnedOwnerLane|case=OWN8'
+    for key in "${OWN8_KEYS[@]}"; do valid="$valid|$key=1"; done
+    valid="$valid|done=1"
+
+    own8_selftest_case() {
+      local file="$1" desc="$2" expect="$3" rc
+      ( own8_load_record "$file" OWN8 ) >/dev/null 2>&1
+      rc=$?
+      if [ "$expect" = "reject" ]; then
+        [ "$rc" -eq 2 ] ||
+          own8_setup_error "record-loader self-test: $desc was not rejected with exit 2 (got $rc)"
+      else
+        [ "$rc" -eq 0 ] ||
+          own8_setup_error "record-loader self-test: $desc was rejected with exit $rc"
+      fi
+    }
+
+    printf '%s\n' "$valid" >"$dir/valid"
+    own8_selftest_case "$dir/valid" "a well-formed record" accept
+
+    own8_selftest_case "$dir/absent_record" "a missing record file" reject
+    : >"$dir/empty_record"
+    own8_selftest_case "$dir/empty_record" "an empty record file" reject
+
+    printf '%s\n%s\n' "$valid" "$valid" >"$dir/repeated_record"
+    own8_selftest_case "$dir/repeated_record" "a repeated record" reject
+    printf '%s\nextra\n' "$valid" >"$dir/extra_line"
+    own8_selftest_case "$dir/extra_line" "an extra stdout line" reject
+
+    printf '%s\n' "${valid/record:pinnedOwnerLane/record:pinnedOwnerLaneX}" >"$dir/wrong_prefix"
+    own8_selftest_case "$dir/wrong_prefix" "a wrong record prefix" reject
+    printf '%s\n' "${valid/case=OWN8/case=OWN9}" >"$dir/wrong_case"
+    own8_selftest_case "$dir/wrong_case" "a wrong case id" reject
+
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/}" >"$dir/missing_key"
+    own8_selftest_case "$dir/missing_key" "a missing key" reject
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/|ctlIfaceRecvWithRow=1|ctlIfaceRecvWithRow=1}" \
+      >"$dir/repeated_key"
+    own8_selftest_case "$dir/repeated_key" "a repeated key" reject
+    printf '%s\n' "${valid/|done=1/|extra=1|done=1}" >"$dir/extra_key"
+    own8_selftest_case "$dir/extra_key" "an extra key" reject
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1|ctlIfaceRecvRow=1/|ctlIfaceRecvRow=1|ctlIfaceRecvWithRow=1}" \
+      >"$dir/out_of_order"
+    own8_selftest_case "$dir/out_of_order" "keys out of order" reject
+
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/|ctlIfaceRecvWithRow=1|}" >"$dir/empty_member"
+    own8_selftest_case "$dir/empty_member" "an empty member" reject
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/|ctlIfaceRecvWithRow=2}" >"$dir/non_bit_2"
+    own8_selftest_case "$dir/non_bit_2" "a non-bit value 2" reject
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/|ctlIfaceRecvWithRow=yes}" >"$dir/non_bit_yes"
+    own8_selftest_case "$dir/non_bit_yes" "a non-bit value yes" reject
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/|ctlIfaceRecvWithRow=}" >"$dir/empty_value"
+    own8_selftest_case "$dir/empty_value" "an empty field value" reject
+
+    printf '%s\n' "${valid/|done=1/|done=0}" >"$dir/wrong_done"
+    own8_selftest_case "$dir/wrong_done" "done=0" reject
+    printf '%s\n' "${valid/|done=1/}" >"$dir/missing_done"
+    own8_selftest_case "$dir/missing_done" "a missing done member" reject
+  }
+
+  own8_check_field() {
+    local file="$1" mode="$2" literal="$3"
+    case "$mode" in
+      fq) grep -Fq -- "$literal" "$file" ;;
+      fxq) grep -Fxq -- "$literal" "$file" ;;
+      p292)
+        OWN8_LIT="$literal" awk '
+          BEGIN { insec = 0; found = 0 }
+          /^## P292:/ { insec = 1; next }
+          insec && /^## / { exit }
+          insec && index($0, ENVIRON["OWN8_LIT"]) > 0 { found = 1 }
+          END { exit found ? 0 : 1 }
+        ' "$file"
+        ;;
+      p292count)
+        OWN8_LIT="$literal" awk '
+          BEGIN { insec = 0; n = 0 }
+          /^## P292:/ { insec = 1; next }
+          insec && /^## / { exit }
+          insec && index($0, ENVIRON["OWN8_LIT"]) > 0 { n++ }
+          END { exit (n >= 4) ? 0 : 1 }
+        ' "$file"
+        ;;
+      p280p292)
+        awk '
+          BEGIN { fence = 0; n = 0; p280 = 0; p292 = 0 }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / {
+            n++
+            if (substr($0, 1, 8) == "## P280:") p280 = n
+            if (substr($0, 1, 8) == "## P292:") p292 = n
+          }
+          END { exit (p280 > 0 && p292 > 0 && p280 < p292) ? 0 : 1 }
+        ' "$file"
+        ;;
+      p292a255)
+        awk '
+          BEGIN { fence = 0; n = 0; p292 = 0; a255 = 0 }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / {
+            n++
+            if (substr($0, 1, 8) == "## P292:") p292 = n
+            if (substr($0, 1, 8) == "## A255:") a255 = n
+          }
+          END { exit (p292 > 0 && a255 > 0 && p292 < a255) ? 0 : 1 }
+        ' "$file"
+        ;;
+      a255last)
+        awk '
+          BEGIN { fence = 0; last = "" }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / { last = $0 }
+          END { exit (substr(last, 1, 8) == "## A255:") ? 0 : 1 }
+        ' "$file"
+        ;;
+      nosection21)
+        awk '
+          BEGIN { fence = 0; found = 0 }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## 21([.: ]|$)/ { found = 1 }
+          END { exit found ? 1 : 0 }
+        ' "$file"
+        ;;
+      *) own8_setup_error "unknown detector mode: $mode" ;;
+    esac
+  }
+
+  own8_main() {
+    [ "$#" -eq 1 ] || own8_setup_error "unexpected argument: ${2:-}" "usage: $0 OWN8"
+    own8_require_file "docs/interface.md"
+    own8_require_file "docs/pinned-conn.md"
+    own8_require_file "docs/async-guide.md"
+    own8_require_file "docs/design/12-machine-spec.md"
+    own8_require_file "docs/PERFORMANCE.md"
+    own8_require_file "AGENTS.md"
+
+    own8_tmp="$(mktemp -d)" || own8_setup_error "cannot create a temporary directory"
+    trap 'rm -rf "$own8_tmp"' EXIT
+    own8_record_loader_selftest
+
+    local rec="record:pinnedOwnerLane|case=OWN8"
+    local -a own8_values=()
+    local key file mode literal val i=0
+    while IFS=$'\t' read -r key file mode literal; do
+      [ -n "$key" ] || continue
+      if own8_check_field "$file" "$mode" "$literal"; then val=1; else val=0; fi
+      own8_values+=("$val")
+      rec="$rec|$key=$val"
+    done <<'OWN8_FIELDS_EOF'
+ctlIfaceRecvWithRow	docs/interface.md	fq	| `LeanIn.Runtime.PinnedConn.recvWith?` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+ctlIfaceRecvRow	docs/interface.md	fq	| `LeanIn.Runtime.PinnedConn.recv?` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ctlAsyncPinnedBody	docs/async-guide.md	fq	**Pinned-body machines.**
+ctlAsyncControlledHeading	docs/async-guide.md	fq	**Controlled pinned receive through the op route.**
+ctlSpecOpRouteRow	docs/design/12-machine-spec.md	fq	| Op-route await |
+ctlSpecControlledRow	docs/design/12-machine-spec.md	fq	| Controlled pinned receive (`PinnedConn.recvWith?`) |
+ctlSpecPlainRow	docs/design/12-machine-spec.md	fq	| Plain pinned receive (`PinnedConn.recvAsync`) |
+ctlSpecChannelMatrixExclusion	docs/design/12-machine-spec.md	fq	| Raw IO step throws | **documented exclusion retained (not covered)**
+ctlPconnLimitsHeading	docs/pinned-conn.md	fxq	## Limits
+ctlPconnRecvWithHeading	docs/pinned-conn.md	fxq	## The controlled, machine-awaitable receive (PinnedConn.recvWith?)
+ctlPconnRecvAsyncHeading	docs/pinned-conn.md	fxq	## The plain, machine-awaitable receive (PinnedConn.recvAsync)
+ctlPerfP280Heading	docs/PERFORMANCE.md	fxq	## P280: shared-executor inject-cell hot/cold split (measured on `f6d09da` and `de2c552`)
+ctlPerfA255Heading	docs/PERFORMANCE.md	fxq	## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
+ctlPerfSection20	docs/PERFORMANCE.md	fxq	## 20. 64-connection and multi-worker saturation profile (measured on 3bd6967)
+ifaceLiftIORow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.liftIO` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRecvWithPinnedRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvWithPinned` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceSendAllOnDeliverRouteRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendAllOnDeliverRoute` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceSendOnDeliverRouteRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendOnDeliverRoute` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedRecvAsyncRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+ifaceRetainedSendRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.send` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedSendAllRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendAll` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedTimeoutRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvTimeout` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedAfterSubmitRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvTimeoutAfterSubmit` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedReceiveOps	docs/interface.md	fq	remain pinned monad APIs with their signatures unchanged.
+ifaceRetainedStreamNote	docs/interface.md	fq	**A pinned connection exposes a stream record that generic readers compose over.**
+ifaceLiftIOHeading	docs/interface.md	fq	**A pinned connection lifts synchronous `IO` on its owner lane.**
+ifaceLiftIONoReg	docs/interface.md	fq	It performs no stop registration, no `Task.Item`, no fresh mutex or condition variable, no commit and no await, and it neither cancels nor preempts a running action, so a blocking action stalls its owner carrier.
+ifaceLiftIOPrecedence	docs/interface.md	fq	the public precedence evidence pins route-stopped before explicit-connection-close
+ifaceRecvWithPinnedHeading	docs/interface.md	fq	**A pinned connection exposes a direct controlled receive.**
+ifaceRecvWithPinnedDefault	docs/interface.md	fq	With default controls (`deadline = none`, `stop = none`) the receive takes a lightweight owner-lane path: one close registration and one one-shot read/close/context-cancel winner with cleanup, no fresh mutex, condition variable, timer or stop observer and no timer arming
+ifaceRecvWithPinnedLate	docs/interface.md	fq	with late completions and late stop or cancel signals inert
+ifaceRecvWithPinnedLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration makes this operation's completion inert and retires any timer or stall slot, but a native libuv read already accepted by a loop cannot be recalled and a later native completion is consumed into a discarded outcome; there is no lossless-cancelable receive promise and no general weak-memory proof.
+ifaceDirectSendsHeading	docs/interface.md	fq	**A pinned connection exposes direct `Pinned` sends.**
+ifaceDirectSendsLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
+ifaceInliningHeading	docs/interface.md	fq	**Pinned combinators are not inlined.**
+ifaceInliningNoAttribute	docs/interface.md	fq	carry no `@[inline]` attribute
+ifaceInliningEvaluated	docs/interface.md	fq	inlining them was evaluated with the paired recursive
+ifaceInliningNotRetained	docs/interface.md	fq	and not retained because it increased instructions per step
+ifaceInliningResidual	docs/interface.md	fq	the residual per-bind closure and allocation cost remains a documented limit with no promise.
+ifaceInliningNoRepChange	docs/interface.md	fq	No compiled or CPS pinned-body representation change is taken
+pconnLiftIOSectionHeading	docs/pinned-conn.md	fxq	## The direct `Pinned` synchronous IO lift (`PinnedConn.liftIO`)
+pconnLiftIOLimit	docs/pinned-conn.md	fq	`PinnedConn.liftIO` is synchronous and inline on the owner lane: it performs no stop registration, `Task.Item`, fresh mutex or condition variable, commit or await, and a running action cannot be cancelled or preempted, so a blocking action stalls its owner carrier.
+pconnRecvWithPinnedHeading	docs/pinned-conn.md	fxq	## The direct, controlled pinned receive (`PinnedConn.recvWithPinned`)
+pconnRecvWithPinnedLimit	docs/pinned-conn.md	fq	**Limit:** withdrawing this operation's Lean registration makes its completion inert and retires any timer or stall slot, but a native libuv read request already accepted by a loop cannot be recalled; a later native completion is consumed into a discarded outcome. There is no lossless-cancelable receive promise and no general weak-memory proof.
+pconnDirectSendsHeading	docs/pinned-conn.md	fxq	## The direct pinned sends (`PinnedConn.sendOnDeliverRoute`, `PinnedConn.sendAllOnDeliverRoute`)
+pconnDirectSendsLimit	docs/pinned-conn.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write request already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
+pconnDirectSendsBullet	docs/pinned-conn.md	fq	Withdrawing the Lean write registration makes completion inert, but an accepted native libuv write cannot be recalled, the native shim copies the submitted bytes so caller buffers may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation.
+pconnRetainedRecvWithLimit	docs/pinned-conn.md	fq	`PinnedConn.recvWith?` makes one read per call with no hidden retry or accumulation; withdrawing its Lean registration retires its timer or stall slot and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
+pconnRetainedRecvAsyncLimit	docs/pinned-conn.md	fq	`PinnedConn.recvAsync` makes one read per call with no hidden retry or accumulation and arms no timer; withdrawing its Lean registration detaches its cancellation observer and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
+pconnRetainedSendAsyncHeading	docs/pinned-conn.md	fxq	## The machine-awaitable pinned sends (PinnedConn.sendAsync, PinnedConn.sendAllAsync)
+pconnRetainedSendAsyncLimit	docs/pinned-conn.md	fq	`PinnedConn.sendAsync` and `PinnedConn.sendAllAsync` write every byte or chunk in program order with no hidden coalescing, reordering, retry or resend; withdrawing the Lean write registration makes completion inert, but an accepted native libuv write cannot be recalled and a peer may still receive bytes submitted before close or cancellation.
+asyncDirectOpsHeading	docs/async-guide.md	fq	**Direct pinned owner-lane operations.**
+asyncDirectOpsLiftIO	docs/async-guide.md	fq	PinnedConn.liftIO {α : Type} (act : IO α) : Pinned α
+asyncDirectOpsNoReg	docs/async-guide.md	fq	performs no stop registration, `Task.Item`, mutex, commit or await, and cannot cancel or preempt a running action
+asyncDirectOpsRecv	docs/async-guide.md	fq	PinnedConn.recvWithPinned (pc : PinnedConn) (clock : Clock) (controls : PinnedRecvControls := {}) : Pinned (Except LeanIn.Net.Error (Option (Option ByteArray)))
+asyncDirectOpsRecvDefault	docs/async-guide.md	fq	default controls take the lightweight path with no fresh mutex, condition variable, timer or stop observer and no timer arming
+asyncDirectOpsSend	docs/async-guide.md	fq	PinnedConn.sendOnDeliverRoute (pc : PinnedConn) (data : ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
+asyncDirectOpsSendAll	docs/async-guide.md	fq	PinnedConn.sendAllOnDeliverRoute (pc : PinnedConn) (chunks : Array ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
+asyncDirectOpsLimit	docs/async-guide.md	fq	**Limits:** withdrawn Lean registrations make completion inert but cannot recall an accepted native libuv read or write; the shim copies write bytes so caller buffers may be dropped after submission while a peer may still receive submitted bytes; `recvWithPinned` makes no lossless-cancelable receive promise, the direct sends make no lossless-cancelable write promise, neither has native zero-copy or borrowed-writev malloc avoidance in this change, and none makes a general weak-memory proof.
+asyncInliningHeading	docs/async-guide.md	fq	**Pinned combinator inlining (evaluated, not retained).**
+asyncInliningNoAttribute	docs/async-guide.md	fq	The `Pinned` helpers carry no `@[inline]` attribute
+asyncInliningResidual	docs/async-guide.md	fq	The residual per-bind closure and allocation cost remains a documented limit with no promise
+asyncRetainedLowering	docs/async-guide.md	fq	its lowering is pinned-only
+asyncRetainedCloseText	docs/async-guide.md	fq	A refused registration settles the awaiting body once inline through its abort destination with the stable closed error
+specDirectOpsHeading	docs/design/12-machine-spec.md	fq	**Direct pinned owner-lane primitives add no compiler form.**
+specDirectOpsNoCompiler	docs/design/12-machine-spec.md	fq	they add no classifier-recognized name, `Awaitable` instance, generated declaration, compiler rewrite or `machine-direct` row, and the direct receive and send spellings use no `placeOn`, compiled machine or `awaitOp`
+specDirectOpsRows	docs/design/12-machine-spec.md	fq	Their awaitability rows are `pinned` (not machine-awaitable).
+specDirectOpsRecvLimit	docs/design/12-machine-spec.md	fq	the withdrawal/no-recall and no-lossless-cancelable-receive limits
+specDirectOpsSendLimit	docs/design/12-machine-spec.md	fq	the shim-copy/no-recall/no-lossless-cancelable-write/no-zero-copy limits
+specDirectOpsNoWeak	docs/design/12-machine-spec.md	fq	None adds a general weak-memory proof
+specInliningHeading	docs/design/12-machine-spec.md	fq	Pinned combinator inlining status
+specInliningEvaluated	docs/design/12-machine-spec.md	fq	evaluated and not retained
+specInliningNoAttribute	docs/design/12-machine-spec.md	fq	The `Pinned` helpers carry no `@[inline]` attribute
+specInliningResidual	docs/design/12-machine-spec.md	fq	The residual per-bind closure and allocation cost remains a documented limit with no promise
+specRetainedControlledStatus	docs/design/12-machine-spec.md	fq	**Controlled pinned receive machine-op status.**
+specRetainedPlainStatus	docs/design/12-machine-spec.md	fq	**Plain pinned receive machine-op status.**
+perfP292Heading	docs/PERFORMANCE.md	fxq	## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
+perfP280BeforeP292	docs/PERFORMANCE.md	p280p292	top-level heading "## P280:" precedes top-level heading "## P292:"
+perfP292BeforeA255	docs/PERFORMANCE.md	p292a255	top-level heading "## P292:" precedes top-level heading "## A255:"
+perfCommit	docs/PERFORMANCE.md	p292	The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
+perfBaseS1	docs/PERFORMANCE.md	p292	The S1/C2 base is `260dfda1988fcfa342b0ff178bab494389675663` (`260dfda`)
+perfBaseS2	docs/PERFORMANCE.md	p292	S2/C4 base is `d90ca0e3f1e9e9a5de3e66c8f8b666367389c473` (`d90ca0e`).
+perfDate	docs/PERFORMANCE.md	p292	measurements were taken on 2026-12-21 UTC
+perfHost	docs/PERFORMANCE.md	p292	on shared host x86_64 Linux, 32 CPUs, valgrind 3.27.1
+perfLoad	docs/PERFORMANCE.md	p292	Host load average ranges were S1
+perfCleanArchive	docs/PERFORMANCE.md	p292	Clean base and head archives were extracted with `git archive`
+perfCommandShape	docs/PERFORMANCE.md	p292	Command shape per pair
+perfCommandChunk	docs/PERFORMANCE.md	p292	Command chunk per pair
+perfCallgrind	docs/PERFORMANCE.md	p292	valgrind --tool=callgrind --quiet --callgrind-out-file=
+perfPaired	docs/PERFORMANCE.md	p292	the paired measurement observed an increase
+perfAlternating	docs/PERFORMANCE.md	p292	alternating base/head direct runs at N=10000 in one host chunk
+perfOrdered	docs/PERFORMANCE.md	p292	N=0/N=10000 runs in the ordered sequence below; the wall measurement was five
+perfReversed	docs/PERFORMANCE.md	p292	reversed order
+perfSlopes	docs/PERFORMANCE.md	p292	Raw callgrind totals and slopes
+perfPairedSlopes	docs/PERFORMANCE.md	p292	Default paired slopes:
+perfProgramTotalsSlopes	docs/PERFORMANCE.md	p292	Raw `PROGRAM TOTALS` Ir and slopes
+perfS1Decision	docs/PERFORMANCE.md	p292	**Decision (reject; removed):**
+perfS2Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** the no-controls fast path
+perfS3Decision	docs/PERFORMANCE.md	p292	**Decision (reject as an Ir improvement; inconclusive):**
+perfS4Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** keep the unpublished owner-lane cell
+perfSliceLimits	docs/PERFORMANCE.md	p292count	- **Limits:** shared-host load
+perfCommonLimitsHeading	docs/PERFORMANCE.md	p292	### P292.6 Common limits
+perfCommonSharedHost	docs/PERFORMANCE.md	p292	- **Shared host and load:** all measurements ran on a shared host
+perfCommonInstrument	docs/PERFORMANCE.md	p292	- **Instrument:** callgrind serializes execution and models no cache hierarchy;
+perfCommonPinnedNoWeak	docs/PERFORMANCE.md	p292	- **Pinned send and receive limits:** no general weak-memory proof is taken
+perfCommonPinnedNoLossless	docs/PERFORMANCE.md	p292	lossless-cancelable receive or write promise is made because a native request
+perfCommonPinnedNativeCopy	docs/PERFORMANCE.md	p292	already accepted by libuv cannot be recalled; the native shim owns a copy of
+perfCommonPinnedPeer	docs/PERFORMANCE.md	p292	bytes submitted before close or cancellation.
+perfCommonCellLimits	docs/PERFORMANCE.md	p292	- **Owner-lane cell limits:** `OwnerLaneCell` is owner-thread-only with no
+perfCommonPairedThreshold	docs/PERFORMANCE.md	p292	wall samples are paired in one host chunk only. No threshold, ratio or
+perfNoThresholdS1	docs/PERFORMANCE.md	p292	or ratio claim is asserted beyond the observed paired samples.
+perfNoThresholdS2	docs/PERFORMANCE.md	p292	No threshold asserted.
+perfNoThresholdS3	docs/PERFORMANCE.md	p292	threshold or ratio asserted.
+perfNoThresholdS4	docs/PERFORMANCE.md	p292	No threshold or
+perfNoThresholdCommon	docs/PERFORMANCE.md	p292	No threshold, ratio or
+agentsLaneEntry	AGENTS.md	fq	The pinned owner-lane primitive contract is `tests/pinned-owner-lane-contract.md` with `tests/pinned-owner-lane-contract.sh`
+agentsCellEntry	AGENTS.md	fq	The owner-lane mutable-cell contract is `tests/pinned-owner-cell-contract.md` with `tests/pinned-owner-cell-contract.sh`
+perfA255Last	docs/PERFORMANCE.md	a255last	the last top-level "## " heading starts with "## A255:" (no top-level heading follows A255)
+perfNoSection21	docs/PERFORMANCE.md	nosection21	no top-level heading matches ^## 21([.: ]|$)
+OWN8_FIELDS_EOF
+    rec="$rec|done=1"
+    printf '%s\n' "$rec" >"$own8_tmp/record"
+    own8_load_record "$own8_tmp/record" OWN8
+
+    i=0
+    while IFS=$'\t' read -r key file mode literal; do
+      [ -n "$key" ] || continue
+      val="${own8_values[$i]}"
+      if [ "$val" -ne 1 ]; then
+        own8_assertion_failed "$key=0: documentation claim does not hold" \
+          "claim: $literal" "file: $file" "mode: $mode"
+      fi
+      i=$((i + 1))
+    done <<'OWN8_FIELDS_EOF'
+ctlIfaceRecvWithRow	docs/interface.md	fq	| `LeanIn.Runtime.PinnedConn.recvWith?` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+ctlIfaceRecvRow	docs/interface.md	fq	| `LeanIn.Runtime.PinnedConn.recv?` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ctlAsyncPinnedBody	docs/async-guide.md	fq	**Pinned-body machines.**
+ctlAsyncControlledHeading	docs/async-guide.md	fq	**Controlled pinned receive through the op route.**
+ctlSpecOpRouteRow	docs/design/12-machine-spec.md	fq	| Op-route await |
+ctlSpecControlledRow	docs/design/12-machine-spec.md	fq	| Controlled pinned receive (`PinnedConn.recvWith?`) |
+ctlSpecPlainRow	docs/design/12-machine-spec.md	fq	| Plain pinned receive (`PinnedConn.recvAsync`) |
+ctlSpecChannelMatrixExclusion	docs/design/12-machine-spec.md	fq	| Raw IO step throws | **documented exclusion retained (not covered)**
+ctlPconnLimitsHeading	docs/pinned-conn.md	fxq	## Limits
+ctlPconnRecvWithHeading	docs/pinned-conn.md	fxq	## The controlled, machine-awaitable receive (PinnedConn.recvWith?)
+ctlPconnRecvAsyncHeading	docs/pinned-conn.md	fxq	## The plain, machine-awaitable receive (PinnedConn.recvAsync)
+ctlPerfP280Heading	docs/PERFORMANCE.md	fxq	## P280: shared-executor inject-cell hot/cold split (measured on `f6d09da` and `de2c552`)
+ctlPerfA255Heading	docs/PERFORMANCE.md	fxq	## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
+ctlPerfSection20	docs/PERFORMANCE.md	fxq	## 20. 64-connection and multi-worker saturation profile (measured on 3bd6967)
+ifaceLiftIORow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.liftIO` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRecvWithPinnedRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvWithPinned` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceSendAllOnDeliverRouteRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendAllOnDeliverRoute` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceSendOnDeliverRouteRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendOnDeliverRoute` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedRecvAsyncRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+ifaceRetainedSendRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.send` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedSendAllRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendAll` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedTimeoutRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvTimeout` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedAfterSubmitRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvTimeoutAfterSubmit` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedReceiveOps	docs/interface.md	fq	remain pinned monad APIs with their signatures unchanged.
+ifaceRetainedStreamNote	docs/interface.md	fq	**A pinned connection exposes a stream record that generic readers compose over.**
+ifaceLiftIOHeading	docs/interface.md	fq	**A pinned connection lifts synchronous `IO` on its owner lane.**
+ifaceLiftIONoReg	docs/interface.md	fq	It performs no stop registration, no `Task.Item`, no fresh mutex or condition variable, no commit and no await, and it neither cancels nor preempts a running action, so a blocking action stalls its owner carrier.
+ifaceLiftIOPrecedence	docs/interface.md	fq	the public precedence evidence pins route-stopped before explicit-connection-close
+ifaceRecvWithPinnedHeading	docs/interface.md	fq	**A pinned connection exposes a direct controlled receive.**
+ifaceRecvWithPinnedDefault	docs/interface.md	fq	With default controls (`deadline = none`, `stop = none`) the receive takes a lightweight owner-lane path: one close registration and one one-shot read/close/context-cancel winner with cleanup, no fresh mutex, condition variable, timer or stop observer and no timer arming
+ifaceRecvWithPinnedLate	docs/interface.md	fq	with late completions and late stop or cancel signals inert
+ifaceRecvWithPinnedLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration makes this operation's completion inert and retires any timer or stall slot, but a native libuv read already accepted by a loop cannot be recalled and a later native completion is consumed into a discarded outcome; there is no lossless-cancelable receive promise and no general weak-memory proof.
+ifaceDirectSendsHeading	docs/interface.md	fq	**A pinned connection exposes direct `Pinned` sends.**
+ifaceDirectSendsLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
+ifaceInliningHeading	docs/interface.md	fq	**Pinned combinators are not inlined.**
+ifaceInliningNoAttribute	docs/interface.md	fq	carry no `@[inline]` attribute
+ifaceInliningEvaluated	docs/interface.md	fq	inlining them was evaluated with the paired recursive
+ifaceInliningNotRetained	docs/interface.md	fq	and not retained because it increased instructions per step
+ifaceInliningResidual	docs/interface.md	fq	the residual per-bind closure and allocation cost remains a documented limit with no promise.
+ifaceInliningNoRepChange	docs/interface.md	fq	No compiled or CPS pinned-body representation change is taken
+pconnLiftIOSectionHeading	docs/pinned-conn.md	fxq	## The direct `Pinned` synchronous IO lift (`PinnedConn.liftIO`)
+pconnLiftIOLimit	docs/pinned-conn.md	fq	`PinnedConn.liftIO` is synchronous and inline on the owner lane: it performs no stop registration, `Task.Item`, fresh mutex or condition variable, commit or await, and a running action cannot be cancelled or preempted, so a blocking action stalls its owner carrier.
+pconnRecvWithPinnedHeading	docs/pinned-conn.md	fxq	## The direct, controlled pinned receive (`PinnedConn.recvWithPinned`)
+pconnRecvWithPinnedLimit	docs/pinned-conn.md	fq	**Limit:** withdrawing this operation's Lean registration makes its completion inert and retires any timer or stall slot, but a native libuv read request already accepted by a loop cannot be recalled; a later native completion is consumed into a discarded outcome. There is no lossless-cancelable receive promise and no general weak-memory proof.
+pconnDirectSendsHeading	docs/pinned-conn.md	fxq	## The direct pinned sends (`PinnedConn.sendOnDeliverRoute`, `PinnedConn.sendAllOnDeliverRoute`)
+pconnDirectSendsLimit	docs/pinned-conn.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write request already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
+pconnDirectSendsBullet	docs/pinned-conn.md	fq	Withdrawing the Lean write registration makes completion inert, but an accepted native libuv write cannot be recalled, the native shim copies the submitted bytes so caller buffers may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation.
+pconnRetainedRecvWithLimit	docs/pinned-conn.md	fq	`PinnedConn.recvWith?` makes one read per call with no hidden retry or accumulation; withdrawing its Lean registration retires its timer or stall slot and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
+pconnRetainedRecvAsyncLimit	docs/pinned-conn.md	fq	`PinnedConn.recvAsync` makes one read per call with no hidden retry or accumulation and arms no timer; withdrawing its Lean registration detaches its cancellation observer and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
+pconnRetainedSendAsyncHeading	docs/pinned-conn.md	fxq	## The machine-awaitable pinned sends (PinnedConn.sendAsync, PinnedConn.sendAllAsync)
+pconnRetainedSendAsyncLimit	docs/pinned-conn.md	fq	`PinnedConn.sendAsync` and `PinnedConn.sendAllAsync` write every byte or chunk in program order with no hidden coalescing, reordering, retry or resend; withdrawing the Lean write registration makes completion inert, but an accepted native libuv write cannot be recalled and a peer may still receive bytes submitted before close or cancellation.
+asyncDirectOpsHeading	docs/async-guide.md	fq	**Direct pinned owner-lane operations.**
+asyncDirectOpsLiftIO	docs/async-guide.md	fq	PinnedConn.liftIO {α : Type} (act : IO α) : Pinned α
+asyncDirectOpsNoReg	docs/async-guide.md	fq	performs no stop registration, `Task.Item`, mutex, commit or await, and cannot cancel or preempt a running action
+asyncDirectOpsRecv	docs/async-guide.md	fq	PinnedConn.recvWithPinned (pc : PinnedConn) (clock : Clock) (controls : PinnedRecvControls := {}) : Pinned (Except LeanIn.Net.Error (Option (Option ByteArray)))
+asyncDirectOpsRecvDefault	docs/async-guide.md	fq	default controls take the lightweight path with no fresh mutex, condition variable, timer or stop observer and no timer arming
+asyncDirectOpsSend	docs/async-guide.md	fq	PinnedConn.sendOnDeliverRoute (pc : PinnedConn) (data : ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
+asyncDirectOpsSendAll	docs/async-guide.md	fq	PinnedConn.sendAllOnDeliverRoute (pc : PinnedConn) (chunks : Array ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
+asyncDirectOpsLimit	docs/async-guide.md	fq	**Limits:** withdrawn Lean registrations make completion inert but cannot recall an accepted native libuv read or write; the shim copies write bytes so caller buffers may be dropped after submission while a peer may still receive submitted bytes; `recvWithPinned` makes no lossless-cancelable receive promise, the direct sends make no lossless-cancelable write promise, neither has native zero-copy or borrowed-writev malloc avoidance in this change, and none makes a general weak-memory proof.
+asyncInliningHeading	docs/async-guide.md	fq	**Pinned combinator inlining (evaluated, not retained).**
+asyncInliningNoAttribute	docs/async-guide.md	fq	The `Pinned` helpers carry no `@[inline]` attribute
+asyncInliningResidual	docs/async-guide.md	fq	The residual per-bind closure and allocation cost remains a documented limit with no promise
+asyncRetainedLowering	docs/async-guide.md	fq	its lowering is pinned-only
+asyncRetainedCloseText	docs/async-guide.md	fq	A refused registration settles the awaiting body once inline through its abort destination with the stable closed error
+specDirectOpsHeading	docs/design/12-machine-spec.md	fq	**Direct pinned owner-lane primitives add no compiler form.**
+specDirectOpsNoCompiler	docs/design/12-machine-spec.md	fq	they add no classifier-recognized name, `Awaitable` instance, generated declaration, compiler rewrite or `machine-direct` row, and the direct receive and send spellings use no `placeOn`, compiled machine or `awaitOp`
+specDirectOpsRows	docs/design/12-machine-spec.md	fq	Their awaitability rows are `pinned` (not machine-awaitable).
+specDirectOpsRecvLimit	docs/design/12-machine-spec.md	fq	the withdrawal/no-recall and no-lossless-cancelable-receive limits
+specDirectOpsSendLimit	docs/design/12-machine-spec.md	fq	the shim-copy/no-recall/no-lossless-cancelable-write/no-zero-copy limits
+specDirectOpsNoWeak	docs/design/12-machine-spec.md	fq	None adds a general weak-memory proof
+specInliningHeading	docs/design/12-machine-spec.md	fq	Pinned combinator inlining status
+specInliningEvaluated	docs/design/12-machine-spec.md	fq	evaluated and not retained
+specInliningNoAttribute	docs/design/12-machine-spec.md	fq	The `Pinned` helpers carry no `@[inline]` attribute
+specInliningResidual	docs/design/12-machine-spec.md	fq	The residual per-bind closure and allocation cost remains a documented limit with no promise
+specRetainedControlledStatus	docs/design/12-machine-spec.md	fq	**Controlled pinned receive machine-op status.**
+specRetainedPlainStatus	docs/design/12-machine-spec.md	fq	**Plain pinned receive machine-op status.**
+perfP292Heading	docs/PERFORMANCE.md	fxq	## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
+perfP280BeforeP292	docs/PERFORMANCE.md	p280p292	top-level heading "## P280:" precedes top-level heading "## P292:"
+perfP292BeforeA255	docs/PERFORMANCE.md	p292a255	top-level heading "## P292:" precedes top-level heading "## A255:"
+perfCommit	docs/PERFORMANCE.md	p292	The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
+perfBaseS1	docs/PERFORMANCE.md	p292	The S1/C2 base is `260dfda1988fcfa342b0ff178bab494389675663` (`260dfda`)
+perfBaseS2	docs/PERFORMANCE.md	p292	S2/C4 base is `d90ca0e3f1e9e9a5de3e66c8f8b666367389c473` (`d90ca0e`).
+perfDate	docs/PERFORMANCE.md	p292	measurements were taken on 2026-12-21 UTC
+perfHost	docs/PERFORMANCE.md	p292	on shared host x86_64 Linux, 32 CPUs, valgrind 3.27.1
+perfLoad	docs/PERFORMANCE.md	p292	Host load average ranges were S1
+perfCleanArchive	docs/PERFORMANCE.md	p292	Clean base and head archives were extracted with `git archive`
+perfCommandShape	docs/PERFORMANCE.md	p292	Command shape per pair
+perfCommandChunk	docs/PERFORMANCE.md	p292	Command chunk per pair
+perfCallgrind	docs/PERFORMANCE.md	p292	valgrind --tool=callgrind --quiet --callgrind-out-file=
+perfPaired	docs/PERFORMANCE.md	p292	the paired measurement observed an increase
+perfAlternating	docs/PERFORMANCE.md	p292	alternating base/head direct runs at N=10000 in one host chunk
+perfOrdered	docs/PERFORMANCE.md	p292	N=0/N=10000 runs in the ordered sequence below; the wall measurement was five
+perfReversed	docs/PERFORMANCE.md	p292	reversed order
+perfSlopes	docs/PERFORMANCE.md	p292	Raw callgrind totals and slopes
+perfPairedSlopes	docs/PERFORMANCE.md	p292	Default paired slopes:
+perfProgramTotalsSlopes	docs/PERFORMANCE.md	p292	Raw `PROGRAM TOTALS` Ir and slopes
+perfS1Decision	docs/PERFORMANCE.md	p292	**Decision (reject; removed):**
+perfS2Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** the no-controls fast path
+perfS3Decision	docs/PERFORMANCE.md	p292	**Decision (reject as an Ir improvement; inconclusive):**
+perfS4Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** keep the unpublished owner-lane cell
+perfSliceLimits	docs/PERFORMANCE.md	p292count	- **Limits:** shared-host load
+perfCommonLimitsHeading	docs/PERFORMANCE.md	p292	### P292.6 Common limits
+perfCommonSharedHost	docs/PERFORMANCE.md	p292	- **Shared host and load:** all measurements ran on a shared host
+perfCommonInstrument	docs/PERFORMANCE.md	p292	- **Instrument:** callgrind serializes execution and models no cache hierarchy;
+perfCommonPinnedNoWeak	docs/PERFORMANCE.md	p292	- **Pinned send and receive limits:** no general weak-memory proof is taken
+perfCommonPinnedNoLossless	docs/PERFORMANCE.md	p292	lossless-cancelable receive or write promise is made because a native request
+perfCommonPinnedNativeCopy	docs/PERFORMANCE.md	p292	already accepted by libuv cannot be recalled; the native shim owns a copy of
+perfCommonPinnedPeer	docs/PERFORMANCE.md	p292	bytes submitted before close or cancellation.
+perfCommonCellLimits	docs/PERFORMANCE.md	p292	- **Owner-lane cell limits:** `OwnerLaneCell` is owner-thread-only with no
+perfCommonPairedThreshold	docs/PERFORMANCE.md	p292	wall samples are paired in one host chunk only. No threshold, ratio or
+perfNoThresholdS1	docs/PERFORMANCE.md	p292	or ratio claim is asserted beyond the observed paired samples.
+perfNoThresholdS2	docs/PERFORMANCE.md	p292	No threshold asserted.
+perfNoThresholdS3	docs/PERFORMANCE.md	p292	threshold or ratio asserted.
+perfNoThresholdS4	docs/PERFORMANCE.md	p292	No threshold or
+perfNoThresholdCommon	docs/PERFORMANCE.md	p292	No threshold, ratio or
+agentsLaneEntry	AGENTS.md	fq	The pinned owner-lane primitive contract is `tests/pinned-owner-lane-contract.md` with `tests/pinned-owner-lane-contract.sh`
+agentsCellEntry	AGENTS.md	fq	The owner-lane mutable-cell contract is `tests/pinned-owner-cell-contract.md` with `tests/pinned-owner-cell-contract.sh`
+perfA255Last	docs/PERFORMANCE.md	a255last	the last top-level "## " heading starts with "## A255:" (no top-level heading follows A255)
+perfNoSection21	docs/PERFORMANCE.md	nosection21	no top-level heading matches ^## 21([.: ]|$)
+OWN8_FIELDS_EOF
+
+    [ "${own8_record##*|}" = "done=1" ] ||
+      own8_assertion_failed "done=1 is not set" "record: [$own8_record]"
+    printf '%s\n' "$own8_record"
+    exit 0
+  }
+
+  own8_main "$@"
+  exit 0
+fi
 readonly watchdog="${LEANIN_PINNED_OWNER_LANE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG:-1800}"
 

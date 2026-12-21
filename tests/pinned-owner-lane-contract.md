@@ -1418,3 +1418,78 @@ record:pinnedOwnerLane|case=OWN7|vecCallerTid=<n|none>|vecOwnerTid=<n|none>|vecS
 12. **Connect episodes drain the peer after the driver returns.** The `connectPinned` episodes close their
     connection during the body exit step and the `Runtime.runFresh` driver owns the transport loop; the peer's
     blocking read to EOF runs after `Runtime.runFresh` returns so the loop can process the close first.
+
+## OWN8 — reader-facing documentation detector
+
+**Scope and command.** The separate read-only documentation selector reads `docs/interface.md`,
+`docs/pinned-conn.md`, `docs/async-guide.md`, `docs/design/12-machine-spec.md`, `docs/PERFORMANCE.md` and
+`AGENTS.md` as ordinary text. It runs with:
+
+```bash
+bash tests/pinned-owner-lane-contract.sh OWN8
+```
+
+The selector is pure text: no `nix`, no `lake`, no compiler, no `.lake` tree or built artifact, no Lean import,
+no network, no live clock, no peer and no C driver. A missing required documentation file is a setup error
+(exit 2), never an assertion failure. This selector is additive: the runtime scenarios OWN1a–OWN7 read no
+documentation, and the limits that state they read no documentation or pin assertions describe those runtime
+scenarios; OWN8 is the separate reader-facing documentation detector.
+
+**Claims pinned.** Exact literal matches on the listed pages pin the four `pinned` awaitability rows in
+`docs/interface.md` for `LeanIn.Runtime.PinnedConn.liftIO`, `LeanIn.Runtime.PinnedConn.recvWithPinned`,
+`LeanIn.Runtime.PinnedConn.sendOnDeliverRoute` and `LeanIn.Runtime.PinnedConn.sendAllOnDeliverRoute`; the
+owner-lane lift and direct receive/send limits (no general weak-memory proof, no lossless-cancelable receive
+promise, withdrawal makes completion inert while an accepted native read cannot be recalled and a later native
+completion is discarded, direct-send shim copy, no recall, a peer may receive submitted bytes and no zero-copy;
+no lossless-cancelable write promise); the evaluated-and-not-retained pinned combinator inlining status and the
+residual per-bind closure and allocation limit with no promise; and the retained `PinnedConn` rows, notes and
+PR-g/PR-i anchors across `docs/interface.md`, `docs/pinned-conn.md`, `docs/async-guide.md` and
+`docs/design/12-machine-spec.md`. It also pins the `## P292:` record in `docs/PERFORMANCE.md`: heading
+presence, top-level `## P280:` / `## P292:` / `## A255:` order, no top-level `## 21` section, A255 as the last
+top-level heading, measured commit and base commits, date, host and load, clean-archive extraction, paired,
+ordered, alternating and reversed measurement shape, raw callgrind totals and slopes, paired and program-total
+slopes, the four keep/reject decisions, per-section shared-host load limits, the `### P292.6 Common limits`
+subsection including shared-host, instrument, pinned send/receive, owner-lane cell and paired-threshold
+statements, and every no-threshold statement. It pins both AGENTS entries for the two owner-lane fixtures
+(`tests/pinned-owner-lane-contract.md` with `tests/pinned-owner-lane-contract.sh`, and
+`tests/pinned-owner-cell-contract.md` with `tests/pinned-owner-cell-contract.sh`). Pre-existing control anchors
+are recorded first and asserted before every required literal; structural order and absence fields are asserted
+last.
+
+**Record line, loader and exit status.** The selector emits exactly one stdout line:
+
+```text
+record:pinnedOwnerLane|case=OWN8|<key>=<0|1>|...|done=1
+```
+
+No other stdout line is produced. The detector writes the record to a scratch file and passes it through a
+strict loader before assertions. The loader requires exactly one stdout line, no empty member (`||`, leading or
+trailing `|`), exact member count, first member `record:pinnedOwnerLane`, second member `case=OWN8`, the exact
+key list in exact order with no missing, repeated, extra or out-of-order key, every field value exactly `0` or
+`1`, and final member `done=1`. Before running the detector, the selector runs the loader self-test in
+subshells over synthetic records and files: the all-1 valid record must exit 0, and the missing record file,
+empty record file, repeated record, extra output line, wrong prefix, wrong case id, missing key, repeated key,
+extra key, out-of-order key, empty member, non-bit values (`2`, `yes`, empty), `done=0` and missing `done` each
+exit 2; a self-test failure is a setup error (exit 2). Exit 0 means every selected field holds and stdout is the
+one validated record line; exit 1 means the scenario's own `Then` relation fails, with stderr beginning
+`pinned-owner-lane-contract: OWN8 assertion failed:` naming the failed field and claim and no record line on
+stdout; exit 2 is a setup error (usage or extra argument, missing documented file, loader self-test failure,
+missing/repeated/extra/malformed record or field) with a stderr diagnostic and no record line on stdout.
+
+**Reachability / Base observation.** `red` at `260dfda1988fcfa342b0ff178bab494389675663`. The documentation
+files exist at that revision, so the pure-text boundary is reached and the selector's own required-literal
+assertion fails there. In an isolated throwaway archive outside the repository (`BASE=$(mktemp -d);
+git -C <worktree> archive 260dfda1988fcfa342b0ff178bab494389675663 | tar -x -C "$BASE"`), with the updated
+`tests/pinned-owner-lane-contract.sh` and `tests/pinned-owner-lane-contract.md` copied into `$BASE/tests/`, the
+command `(cd "$BASE" && bash tests/pinned-owner-lane-contract.sh OWN8)` exited `1`, printed no stdout, and wrote:
+
+```text
+pinned-owner-lane-contract: OWN8 assertion failed: ifaceLiftIORow=0: documentation claim does not hold
+  claim: | `LeanIn.Runtime.PinnedConn.liftIO` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+  file: docs/interface.md
+  mode: fxq
+```
+
+The pre-existing `ctl*` control anchors were evaluated and passed before that required P292 awaitability row
+failed; no build command was run. The same selector exits `0` on the implemented tree with the single validated
+record line all fields `1`.

@@ -549,3 +549,86 @@ record:pinnedOwnerCell|case=OC3|prodArchivePinned=<n>|prodArchiveOwner=<n>|prodA
 8. **`[Nonempty α]` note.** `OwnerLaneCell.get`/`swap` take `[Nonempty α]` at Lean elaboration; `Nat` and the
    temporary `OcPayload` supply proof-erased `Nonempty` instances. The C export signatures take only the
    borrowed cell (and owned new value for `swap`), with no runtime proof argument.
+
+## OC4 — reader-facing documentation detector
+
+**Scope and command.** The separate read-only documentation selector reads
+`docs/interface.md`, `docs/async-guide.md`, `docs/design/12-machine-spec.md`, `docs/design/04-pinning.md`,
+`docs/PERFORMANCE.md`, `AGENTS.md`, `docs/proof-strategy.md`, `docs/design/18-pinned-cell-refinement.md` and
+`docs/releases/0.22.0.md` as ordinary text. It runs with:
+
+```bash
+bash tests/pinned-owner-cell-contract.sh OC4
+```
+
+The selector is pure text: no `nix`, no `lake`, no compiler, no `.lake` tree or built artifact, no Lean import,
+no network, no live clock, no peer and no C driver. A missing required documentation file is a setup error
+(exit 2), never an assertion failure. This selector is additive: the runtime scenarios OC1–OC3 and `base` read
+no documentation, and the limit that they assert no documentation or measurement claims describes those runtime
+scenarios; OC4 is the separate reader-facing documentation detector.
+
+**Claims pinned.** Exact literal matches on the listed pages pin the `OwnerLaneCell` claims: the owner-lane
+mutable cell is not a general concurrent cell; it is an opaque owner-thread-only mutable slot declared in
+`LeanIn/Runtime/OwnerLaneCell.lean`; its synchronous operations are `new`, `get [Nonempty α]`, `set`,
+`swap [Nonempty α]`, `markOnPublish` and `destroy`; it is excluded from the awaitability enumeration and adds no
+awaitability table row; every operation is the owner thread's with no runtime foreign-thread guard, refusal
+voice, lock or atomic field; an unpublished cell and its stored value must be dropped or destroyed on the owner
+thread; unpublished `set` and `swap` store the new owned value without calling `lean_mark_mt`; `markOnPublish`
+calls `lean_mark_mt` on the stored value and switches to published mode, where every later `set`/`swap` marks
+its new value before storing, and it is idempotent; after publication stored and later values may be released on
+another thread, including by the shell finalizer; `destroy` is an idempotent tombstone that detaches and
+releases the stored value once and post-destroy operations other than repeated `destroy` and the finalizer are
+outside the contract; the cell makes no general weak-memory proof (publication is marking plus an ordinary field
+write with no release/acquire ordering), no linearizability, progress or general concurrent-safety claim, and
+does not support releasing an unpublished value or dropping or destroying an unpublished cell off its owner
+thread; existing `PinnedCell` queue operations, marking and teardown are unchanged. The same claims are pinned
+across `docs/interface.md`, `docs/async-guide.md`, `docs/design/12-machine-spec.md` and `docs/design/04-pinning.md`.
+The selector also pins the `## P292:` record in `docs/PERFORMANCE.md`: heading presence, top-level
+`## P280:` / `## P292:` / `## A255:` order, no top-level `## 21` section, A255 as the last top-level heading,
+measured commit and date, paired/ordered/alternating/reversed measurement shape, slopes, the four keep/reject
+decisions, per-section shared-host load limits, the `### P292.6 Common limits` subsection including owner-lane cell limits, and
+every no-threshold statement. It pins both AGENTS entries for the two owner-lane fixtures, the retained
+PCC/PPL/PinnedCell documentation anchors in `docs/interface.md`, `docs/design/04-pinning.md`,
+`docs/proof-strategy.md`, `docs/design/18-pinned-cell-refinement.md`, `docs/releases/0.22.0.md` and `AGENTS.md`,
+and the absence of any ``| `LeanIn.Runtime.OwnerLaneCell`` awaitability table row in `docs/interface.md` (the
+affirmative controls on the same detector prove existing ``| `LeanIn.Runtime.PinnedConn...`` rows are found).
+Affirmative pre-existing documentation anchors are recorded first and asserted before every required literal;
+structural order and absence fields are asserted last.
+
+**Record line, loader and exit status.** The selector emits exactly one stdout line:
+
+```text
+record:pinnedOwnerCell|case=OC4|<key>=<0|1>|...|done=1
+```
+
+No other stdout line is produced. The detector writes the record to a scratch file and passes it through a
+strict loader before assertions. The loader requires exactly one stdout line, no empty member (`||`, leading or
+trailing `|`), exact member count, first member `record:pinnedOwnerCell`, second member `case=OC4`, the exact
+key list in exact order with no missing, repeated, extra or out-of-order key, every field value exactly `0` or
+`1`, and final member `done=1`. Before running the detector, the selector runs the loader self-test in
+subshells over synthetic records and files: the all-1 valid record must exit 0, and the missing record file,
+empty record file, repeated record, extra output line, wrong prefix, wrong case id, missing key, repeated key,
+extra key, out-of-order key, empty member, non-bit values (`2`, `yes`, empty), `done=0` and missing `done` each
+exit 2; a self-test failure is a setup error (exit 2). Exit 0 means every selected field holds and stdout is the
+one validated record line; exit 1 means the scenario's own `Then` relation fails, with stderr beginning
+`pinned-owner-cell-contract: OC4 assertion failed:` naming the failed field and claim and no record line on
+stdout; exit 2 is a setup error (usage or extra argument, missing documented file, loader self-test failure,
+missing/repeated/extra/malformed record or field) with a stderr diagnostic and no record line on stdout.
+
+**Reachability / Base observation.** `red` at `260dfda1988fcfa342b0ff178bab494389675663`. The documentation
+files exist at that revision, so the pure-text boundary is reached and the selector's own required-literal
+assertion fails there. In an isolated throwaway archive outside the repository (`BASE=$(mktemp -d);
+git -C <worktree> archive 260dfda1988fcfa342b0ff178bab494389675663 | tar -x -C "$BASE"`), with the updated
+`tests/pinned-owner-cell-contract.sh` and `tests/pinned-owner-cell-contract.md` copied into `$BASE/tests/`, the
+command `(cd "$BASE" && bash tests/pinned-owner-cell-contract.sh OC4)` exited `1`, printed no stdout, and wrote:
+
+```text
+pinned-owner-cell-contract: OC4 assertion failed: ifaceOwnerCellHeading=0: documentation claim does not hold
+  claim: **The owner-lane mutable cell is not a general concurrent cell.**
+  file: docs/interface.md
+  mode: fq
+```
+
+The pre-existing `ctl*` control anchors were evaluated and passed before that required `OwnerLaneCell` field
+failed; no build command was run. The same selector exits `0` on the implemented tree with the single validated
+record line all fields `1`.

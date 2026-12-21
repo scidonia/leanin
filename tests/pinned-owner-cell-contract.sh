@@ -36,6 +36,474 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" ||
 cd "$repo_root" || setup_error "cannot enter $repo_root"
 
 readonly scenario="${1:-}"
+if [ "$scenario" = "OC4" ]; then
+  oc4_setup_error() {
+    printf 'pinned-owner-cell-contract: SETUP ERROR: %s\n' "$1" >&2
+    shift
+    for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+    exit 2
+  }
+
+  oc4_assertion_failed() {
+    printf 'pinned-owner-cell-contract: OC4 assertion failed: %s\n' "$1" >&2
+    shift
+    for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+    exit 1
+  }
+
+  readonly -a OC4_KEYS=(
+    ctlIfacePinnedCellModel ctlIfacePinnedCellCore ctlIfacePinnedCellContract
+    ctlIfacePinnedCellObligations ctlPinPinnedCellModel ctlPinPinnedCellContract
+    ctlPinPinnedCellShape ctlPinPinnedCellPushAfterClose ctlPinPinnedCellPark
+    ctlProofPinnedCellModel ctlProofPinnedCellContract ctlDesign18PinnedCellCore
+    ctlDesign18Pcc1 ctlDesign18Pcc3 ctlDesign18Pcc6 ctlReleasePpl ctlAgentsPinnedCellCore
+    ctlPerfP280Heading ctlPerfA255Heading ctlPerfSection20
+    ifaceOwnerCellHeading ifaceOwnerCellSlot ifaceOwnerCellOps ifaceOwnerCellExcluded
+    ifaceOwnerCellOwnerOnly ifaceOwnerCellUnpubDrop ifaceOwnerCellPublishRelease
+    ifaceOwnerCellUnpubNoMark ifaceOwnerCellMarkPublish ifaceOwnerCellDestroy
+    ifaceOwnerCellPostDestroy ifaceOwnerCellLimitWeak ifaceOwnerCellLimitOrdering
+    ifaceOwnerCellLimitLinear ifaceOwnerCellLimitNoOffOwner ifaceOwnerCellQueueRetained
+    asyncOwnerCellHeading asyncOwnerCellOwnerOnly asyncOwnerCellUnpubNoMark
+    asyncOwnerCellMarkPublish asyncOwnerCellUnpubDrop asyncOwnerCellDestroy
+    asyncOwnerCellLimit asyncOwnerCellQueueRetained
+    specOwnerCellHeading specOwnerCellOwnerOnly specOwnerCellExterns specOwnerCellExcluded
+    specOwnerCellUnpubNoMark specOwnerCellMarkPublish specOwnerCellUnpubDrop specOwnerCellDestroy
+    specOwnerCellNoGuard specOwnerCellNoWeak specOwnerCellQueueRetained
+    pinOwnerCellHeading pinOwnerCellOwnerOnly pinOwnerCellExcluded pinOwnerCellNoGuard
+    pinOwnerCellUnpubNoMark pinOwnerCellMarkPublish pinOwnerCellUnpubDrop pinOwnerCellDestroy
+    pinOwnerCellNoWeak pinOwnerCellNoOffOwner pinOwnerCellQueueRetained
+    perfP292Heading perfP280BeforeP292 perfP292BeforeA255 perfCommit perfDate perfPaired
+    perfAlternating perfOrdered perfReversed perfSlopes perfS1Decision perfS2Decision
+    perfS3Decision perfS4Decision perfSliceLimits perfNoThresholdS1 perfNoThresholdS2
+    perfNoThresholdS3 perfNoThresholdS4 perfNoThresholdCommon perfCommonLimitsHeading
+    perfCommonCellLimits perfCommonCellNoGuard perfCommonCellCrossThreadLimit
+    agentsLaneEntry agentsCellEntry
+    ifaceOwnerCellNoAwaitabilityRow perfA255Last perfNoSection21
+  )
+
+  oc4_tmp=""
+
+  oc4_require_file() {
+    [ -f "$1" ] || oc4_setup_error "required documentation file is absent: $1"
+  }
+
+  oc4_load_record() {
+    local file="$1" case_id="$2"
+    local -a lines=() tokens=()
+    local line i key tok val
+    [ -f "$file" ] || oc4_setup_error "stdout capture is absent: $file"
+    mapfile -t lines <"$file" || oc4_setup_error "cannot read stdout capture: $file"
+    [ "${#lines[@]}" -eq 1 ] ||
+      oc4_setup_error "expected exactly one stdout line, found ${#lines[@]}" \
+        "$(head -n 5 "$file" 2>/dev/null)"
+    line="${lines[0]}"
+    [ -n "$line" ] || oc4_setup_error "record line is empty"
+    case "$line" in
+      '|'* | *'|' | *'||'*) oc4_setup_error "record has an empty member" "record=[$line]" ;;
+    esac
+    IFS='|' read -r -a tokens <<<"$line"
+    [ "${tokens[0]:-}" = "record:pinnedOwnerCell" ] ||
+      oc4_setup_error "record does not begin with record:pinnedOwnerCell" "record=[$line]"
+    [ "${tokens[1]:-}" = "case=$case_id" ] ||
+      oc4_setup_error "record does not carry case=$case_id" "record=[$line]"
+    [ "${#tokens[@]}" -eq "$((2 + ${#OC4_KEYS[@]} + 1))" ] ||
+      oc4_setup_error "record has ${#tokens[@]} members, expected $((2 + ${#OC4_KEYS[@]} + 1))" \
+        "record=[$line]"
+    [ "${tokens[${#tokens[@]}-1]:-}" = "done=1" ] ||
+      oc4_setup_error "record does not end with done=1" "record=[$line]"
+    for i in "${!OC4_KEYS[@]}"; do
+      key="${OC4_KEYS[$i]}"
+      tok="${tokens[$((i + 2))]}"
+      case "$tok" in
+        "$key="*) val="${tok#"$key="}" ;;
+        *) oc4_setup_error "record member $((i + 2)) is not a $key field" "record=[$line]" ;;
+      esac
+      case "$val" in
+        0 | 1) ;;
+        *) oc4_setup_error "record field '$key' is '$val', not 0 or 1" "record=[$line]" ;;
+      esac
+    done
+    oc4_record="$line"
+  }
+
+  oc4_record_loader_selftest() {
+    local dir="$oc4_tmp/selftest" valid key
+    mkdir -p "$dir" || oc4_setup_error "cannot create the record-loader self-test directory"
+    valid='record:pinnedOwnerCell|case=OC4'
+    for key in "${OC4_KEYS[@]}"; do valid="$valid|$key=1"; done
+    valid="$valid|done=1"
+
+    oc4_selftest_case() {
+      local file="$1" desc="$2" expect="$3" rc
+      ( oc4_load_record "$file" OC4 ) >/dev/null 2>&1
+      rc=$?
+      if [ "$expect" = "reject" ]; then
+        [ "$rc" -eq 2 ] ||
+          oc4_setup_error "record-loader self-test: $desc was not rejected with exit 2 (got $rc)"
+      else
+        [ "$rc" -eq 0 ] ||
+          oc4_setup_error "record-loader self-test: $desc was rejected with exit $rc"
+      fi
+    }
+
+    printf '%s\n' "$valid" >"$dir/valid"
+    oc4_selftest_case "$dir/valid" "a well-formed record" accept
+
+    oc4_selftest_case "$dir/absent_record" "a missing record file" reject
+    : >"$dir/empty_record"
+    oc4_selftest_case "$dir/empty_record" "an empty record file" reject
+
+    printf '%s\n%s\n' "$valid" "$valid" >"$dir/repeated_record"
+    oc4_selftest_case "$dir/repeated_record" "a repeated record" reject
+    printf '%s\nextra\n' "$valid" >"$dir/extra_line"
+    oc4_selftest_case "$dir/extra_line" "an extra stdout line" reject
+
+    printf '%s\n' "${valid/record:pinnedOwnerCell/record:pinnedOwnerCellX}" >"$dir/wrong_prefix"
+    oc4_selftest_case "$dir/wrong_prefix" "a wrong record prefix" reject
+    printf '%s\n' "${valid/case=OC4/case=OC5}" >"$dir/wrong_case"
+    oc4_selftest_case "$dir/wrong_case" "a wrong case id" reject
+
+    printf '%s\n' "${valid/|ctlIfacePinnedCellModel=1/}" >"$dir/missing_key"
+    oc4_selftest_case "$dir/missing_key" "a missing key" reject
+    printf '%s\n' "${valid/|ctlIfacePinnedCellModel=1/|ctlIfacePinnedCellModel=1|ctlIfacePinnedCellModel=1}" \
+      >"$dir/repeated_key"
+    oc4_selftest_case "$dir/repeated_key" "a repeated key" reject
+    printf '%s\n' "${valid/|done=1/|extra=1|done=1}" >"$dir/extra_key"
+    oc4_selftest_case "$dir/extra_key" "an extra key" reject
+    printf '%s\n' "${valid/|ctlIfacePinnedCellModel=1|ctlIfacePinnedCellCore=1/|ctlIfacePinnedCellCore=1|ctlIfacePinnedCellModel=1}" \
+      >"$dir/out_of_order"
+    oc4_selftest_case "$dir/out_of_order" "keys out of order" reject
+
+    printf '%s\n' "${valid/|ctlIfacePinnedCellModel=1/|ctlIfacePinnedCellModel=1|}" >"$dir/empty_member"
+    oc4_selftest_case "$dir/empty_member" "an empty member" reject
+    printf '%s\n' "${valid/|ctlIfacePinnedCellModel=1/|ctlIfacePinnedCellModel=2}" >"$dir/non_bit_2"
+    oc4_selftest_case "$dir/non_bit_2" "a non-bit value 2" reject
+    printf '%s\n' "${valid/|ctlIfacePinnedCellModel=1/|ctlIfacePinnedCellModel=yes}" >"$dir/non_bit_yes"
+    oc4_selftest_case "$dir/non_bit_yes" "a non-bit value yes" reject
+    printf '%s\n' "${valid/|ctlIfacePinnedCellModel=1/|ctlIfacePinnedCellModel=}" >"$dir/empty_value"
+    oc4_selftest_case "$dir/empty_value" "an empty field value" reject
+
+    printf '%s\n' "${valid/|done=1/|done=0}" >"$dir/wrong_done"
+    oc4_selftest_case "$dir/wrong_done" "done=0" reject
+    printf '%s\n' "${valid/|done=1/}" >"$dir/missing_done"
+    oc4_selftest_case "$dir/missing_done" "a missing done member" reject
+  }
+
+  oc4_check_field() {
+    local file="$1" mode="$2" literal="$3"
+    case "$mode" in
+      fq) grep -Fq -- "$literal" "$file" ;;
+      fxq) grep -Fxq -- "$literal" "$file" ;;
+      absence)
+        if grep -Fq -- "$literal" "$file"; then return 1; else return 0; fi
+        ;;
+      p292)
+        OC4_LIT="$literal" awk '
+          BEGIN { insec = 0; found = 0 }
+          /^## P292:/ { insec = 1; next }
+          insec && /^## / { exit }
+          insec && index($0, ENVIRON["OC4_LIT"]) > 0 { found = 1 }
+          END { exit found ? 0 : 1 }
+        ' "$file"
+        ;;
+      p292count)
+        OC4_LIT="$literal" awk '
+          BEGIN { insec = 0; n = 0 }
+          /^## P292:/ { insec = 1; next }
+          insec && /^## / { exit }
+          insec && index($0, ENVIRON["OC4_LIT"]) > 0 { n++ }
+          END { exit (n >= 4) ? 0 : 1 }
+        ' "$file"
+        ;;
+      p280p292)
+        awk '
+          BEGIN { fence = 0; n = 0; p280 = 0; p292 = 0 }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / {
+            n++
+            if (substr($0, 1, 8) == "## P280:") p280 = n
+            if (substr($0, 1, 8) == "## P292:") p292 = n
+          }
+          END { exit (p280 > 0 && p292 > 0 && p280 < p292) ? 0 : 1 }
+        ' "$file"
+        ;;
+      p292a255)
+        awk '
+          BEGIN { fence = 0; n = 0; p292 = 0; a255 = 0 }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / {
+            n++
+            if (substr($0, 1, 8) == "## P292:") p292 = n
+            if (substr($0, 1, 8) == "## A255:") a255 = n
+          }
+          END { exit (p292 > 0 && a255 > 0 && p292 < a255) ? 0 : 1 }
+        ' "$file"
+        ;;
+      a255last)
+        awk '
+          BEGIN { fence = 0; last = "" }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / { last = $0 }
+          END { exit (substr(last, 1, 8) == "## A255:") ? 0 : 1 }
+        ' "$file"
+        ;;
+      nosection21)
+        awk '
+          BEGIN { fence = 0; found = 0 }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## 21([.: ]|$)/ { found = 1 }
+          END { exit found ? 1 : 0 }
+        ' "$file"
+        ;;
+      *) oc4_setup_error "unknown detector mode: $mode" ;;
+    esac
+  }
+
+  oc4_main() {
+    [ "$#" -eq 1 ] || oc4_setup_error "unexpected argument: ${2:-}" "usage: $0 OC4"
+    oc4_require_file "docs/interface.md"
+    oc4_require_file "docs/async-guide.md"
+    oc4_require_file "docs/design/12-machine-spec.md"
+    oc4_require_file "docs/design/04-pinning.md"
+    oc4_require_file "docs/PERFORMANCE.md"
+    oc4_require_file "AGENTS.md"
+    oc4_require_file "docs/proof-strategy.md"
+    oc4_require_file "docs/design/18-pinned-cell-refinement.md"
+    oc4_require_file "docs/releases/0.22.0.md"
+
+    oc4_tmp="$(mktemp -d)" || oc4_setup_error "cannot create a temporary directory"
+    trap 'rm -rf "$oc4_tmp"' EXIT
+    oc4_record_loader_selftest
+
+    local rec="record:pinnedOwnerCell|case=OC4"
+    local -a oc4_values=()
+    local key file mode literal val i=0
+    while IFS=$'\t' read -r key file mode literal; do
+      [ -n "$key" ] || continue
+      if oc4_check_field "$file" "$mode" "$literal"; then val=1; else val=0; fi
+      oc4_values+=("$val")
+      rec="$rec|$key=$val"
+    done <<'OC4_FIELDS_EOF'
+ctlIfacePinnedCellModel	docs/interface.md	fq	**Concrete pinned-cell model.**
+ctlIfacePinnedCellCore	docs/interface.md	fq	LeanIn/Model/PinnedCellCore.lean
+ctlIfacePinnedCellContract	docs/interface.md	fq	tests/pinned-cell-core-refinement-contract.md
+ctlIfacePinnedCellObligations	docs/interface.md	fq	eight obligations remaining undischarged.
+ctlPinPinnedCellModel	docs/design/04-pinning.md	fq	LeanIn/Model/PinnedCellCore.lean
+ctlPinPinnedCellContract	docs/design/04-pinning.md	fq	tests/pinned-cell-core-refinement-contract.md
+ctlPinPinnedCellShape	docs/design/04-pinning.md	fq	A pinned cell has three lists, one submission mutex and one native readiness word
+ctlPinPinnedCellPushAfterClose	docs/design/04-pinning.md	fq	uses `pushAfterClose` instead
+ctlPinPinnedCellPark	docs/design/04-pinning.md	fq	the park path reads it without taking that mutex
+ctlProofPinnedCellModel	docs/proof-strategy.md	fq	LeanIn/Model/PinnedCellCore.lean
+ctlProofPinnedCellContract	docs/proof-strategy.md	fq	tests/pinned-cell-core-refinement-contract.md
+ctlDesign18PinnedCellCore	docs/design/18-pinned-cell-refinement.md	fq	LeanIn.Model.PinnedCellCore
+ctlDesign18Pcc1	docs/design/18-pinned-cell-refinement.md	fq	The harness includes scripted traces (PCC1)
+ctlDesign18Pcc3	docs/design/18-pinned-cell-refinement.md	fq	bounded deterministic exhaustive and seeded schedules (PCC3)
+ctlDesign18Pcc6	docs/design/18-pinned-cell-refinement.md	fq	a production/test/bench archive boundary check (PCC6)
+ctlReleasePpl	docs/releases/0.22.0.md	fq	PL3-PL5/PPL1-PPL3 and PA1-PA4 contracts pass
+ctlAgentsPinnedCellCore	AGENTS.md	fq	The pinned-cell core refinement contract is `tests/pinned-cell-core-refinement-contract.md`
+ctlPerfP280Heading	docs/PERFORMANCE.md	fxq	## P280: shared-executor inject-cell hot/cold split (measured on `f6d09da` and `de2c552`)
+ctlPerfA255Heading	docs/PERFORMANCE.md	fxq	## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
+ctlPerfSection20	docs/PERFORMANCE.md	fxq	## 20. 64-connection and multi-worker saturation profile (measured on 3bd6967)
+ifaceOwnerCellHeading	docs/interface.md	fq	**The owner-lane mutable cell is not a general concurrent cell.**
+ifaceOwnerCellSlot	docs/interface.md	fq	is the opaque owner-thread-only mutable slot declared in `LeanIn/Runtime/OwnerLaneCell.lean`
+ifaceOwnerCellOps	docs/interface.md	fq	synchronous operations `new` (owned initial value stored unmarked), `get [Nonempty α]` (an owned reference via `lean_inc`, no mark or lock), `set` (consumes a new owned value, releases the replaced value on the calling thread), `swap [Nonempty α]` (consumes a new owned value and returns the replaced owned reference), `markOnPublish` and `destroy`.
+ifaceOwnerCellExcluded	docs/interface.md	fq	excluded from the awaitability enumeration like `AtomicUInt64` and `PinnedCell`, so they add no awaitability table row.
+ifaceOwnerCellOwnerOnly	docs/interface.md	fq	**Owner-thread-only contract:** every operation is the owner thread's, with no runtime foreign-thread guard and no refusal voice
+ifaceOwnerCellUnpubDrop	docs/interface.md	fq	a cell whose stored value has not been published must be dropped or destroyed on its owner thread
+ifaceOwnerCellPublishRelease	docs/interface.md	fq	and after `markOnPublish` the stored value and values later stored through `set`/`swap` may be released on another thread, including by the shell finalizer.
+ifaceOwnerCellUnpubNoMark	docs/interface.md	fq	In unpublished mode `set` and `swap` store the new owned value without calling `lean_mark_mt`
+ifaceOwnerCellMarkPublish	docs/interface.md	fq	`markOnPublish` calls `lean_mark_mt` on the currently stored value and switches the cell to published mode, where every later `set` and `swap` marks its new owned value before storing, and it is idempotent.
+ifaceOwnerCellDestroy	docs/interface.md	fq	`destroy` is an idempotent tombstone that detaches and releases the stored value once; a repeated destroy and the shell finalizer release nothing further
+ifaceOwnerCellPostDestroy	docs/interface.md	fq	every operation other than `destroy` and the finalizer after `destroy` is outside the contract
+ifaceOwnerCellLimitWeak	docs/interface.md	fq	**Limits:** the cell makes no general weak-memory proof
+ifaceOwnerCellLimitOrdering	docs/interface.md	fq	publication is marking plus an ordinary field write with no release/acquire or other ordering guarantee
+ifaceOwnerCellLimitLinear	docs/interface.md	fq	and no linearizability, progress or general concurrent-safety claim
+ifaceOwnerCellLimitNoOffOwner	docs/interface.md	fq	does not support releasing an unpublished value or dropping or destroying an unpublished cell off its owner thread
+ifaceOwnerCellQueueRetained	docs/interface.md	fq	The existing `PinnedCell` queue operations, marking and teardown are unchanged.
+asyncOwnerCellHeading	docs/async-guide.md	fq	**Owner-lane non-multi-threaded cell.**
+asyncOwnerCellOwnerOnly	docs/async-guide.md	fq	Every operation is the owner thread's: there is no runtime foreign-thread guard, refusal voice, lock or atomic field.
+asyncOwnerCellUnpubNoMark	docs/async-guide.md	fq	In unpublished mode `set` and `swap` store the new owned value without calling `lean_mark_mt`
+asyncOwnerCellMarkPublish	docs/async-guide.md	fq	`markOnPublish` calls `lean_mark_mt` on the stored value and switches the cell to published mode, where every later `set`/`swap` marks its new value before storing, and it is idempotent.
+asyncOwnerCellUnpubDrop	docs/async-guide.md	fq	An unpublished cell must be dropped or destroyed on its owner thread; after publication the stored value and later values may be released on another thread, including by the shell finalizer.
+asyncOwnerCellDestroy	docs/async-guide.md	fq	`destroy` is an idempotent tombstone releasing the stored value once, and operations after it other than repeated `destroy` and the finalizer are outside the contract.
+asyncOwnerCellLimit	docs/async-guide.md	fq	**Limits:** publication is marking plus an ordinary field write with no release/acquire ordering, so the cell makes no general weak-memory proof and no linearizability, progress or general concurrent-safety claim
+asyncOwnerCellQueueRetained	docs/async-guide.md	fq	existing `PinnedCell` queue behavior is unchanged
+specOwnerCellHeading	docs/design/12-machine-spec.md	fq	**Pinned owner-lane cell status.**
+specOwnerCellOwnerOnly	docs/design/12-machine-spec.md	fq	is an owner-thread-only mutable slot
+specOwnerCellExterns	docs/design/12-machine-spec.md	fq	synchronous `new`/`get`/`set`/`swap`/`markOnPublish`/`destroy` externs
+specOwnerCellExcluded	docs/design/12-machine-spec.md	fq	the externs are excluded like `AtomicUInt64` and `PinnedCell`
+specOwnerCellUnpubNoMark	docs/design/12-machine-spec.md	fq	Unpublished `set`/`swap` never call `lean_mark_mt`
+specOwnerCellMarkPublish	docs/design/12-machine-spec.md	fq	`markOnPublish` marks the stored value and switches to published mode, after which new values are marked before storing
+specOwnerCellUnpubDrop	docs/design/12-machine-spec.md	fq	an unpublished cell must be dropped or destroyed on its owner thread, while published values may be released cross-thread
+specOwnerCellDestroy	docs/design/12-machine-spec.md	fq	`destroy` is an idempotent tombstone and operations after it except repeated destroy and the finalizer are outside the contract.
+specOwnerCellNoGuard	docs/design/12-machine-spec.md	fq	It has no runtime foreign guard or refusal voice, no lock or atomic field
+specOwnerCellNoWeak	docs/design/12-machine-spec.md	fq	makes no general weak-memory, linearizability, progress or general concurrent-safety claim
+specOwnerCellQueueRetained	docs/design/12-machine-spec.md	fq	existing `PinnedCell` queue behavior is unchanged
+pinOwnerCellHeading	docs/design/04-pinning.md	fq	**An owner-lane mutable cell avoids per-write marking until publication.**
+pinOwnerCellOwnerOnly	docs/design/04-pinning.md	fq	is an opaque owner-thread-only mutable slot
+pinOwnerCellExcluded	docs/design/04-pinning.md	fq	excluded from the awaitability table like `AtomicUInt64` and `PinnedCell`
+pinOwnerCellNoGuard	docs/design/04-pinning.md	fq	Every operation is the owner thread's, with no runtime foreign-thread guard and no refusal voice.
+pinOwnerCellUnpubNoMark	docs/design/04-pinning.md	fq	In unpublished mode `set` and `swap` store the new owned value without calling `lean_mark_mt`
+pinOwnerCellMarkPublish	docs/design/04-pinning.md	fq	`markOnPublish` calls `lean_mark_mt` on the stored value and switches the cell to published mode, where later `set`/`swap` calls mark their new value before storing, and it is idempotent.
+pinOwnerCellUnpubDrop	docs/design/04-pinning.md	fq	An unpublished cell must be dropped or destroyed on its owner thread; after publication the stored value and later values may be released on another thread, including by the shell finalizer.
+pinOwnerCellDestroy	docs/design/04-pinning.md	fq	`destroy` is an idempotent tombstone releasing the stored value once; operations after `destroy` other than repeated destroy and the shell finalizer are outside the contract.
+pinOwnerCellNoWeak	docs/design/04-pinning.md	fq	The cell has no lock or atomic field and makes no general weak-memory proof (publication is marking plus an ordinary field write), no linearizability, progress or general concurrent-safety claim
+pinOwnerCellNoOffOwner	docs/design/04-pinning.md	fq	does not support releasing an unpublished value or dropping or destroying an unpublished cell off its owner thread
+pinOwnerCellQueueRetained	docs/design/04-pinning.md	fq	existing `PinnedCell` queue operations, marking and teardown are unchanged
+perfP292Heading	docs/PERFORMANCE.md	fxq	## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
+perfP280BeforeP292	docs/PERFORMANCE.md	p280p292	top-level heading "## P280:" precedes top-level heading "## P292:"
+perfP292BeforeA255	docs/PERFORMANCE.md	p292a255	top-level heading "## P292:" precedes top-level heading "## A255:"
+perfCommit	docs/PERFORMANCE.md	p292	The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
+perfDate	docs/PERFORMANCE.md	p292	measurements were taken on 2026-12-21 UTC
+perfPaired	docs/PERFORMANCE.md	p292	the paired measurement observed an increase
+perfAlternating	docs/PERFORMANCE.md	p292	alternating base/head direct runs at N=10000 in one host chunk
+perfOrdered	docs/PERFORMANCE.md	p292	N=0/N=10000 runs in the ordered sequence below; the wall measurement was five
+perfReversed	docs/PERFORMANCE.md	p292	reversed order
+perfSlopes	docs/PERFORMANCE.md	p292	Raw callgrind totals and slopes
+perfS1Decision	docs/PERFORMANCE.md	p292	**Decision (reject; removed):**
+perfS2Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** the no-controls fast path
+perfS3Decision	docs/PERFORMANCE.md	p292	**Decision (reject as an Ir improvement; inconclusive):**
+perfS4Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** keep the unpublished owner-lane cell
+perfSliceLimits	docs/PERFORMANCE.md	p292count	- **Limits:** shared-host load
+perfNoThresholdS1	docs/PERFORMANCE.md	p292	or ratio claim is asserted beyond the observed paired samples.
+perfNoThresholdS2	docs/PERFORMANCE.md	p292	No threshold asserted.
+perfNoThresholdS3	docs/PERFORMANCE.md	p292	threshold or ratio asserted.
+perfNoThresholdS4	docs/PERFORMANCE.md	p292	No threshold or
+perfNoThresholdCommon	docs/PERFORMANCE.md	p292	No threshold, ratio or
+perfCommonLimitsHeading	docs/PERFORMANCE.md	p292	### P292.6 Common limits
+perfCommonCellLimits	docs/PERFORMANCE.md	p292	- **Owner-lane cell limits:** `OwnerLaneCell` is owner-thread-only with no
+perfCommonCellNoGuard	docs/PERFORMANCE.md	p292	runtime foreign-thread guard; an unpublished cell must be dropped or destroyed
+perfCommonCellCrossThreadLimit	docs/PERFORMANCE.md	p292	on its owner thread, and cross-thread release of an unpublished value is
+agentsLaneEntry	AGENTS.md	fq	The pinned owner-lane primitive contract is `tests/pinned-owner-lane-contract.md` with `tests/pinned-owner-lane-contract.sh`
+agentsCellEntry	AGENTS.md	fq	The owner-lane mutable-cell contract is `tests/pinned-owner-cell-contract.md` with `tests/pinned-owner-cell-contract.sh`
+ifaceOwnerCellNoAwaitabilityRow	docs/interface.md	absence	| `LeanIn.Runtime.OwnerLaneCell
+perfA255Last	docs/PERFORMANCE.md	a255last	the last top-level "## " heading starts with "## A255:" (no top-level heading follows A255)
+perfNoSection21	docs/PERFORMANCE.md	nosection21	no top-level heading matches ^## 21([.: ]|$)
+OC4_FIELDS_EOF
+    rec="$rec|done=1"
+    printf '%s\n' "$rec" >"$oc4_tmp/record"
+    oc4_load_record "$oc4_tmp/record" OC4
+
+    i=0
+    while IFS=$'\t' read -r key file mode literal; do
+      [ -n "$key" ] || continue
+      val="${oc4_values[$i]}"
+      if [ "$val" -ne 1 ]; then
+        oc4_assertion_failed "$key=0: documentation claim does not hold" \
+          "claim: $literal" "file: $file" "mode: $mode"
+      fi
+      i=$((i + 1))
+    done <<'OC4_FIELDS_EOF'
+ctlIfacePinnedCellModel	docs/interface.md	fq	**Concrete pinned-cell model.**
+ctlIfacePinnedCellCore	docs/interface.md	fq	LeanIn/Model/PinnedCellCore.lean
+ctlIfacePinnedCellContract	docs/interface.md	fq	tests/pinned-cell-core-refinement-contract.md
+ctlIfacePinnedCellObligations	docs/interface.md	fq	eight obligations remaining undischarged.
+ctlPinPinnedCellModel	docs/design/04-pinning.md	fq	LeanIn/Model/PinnedCellCore.lean
+ctlPinPinnedCellContract	docs/design/04-pinning.md	fq	tests/pinned-cell-core-refinement-contract.md
+ctlPinPinnedCellShape	docs/design/04-pinning.md	fq	A pinned cell has three lists, one submission mutex and one native readiness word
+ctlPinPinnedCellPushAfterClose	docs/design/04-pinning.md	fq	uses `pushAfterClose` instead
+ctlPinPinnedCellPark	docs/design/04-pinning.md	fq	the park path reads it without taking that mutex
+ctlProofPinnedCellModel	docs/proof-strategy.md	fq	LeanIn/Model/PinnedCellCore.lean
+ctlProofPinnedCellContract	docs/proof-strategy.md	fq	tests/pinned-cell-core-refinement-contract.md
+ctlDesign18PinnedCellCore	docs/design/18-pinned-cell-refinement.md	fq	LeanIn.Model.PinnedCellCore
+ctlDesign18Pcc1	docs/design/18-pinned-cell-refinement.md	fq	The harness includes scripted traces (PCC1)
+ctlDesign18Pcc3	docs/design/18-pinned-cell-refinement.md	fq	bounded deterministic exhaustive and seeded schedules (PCC3)
+ctlDesign18Pcc6	docs/design/18-pinned-cell-refinement.md	fq	a production/test/bench archive boundary check (PCC6)
+ctlReleasePpl	docs/releases/0.22.0.md	fq	PL3-PL5/PPL1-PPL3 and PA1-PA4 contracts pass
+ctlAgentsPinnedCellCore	AGENTS.md	fq	The pinned-cell core refinement contract is `tests/pinned-cell-core-refinement-contract.md`
+ctlPerfP280Heading	docs/PERFORMANCE.md	fxq	## P280: shared-executor inject-cell hot/cold split (measured on `f6d09da` and `de2c552`)
+ctlPerfA255Heading	docs/PERFORMANCE.md	fxq	## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
+ctlPerfSection20	docs/PERFORMANCE.md	fxq	## 20. 64-connection and multi-worker saturation profile (measured on 3bd6967)
+ifaceOwnerCellHeading	docs/interface.md	fq	**The owner-lane mutable cell is not a general concurrent cell.**
+ifaceOwnerCellSlot	docs/interface.md	fq	is the opaque owner-thread-only mutable slot declared in `LeanIn/Runtime/OwnerLaneCell.lean`
+ifaceOwnerCellOps	docs/interface.md	fq	synchronous operations `new` (owned initial value stored unmarked), `get [Nonempty α]` (an owned reference via `lean_inc`, no mark or lock), `set` (consumes a new owned value, releases the replaced value on the calling thread), `swap [Nonempty α]` (consumes a new owned value and returns the replaced owned reference), `markOnPublish` and `destroy`.
+ifaceOwnerCellExcluded	docs/interface.md	fq	excluded from the awaitability enumeration like `AtomicUInt64` and `PinnedCell`, so they add no awaitability table row.
+ifaceOwnerCellOwnerOnly	docs/interface.md	fq	**Owner-thread-only contract:** every operation is the owner thread's, with no runtime foreign-thread guard and no refusal voice
+ifaceOwnerCellUnpubDrop	docs/interface.md	fq	a cell whose stored value has not been published must be dropped or destroyed on its owner thread
+ifaceOwnerCellPublishRelease	docs/interface.md	fq	and after `markOnPublish` the stored value and values later stored through `set`/`swap` may be released on another thread, including by the shell finalizer.
+ifaceOwnerCellUnpubNoMark	docs/interface.md	fq	In unpublished mode `set` and `swap` store the new owned value without calling `lean_mark_mt`
+ifaceOwnerCellMarkPublish	docs/interface.md	fq	`markOnPublish` calls `lean_mark_mt` on the currently stored value and switches the cell to published mode, where every later `set` and `swap` marks its new owned value before storing, and it is idempotent.
+ifaceOwnerCellDestroy	docs/interface.md	fq	`destroy` is an idempotent tombstone that detaches and releases the stored value once; a repeated destroy and the shell finalizer release nothing further
+ifaceOwnerCellPostDestroy	docs/interface.md	fq	every operation other than `destroy` and the finalizer after `destroy` is outside the contract
+ifaceOwnerCellLimitWeak	docs/interface.md	fq	**Limits:** the cell makes no general weak-memory proof
+ifaceOwnerCellLimitOrdering	docs/interface.md	fq	publication is marking plus an ordinary field write with no release/acquire or other ordering guarantee
+ifaceOwnerCellLimitLinear	docs/interface.md	fq	and no linearizability, progress or general concurrent-safety claim
+ifaceOwnerCellLimitNoOffOwner	docs/interface.md	fq	does not support releasing an unpublished value or dropping or destroying an unpublished cell off its owner thread
+ifaceOwnerCellQueueRetained	docs/interface.md	fq	The existing `PinnedCell` queue operations, marking and teardown are unchanged.
+asyncOwnerCellHeading	docs/async-guide.md	fq	**Owner-lane non-multi-threaded cell.**
+asyncOwnerCellOwnerOnly	docs/async-guide.md	fq	Every operation is the owner thread's: there is no runtime foreign-thread guard, refusal voice, lock or atomic field.
+asyncOwnerCellUnpubNoMark	docs/async-guide.md	fq	In unpublished mode `set` and `swap` store the new owned value without calling `lean_mark_mt`
+asyncOwnerCellMarkPublish	docs/async-guide.md	fq	`markOnPublish` calls `lean_mark_mt` on the stored value and switches the cell to published mode, where every later `set`/`swap` marks its new value before storing, and it is idempotent.
+asyncOwnerCellUnpubDrop	docs/async-guide.md	fq	An unpublished cell must be dropped or destroyed on its owner thread; after publication the stored value and later values may be released on another thread, including by the shell finalizer.
+asyncOwnerCellDestroy	docs/async-guide.md	fq	`destroy` is an idempotent tombstone releasing the stored value once, and operations after it other than repeated `destroy` and the finalizer are outside the contract.
+asyncOwnerCellLimit	docs/async-guide.md	fq	**Limits:** publication is marking plus an ordinary field write with no release/acquire ordering, so the cell makes no general weak-memory proof and no linearizability, progress or general concurrent-safety claim
+asyncOwnerCellQueueRetained	docs/async-guide.md	fq	existing `PinnedCell` queue behavior is unchanged
+specOwnerCellHeading	docs/design/12-machine-spec.md	fq	**Pinned owner-lane cell status.**
+specOwnerCellOwnerOnly	docs/design/12-machine-spec.md	fq	is an owner-thread-only mutable slot
+specOwnerCellExterns	docs/design/12-machine-spec.md	fq	synchronous `new`/`get`/`set`/`swap`/`markOnPublish`/`destroy` externs
+specOwnerCellExcluded	docs/design/12-machine-spec.md	fq	the externs are excluded like `AtomicUInt64` and `PinnedCell`
+specOwnerCellUnpubNoMark	docs/design/12-machine-spec.md	fq	Unpublished `set`/`swap` never call `lean_mark_mt`
+specOwnerCellMarkPublish	docs/design/12-machine-spec.md	fq	`markOnPublish` marks the stored value and switches to published mode, after which new values are marked before storing
+specOwnerCellUnpubDrop	docs/design/12-machine-spec.md	fq	an unpublished cell must be dropped or destroyed on its owner thread, while published values may be released cross-thread
+specOwnerCellDestroy	docs/design/12-machine-spec.md	fq	`destroy` is an idempotent tombstone and operations after it except repeated destroy and the finalizer are outside the contract.
+specOwnerCellNoGuard	docs/design/12-machine-spec.md	fq	It has no runtime foreign guard or refusal voice, no lock or atomic field
+specOwnerCellNoWeak	docs/design/12-machine-spec.md	fq	makes no general weak-memory, linearizability, progress or general concurrent-safety claim
+specOwnerCellQueueRetained	docs/design/12-machine-spec.md	fq	existing `PinnedCell` queue behavior is unchanged
+pinOwnerCellHeading	docs/design/04-pinning.md	fq	**An owner-lane mutable cell avoids per-write marking until publication.**
+pinOwnerCellOwnerOnly	docs/design/04-pinning.md	fq	is an opaque owner-thread-only mutable slot
+pinOwnerCellExcluded	docs/design/04-pinning.md	fq	excluded from the awaitability table like `AtomicUInt64` and `PinnedCell`
+pinOwnerCellNoGuard	docs/design/04-pinning.md	fq	Every operation is the owner thread's, with no runtime foreign-thread guard and no refusal voice.
+pinOwnerCellUnpubNoMark	docs/design/04-pinning.md	fq	In unpublished mode `set` and `swap` store the new owned value without calling `lean_mark_mt`
+pinOwnerCellMarkPublish	docs/design/04-pinning.md	fq	`markOnPublish` calls `lean_mark_mt` on the stored value and switches the cell to published mode, where later `set`/`swap` calls mark their new value before storing, and it is idempotent.
+pinOwnerCellUnpubDrop	docs/design/04-pinning.md	fq	An unpublished cell must be dropped or destroyed on its owner thread; after publication the stored value and later values may be released on another thread, including by the shell finalizer.
+pinOwnerCellDestroy	docs/design/04-pinning.md	fq	`destroy` is an idempotent tombstone releasing the stored value once; operations after `destroy` other than repeated destroy and the shell finalizer are outside the contract.
+pinOwnerCellNoWeak	docs/design/04-pinning.md	fq	The cell has no lock or atomic field and makes no general weak-memory proof (publication is marking plus an ordinary field write), no linearizability, progress or general concurrent-safety claim
+pinOwnerCellNoOffOwner	docs/design/04-pinning.md	fq	does not support releasing an unpublished value or dropping or destroying an unpublished cell off its owner thread
+pinOwnerCellQueueRetained	docs/design/04-pinning.md	fq	existing `PinnedCell` queue operations, marking and teardown are unchanged
+perfP292Heading	docs/PERFORMANCE.md	fxq	## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
+perfP280BeforeP292	docs/PERFORMANCE.md	p280p292	top-level heading "## P280:" precedes top-level heading "## P292:"
+perfP292BeforeA255	docs/PERFORMANCE.md	p292a255	top-level heading "## P292:" precedes top-level heading "## A255:"
+perfCommit	docs/PERFORMANCE.md	p292	The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
+perfDate	docs/PERFORMANCE.md	p292	measurements were taken on 2026-12-21 UTC
+perfPaired	docs/PERFORMANCE.md	p292	the paired measurement observed an increase
+perfAlternating	docs/PERFORMANCE.md	p292	alternating base/head direct runs at N=10000 in one host chunk
+perfOrdered	docs/PERFORMANCE.md	p292	N=0/N=10000 runs in the ordered sequence below; the wall measurement was five
+perfReversed	docs/PERFORMANCE.md	p292	reversed order
+perfSlopes	docs/PERFORMANCE.md	p292	Raw callgrind totals and slopes
+perfS1Decision	docs/PERFORMANCE.md	p292	**Decision (reject; removed):**
+perfS2Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** the no-controls fast path
+perfS3Decision	docs/PERFORMANCE.md	p292	**Decision (reject as an Ir improvement; inconclusive):**
+perfS4Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** keep the unpublished owner-lane cell
+perfSliceLimits	docs/PERFORMANCE.md	p292count	- **Limits:** shared-host load
+perfNoThresholdS1	docs/PERFORMANCE.md	p292	or ratio claim is asserted beyond the observed paired samples.
+perfNoThresholdS2	docs/PERFORMANCE.md	p292	No threshold asserted.
+perfNoThresholdS3	docs/PERFORMANCE.md	p292	threshold or ratio asserted.
+perfNoThresholdS4	docs/PERFORMANCE.md	p292	No threshold or
+perfNoThresholdCommon	docs/PERFORMANCE.md	p292	No threshold, ratio or
+perfCommonLimitsHeading	docs/PERFORMANCE.md	p292	### P292.6 Common limits
+perfCommonCellLimits	docs/PERFORMANCE.md	p292	- **Owner-lane cell limits:** `OwnerLaneCell` is owner-thread-only with no
+perfCommonCellNoGuard	docs/PERFORMANCE.md	p292	runtime foreign-thread guard; an unpublished cell must be dropped or destroyed
+perfCommonCellCrossThreadLimit	docs/PERFORMANCE.md	p292	on its owner thread, and cross-thread release of an unpublished value is
+agentsLaneEntry	AGENTS.md	fq	The pinned owner-lane primitive contract is `tests/pinned-owner-lane-contract.md` with `tests/pinned-owner-lane-contract.sh`
+agentsCellEntry	AGENTS.md	fq	The owner-lane mutable-cell contract is `tests/pinned-owner-cell-contract.md` with `tests/pinned-owner-cell-contract.sh`
+ifaceOwnerCellNoAwaitabilityRow	docs/interface.md	absence	| `LeanIn.Runtime.OwnerLaneCell
+perfA255Last	docs/PERFORMANCE.md	a255last	the last top-level "## " heading starts with "## A255:" (no top-level heading follows A255)
+perfNoSection21	docs/PERFORMANCE.md	nosection21	no top-level heading matches ^## 21([.: ]|$)
+OC4_FIELDS_EOF
+
+    [ "${oc4_record##*|}" = "done=1" ] ||
+      oc4_assertion_failed "done=1 is not set" "record: [$oc4_record]"
+    printf '%s\n' "$oc4_record"
+    exit 0
+  }
+
+  oc4_main "$@"
+  exit 0
+fi
 shift || true
 [ "$#" -eq 0 ] || setup_error "unexpected argument: $1"
 case "$scenario" in
