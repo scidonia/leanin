@@ -1445,9 +1445,12 @@ no lossless-cancelable write promise); the evaluated-and-not-retained pinned com
 residual per-bind closure and allocation limit with no promise; and the retained `PinnedConn` rows, notes and
 PR-g/PR-i anchors across `docs/interface.md`, `docs/pinned-conn.md`, `docs/async-guide.md` and
 `docs/design/12-machine-spec.md`. It also pins the `## P292:` record in `docs/PERFORMANCE.md`: heading
-presence, top-level `## P280:` / `## P292:` / `## A255:` order, no top-level `## 21` section, A255 as the last
-top-level heading, measured commit and base commits, date, host and load, clean-archive extraction, paired,
-ordered, alternating and reversed measurement shape, raw callgrind totals and slopes, paired and program-total
+presence, top-level `## P280:` / `## P292:` / `## A255:` order, `## A255:` preceding the exact top-level
+`## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)`
+heading, the exact top-level `## 22. Wake handshake, event-ready loop iteration and write-request allocation
+(measured on 02b4c9c against 0ced2e6)` heading as the last top-level heading, measured commit and base commits,
+date, host and load, clean-archive extraction, paired, ordered, alternating and reversed measurement shape,
+raw callgrind totals and slopes, paired and program-total
 slopes, the four keep/reject decisions, per-section shared-host load limits, the `### P292.6 Common limits`
 subsection including shared-host, instrument, pinned send/receive, owner-lane cell and paired-threshold
 statements, and every no-threshold statement. It pins both AGENTS entries for the two owner-lane fixtures

@@ -211,6 +211,17 @@ Runtime suite rows, measured on `88d4b13` (`nix develop -c bash bench/runtime.sh
 
 The displayed echo rows were measured at host load 0.67–0.89 / 0.46–0.52 / 0.23–0.26 and the runtime rows at 0.22–0.28 / 0.34–0.35 / 0.18–0.19 (1/5/15-minute load averages), on device `bench-01a27fa0` / `n4d-standard-8` / AMD EPYC 9B45 (kernel 6.18.64); every row names its commit. The fixed-worker campaign on `b4c4a0a` in [§13](docs/PERFORMANCE.md#13-the-0210-benchmark-coverage-expansion-fixed-worker-campaign-on-b4c4a0a-and-local-smoke-on-2780314) records the added runtime/scaling/contention/wake, dispatch/lifecycle and executor-peer rows with the limits named there: true separate-host echo was not run (needs a second host or worker) and fixed-worker perf counters are unavailable because `perf` reports no supported `cycles`/`instructions` PMU events (the local smoke `status=ok` rows are instrument-only).
 
+### Wake handshake, event-ready loop iteration and write-request allocation (measured on `02b4c9c` against `0ced2e6`)
+
+Measured on `0ced2e6 → 02b4c9c` with `bench/wake-handshake.sh`; method, ranges, host load and limits are in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §22. Deterministic observer counts are the primary evidence; the paired echo matrix is noisy.
+
+| experiment | observed (base `0ced2e6` → head `02b4c9c`) | decision | measured on |
+| --- | --- | --- | --- |
+| deterministic wake/mode/allocation counts | owner-unparked writev async sends 1 → 0 and next `uv_run` ONCE/NOWAIT 1/0 → 0/1; parked-foreign control 1 send and exact 16 B both; owner wheel-wake sends 1 → 0; full try-write `pre_try_alloc_count` 1 → 0, `uv_write` 0, exact 40 B | keep; deterministic counts | `0ced2e6 → 02b4c9c` |
+| paired queued-apply latency (100 iterations × 6 cycles) | base p50/max 100.11–100.12 ms / 100.12–100.13 ms with 100/100 samples over 50 ms; head p50 421–471 ns and max 641–851 ns with 0 over 50 ms | observed; event-ready return shape only | `0ced2e6 → 02b4c9c` |
+| paired echo throughput (workers 1/2/4/8 × connections 1/8 × 6 cycles) | per-cycle multipliers cross 1 across the matrix (for example 0.5118 and 2.7142) | inconclusive; no throughput claim | `0ced2e6 → 02b4c9c` |
+| borrowed-write copy cost (WH7) | one contiguous block copy per non-empty request at submission and zero copies on the apply/remainder path | keep copy, reject borrow (conditional on native pinned-buffer lifetime) | `0ced2e6 → 02b4c9c` |
+
 The earlier `6b7e53a` headline (`defuncEcho async` 130 455 rps vs Node 138 505, ratio 1.062, Python client, A/B only) is **superseded** by this compiled-client campaign and remains a historical measurement of the earlier instrument in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §10, which also keeps the `d776e9b` rows. Re-measure at each release commit by re-running the drivers above; profile summaries and their limits are in §12.4–§12.5 and `bench/results/profile-*.txt`.
 
 There is no HTTP request benchmark in this tree. The request benchmarks measured LeanIn's HTTP server against Node and the shipped `Std.Http.Server`, and the server, the arms it drove (`server`, `hello keep`, `stdServer`) and the `bench/` harness were removed in 0.11.0, so those rows cannot be re-run from this repository. They are kept in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) as the run records they are, each with the commit it was measured on; that page's §1 states which of its sections are such a record.

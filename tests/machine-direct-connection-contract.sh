@@ -15,7 +15,7 @@
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MD9
 #
 # MD7 is the pure file-text documentation and measurement-record pin over the committed docs and
-# docs/PERFORMANCE.md §17, §18, §19 and §20; it builds and executes nothing.
+# docs/PERFORMANCE.md §17, §18, §19, §20, §21 and §22; it builds and executes nothing.
 #
 # The non-asserting measurement mode prints callgrind/paired records for docs/PERFORMANCE.md §17:
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --help
@@ -4351,14 +4351,14 @@ run_md7() {
   if_sha="$(sha256sum "$md7dir/interface.table.region" | awk '{print $1}')"
   if_headings="$(grep -c '^#### ' "$md7dir/interface.table.region" || true)"
   if_rows="$(grep -c '^| ' "$md7dir/interface.table.region" || true)"
-  [ "$if_sha" = '1cc4cff6ee59912c08455b278004263b07396829788c394a34c5f0a615eccbe1' ] ||
+  [ "$if_sha" = 'eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2' ] ||
     then_failed "MD7 Then: interface awaitability table class/row region changed" \
-      "sha256=$if_sha" "expected_sha256=1cc4cff6ee59912c08455b278004263b07396829788c394a34c5f0a615eccbe1"
+      "sha256=$if_sha" "expected_sha256=eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2"
   [ "$if_headings" -eq 10 ] ||
     then_failed "MD7 Then: interface awaitability table must have 10 class headings" \
       "heading_count=$if_headings"
-  [ "$if_rows" -eq 602 ] ||
-    then_failed "MD7 Then: interface awaitability table must have 602 table rows" \
+  [ "$if_rows" -eq 631 ] ||
+    then_failed "MD7 Then: interface awaitability table must have 631 table rows" \
       "row_count=$if_rows"
   awk '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
@@ -4612,11 +4612,13 @@ EOF
     then_failed "MD7 Then: cancellation page carries no-scope/single-owner wording outside the two scoped paragraphs" \
       "matching_lines=$cancel_hits"
 
-  # docs/PERFORMANCE.md: §1-§20 structure, §17 metadata, exact tables and invocations, decision/limits.
+  # docs/PERFORMANCE.md: §1-§22 structure, §17 metadata, exact tables and invocations, decision/limits.
   local perf_heading='## 17. Single-owner machine-direct connections and VM no-scope/`runAsync` cost (measured on `ec36dfc`)'
   local perf18_heading='## 18. Ordinary serveShared single-owner direct delivery and pinned-body-await S2 profile (measured on 8b87d04)'
   local perf19_heading='## 19. Lock/executor hot-path owner-direct and fallback fast paths (measured on 14a0ea4)'
   local perf20_heading='## 20. 64-connection and multi-worker saturation profile (measured on 3bd6967)'
+  local perf21_heading='## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)'
+  local perf22_heading='## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)'
   grep -Fxq -- "$perf_heading" "$perf" ||
     then_failed "MD7 Then: PERFORMANCE lacks the §17 heading" "expected: $perf_heading"
   grep -Fxq -- "$perf18_heading" "$perf" ||
@@ -4625,20 +4627,26 @@ EOF
     then_failed "MD7 Then: PERFORMANCE lacks the §19 heading" "expected: $perf19_heading"
   grep -Fxq -- "$perf20_heading" "$perf" ||
     then_failed "MD7 Then: PERFORMANCE lacks the §20 heading" "expected: $perf20_heading"
+  grep -Fxq -- "$perf21_heading" "$perf" ||
+    then_failed "MD7 Then: PERFORMANCE lacks the §21 heading" "expected: $perf21_heading"
+  grep -Fxq -- "$perf22_heading" "$perf" ||
+    then_failed "MD7 Then: PERFORMANCE lacks the §22 heading" "expected: $perf22_heading"
   local heading_numbers
   heading_numbers="$(grep -cE '^## [0-9]+\. ' "$perf" || true)"
-  [ "$heading_numbers" -eq 20 ] ||
-    then_failed "MD7 Then: PERFORMANCE must have §1-§20 headings" "heading_count=$heading_numbers"
+  [ "$heading_numbers" -eq 22 ] ||
+    then_failed "MD7 Then: PERFORMANCE must have §1-§22 headings" "heading_count=$heading_numbers"
   awk '/^## [0-9]+\. / { n = $2; sub(/\./, "", n); want++; if (n + 0 != want) exit 1 }
-    END { if (want != 20) exit 1 }' "$perf" ||
-    then_failed "MD7 Then: PERFORMANCE §1-§20 headings are not in numeric order"
-  local line15 line16 line17 line18 line19 line20
+    END { if (want != 22) exit 1 }' "$perf" ||
+    then_failed "MD7 Then: PERFORMANCE §1-§22 headings are not in numeric order"
+  local line15 line16 line17 line18 line19 line20 line21 line22
   line15="$(grep -nE '^## 15\. Echo and await allocation, refcount and GC reductions \(measured on `bfe8522`\)' "$perf" | cut -d: -f1 || true)"
   line16="$(grep -nE '^## 16\. Echo-path mutex and waiter-registration reductions \(measured on `07e170e`\)' "$perf" | cut -d: -f1 || true)"
   line17="$(grep -nF -- "$perf_heading" "$perf" | cut -d: -f1 || true)"
   line18="$(grep -nF -- "$perf18_heading" "$perf" | cut -d: -f1 || true)"
   line19="$(grep -nF -- "$perf19_heading" "$perf" | cut -d: -f1 || true)"
   line20="$(grep -nF -- "$perf20_heading" "$perf" | cut -d: -f1 || true)"
+  line21="$(grep -nF -- "$perf21_heading" "$perf" | cut -d: -f1 || true)"
+  line22="$(grep -nF -- "$perf22_heading" "$perf" | cut -d: -f1 || true)"
   [ -n "$line15" ] && [ -n "$line16" ] && [ -n "$line17" ] &&
     [ "$line15" -lt "$line16" ] && [ "$line16" -lt "$line17" ] ||
     then_failed "MD7 Then: PERFORMANCE §15/§16/§17 order changed" \
@@ -4652,6 +4660,12 @@ EOF
   [ -n "$line20" ] && [ "$line19" -lt "$line20" ] ||
     then_failed "MD7 Then: PERFORMANCE §19/§20 order changed" \
       "line19=${line19:-none}" "line20=${line20:-none}"
+  [ -n "$line21" ] && [ "$line20" -lt "$line21" ] ||
+    then_failed "MD7 Then: PERFORMANCE §20/§21 order changed" \
+      "line20=${line20:-none}" "line21=${line21:-none}"
+  [ -n "$line22" ] && [ -n "$line21" ] && [ "$line21" -lt "$line22" ] ||
+    then_failed "MD7 Then: PERFORMANCE §21/§22 order changed" \
+      "line21=${line21:-none}" "line22=${line22:-none}"
 
   awk '/^## 17\. / { f = 1 } f && /^## [0-9]+\. / && !/^## 17\. / { exit } f { print }' \
     "$perf" >"$md7dir/perf17.md"
@@ -5204,7 +5218,7 @@ EOF
   md7_require_text "performance §19 measured final commit" "$perf19" \
     '14a0ea4db97f4f99762118013ded8914520e82e8'
 
-  printf 'MD7 Then holds - docs/interface io rows and direct/VM contracts, async-guide/spec/07 surfaces, cancellation scoped wording, PERFORMANCE §1-§20 structure, §17 and §18 metadata/tables/invocations/decision/limits, §19 heading/subsection order and §20 heading/order pinned by text identity\n'
+  printf 'MD7 Then holds - docs/interface io rows and direct/VM contracts, async-guide/spec/07 surfaces, cancellation scoped wording, PERFORMANCE §1-§22 structure, §17 and §18 metadata/tables/invocations/decision/limits, §19 heading/subsection order and §20/§21/§22 heading/order pinned by text identity\n'
 }
 
 # ---------------------------------------------------------------------------------------------------

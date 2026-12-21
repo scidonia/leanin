@@ -584,8 +584,11 @@ does not support releasing an unpublished value or dropping or destroying an unp
 thread; existing `PinnedCell` queue operations, marking and teardown are unchanged. The same claims are pinned
 across `docs/interface.md`, `docs/async-guide.md`, `docs/design/12-machine-spec.md` and `docs/design/04-pinning.md`.
 The selector also pins the `## P292:` record in `docs/PERFORMANCE.md`: heading presence, top-level
-`## P280:` / `## P292:` / `## A255:` order, no top-level `## 21` section, A255 as the last top-level heading,
-measured commit and date, paired/ordered/alternating/reversed measurement shape, slopes, the four keep/reject
+`## P280:` / `## P292:` / `## A255:` order, `## A255:` preceding the exact top-level
+`## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)`
+heading, the exact top-level `## 22. Wake handshake, event-ready loop iteration and write-request allocation
+(measured on 02b4c9c against 0ced2e6)` heading as the last top-level heading, measured commit and date,
+paired/ordered/alternating/reversed measurement shape, slopes, the four keep/reject
 decisions, per-section shared-host load limits, the `### P292.6 Common limits` subsection including owner-lane cell limits, and
 every no-threshold statement. It pins both AGENTS entries for the two owner-lane fixtures, the retained
 PCC/PPL/PinnedCell documentation anchors in `docs/interface.md`, `docs/design/04-pinning.md`,

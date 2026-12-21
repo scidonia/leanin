@@ -85,7 +85,7 @@ if [ "$scenario" = "OWN8" ]; then
     perfCommonPairedThreshold perfNoThresholdS1 perfNoThresholdS2 perfNoThresholdS3 perfNoThresholdS4
     perfNoThresholdCommon
     agentsLaneEntry agentsCellEntry
-    perfA255Last perfNoSection21
+    perfA255BeforeSec21 perfSec22Last
   )
 
   own8_tmp=""
@@ -245,22 +245,26 @@ if [ "$scenario" = "OWN8" ]; then
           END { exit (p292 > 0 && a255 > 0 && p292 < a255) ? 0 : 1 }
         ' "$file"
         ;;
-      a255last)
+      a255sec21)
+        awk '
+          BEGIN { fence = 0; n = 0; a255 = 0; sec21 = 0 }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / {
+            n++
+            if (substr($0, 1, 8) == "## A255:") a255 = n
+            if ($0 == "## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)") sec21 = n
+          }
+          END { exit (a255 > 0 && sec21 > 0 && a255 < sec21) ? 0 : 1 }
+        ' "$file"
+        ;;
+      sec22last)
         awk '
           BEGIN { fence = 0; last = "" }
           /^```/ { fence = !fence; next }
           fence { next }
           /^## / { last = $0 }
-          END { exit (substr(last, 1, 8) == "## A255:") ? 0 : 1 }
-        ' "$file"
-        ;;
-      nosection21)
-        awk '
-          BEGIN { fence = 0; found = 0 }
-          /^```/ { fence = !fence; next }
-          fence { next }
-          /^## 21([.: ]|$)/ { found = 1 }
-          END { exit found ? 1 : 0 }
+          END { exit (last == "## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)") ? 0 : 1 }
         ' "$file"
         ;;
       *) own8_setup_error "unknown detector mode: $mode" ;;
@@ -406,8 +410,8 @@ perfNoThresholdS4	docs/PERFORMANCE.md	p292	No threshold or
 perfNoThresholdCommon	docs/PERFORMANCE.md	p292	No threshold, ratio or
 agentsLaneEntry	AGENTS.md	fq	The pinned owner-lane primitive contract is `tests/pinned-owner-lane-contract.md` with `tests/pinned-owner-lane-contract.sh`
 agentsCellEntry	AGENTS.md	fq	The owner-lane mutable-cell contract is `tests/pinned-owner-cell-contract.md` with `tests/pinned-owner-cell-contract.sh`
-perfA255Last	docs/PERFORMANCE.md	a255last	the last top-level "## " heading starts with "## A255:" (no top-level heading follows A255)
-perfNoSection21	docs/PERFORMANCE.md	nosection21	no top-level heading matches ^## 21([.: ]|$)
+perfA255BeforeSec21	docs/PERFORMANCE.md	a255sec21	top-level heading "## A255:" precedes the exact top-level heading "## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)"
+perfSec22Last	docs/PERFORMANCE.md	sec22last	the exact top-level heading "## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)" is the last top-level "## " heading
 OWN8_FIELDS_EOF
     rec="$rec|done=1"
     printf '%s\n' "$rec" >"$own8_tmp/record"
@@ -540,8 +544,8 @@ perfNoThresholdS4	docs/PERFORMANCE.md	p292	No threshold or
 perfNoThresholdCommon	docs/PERFORMANCE.md	p292	No threshold, ratio or
 agentsLaneEntry	AGENTS.md	fq	The pinned owner-lane primitive contract is `tests/pinned-owner-lane-contract.md` with `tests/pinned-owner-lane-contract.sh`
 agentsCellEntry	AGENTS.md	fq	The owner-lane mutable-cell contract is `tests/pinned-owner-cell-contract.md` with `tests/pinned-owner-cell-contract.sh`
-perfA255Last	docs/PERFORMANCE.md	a255last	the last top-level "## " heading starts with "## A255:" (no top-level heading follows A255)
-perfNoSection21	docs/PERFORMANCE.md	nosection21	no top-level heading matches ^## 21([.: ]|$)
+perfA255BeforeSec21	docs/PERFORMANCE.md	a255sec21	top-level heading "## A255:" precedes the exact top-level heading "## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)"
+perfSec22Last	docs/PERFORMANCE.md	sec22last	the exact top-level heading "## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)" is the last top-level "## " heading
 OWN8_FIELDS_EOF
 
     [ "${own8_record##*|}" = "done=1" ] ||

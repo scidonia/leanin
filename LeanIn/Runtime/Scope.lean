@@ -220,13 +220,6 @@ inductive Policy where
 
 end Drain
 
-/-- One admitted ticket's bookkeeping on its episode: its identity and the one-way cancel action registered
-at admission. The action is taken and cleared by the first timeout/abort trigger that requests its
-cancellation, so each unsettled ticket is requested at most once. -/
-private structure DrainTicketEntry where
-  id : Nat
-  cancel : Option (IO Unit) := none
-
 /-- The episode state shared by a drain, its tickets and its close waiters, all under one lock. -/
 private structure DrainState where
   /-- Whether admission is still open. `stopAccepting` and `close` clear it. -/
@@ -241,8 +234,12 @@ private structure DrainState where
   cancelFailures : Nat := 0
   /-- Cancel actions taken by a timeout/abort trigger and not yet returned. -/
   cancelActionsOutstanding : Nat := 0
-  /-- Unsettled tickets, each carrying its one-shot cancel action. -/
-  tickets : List DrainTicketEntry := []
+  /-- Unsettled tickets, keyed by ticket identity, each carrying its one-shot cancel action. The map holds
+  only unsettled tickets: `Drain.admit` inserts in expected O(1) and `Drain.Ticket.settle` checks and erases
+  in expected O(1), so there is no separate ticket-order list and no unbounded order memory. A timeout/abort
+  takes the live entries' actions once and sorts their ids descending (expected O(n log n)) solely on that
+  path; settled entries are erased and their settled order is not retained. -/
+  tickets : Std.HashMap Nat (Option (IO Unit)) := {}
   /-- The next ticket identity. -/
   nextTicketId : Nat := 0
   /-- Whether the first `close` claimed the terminal policy. -/
@@ -329,10 +326,18 @@ private def drainFinish (s : DrainState) (fx : DrainEffects) : DrainState × Dra
   | none => (s', fx)
 
 /-- Take the one-shot cancel action of every unsettled ticket and count the cancellations requested under
-the lock. The returned actions run outside the lock. -/
+the lock. The live entries are visited once; each carried action is cleared to `none` in the map while the
+entry stays until its ticket settles. Actions are returned newest-first (ticket ids descending) and run
+outside the lock, so the descending-id sort is paid only on this timeout/abort path. -/
 private def drainTakeCancels (s : DrainState) : DrainState × List (IO Unit) :=
-  let acts := s.tickets.filterMap (fun t => t.cancel)
-  let tickets' := s.tickets.map (fun t => { t with cancel := none })
+  let (tickets', taken) :=
+    s.tickets.fold
+      (fun (m, acc) id cancel =>
+        match cancel with
+        | some act => (m.insert id none, (id, act) :: acc)
+        | none => (m, acc))
+      (s.tickets, [])
+  let acts := (taken.mergeSort (fun a b => a.1 > b.1)).map Prod.snd
   let n := acts.length
   ({ s with tickets := tickets',
              cancelRequested := s.cancelRequested + n,
@@ -414,19 +419,20 @@ namespace Ticket
 private def ofImpl (i : DrainTicketImpl) : Ticket := drainTicketSpec.ofImpl i
 private def toImpl (t : Ticket) : DrainTicketImpl := drainTicketSpec.toImpl t
 
-/-- **Settle this ticket first-wins.** The first call under the episode lock claims settlement, counts it
-once, decrements the outstanding count once and wakes a close waiting on it, returning `true`; every later
-call returns `false` and changes no count.
+/-- **Settle this ticket first-wins.** The first call under the episode lock claims settlement by checking
+and erasing its ticket in the live map (expected O(1), no scan of other tickets), counts it once, decrements
+the outstanding count once and wakes a close waiting on it, returning `true`; every later call finds no
+entry, returns `false` and changes no count.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def settle (t : Ticket) : IO Bool := do
   let impl := Ticket.toImpl t
   let core := impl.drain
   let (won, fx) ← core.state.atomically do
     let s ← get
-    if !(s.tickets.any (fun e => e.id == impl.id)) then
+    if !(s.tickets.contains impl.id) then
       return (false, ({} : DrainEffects))
     else
-      let s1 := { s with tickets := s.tickets.filter (fun e => e.id != impl.id),
+      let s1 := { s with tickets := s.tickets.erase impl.id,
                          settled := s.settled + 1 }
       let (s2, fx0) :=
         if s1.closeClaimed && s1.kind.isNone && s1.settled == s1.accepted then
@@ -463,9 +469,10 @@ def new : IO Drain := do
   return Drain.ofImpl { state := state, reportCell := reportCell }
 
 /-- **Admit one item atomically.** Under the episode lock, if admission is open it accepts: the accepted
-count increments and the ticket's one cancel action is registered, returning `.accepted ticket`. Otherwise
-it returns the named refusal `.refused`, counting nothing and registering no action. Acceptance is atomic
-with respect to `stopAccepting` and `close`, so a just-returned accepted ticket is always counted.
+count increments and the ticket's one cancel action is registered in the live map (expected O(1)), returning
+`.accepted ticket`. Otherwise it returns the named refusal `.refused`, counting nothing and registering no
+action. Acceptance is atomic with respect to `stopAccepting` and `close`, so a just-returned accepted ticket
+is always counted. The map holds only unsettled tickets; settling erases the entry.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def admit (d : Drain) (onCancel : IO Unit) : IO Admission := do
   let impl := Drain.toImpl d
@@ -476,7 +483,7 @@ def admit (d : Drain) (onCancel : IO Unit) : IO Admission := do
     else
       let id := s.nextTicketId
       set { s with accepted := s.accepted + 1, nextTicketId := id + 1,
-                    tickets := { id := id, cancel := some onCancel } :: s.tickets }
+                    tickets := s.tickets.insert id (some onCancel) }
       return (some id)
   match ticketId? with
   | some id => return .accepted (Ticket.ofImpl { drain := impl, id := id })

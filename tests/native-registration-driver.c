@@ -65,6 +65,7 @@ typedef void (*uv_close_cb)(struct uv_handle_s *);
 extern void uv_close(struct uv_handle_s *handle, uv_close_cb cb);
 extern int __real_uv_accept(struct uv_stream_s *server, struct uv_stream_s *client);
 extern int __real_uv_run(struct uv_loop_s *loop, int mode);
+extern void __real_uv_mutex_unlock(void *mutex);
 
 extern lean_object *np_uv_ctx_new(void);
 extern lean_object *np_uv_ctx_bind_owner(uint64_t handle);
@@ -539,11 +540,16 @@ int __wrap_uv_async_init(struct uv_loop_s *loop, struct uv_async_s *async, uv_as
   return rc;
 }
 
-/* --- NR12: an admitted resolver use held inside uv_async_send, and the drain-wait observer ------- */
+/* --- NR12: an admitted resolver use held after the queue-admission unlock, and the drain-wait observer - */
 
 static int g_nr12_send_armed;
-static int g_nr12_send_entered;
-static int g_nr12_send_open;
+static int g_nr12_wake_seen;
+static uint64_t g_nr12_wake_target;
+static long g_nr12_unlock_tid;
+static int g_nr12_unlock_armed;
+static int g_nr12_unlock_held;
+static int g_nr12_unlock_released;
+static int g_nr12_unlock_open;
 static pthread_mutex_t g_nr12_send_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_nr12_send_cv = PTHREAD_COND_INITIALIZER;
 
@@ -576,16 +582,41 @@ void __wrap_uv_cond_wait(void *cond, void *mutex) {
   __real_uv_cond_wait(cond, mutex);
 }
 
-int __wrap_uv_async_send(struct uv_async_s *async) {
-  if (g_nr12_send_armed) {
-    pthread_mutex_lock(&g_nr12_send_mu);
-    g_nr12_send_armed = 0;
-    g_nr12_send_entered = 1;
-    pthread_cond_broadcast(&g_nr12_send_cv);
-    while (!g_nr12_send_open) pthread_cond_wait(&g_nr12_send_cv, &g_nr12_send_mu);
-    pthread_mutex_unlock(&g_nr12_send_mu);
+/* NR12's post-unlock hold: the next `uv_mutex_unlock` by the resolver thread releases the real
+ * queue-admission lock first, then parks that thread while it still holds its context use reference. */
+void __wrap_uv_mutex_unlock(void *mutex) {
+  long tid = (long)syscall(SYS_gettid);
+  if (__atomic_load_n(&g_nr12_unlock_armed, __ATOMIC_ACQUIRE) &&
+      tid == __atomic_load_n(&g_nr12_unlock_tid, __ATOMIC_RELAXED)) {
+    int expected = 1;
+    if (__atomic_compare_exchange_n(&g_nr12_unlock_armed, &expected, 0, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      __real_uv_mutex_unlock(mutex);
+      pthread_mutex_lock(&g_nr12_send_mu);
+      g_nr12_unlock_held = 1;
+      g_nr12_unlock_released = 0;
+      pthread_cond_broadcast(&g_nr12_send_cv);
+      while (!g_nr12_unlock_open) pthread_cond_wait(&g_nr12_send_cv, &g_nr12_send_mu);
+      g_nr12_unlock_held = 0;
+      g_nr12_unlock_released = 1;
+      pthread_cond_broadcast(&g_nr12_send_cv);
+      pthread_mutex_unlock(&g_nr12_send_mu);
+      return;
+    }
   }
+  __real_uv_mutex_unlock(mutex);
+}
+
+int __wrap_uv_async_send(struct uv_async_s *async) {
+  int nr12_wake = __atomic_exchange_n(&g_nr12_send_armed, 0, __ATOMIC_ACQ_REL);
   int rc = __real_uv_async_send(async);
+  if (nr12_wake) {
+    g_nr12_wake_seen = 1;
+    g_nr12_wake_target = (uint64_t)(uintptr_t)async;
+    __atomic_store_n(&g_nr12_unlock_tid, (long)syscall(SYS_gettid), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_nr12_unlock_armed, 1, __ATOMIC_RELEASE);
+    rec("event=nr12-wake|target=%llu|rc=%d", (unsigned long long)g_nr12_wake_target, rc);
+  }
   if (g_win_on) {
     g_send_count++;
     g_last_send_target = (uint64_t)(uintptr_t)async;
@@ -943,6 +974,33 @@ void __wrap_uv_freeaddrinfo(struct addrinfo *res) {
   __real_free(res);
 }
 
+static pthread_mutex_t g_run_gate_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_run_gate_cv = PTHREAD_COND_INITIALIZER;
+static int g_run_gate_armed;
+static int g_run_gate_entered;
+static int g_run_gate_open;
+
+static void run_gate_arm(void) {
+  pthread_mutex_lock(&g_run_gate_mu);
+  g_run_gate_armed = 1;
+  g_run_gate_entered = 0;
+  g_run_gate_open = 0;
+  pthread_mutex_unlock(&g_run_gate_mu);
+}
+
+static void run_gate_wait_entered(void) {
+  pthread_mutex_lock(&g_run_gate_mu);
+  while (!g_run_gate_entered) pthread_cond_wait(&g_run_gate_cv, &g_run_gate_mu);
+  pthread_mutex_unlock(&g_run_gate_mu);
+}
+
+static void run_gate_open(void) {
+  pthread_mutex_lock(&g_run_gate_mu);
+  g_run_gate_open = 1;
+  pthread_cond_broadcast(&g_run_gate_cv);
+  pthread_mutex_unlock(&g_run_gate_mu);
+}
+
 int __wrap_uv_run(struct uv_loop_s *loop, int mode) {
   if (g_fake_deliver) {
     for (fake_req *f = g_fakes; f != NULL; f = f->next) {
@@ -953,6 +1011,17 @@ int __wrap_uv_run(struct uv_loop_s *loop, int mode) {
         f->cb(req, f->canceled ? NR_UV_ECANCELED : 0, res);
       }
     }
+  }
+  if (mode == 1 /* UV_RUN_ONCE */ &&
+      (strcmp(g_sel, "NR12") == 0 || strcmp(g_sel, "NR14c") == 0)) {
+    pthread_mutex_lock(&g_run_gate_mu);
+    if (g_run_gate_armed) {
+      g_run_gate_armed = 0;
+      g_run_gate_entered = 1;
+      pthread_cond_broadcast(&g_run_gate_cv);
+      while (!g_run_gate_open) pthread_cond_wait(&g_run_gate_cv, &g_run_gate_mu);
+    }
+    pthread_mutex_unlock(&g_run_gate_mu);
   }
   return __real_uv_run(loop, mode);
 }
@@ -1352,10 +1421,44 @@ static int sel_nr14b(void) {
   return 0;
 }
 
+struct nr14c_ctrl_args { uint64_t h; uint32_t sends; uint64_t target; };
+struct nr14c_stale_args { uint64_t stale; uint64_t valid; uint32_t sends; uint64_t target; };
+
+static void *nr14c_ctrl_helper(void *p) {
+  struct nr14c_ctrl_args *a = (struct nr14c_ctrl_args *)p;
+  run_gate_wait_entered();
+  (void)np_uv_ctx_wheel_wake(a->h);
+  g_win_on = 0;
+  a->sends = (uint32_t)g_send_count;
+  a->target = g_last_send_target;
+  run_gate_open();
+  return NULL;
+}
+
+static void *nr14c_stale_helper(void *p) {
+  struct nr14c_stale_args *a = (struct nr14c_stale_args *)p;
+  run_gate_wait_entered();
+  g_send_count = 0;
+  g_last_send_target = 0;
+  g_win_on = 1; strcpy(g_window, "stale");
+  /* The sole When. */
+  (void)np_uv_ctx_wheel_wake(a->stale);
+  g_win_on = 0;
+  a->sends = (uint32_t)g_send_count;
+  a->target = g_last_send_target;
+  /* Wake the real parked successor with the window closed so the loop can leave its gate. */
+  (void)np_uv_ctx_wheel_wake(a->valid);
+  run_gate_open();
+  return NULL;
+}
+
 static int sel_nr14c(void) {
   uint64_t a = 0, b = 0, ctl;
   uint32_t ctrl_sends, stale_sends;
   uint64_t stale_target;
+  struct nr14c_ctrl_args cargs = {0};
+  struct nr14c_stale_args sargs = {0};
+  pthread_t ctrl_th, stale_th;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
   if (bind_owner_ctx("nr14c B bind", b) != 0) return 2;
@@ -1365,19 +1468,30 @@ static int sel_nr14c(void) {
   ctl = new_plain("control");
   if (bind_owner_ctx("nr14c control bind", ctl) != 0) return 2;
   (void)np_uv_ctx_run_nowait(ctl);
+
+  /* Park the control loop, observe its parked-only wheel wake on a foreign thread, then release it. */
+  run_gate_arm();
   g_send_count = 0;
+  g_last_send_target = 0;
   g_win_on = 1; strcpy(g_window, "ctrl");
-  (void)np_uv_ctx_wheel_wake(ctl);
-  g_win_on = 0;
-  ctrl_sends = (uint32_t)g_send_count;
+  cargs.h = ctl;
+  if (pthread_create(&ctrl_th, NULL, nr14c_ctrl_helper, &cargs) != 0)
+    return setup_fail("nr14c control helper", "pthread_create failed");
+  (void)np_uv_ctx_run_once_timeout(ctl, 0);
+  pthread_join(ctrl_th, NULL);
+  ctrl_sends = cargs.sends;
   rec("event=control|sends=%u", ctrl_sends);
-  g_send_count = 0;
-  g_win_on = 1; strcpy(g_window, "stale");
-  /* The sole When. */
-  (void)np_uv_ctx_wheel_wake(a);
-  g_win_on = 0;
-  stale_sends = (uint32_t)g_send_count;
-  stale_target = g_last_send_target;
+
+  /* Park the successor B, test the stale window against its parked wake, then wake B validly. */
+  run_gate_arm();
+  sargs.stale = a;
+  sargs.valid = b;
+  if (pthread_create(&stale_th, NULL, nr14c_stale_helper, &sargs) != 0)
+    return setup_fail("nr14c stale helper", "pthread_create failed");
+  (void)np_uv_ctx_run_once_timeout(b, 0);
+  pthread_join(stale_th, NULL);
+  stale_sends = sargs.sends;
+  stale_target = sargs.target;
   rec("event=stale|sends=%u|target=%llu|b-async=%llu", stale_sends,
       (unsigned long long)stale_target, (unsigned long long)g_b_async);
   free_ctx("B", b);
@@ -3266,6 +3380,8 @@ LEAN_EXPORT lean_object *nr_nr9_arm(lean_object *resume) {
 static pthread_mutex_t g_nr12_phase_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_nr12_phase_cv = PTHREAD_COND_INITIALIZER;
 static int g_nr12_owner_ready;
+static int g_nr12_go_park;
+static int g_nr12_park_done;
 static int g_nr12_go_free;
 
 struct nr12_free_args { uint64_t h; uint32_t free_result; long tid; int owner_bound; };
@@ -3370,6 +3486,12 @@ static void *nr12_free_thread(void *p) {
     pthread_mutex_unlock(&g_nr12_phase_mu);
     return NULL;
   }
+  while (!g_nr12_go_park) pthread_cond_wait(&g_nr12_phase_cv, &g_nr12_phase_mu);
+  pthread_mutex_unlock(&g_nr12_phase_mu);
+  (void)np_uv_ctx_run_once_timeout(a->h, 0);
+  pthread_mutex_lock(&g_nr12_phase_mu);
+  g_nr12_park_done = 1;
+  pthread_cond_broadcast(&g_nr12_phase_cv);
   while (!g_nr12_go_free) pthread_cond_wait(&g_nr12_phase_cv, &g_nr12_phase_mu);
   pthread_mutex_unlock(&g_nr12_phase_mu);
   a->free_result = nr12_free_observed("target", a->h);
@@ -3397,6 +3519,20 @@ static int nr12_wait_observer(int ms) {
   ready = g_nr12_obs_ready;
   pthread_mutex_unlock(&g_nr12_obs_mu);
   return ready;
+}
+
+static void nr12_wait_unlock_held(void) {
+  pthread_mutex_lock(&g_nr12_send_mu);
+  while (!g_nr12_unlock_held) pthread_cond_wait(&g_nr12_send_cv, &g_nr12_send_mu);
+  pthread_mutex_unlock(&g_nr12_send_mu);
+}
+
+static int nr12_unlock_held_now(void) {
+  int held;
+  pthread_mutex_lock(&g_nr12_send_mu);
+  held = g_nr12_unlock_held && !g_nr12_unlock_open;
+  pthread_mutex_unlock(&g_nr12_send_mu);
+  return held;
 }
 
 /* The deterministic resolver fake is the link-time uv_getaddrinfo wrapper above; the admitted call is
@@ -3443,7 +3579,15 @@ static int sel_nr12(void) {
       (unsigned long long)(uintptr_t)g_nr12_store[0],
       (unsigned long long)(uintptr_t)g_nr12_store[1]);
 
-  /* The owner thread binds before its first loop drive, then waits to free. */
+  g_nr12_wake_seen = 0;
+  g_nr12_wake_target = 0;
+  g_nr12_unlock_armed = 0;
+  g_nr12_unlock_held = 0;
+  g_nr12_unlock_released = 0;
+  g_nr12_unlock_open = 0;
+
+  /* The owner thread binds before its first loop drive, parks the loop at the wrapped uv_run gate,
+   * then waits to free. */
   fargs.h = target;
   if (pthread_create(&free_th, NULL, nr12_free_thread, &fargs) != 0)
     return setup_fail("NR12 owner thread", "pthread_create failed");
@@ -3455,17 +3599,27 @@ static int sel_nr12(void) {
     return setup_fail("NR12 owner bind", "np_uv_ctx_bind_owner failed");
   }
 
-  /* Admit one resolver use on a worker and hold it inside uv_async_send. */
+  run_gate_arm();
+  pthread_mutex_lock(&g_nr12_phase_mu);
+  g_nr12_go_park = 1;
+  pthread_cond_broadcast(&g_nr12_phase_cv);
+  pthread_mutex_unlock(&g_nr12_phase_mu);
+  run_gate_wait_entered();
+
+  /* Admit one resolver use on a worker; the parked-only wake forwards to real libuv and the use is
+   * held after the queue-admission unlock, before the call returns. */
   rargs.h = target;
   rargs.host = lean_mk_string("n1.nr12.invalid");
   rargs.token = 0x12C5u;
-  g_nr12_send_armed = 1;
+  __atomic_store_n(&g_nr12_send_armed, 1, __ATOMIC_RELEASE);
   if (pthread_create(&resolve_th, NULL, nr12_resolve_thread, &rargs) != 0)
     return setup_fail("NR12 resolver thread", "pthread_create failed");
-  pthread_mutex_lock(&g_nr12_send_mu);
-  while (!g_nr12_send_entered) pthread_cond_wait(&g_nr12_send_cv, &g_nr12_send_mu);
-  pthread_mutex_unlock(&g_nr12_send_mu);
+  nr12_wait_unlock_held();
   rec("event=nr12-admitted|token=%u", rargs.token);
+  run_gate_open();
+  pthread_mutex_lock(&g_nr12_phase_mu);
+  while (!g_nr12_park_done) pthread_cond_wait(&g_nr12_phase_cv, &g_nr12_phase_mu);
+  pthread_mutex_unlock(&g_nr12_phase_mu);
 
   /* Arm the drain-wait observer for the free thread, then let it free. */
   pthread_mutex_lock(&g_nr12_phase_mu);
@@ -3482,9 +3636,9 @@ static int sel_nr12(void) {
     pthread_mutex_unlock(g_nr12_wait_mu);
     drain_wait = 1;
   }
-  /* The resolver is still parked inside the gate, so it cannot have returned; the target key is
+  /* The resolver is still held at the post-unlock gate, so it cannot have returned; the target key is
    * queried through the same shared state that affirmed the control. */
-  resolver_held_before = g_nr12_send_entered && !g_nr12_send_open;
+  resolver_held_before = nr12_unlock_held_now();
   target_returns = nr12_return_count(target, "target");
   target_release_before = g_nr12_release_count[0];
   rec("event=nr12-wait|drain-wait=%d|resolver-held-before=%d|target-return-before=%d|"
@@ -3498,7 +3652,7 @@ static int sel_nr12(void) {
 
   /* Release the admitted use; free drains and returns. */
   pthread_mutex_lock(&g_nr12_send_mu);
-  g_nr12_send_open = 1;
+  g_nr12_unlock_open = 1;
   pthread_cond_broadcast(&g_nr12_send_cv);
   pthread_mutex_unlock(&g_nr12_send_mu);
   pthread_join(resolve_th, NULL);

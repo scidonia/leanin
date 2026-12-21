@@ -29,12 +29,125 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 215 |
-| M2 | 228 |
-| M3a | 731 |
-| M3b | 453 |
+| M1 | 246 |
+| M2 | 242 |
+| M3a | 771 |
+| M3b | 509 |
 
-Sum of the four marker-line counts: 1627.
+Sum of the four marker-line counts: 1768.
+
+### Re-pin (2026-12-21) — combined P292 merge census
+
+The combined P292 tree retains the release/0.29.0 census totals `246/242/771/509` (sum `1768`)
+and adds the two P292 scope shell fixtures `tests/pinned-owner-lane-contract.sh` and
+`tests/pinned-owner-cell-contract.sh`, each contributing `0/0/0/0`. The release tree carries
+222 scope files: the four zero-marker wake-handshake scope files added after the replay-merge
+entry take the recorded 218 files to 222, and the two P292 scope files take the combined tree
+to 224 files. The unchanged detector over `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean
+tests/*.sh` under `LC_ALL=C` reports `224 246 242 771 509`:
+M1 `246`, M2 `242`, M3a `771`, M3b `509`. The modified `tests/pinned-private-lane.sh` stays
+`0/0/0/1`; no marker counts moved. The earlier P292, release-combined, L293, A294 and O290
+entries remain recorded as history, and the detector, affirmative needles, ported files and
+migrated-surface arms are unchanged and still hold. Measured on 2026-12-21; `DC1` exits 0 with
+`M1=246 M2=242 M3a=771 M3b=509`.
+
+### Re-pin (2026-12-21) — replay merge combined census (L293 chosen-worker/rehomed serve + O290 owner-origin + A294 async/executor primitives)
+
+The replay merge combines the L293 chosen-worker placement and rehomed serve fixtures with
+release/0.29.0's O290 owner-origin commit fixture and A294 async and executor primitives
+contracts, re-pinning all four totals on 2026-12-21, measured with the unchanged detector over
+`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C`
+(218 scope files). Measurement command, run from the repository root:
+
+```sh
+LC_ALL=C sh -c "for f in LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh; do \
+  printf '%s ' \"\$f\"; \
+  printf '%s ' \"\$(grep -c '⟨fun' -- \"\$f\" || true)\"; \
+  printf '%s ' \"\$(grep -cE '\\.step ' -- \"\$f\" || true)\"; \
+  printf '%s ' \"\$(grep -cE ': (LeanIn\\.)?Task\\.EAsync' -- \"\$f\" || true)\"; \
+  grep -cE ': (LeanIn\\.)?Task\\.Async' -- \"\$f\" || true; \
+done | awk '{n++; m1+=\$2; m2+=\$3; m3a+=\$4; m3b+=\$5} END {print n, m1, m2, m3a, m3b}'"
+```
+
+Measured final totals: `218 246 242 771 509`. The release combined totals `245/242/771/483`
+(sum `1741`) gain the two new L293 scope fixtures:
+`tests/chosen-worker-placement-contract.sh` contributes `1/0/0/25` (M1 +1 from one continuation
+lambda, M3b +25 from typed `Task.Async` declarations) and
+`tests/rehomed-serve-contract.sh` contributes `0/0/0/1` (M3b +1 from one typed `Task.Async`
+declaration). Old -> new pinned values: M1 `245 -> 246`, M2 `242 -> 242`, M3a `771 -> 771`,
+M3b `483 -> 509`, sum `1741 -> 1768`, scope files `216 -> 218`. Those fixture lines are genuine
+authored declarations and lambdas, not aliases or spellings distorted to avoid the census. The
+release combined re-pin (O290 + A294), the A294 re-pin and the L293 re-pin sections below remain
+recorded as history, and the earlier withdrawn values are retained rather than erased. The
+detector, affirmative needles, ported files and migrated-surface arms are unchanged and still
+hold. Current fixture totals: `M1 = 246`, `M2 = 242`, `M3a = 771`, `M3b = 509`. Measured on
+2026-12-21; `DC1` exits 0 with `M1=246 M2=242 M3a=771 M3b=509`.
+
+### Re-pin (2026-12-21) — L293 chosen-worker placement and rehomed serve fixtures
+
+The L293 chosen-worker placement and rehomed serve fixtures add two scope files
+(`tests/chosen-worker-placement-contract.sh` and `tests/rehomed-serve-contract.sh`) and re-pin
+the census on 2026-12-21, measured with the unchanged detector over
+`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C` (scope 207
+files; `bench/placement.lean`, the contract pages and documentation are outside the detector
+scope and add no marker lines). Measurement command, run from the repository root:
+
+```sh
+LC_ALL=C sh -c "for f in LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh; do \
+  printf '%s ' \"\$f\"; \
+  printf '%s ' \"\$(grep -c '⟨fun' -- \"\$f\" || true)\"; \
+  printf '%s ' \"\$(grep -cE '\\.step ' -- \"\$f\" || true)\"; \
+  printf '%s ' \"\$(grep -cE ': (LeanIn\\.)?Task\\.EAsync' -- \"\$f\" || true)\"; \
+  grep -cE ': (LeanIn\\.)?Task\\.Async' -- \"\$f\" || true; \
+done | awk '{n++; m1+=\$2; m2+=\$3; m3a+=\$4; m3b+=\$5} END {print n, m1, m2, m3a, m3b}'"
+```
+
+Measured final totals: `207 216 228 731 479`. Old → new pinned values: M1 `215 → 216`,
+M2 `228 → 228`, M3a `731 → 731`, M3b `453 → 479`, sum `1627 → 1654` (totals
+`215/228/731/453` -> `216/228/731/479`, sum `1627` -> `1654`); the old values remain recorded
+above and in the earlier re-pin history as withdrawn rather than erased. Scope files
+`205 → 207`. Per-file counts for the two new fixtures:
+`tests/chosen-worker-placement-contract.sh` contributes `1/0/0/25` (M1 +1 from one continuation
+lambda, M3b +25 from typed `Task.Async` declarations), and
+`tests/rehomed-serve-contract.sh` contributes `0/0/0/1` (M3b +1 from one typed `Task.Async`
+declaration). Those fixture lines are genuine authored declarations and lambdas, not aliases or
+spellings distorted to avoid the census. The other changed scope files add no marker lines and
+`tests/dogfood-census-contract.sh` stays `0/0/0/0` before and after this pin edit. The detector,
+affirmative needles, ported files and migrated-surface arms are unchanged and still hold.
+Current fixture totals: `M1 = 216`, `M2 = 228`, `M3a = 731`, `M3b = 479`.
+Measured on 2026-12-21; `DC1` exits 0 with `M1=216 M2=228 M3a=731 M3b=479`.
+
+### Re-pin (2026-12-21) — replay merge combined census (O290 owner-origin + A294 async/executor primitives)
+
+The release/0.29.0 replay merge combines O290's owner-origin commit fixture and the A294 async and
+executor primitives contracts, re-pinning all four totals on 2026-12-21, measured with the unchanged
+detector over `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C`
+(216 scope files). Measured final totals: `216 245 242 771 483`. Old → new pinned values from the
+A294 totals: M1 `236 → 245`, M2 `242 → 242`, M3a `764 → 771`, M3b `479 → 483`, sum
+`1721 → 1741`. O290's new `tests/owner-origin-commit-contract.sh` scope fixture contributes
+M1 +9, M3a +7 and M3b +4 (`9/0/7/4`) and adds the 216th scope file; the A294 fixture contributions
+remain recorded below. The old values remain recorded below as withdrawn rather than erased; the
+detector, affirmative needles, ported files and migrated-surface arms are unchanged and still hold.
+Current fixture totals: `M1 = 245`, `M2 = 242`, `M3a = 771`, `M3b = 483`. Measured on 2026-12-21;
+`DC1` exits 0 with `M1=245 M2=242 M3a=771 M3b=483`.
+
+### Re-pin (2026-12-21) — A294 async/executor primitives contracts
+
+The A294 async and executor primitives additions re-pin all four totals on 2026-12-21, measured
+with the unchanged detector over `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh`
+under `LC_ALL=C` (215 scope files). Measured final totals: `215 236 242 764 479`. Old → new
+pinned values: M1 `215 → 236`, M2 `228 → 242`, M3a `731 → 764`, M3b `453 → 479`, sum
+`1627 → 1721`. The ten new scope files are the four A294 Lean contract fixtures
+`tests/await-slot-contract.lean` (`9/3/9/11`), `tests/direct-blocking-contract.lean` (`2/1/8/3`),
+`tests/inline-start-contract.lean` (`8/2/6/9`) and `tests/stream-mailbox-contract.lean`
+(`2/8/10/3`), contributing M1 +21, M2 +14, M3a +33 and M3b +26, plus the six new shell fixtures
+`tests/async-primitives-doc-contract.sh`, `tests/async-wait-contract.sh`,
+`tests/await-slot-contract.sh`, `tests/direct-blocking-contract.sh`,
+`tests/inline-start-contract.sh` and `tests/stream-mailbox-contract.sh` contributing `0/0/0/0`.
+The old values remain recorded below as withdrawn rather than erased; the detector, affirmative
+needles, ported files and migrated-surface arms are unchanged and still hold. Current fixture
+totals: `M1 = 236`, `M2 = 242`, `M3a = 764`, `M3b = 479`. Measured on 2026-12-21; `DC1`
+exits 0 with `M1=236 M2=242 M3a=764 M3b=479`.
 
 ### Re-pin (2026-12-21) — P292 pinned owner-lane and owner-cell contract fixtures
 
@@ -52,8 +165,9 @@ Measured on 2026-12-21; `DC1` exits 0 with `M1=215 M2=228 M3a=731 M3b=453`.
 
 The merged collector combines the A271/P270/L268/V272 0.28 census, the P280 LH6 focused
 regression control, the S266 semaphore/waiter trace contract, the W283 owner-lane arms fixture,
-the F284 connected-stream directional-finish contract and the v0.27.1 patch history (205 scope
-files). Measured final totals: `215/228/731/453` (sum `1627`). Provenance: the pinned-cell
+the F284 connected-stream directional-finish contract, O290's owner-origin-commit fixture and
+the v0.27.1 patch history (206 scope files). Measured final totals: `224/228/738/457` (sum `1647`).
+Provenance: the pinned-cell
 refinement fixture contributes M2 +8; the SPSC refinement fixture contributes M2 +6;
 `LeanIn/Test/Control.lean` LH6 adds M3b +3 (`wakeProgram`, `multiProgram` and `chanProgram`); the
 S266 `sync-core-semaphore-waiter-trace-contract.sh` fixture contributes M2 +9;
@@ -61,12 +175,13 @@ S266 `sync-core-semaphore-waiter-trace-contract.sh` fixture contributes M2 +9;
 and `tests/owner-lane-arms-contract.sh` adds `0/0/0/0`; the F284
 `tests/connected-stream-finish-contract.lean` contributes `2/2/36/0` (M1 +2, M2 +2, M3a +36,
 from the CF13 released-loop failed-finish scenario and the standalone linked caller) and its shell
-fixture adds `0/0/0/0`; V272's event-loop fixture and the v0.27.1 D279/P280 history add the
-recorded M3b/LH6 and no newer marker deltas. The prior 1583/1535/1526/1523/1512 and 1509 totals
+fixture adds `0/0/0/0`; `tests/owner-origin-commit-contract.sh` contributes M1 +9, M3a +7 and
+M3b +4; V272's event-loop fixture and the v0.27.1 D279/P280 history add the recorded M3b/LH6
+and no newer marker deltas. The prior 1583/1535/1526/1523/1512 and 1509 totals
 remain recorded above as withdrawn rather than erased; the detector, affirmative needles, ported
 files and migrated-surface arms are unchanged and still hold. Current fixture totals:
-`M1 = 215`, `M2 = 228`, `M3a = 731`, `M3b = 453`.
-Measured on 2026-12-20; `DC1` exits 0 with `M1=215 M2=228 M3a=731 M3b=453`.
+`M1 = 224`, `M2 = 228`, `M3a = 738`, `M3b = 457`.
+Measured on 2026-12-20; `DC1` exits 0 with `M1=224 M2=228 M3a=738 M3b=457`.
 
 ### Re-pin (2026-12-19) — E276 shared-push wake elision merged collector census
 
@@ -1081,7 +1196,7 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 215`, `M2 = 228`, `M3a = 731`, `M3b = 453`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 246`, `M2 = 242`, `M3a = 771`, `M3b = 509`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
