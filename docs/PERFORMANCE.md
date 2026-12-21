@@ -6718,9 +6718,11 @@ Symbol increments are `count(N=max) - count(N=0)` per side. On `recv-fast` (`rec
 | `lean_io_basemutex_lock` / `unlock` | 4000 / 4000 | 0 / 0 |
 | `pthread_mutex_lock@@GLIBC_2.2.5` / `unlock` | 10000 / 10000 | 2000 / 2000 |
 | `uv_mutex_lock` | 6000 | 2000 |
-| direct/stop/join/fast-write/condvar families | 0 | 0 |
+| direct/stop/join/fast-write families | 0 | 0 |
 
 The remaining head `pthread_mutex_lock`/`unlock` +2000 and `uv_mutex_lock` +2000 per 1000 reads are the native loop `sub_lock` park/wake handshake (`np_uv_ctx_run_once_timeout`); base also paid raw-registry, Lean `carrierLoops`/readGate/poll locks. `np_ticket_next` is atomic (not a mutex in the shell map).
+
+`lean_io_condvar_new` is 0 in both runs; `lean_io_condvar_wait` and `lean_io_condvar_notify_all` are startup-floor symbols asserted within the bounded setup-floor band `-1 <= increment <= 1` (observed `lean_io_condvar_wait` N=0=4, N=1000=3, delta=-1 on the committed-bytes rerun; a per-read regression +1000 fails).
 
 On `recv-with-fast` (`PinnedConn.recvWithPinned`, N=0→200; H1P path):
 
@@ -6769,7 +6771,7 @@ H1P path accounting: `PinnedConn.recvWithPinned -> fastControlledRecv -> Io.recv
 
 Metered executor limit: `Sched.Executor.newMetered` adds its own per-fired-item `Executor.fireMetered` Lean basemutex counter lock; the receive callgrind fixture uses unmetered `Sched.Executor.new` to isolate the runtime receive path, so that metering lock is not attributed to the receive fast path. `recv-fallback` retains the metered `connectPinned` harness and its positive general-path raw registry increments.
 
-No lossless-cancelable receive promise: withdrawing the Lean registration clears the exact owner-read callback, and bytes from a delivery with no consumer remain in the shim buffer for the next read; an accepted native read cannot be recalled, and the original data-loss rules are preserved. There is no public API, signature or semantic change. Callgrind serializes execution and models no cache hierarchy; no threshold, ratio, wall-time speedup or cross-invocation guarantee is claimed.
+No lossless-cancelable receive promise: withdrawing the Lean registration clears the exact owner-read callback, and bytes from a delivery with no consumer remain in the shim buffer for the next read; an accepted native read cannot be recalled, and the original data-loss rules are preserved. There is no public API, signature or semantic change. Callgrind serializes execution and models no cache hierarchy; no threshold, ratio, wall-time speedup or cross-invocation guarantee is claimed. The single bounded exception is the `recv-fast` condvar setup-floor band `-1 <= increment <= 1` for `lean_io_condvar_wait`/`lean_io_condvar_notify_all` (observed `lean_io_condvar_wait` N=0=4, N=1000=3, delta=-1 on the committed-bytes rerun); `lean_io_condvar_new`, the Lean mutex family and every other forbidden symbol remain deterministic per-read zero.
 
 ### P297.5 Decision
 

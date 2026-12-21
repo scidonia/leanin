@@ -1780,13 +1780,16 @@ exact record line (`recv-fast`, `recv-with-fast`, `recv-with-query-fast`, `sent=
 `np_ctx_owner_read = 1`, `np_ctx_owner_read_take = 1`, `np_uv_ctx_take_t = 1`; the two controlled probes also
 show a positive total in at least one stop-registration symbol (`onStopItem`/`commitStopItemCore`/owner-stop
 registration are retained, not denied). `recv-fast` N=0 vs N=1000: `np_ctx_owner_read`,
-`np_ctx_owner_read_take`, `np_uv_ctx_take_t` increase by 1000; the Lean mutex/condvar families
-(`l_Std_Mutex_new___redArg`, `lean_io_basemutex_new`/`lock`/`unlock`, `lean_io_condvar_new`/`wait`/
-`notify_all`), raw registry (`np_ctx_raw_register_t`, `np_ctx_raw_register`, `np_ctx_raw_take_t`,
-`np_raw_take_t`), direct read/take/register/write (`np_ctx_direct_read`, `np_ctx_direct_take`,
-`np_ctx_direct_register`, `np_uv_ctx_read_t`, `np_uv_ctx_write_t`, `np_uv_ctx_writev_t`,
-`np_ctx_direct_write`, `np_ctx_direct_writev`), stop/join families and fast write exports
-(`np_ctx_owner_try_write`, `np_ctx_owner_try_writev`, `uv_try_write`) are each 0. The native carrier-loop
+`np_ctx_owner_read_take`, `np_uv_ctx_take_t` increase by 1000; the Lean mutex family
+(`l_Std_Mutex_new___redArg`, `lean_io_basemutex_new`/`lock`/`unlock`) and `lean_io_condvar_new`, raw
+registry (`np_ctx_raw_register_t`, `np_ctx_raw_register`, `np_ctx_raw_take_t`, `np_raw_take_t`), direct
+read/take/register/write (`np_ctx_direct_read`, `np_ctx_direct_take`, `np_ctx_direct_register`,
+`np_uv_ctx_read_t`, `np_uv_ctx_write_t`, `np_uv_ctx_writev_t`, `np_ctx_direct_write`,
+`np_ctx_direct_writev`), stop/join families and fast write exports (`np_ctx_owner_try_write`,
+`np_ctx_owner_try_writev`, `uv_try_write`) are each exact `0`. `lean_io_condvar_wait` and
+`lean_io_condvar_notify_all` are asserted within the bounded setup-floor band `-1 <= increment <= 1`
+(observed startup-floor variance on the committed-bytes rerun: `lean_io_condvar_wait` N=0=4, N=1000=3,
+delta=-1; no per-read growth, and a per-read regression +1000 fails). The native carrier-loop
 `sub_lock` handshake remains, so `uv_mutex_lock`, `pthread_mutex_lock@@GLIBC_2.2.5` and
 `pthread_mutex_unlock@@GLIBC_2.2.5` are expected nonzero per read and are not asserted zero or within a
 setup-floor band; their observed N=0/N=1000 deltas are recorded in the P297 record as the remaining native-loop
@@ -1850,7 +1853,11 @@ is used.
    completions/stops are inert. No public API/signature/semantic change is made.
 7. **Callgrind count relations, not wall time.** Callgrind serializes execution and models no cache hierarchy;
    the assertions are exact parsed symbol-call counts after same-side N=0 floor subtraction, with no wall-time,
-   ratio or cross-host threshold claim.
+   ratio or cross-host threshold claim. The `recv-fast` condvar setup-floor band is the only bounded exception:
+   `lean_io_condvar_wait` and `lean_io_condvar_notify_all` are bounded to `-1 <= increment <= 1` (observed
+   `lean_io_condvar_wait` N=0=4, N=1000=3, delta=-1 on the committed-bytes rerun), while
+   `lean_io_condvar_new`, the Lean mutex family and every other forbidden symbol remain deterministic
+   per-read exact zero; a per-read regression (+1000) is rejected.
 
 ## OWN8 — reader-facing documentation detector
 

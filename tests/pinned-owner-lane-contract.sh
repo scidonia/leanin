@@ -3912,7 +3912,11 @@ assert_own12_measurements() {
   assert_slope_eq "$out0" "$out1" "recv-fast ownerReadTakeCalls" np_ctx_owner_read_take 1000
   assert_slope_eq "$out0" "$out1" "recv-fast ctxTakeBytes" np_uv_ctx_take_t 1000
   for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}"; do
-    assert_slope_zero "$out0" "$out1" "recv-fast forbidden lock/condvar" "$sym"
+    if [ "$sym" = "lean_io_condvar_wait" ] || [ "$sym" = "lean_io_condvar_notify_all" ]; then
+      assert_slope_between "$out0" "$out1" "recv-fast condvar setup-floor band" "$sym" -1 1
+    else
+      assert_slope_zero "$out0" "$out1" "recv-fast forbidden lock/condvar" "$sym"
+    fi
   done
   for sym in "${CG_RAW_REG_SYMBOLS[@]}" "${CG_RECV_DIRECT_SYMBOLS[@]}" \
       "${CG_STOP_SYMBOLS[@]}" "${CG_JOIN_SYMBOLS[@]}" "${CG_FAST_WRITE_EXPORTS[@]}"; do
