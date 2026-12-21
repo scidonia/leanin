@@ -669,3 +669,142 @@ LEAN_EXPORT lean_object *np_pinned_test_backlog_at(b_lean_obj_arg cell_arg, uint
 }
 
 #endif /* PINNED_CELL_TEST */
+
+#ifndef PINNED_CELL_BENCH_ONLY
+
+/* ---------------------------------------------------------------------------------------------------------
+   The owner-lane non-multi-threaded mutable cell, exported under `np_owner_lane_cell_*`.
+
+   A single value slot for state that stays on one owner thread. The class's `foreach` is empty, so marking a
+   shell that reaches this cell never walks or marks the stored value; the shell itself is marked multi-threaded
+   at creation so a published cell and its finalizer may cross threads.
+
+   Mode and ownership:
+
+   * `new` stores the caller's owned initial value unmarked with `published = 0`. Every `set`/`swap` in
+     unpublished mode stores the new owned value without calling `lean_mark_mt`, so an unpublished cell holds a
+     value that is not safe to release on another thread.
+   * `mark_on_publish` marks the stored value with `lean_mark_mt` when non-NULL and sets `published = 1`;
+     repeated calls after publication do nothing. Once published, every later `set`/`swap` marks its new owned
+     value with `lean_mark_mt` before storing it, so the value may be released cross-thread (by `set`, `destroy`
+     or the shell finalizer).
+   * `set` releases the replaced owned value on the calling thread after storing the new one; an unchanged
+     stored value is valid because the cell owns one reference and the caller transfers another. `swap` returns
+     the replaced owned reference to the caller instead of releasing it.
+   * `destroy` is an idempotent tombstone: it detaches the stored value, sets `destroyed = 1` and releases the
+     value once. The shell finalizer calls the same release helper, so a prior destroy plus a later finalizer
+     (or repeated destroy) releases nothing twice, and frees the struct. A `set`/`swap` on a destroyed cell
+     consumes its new owned reference and reports `lean_box(0)`; `get` and `swap` on a destroyed cell also
+     return `lean_box(0)`.
+
+   The cell takes no mutex and reads or writes no atomic field: all operations are the owner thread's except
+   the finalizer of a published cell and cross-thread release of a published value. There is no foreign-thread
+   guard and no ordering or weak-memory promise; callers keep unpublished state on its owner thread.
+   --------------------------------------------------------------------------------------------------------- */
+
+typedef struct {
+  /* The cell's owned value, marked multi-threaded only when `published` is set or in published mode. */
+  lean_object *value;
+  /* 0 until `mark_on_publish` switches the cell to published mode, then 1. */
+  uint64_t published;
+  /* Set once by `destroy` (or the shell finalizer's release helper) so the value is released exactly once. */
+  uint64_t destroyed;
+} owner_lane_cell_t;
+
+static lean_external_class *g_owner_lane_cell_class;
+static uv_once_t g_owner_lane_cell_once = UV_ONCE_INIT;
+
+static void owner_lane_cell_finalize(void *data);
+static void owner_lane_cell_foreach(void *data, b_lean_obj_arg fn);
+
+static void init_owner_lane_cell_class(void) {
+  g_owner_lane_cell_class = lean_register_external_class(owner_lane_cell_finalize, owner_lane_cell_foreach);
+}
+
+/* The one release: detach the stored value, leave the tombstone and release the value once. A second call and
+   a later shell finalizer release nothing further. */
+static void owner_lane_cell_release(owner_lane_cell_t *cell) {
+  if (cell->destroyed) return;
+  lean_object *value = cell->value;
+  cell->value = NULL;
+  cell->destroyed = 1;
+  if (value != NULL) lean_dec(value);
+}
+
+static void owner_lane_cell_finalize(void *data) {
+  owner_lane_cell_t *cell = (owner_lane_cell_t *)data;
+  owner_lane_cell_release(cell);
+  free(cell);
+}
+
+/* No Lean child is reachable through the class: the stored value is reached only by the cell's own operations,
+   and a marking traversal of the shell must not mark or walk it. */
+static void owner_lane_cell_foreach(void *data, b_lean_obj_arg fn) {
+  (void)data;
+  (void)fn;
+}
+
+LEAN_EXPORT lean_object *np_owner_lane_cell_new(lean_object *initial) {
+  uv_once(&g_owner_lane_cell_once, init_owner_lane_cell_class);
+  owner_lane_cell_t *cell = (owner_lane_cell_t *)calloc(1, sizeof(owner_lane_cell_t));
+  if (cell == NULL)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+      "Runtime.OwnerLaneCell: the cell could not be allocated")));
+  cell->value = initial;
+  cell->published = 0;
+  cell->destroyed = 0;
+  lean_object *o = lean_alloc_external(g_owner_lane_cell_class, cell);
+  /* The shell may cross threads once the cell is published, so its own reference is multi-threaded. Its empty
+     `foreach` keeps this mark from traversing the unmarked stored value. */
+  lean_mark_mt(o);
+  return lean_io_result_mk_ok(o);
+}
+
+LEAN_EXPORT lean_object *np_owner_lane_cell_get(b_lean_obj_arg cell_arg) {
+  owner_lane_cell_t *cell = (owner_lane_cell_t *)lean_get_external_data(cell_arg);
+  if (cell->destroyed || cell->value == NULL) return lean_box(0);
+  lean_inc(cell->value);
+  return cell->value;
+}
+
+LEAN_EXPORT lean_object *np_owner_lane_cell_set(b_lean_obj_arg cell_arg, lean_object *value) {
+  owner_lane_cell_t *cell = (owner_lane_cell_t *)lean_get_external_data(cell_arg);
+  if (cell->destroyed) {
+    lean_dec(value);
+    return lean_box(0);
+  }
+  if (cell->published != 0) lean_mark_mt(value);
+  lean_object *old = cell->value;
+  cell->value = value;
+  if (old != NULL) lean_dec(old);
+  return lean_box(0);
+}
+
+LEAN_EXPORT lean_object *np_owner_lane_cell_swap(b_lean_obj_arg cell_arg, lean_object *value) {
+  owner_lane_cell_t *cell = (owner_lane_cell_t *)lean_get_external_data(cell_arg);
+  if (cell->destroyed) {
+    lean_dec(value);
+    return lean_box(0);
+  }
+  if (cell->published != 0) lean_mark_mt(value);
+  lean_object *old = cell->value;
+  cell->value = value;
+  return old == NULL ? lean_box(0) : old;
+}
+
+LEAN_EXPORT lean_object *np_owner_lane_cell_mark_on_publish(b_lean_obj_arg cell_arg) {
+  owner_lane_cell_t *cell = (owner_lane_cell_t *)lean_get_external_data(cell_arg);
+  if (cell->published == 0) {
+    if (cell->value != NULL) lean_mark_mt(cell->value);
+    cell->published = 1;
+  }
+  return lean_box(0);
+}
+
+LEAN_EXPORT lean_object *np_owner_lane_cell_destroy(b_lean_obj_arg cell_arg) {
+  owner_lane_cell_t *cell = (owner_lane_cell_t *)lean_get_external_data(cell_arg);
+  owner_lane_cell_release(cell);
+  return lean_box(0);
+}
+
+#endif /* PINNED_CELL_BENCH_ONLY */
