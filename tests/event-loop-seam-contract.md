@@ -521,7 +521,7 @@ stderr diagnostics.
 
 **Controls.** An unmodified baseline copy compares equal under the same hash comparator; a
 `mktemp` copy of `leanin-core/LeanInCore/Model/RuntimeContract.lean` with one byte appended is rejected as changed
-by that comparator; a synthetic path list containing `LeanIn/Runtime/Driver.lean` is rejected as foreign
+by that comparator; a synthetic path list containing `LeanIn/Runtime/ForeignPathControl.lean` is rejected as foreign
 while all sixteen owned paths, including `README.md`, are accepted. A control not behaving exits
 `2`; a real baseline byte change or foreign changed path exits `1`; unavailable git is setup exit
 `2`.

@@ -1,6 +1,7 @@
 module
 
 public import Std
+public import LeanIn.Data.Deque
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Task.Error
 
@@ -32,11 +33,20 @@ skips the completion even though the job itself cannot be stopped: a cancelled c
 step of it. A failing job catches its own failure, so it cannot kill a pool worker and leave the exited count
 short of `shutdownAndWait`'s wait.
 
-**The park/wake protocol is the executor's.** A `List (IO Unit)` under the pool's own `Std.Mutex`, a worker
-take through `Mutex.atomicallyOnce`, and a submitter that appends and notifies **unconditionally under the
-same lock** (`LeanIn/Sched/Executor.lean`): the predicate is re-checked under the lock the notification is
-made under, so a wakeup cannot be lost in the gap between deciding to park and parking. There is
+**The park/wake protocol is the executor's.** A `LeanIn.Deque (IO Unit)` under the pool's own `Std.Mutex`, a
+worker take through `Mutex.atomicallyOnce`, and a submitter that appends and notifies **unconditionally under
+the same lock** (`LeanIn/Sched/Executor.lean`): the predicate is re-checked under the lock the notification
+is made under, so a wakeup cannot be lost in the gap between deciding to park and parking. The queue is a
+`Deque`, so a push is O(1) amortised and a pop is FIFO through `Deque.pop`, amortised O(1) with a
+reversal of the write side when the read side runs out paid in one pop under the lock. There is
 deliberately no `parked` counter — a notification does not depend on one being recorded.
+
+**The direct-continuation path.** `submitContinuation` accepts a job action and a `BaseIO` delivery route,
+with no `IO.Promise`, derived stock `Task`, `Task.Join`, stop handle or `Hooks` witness, and
+`spawnBlockingDirect` uses it to deliver a continuation through `ctx.resumeShared` as an
+`Item.ofDeferred`: the delivery runs on the pool thread only to enqueue the item on the shared route, and
+the continuation runs on a carrier later. Refusal on a stopping pool runs neither action nor delivery;
+the queue changes make no claim about the direct API or `Hooks`.
 
 **The pool is not part of the executor, the model, `Item` or `Hooks`.** Its threads hold no executor state
 and take no items, and the pool's own counts live on the pool under the pool's own lock rather than in the
@@ -53,9 +63,10 @@ that wait unbounded, which is stated here rather than promised away.
 namespace LeanIn.Runtime
 
 /-- The pool's own state, under the pool's own lock: the FIFO job queue (oldest at the head), the shutdown
-flag, and how many workers have exited. -/
+flag, and how many workers have exited. The queue is a deque: append at the back is O(1) amortised, and
+take pops at the front, amortised O(1) over work with the one reversal paid under the lock. -/
 structure PoolState where
-  queue    : List (IO Unit)
+  queue    : Deque (IO Unit)
   stopping : Bool
   exited   : Nat
 
@@ -71,18 +82,23 @@ namespace BlockingPool
 /-- **Take one job, or report the pool drained and stopped.** The predicate is re-checked under the lock the
 notification is made under, so a worker that finds nothing parks *inside* this critical section and a
 submitter cannot slip between the check and the park. `none` means the queue is empty *and* the pool is
-stopping — a stopping pool still serves what it holds, so this is a drain rather than an abrupt exit.
+stopping — a stopping pool still serves what it holds, so this is a drain rather than an abrupt exit. The
+pop is FIFO through `Deque.pop`, amortised O(1) with a reversal of the write side paid on the pop that
+empties the read side.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 @[expose] def take (p : BlockingPool) : IO (Option (IO Unit)) :=
   p.state.atomicallyOnce p.cv
     (pred := do
       let st ← get
-      return !st.queue.isEmpty || st.stopping)
+      return st.queue.size != 0 || st.stopping)
     (k := do
       let st ← get
-      match st.queue with
-      | []        => return none
-      | j :: rest => set { st with queue := rest }; return (some j))
+      if st.queue.size == 0 then return none
+      else
+        let (popped?, queue') := st.queue.pop
+        match popped? with
+        | some j => set { st with queue := queue' }; return (some j)
+        | none   => return none)
 
 /-- **Record that a worker has exited**, and wake whoever is waiting on the count.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
@@ -116,7 +132,7 @@ def new (workers : Nat) : IO BlockingPool := do
     throw (IO.userError s!"BlockingPool.new: width {workers} starts no workers, so a submitted job could \
       never run and shutdownAndWait would return at once; the width must be at least one")
   let p : BlockingPool :=
-    { state := ← Std.Mutex.new { queue := [], stopping := false, exited := 0 },
+    { state := ← Std.Mutex.new { queue := Deque.empty, stopping := false, exited := 0 },
       cv := ← Std.Condvar.new,
       workers := workers }
   for _ in List.range workers do
@@ -124,10 +140,10 @@ def new (workers : Nat) : IO BlockingPool := do
     pure ()
   return p
 
-/-- **Submit one job.** Append and notify, in one critical section; a submit to a stopping pool throws,
-because a job no worker will take would hang whoever awaits it. The notify is unconditional: there is no
-parked counter to consult, and a notification with no waiter is lost but harmless, since a worker that
-parks afterwards re-checks the predicate under this same lock.
+/-- **Submit one job.** Append with `Deque.push` (O(1) amortised) and notify, in one critical section; a
+submit to a stopping pool throws, because a job no worker will take would hang whoever awaits it. The
+notify is unconditional: there is no parked counter to consult, and a notification with no waiter is lost
+but harmless, since a worker that parks afterwards re-checks the predicate under this same lock.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 @[expose] def submit (p : BlockingPool) (j : IO Unit) : IO Unit :=
   p.state.atomically do
@@ -135,7 +151,29 @@ parks afterwards re-checks the predicate under this same lock.
     if st.stopping then
       throw (IO.userError "BlockingPool.submit: the pool is shutting down")
     else
-      set { st with queue := st.queue ++ [j] }
+      set { st with queue := st.queue.push j }
+      p.cv.notifyOne
+
+/-- **Submit one job with a direct continuation.** Under the pool lock, refuse without enqueueing or
+notifying when the pool is stopping, so neither the action nor the delivery runs; otherwise append the job
+closure and notify. On a pool thread the closure runs `act`, catching `IO.Error` into `Except.ok` or
+`.error`, and calls `deliver` exactly once with that outcome; a failing action therefore cannot kill a pool
+worker. No `IO.Promise`, derived stock `Task`, `Task.Join`, stop handle or `Hooks` witness is allocated or
+registered, and the caller owns the job's liveness and routes any work the delivery needs. `deliver` is
+`BaseIO` because it runs on the pool thread and must not throw or panic; a caller that wants the
+continuation on a carrier routes it explicitly (`Runtime.spawnBlockingDirect` delivers through
+`ctx.resumeShared`). Refusal runs neither action nor delivery.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+@[expose] def submitContinuation {α : Type} (p : BlockingPool) (act : IO α)
+    (deliver : Except IO.Error α → BaseIO Unit) : IO Unit :=
+  p.state.atomically do
+    let st ← get
+    if st.stopping then
+      throw (IO.userError "BlockingPool.submitContinuation: the pool is shutting down")
+    else
+      set { st with queue := st.queue.push (do
+        let r : Except IO.Error α ← try Except.ok <$> act catch e => pure (.error e)
+        deliver r) }
       p.cv.notifyOne
 
 /-- **Shut the pool down.** Set the stop flag and wake every worker; the workers drain what is queued before
@@ -201,6 +239,25 @@ def spawnBlocking (p : BlockingPool) (hooks : Hooks) (act : IO α) : Task.Async 
      (fun r ctx' => match r with
        | .ok v    => k v ctx'
        | .error e => panic! s!"spawnBlocking: the blocking job failed: {e}") ctx⟩
+
+/-- **Run a blocking action and deliver its outcome directly to a continuation.** Submits through
+`BlockingPool.submitContinuation` with a delivery that enqueues a deferred item on the awaiting context's
+captured shared route: `Item.ofDeferred` stamps the item with `ctx.cancel` and re-binds the context at the
+worker that fires it, so the continuation `k` runs on a carrier, not on the pool thread, and `Item.fireWith`
+skips it if `ctx.cancel` was set. A throw from `act` arrives as `.error` to `k` exactly once; a delivery is
+made exactly once for an accepted job, and a pool that is stopping refuses the submission with the typed
+error from `submitContinuation` before either action or delivery runs. The delivery callback runs on the
+pool thread only to enqueue through the shared route.
+
+There is no `Task.Join`, fresh `Task.Cancel` token, `Task.Task`, stop handle, `IO.Promise` or `Hooks`
+witness here, and no `Runtime.pending` entry: the caller owns the job's liveness and routing. This is a
+last-resort route for a caller that already holds a continuation and context; `spawnBlockingE` and
+`spawnBlocking` remain the paths with the `Hooks` pending witness, leaf primitive registration and
+cancellation integration.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def spawnBlockingDirect {α : Type} (p : BlockingPool) (ctx : Task.Ctx) (act : IO α)
+    (k : Except IO.Error α → Task.Ctx → IO Unit) : IO Unit :=
+  p.submitContinuation act (fun r => ctx.resumeShared (LeanIn.Task.Item.ofDeferred ctx (k r)))
 
 end LeanIn.Runtime
 

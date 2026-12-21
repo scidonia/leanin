@@ -60,24 +60,34 @@ A watchdog expiry bounds a hang and is reported as a setup error, never as the s
   non-numbered heading ``## A255: compiled
   async echo allocation, refcount and GC reductions (measured against `c4373a6`)``. At base
   `c4373a6`, `docs/PERFORMANCE.md` contains §1–§17 (17 numbered headings), no D254 §18, no L256
-  §19, no C275 §20 and no A255 record; the merged final tree contains 20 numbered headings
-  (including D254 §18, L256 §19 and C275 §20 before A255).
+  §19, no C275 §20, no A255 record, no A294 §21 and no W291 §22; the merged final tree contains 22
+  numbered headings (including D254 §18, L256 §19 and C275 §20 before A255, then the exact A294
+  heading ``## 21. Async and executor primitives: paired measurements (measured on
+  0a295a9c66317cc1e21aa9dcf69091522dad7075)`` after A255 and the exact W291 heading
+  ``## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on
+  02b4c9c against 0ced2e6)`` after §21 as the last top-level heading).
 - **When.** The inline file-text detector locates the A255 heading and extracts the record body,
   parses the Record metadata fenced `text` block, subsection headings, Markdown tables and prose,
   recomputes source hashes and paired ratios/statistics from the recorded values, and checks the
   exact MEASURE invocation and raw-file lists.
 - **Then.**
-  1. **Placement and §1–§20 structure.** Exactly one exact A255 top-level heading is present and it
-     is the last top-level `## ` heading. `^## [0-9]+\. ` headings are exactly 20 in numeric order
-     1..20: the exact §15/§16/§17 headings and §17.1–§17.5 subsections are retained unchanged, the
+  1. **Placement and §1–§22 structure.** Exactly one exact A255 top-level heading is present, the
+     exact A294 heading ``## 21. Async and executor primitives: paired measurements (measured
+     on 0a295a9c66317cc1e21aa9dcf69091522dad7075)`` appears once after A255, and the exact W291
+     heading ``## 22. Wake handshake, event-ready loop iteration and write-request allocation
+     (measured on 02b4c9c against 0ced2e6)`` appears once after §21 as the last top-level `## `
+     heading. `^## [0-9]+\. ` headings are exactly 22 in numeric order 1..22: the exact
+     §15/§16/§17 headings and §17.1–§17.5 subsections are retained unchanged, the
      exact D254 heading ``## 18. Ordinary serveShared single-owner direct delivery and
      pinned-body-await S2 profile (measured on 8b87d04)`` with its five exact §18.1–§18.5
      subsections appears before §19, the exact L256 heading ``## 19. Lock/executor hot-path
      owner-direct and fallback fast paths (measured on 14a0ea4)`` with its seven exact
      §19.1–§19.7 subsections appears after §18, and the exact C275 heading ``## 20. 64-connection
      and multi-worker saturation profile (measured on 3bd6967)`` appears once after §19 and before
-     A255, with section order §15<§16<§17<§18<§19<§20 and no other numbered top-level heading after
-     §20. Position relative to parent headings is checked: all five §17.1–§17.5 subsections appear
+     A255, the exact A294 §21 heading appears once after A255, and the exact W291 §22 heading
+     appears once after §21, with section order
+     §15<§16<§17<§18<§19<§20<§21<§22 and no other numbered top-level heading after §22. Position
+     relative to parent headings is checked: all five §17.1–§17.5 subsections appear
      after the exact §17 heading and before the exact §18 heading (and before A255); all five
      §18.1–§18.5 subsections appear after the exact §18 heading and before the exact §19 heading
      (and before A255); and all seven §19.1–§19.7 subsections appear after the exact §19 heading and
@@ -158,9 +168,11 @@ A watchdog expiry bounds a hang and is reported as a setup error, never as the s
   headings after §17, and equivalent-exposure line count) alongside the detector-validity control
   (§15/§16/§17 headings, §17.1–§17.5 subsections after the §17 heading, 17 numbered headings in
   numeric order, `section18HeadingCount`/`section18SubsectionCount`,
-  `section19HeadingCount`/`section19SubsectionCount` and `section20HeadingCount`; base `c4373a6`
-  has 17 numbered headings, §15–§17, no §18, no §19, no §20 and no A255). The merged final tree
-  has 20 numbered headings including D254 §18, L256 §19 and C275 §20 before A255, while the base
+  `section19HeadingCount`/`section19SubsectionCount`, `section20HeadingCount`,
+  `section21HeadingCount` and `section22HeadingCount`; base `c4373a6` has 17 numbered headings,
+  §15–§17, no §18, no §19, no §20, no A255, no A294 §21 and no W291 §22). The merged final tree has
+  22 numbered headings including D254 §18, L256 §19 and C275 §20 before A255, the exact A294 §21
+  heading after A255 and the exact W291 §22 heading after §21, while the base
   observation validity control remains green on the 17-numbered base file. It exits 0 when the
   detector-validity control holds and 2 when it fails; it does not assert the A255 record.
 - **Why.** The tracked A255 record must bind its measured provenance, source bytes, async/awaitOp
@@ -172,7 +184,7 @@ A watchdog expiry bounds a hang and is reported as a setup error, never as the s
 The inline detector emits one passing summary line:
 
 ```text
-echo-allocation-contract: EA1 ok: numberedSections=20/20 heading=A255 metadata=12/12 subsections=6/6 asyncRows=12/12 asyncSymbolTables=3/3 awaitMetrics=6/6 awaitSymbols=10/10 perAwait=12/12 pairedCycles=6/6 pairedLoads=6/6 residualRows=12/12 commands=17/17 rawFiles=31/31
+echo-allocation-contract: EA1 ok: numberedSections=22/22 heading=A255 metadata=12/12 subsections=6/6 asyncRows=12/12 asyncSymbolTables=3/3 awaitMetrics=6/6 awaitSymbols=10/10 perAwait=12/12 pairedCycles=6/6 pairedLoads=6/6 residualRows=12/12 commands=17/17 rawFiles=31/31
 ```
 
 A failing `Then` exits 1 naming the first failing record check and listing the remaining failed

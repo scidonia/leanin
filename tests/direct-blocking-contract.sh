@@ -1,0 +1,509 @@
+#!/usr/bin/env bash
+#
+# Direct blocking continuation contract. See tests/direct-blocking-contract.md.
+#
+#   nix develop -c bash tests/direct-blocking-contract.sh AP6
+#   nix develop -c bash tests/direct-blocking-contract.sh BASE
+#
+# AP6 builds the LeanIn static library, the native archives and the core static export, compiles the standalone
+# driver in tests/direct-blocking-contract.lean from stdin with `lake env lean --stdin -c` into a temporary
+# directory, links it there with `lake env leanc`, and runs the scenario under a watchdog. BASE observes the
+# intended public surface on the tree selected by LEANIN_ROOT (defaulting to the repository root containing this
+# fixture) with a compile probe, an exact word-bounded declaration search, and same-run controls on both
+# detectors; it does not use the driver.
+#
+# Exit status:
+#   0  every assertion of AP6's Then holds, or BASE's absence and controls hold
+#   1  AP6's own Then failed from the record's named fields, or BASE observed the intended surface present
+#   2  a setup condition before the assertion: unknown selector, build/compile/link/run failure, missing record
+#      or field, malformed record or field value, failed parser or detector control, setup failure, or watchdog
+
+set -uo pipefail
+export LC_ALL=C
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || {
+  printf 'direct-blocking-contract: SETUP ERROR: cannot locate the fixture directory\n' >&2
+  exit 2
+}
+repo_root="$(cd "$script_dir/.." && pwd)" || {
+  printf 'direct-blocking-contract: SETUP ERROR: cannot locate the repository root\n' >&2
+  exit 2
+}
+
+readonly scenario="${1:-}"
+readonly run_watchdog="${LEANIN_DIRECT_BLOCKING_WATCHDOG:-120}"
+readonly build_watchdog="${LEANIN_DIRECT_BLOCKING_BUILD_WATCHDOG:-1800}"
+
+case "$scenario" in
+AP6 | BASE) ;;
+*)
+  printf 'direct-blocking-contract: SETUP ERROR: usage: %s AP6|BASE\n' "$0" >&2
+  exit 2
+  ;;
+esac
+
+setup_error() {
+  printf '%s: SETUP ERROR: %s\n' "$scenario" "$1" >&2
+  shift
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 2
+}
+
+then_failed() {
+  printf '%s Then failed: %s\n' "$scenario" "$1" >&2
+  shift
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 1
+}
+
+bounded_build() {
+  timeout "$build_watchdog" "$@"
+}
+
+root_input="${LEANIN_ROOT:-$repo_root}"
+[ -d "$root_input" ] || setup_error "the root directory is absent: $root_input"
+cd "$root_input" || setup_error "cannot enter the root directory: $root_input"
+readonly root_dir="$(pwd)"
+
+tmp="$(mktemp -d)" || {
+  printf 'direct-blocking-contract: SETUP ERROR: cannot create a temporary directory\n' >&2
+  exit 2
+}
+trap 'rm -rf "$tmp"' EXIT
+
+# --- record grammar and parsers ---------------------------------------------------------------------
+
+readonly -a ap6_fields=(
+  hooksPendingBefore submitSuccessOutcome submitSuccessDeliverCount
+  submitSuccessSameThread submitSuccessOffCaller submitThrowOutcome
+  submitThrowDeliverCount submitAfterThrowOutcome submitAfterThrowDeliverCount
+  submitRefusalMessage submitRefusalActionRuns submitRefusalDeliverCount
+  fifoOrder fifoCount stdRefusalMessage stdRefusalActionRuns
+  drainOnStopRan hooksPendingAfterDirect spawnDirectSuccessOutcome
+  spawnDirectSuccessCount spawnDirectOnCarrier spawnDirectActionOffCarrier
+  spawnDirectWorker spawnDirectHeldAfter spawnDirectInjectAfter
+  spawnDirectErrorOutcome spawnDirectErrorCount spawnDirectAfterErrorOutcome
+  spawnDirectAfterErrorCount spawnDirectTotalCount spawnDirectRefusalMessage
+  spawnDirectRefusalActionRuns spawnDirectRefusalContinuationCount
+  cancelSkipTokenSet cancelSkipActionRuns cancelSkipContinuationCount
+  cancelSkipMarkerProcessed hooksExistingPeak hooksExistingOutcome
+  hooksPendingAfterExisting)
+
+readonly expected_ap6='record:blockingdirect|case=AP6|hooksPendingBefore=0|submitSuccessOutcome=ok:7|submitSuccessDeliverCount=1|submitSuccessSameThread=yes|submitSuccessOffCaller=yes|submitThrowOutcome=error:blocking-direct-action-error|submitThrowDeliverCount=1|submitAfterThrowOutcome=ok:8|submitAfterThrowDeliverCount=1|submitRefusalMessage=BlockingPool.submitContinuation:_the_pool_is_shutting_down|submitRefusalActionRuns=0|submitRefusalDeliverCount=0|fifoOrder=abcd|fifoCount=4|stdRefusalMessage=BlockingPool.submit:_the_pool_is_shutting_down|stdRefusalActionRuns=0|drainOnStopRan=yes|hooksPendingAfterDirect=0|spawnDirectSuccessOutcome=ok:31|spawnDirectSuccessCount=1|spawnDirectOnCarrier=yes|spawnDirectActionOffCarrier=yes|spawnDirectWorker=0|spawnDirectHeldAfter=0|spawnDirectInjectAfter=0|spawnDirectErrorOutcome=error:blocking-direct-action-error|spawnDirectErrorCount=1|spawnDirectAfterErrorOutcome=ok:32|spawnDirectAfterErrorCount=1|spawnDirectTotalCount=3|spawnDirectRefusalMessage=BlockingPool.submitContinuation:_the_pool_is_shutting_down|spawnDirectRefusalActionRuns=0|spawnDirectRefusalContinuationCount=0|cancelSkipTokenSet=yes|cancelSkipActionRuns=1|cancelSkipContinuationCount=0|cancelSkipMarkerProcessed=yes|hooksExistingPeak=1|hooksExistingOutcome=ok:41|hooksPendingAfterExisting=0'
+
+tokens() {
+  printf '%s\n' "$1" | tr '|' '\n'
+}
+
+field() {
+  local key="$1" rec="$2" tok n=0 val=""
+  while IFS= read -r tok; do
+    case "$tok" in
+    "$key="*)
+      n=$((n + 1))
+      val="${tok#"$key="}"
+      ;;
+    esac
+  done < <(tokens "$rec")
+  [ "$n" -eq 1 ] && [ -n "$val" ] || return 1
+  printf '%s' "$val"
+}
+
+record_is() {
+  local rec="$1"
+  shift
+  local -a want=("$@")
+  local tok n=0 k
+  while IFS= read -r tok; do
+    k="${want[$n]:-}"
+    [ -n "$k" ] || return 1
+    case "$tok" in
+    "$k="?*) : ;;
+    *) return 1 ;;
+    esac
+    n=$((n + 1))
+  done < <(tokens "$rec")
+  [ "$n" -eq "${#want[@]}" ]
+}
+
+is_nat() {
+  case "$1" in
+  '' | *[!0-9]*) return 1 ;;
+  *) return 0 ;;
+  esac
+}
+
+validate_value() {
+  local key="$1" val="$2" n
+  case "$val" in
+  '' | *[[:space:]]*) return 1 ;;
+  esac
+  case "$val" in
+  *'|'*) return 1 ;;
+  esac
+  case "$key" in
+  submitSuccessSameThread | submitSuccessOffCaller | drainOnStopRan | spawnDirectOnCarrier | \
+    spawnDirectActionOffCarrier | cancelSkipTokenSet | cancelSkipMarkerProcessed)
+    case "$val" in yes | no) return 0 ;; *) return 1 ;; esac
+    ;;
+  *Outcome)
+    case "$val" in
+    ok:*)
+      n="${val#ok:}"
+      is_nat "$n"
+      return $?
+      ;;
+    error:*)
+      n="${val#error:}"
+      [ -n "$n" ] || return 1
+      return 0
+      ;;
+    *) return 1 ;;
+    esac
+    ;;
+  submitRefusalMessage | fifoOrder | stdRefusalMessage | spawnDirectRefusalMessage)
+    return 0
+    ;;
+  *)
+    is_nat "$val"
+    ;;
+  esac
+}
+
+validate_record_body() {
+  local rec="$1" tok key val
+  while IFS= read -r tok; do
+    key="${tok%%=*}"
+    val="${tok#*=}"
+    validate_value "$key" "$val" || return 1
+  done < <(tokens "$rec")
+}
+
+reject_near_misses() {
+  local rec="$1"
+  shift
+  local -a keys=("$@")
+  local -a toks=()
+  mapfile -t toks < <(tokens "$rec")
+  local n="${#toks[@]}" i bad
+  [ "$n" -ge 2 ] || setup_error "parser control: record has fewer than two fields" "record=[$rec]"
+  bad="${toks[1]}|${toks[0]}"
+  for ((i = 2; i < n; i++)); do bad="${bad}|${toks[$i]}"; done
+  if record_is "$bad" "${keys[@]}"; then
+    setup_error "parser control: accepted a reordered record" "record=[$bad]"
+  fi
+  bad="$rec|${toks[0]}"
+  if record_is "$bad" "${keys[@]}"; then
+    setup_error "parser control: accepted a repeated field" "record=[$bad]"
+  fi
+  bad="${toks[0]}"
+  for ((i = 1; i < n - 1; i++)); do bad="${bad}|${toks[$i]}"; done
+  if record_is "$bad" "${keys[@]}"; then
+    setup_error "parser control: accepted a missing field" "record=[$bad]"
+  fi
+  local first_key="${toks[0]%%=*}"
+  bad="${first_key}="
+  for ((i = 1; i < n; i++)); do bad="${bad}|${toks[$i]}"; done
+  if record_is "$bad" "${keys[@]}"; then
+    setup_error "parser control: accepted an empty field value" "record=[$bad]"
+  fi
+  bad="$rec|extra=1"
+  if record_is "$bad" "${keys[@]}"; then
+    setup_error "parser control: accepted an extra field" "record=[$bad]"
+  fi
+  bad="$rec|"
+  if record_is "$bad" "${keys[@]}"; then
+    setup_error "parser control: accepted a trailing pipe" "record=[$bad]"
+  fi
+  if field a "a=1|a=2" >/dev/null 2>&1; then
+    setup_error "parser control: field accepted a repeated key"
+  fi
+  if field a "a=" >/dev/null 2>&1; then
+    setup_error "parser control: field accepted an empty value"
+  fi
+  if field b "a=1" >/dev/null 2>&1; then
+    setup_error "parser control: field accepted an absent key"
+  fi
+}
+
+record_values_match() {
+  local rec="$1" expected="$2" tok key want got
+  while IFS= read -r tok; do
+    key="${tok%%=*}"
+    want="${tok#*=}"
+    got="$(field "$key" "$rec")" || return 1
+    [ "$got" = "$want" ] || return 1
+  done < <(tokens "$expected")
+  return 0
+}
+
+self_test_parser() {
+  local canonical="$1" prefix="$2"
+  shift 2
+  local -a keys=("$@")
+  case "$canonical" in
+  "$prefix"?*) ;;
+  *) setup_error "parser self-test: canonical record does not carry its prefix" "record=[$canonical]" ;;
+  esac
+  local body="${canonical#"$prefix"}"
+  record_is "$body" "${keys[@]}" ||
+    setup_error "parser self-test: canonical record was rejected" "record=[$canonical]"
+  validate_record_body "$body" "${keys[@]}" ||
+    setup_error "parser self-test: canonical record has a malformed value" "record=[$canonical]"
+  record_values_match "$body" "$body" ||
+    setup_error "parser self-test: the value comparator rejected the canonical record"
+  reject_near_misses "$body" "${keys[@]}"
+  local first_key="${keys[0]}" mutated
+  mutated="$body|sentinel=1"
+  if record_values_match "$body" "$mutated"; then
+    setup_error "parser self-test: the value comparator accepted an extra expected field"
+  fi
+  local first_tok="${body%%|*}"
+  local rest="${body#*|}"
+  mutated="${first_key}=sentinel"
+  [ "$rest" = "$body" ] || mutated="$mutated|$rest"
+  if record_values_match "$mutated" "$body"; then
+    setup_error "parser self-test: the value comparator accepted a changed field value"
+  fi
+  if [ "${first_tok%%=*}" != "$first_key" ]; then
+    setup_error "parser self-test: first field does not match the declared key list"
+  fi
+  if validate_record_body "${first_key}=bad_value" 2>/dev/null; then
+    setup_error "parser self-test: the value validator accepted a malformed first field"
+  fi
+  if ! is_nat 12 || is_nat 12x || is_nat ""; then
+    setup_error "parser self-test: the decimal predicate failed its positive or negative control"
+  fi
+  if ! validate_value submitSuccessSameThread yes || ! validate_value submitSuccessSameThread no ||
+    validate_value submitSuccessSameThread maybe; then
+    setup_error "parser self-test: the boolean validator failed its positive or negative control"
+  fi
+  if ! validate_value submitSuccessOutcome ok:7 ||
+    ! validate_value submitThrowOutcome error:blocking-direct-action-error ||
+    validate_value submitSuccessOutcome error: || validate_value submitSuccessOutcome pending; then
+    setup_error "parser self-test: the outcome validator failed its positive or negative control"
+  fi
+}
+
+assert_field() {
+  local rec="$1" key="$2" want="$3" got
+  got="$(field "$key" "$rec")" ||
+    setup_error "${scenario}: field ${key} is missing or repeated after shape validation" "record=[$rec]"
+  [ "$got" = "$want" ] ||
+    then_failed "${key}=${got}, expected ${want}" "record=[$rec]"
+}
+
+assert_expected() {
+  local rec="$1" expected="$2" tok key want
+  while IFS= read -r tok; do
+    key="${tok%%=*}"
+    want="${tok#*=}"
+    assert_field "$rec" "$key" "$want"
+  done < <(tokens "$expected")
+}
+
+# --- AP6: build and run the standalone driver -------------------------------------------------------
+
+driver_built=""
+build_driver() {
+  [ -n "$driver_built" ] && return 0
+  local -a targets=(LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core)
+  if [ -f leanin-core/lakefile.lean ]; then
+    targets+=(@leanin-core/LeanInCore:static.export)
+  fi
+  bounded_build lake build "${targets[@]}" >"$tmp/build.log" 2>&1 ||
+    setup_error "the LeanIn library or native link archives did not build" "$(tail -n 40 "$tmp/build.log")"
+  [ -f tests/direct-blocking-contract.lean ] ||
+    setup_error "tests/direct-blocking-contract.lean is absent"
+  bounded_build lake env lean --stdin -c "$tmp/directBlockingContract.c" \
+    <tests/direct-blocking-contract.lean >"$tmp/lean.log" 2>&1 ||
+    setup_error "the direct-blocking contract driver did not compile" "$(tail -n 40 "$tmp/lean.log")"
+  [ -s "$tmp/directBlockingContract.c" ] ||
+    setup_error "the direct-blocking contract driver produced no C output"
+  local -a archives=(
+    .lake/build/lib/libleanin_LeanIn.a
+    leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export
+    .lake/build/lib/liblane_handoff_mpsc.a
+    .lake/build/lib/liblane_handoff_spsc.a
+    leanin-core/.lake/build/lib/libsync_core.a
+    .lake/build/lib/liblane_handoff_common.a
+    .lake/build/lib/libpinned_cell.a
+    .lake/build/lib/libnetuv.a
+  )
+  local archive
+  for archive in "${archives[@]}"; do
+    [ -f "$archive" ] ||
+      setup_error "missing link archive: $archive" "run: lake build ${targets[*]}"
+  done
+  bounded_build lake env leanc -o "$tmp/directBlockingContract" "$tmp/directBlockingContract.c" \
+    -L .lake/build/lib -L leanin-core/.lake/build/lib "${archives[@]}" -luv \
+    >"$tmp/link.log" 2>&1 ||
+    setup_error "the direct-blocking contract driver did not link" "$(tail -n 40 "$tmp/link.log")"
+  [ -x "$tmp/directBlockingContract" ] ||
+    setup_error "the direct-blocking contract driver executable was not produced"
+  driver_built=1
+}
+
+run_ap_scenario() {
+  local fields_var="$1" expected_var="$2"
+  local -n fields="$fields_var" expected="$expected_var"
+  local prefix="record:blockingdirect|case=${scenario}|"
+  self_test_parser "$expected" "$prefix" "${fields[@]}"
+  build_driver
+  local out="$tmp/${scenario}.out" err="$tmp/${scenario}.err" status=0
+  timeout "$run_watchdog" "$tmp/directBlockingContract" "$scenario" >"$out" 2>"$err" || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "${scenario}: the driver did not finish within ${run_watchdog}s; a bounded wait is not an assertion" \
+      "stdout: $(tail -n 5 "$out" | tr '\n' ' ')" "stderr: $(tail -n 5 "$err" | tr '\n' ' ')"
+  fi
+  if [ "$status" -ne 0 ]; then
+    setup_error "${scenario}: the driver exited $status before its record" \
+      "stderr: $(tail -n 10 "$err" | tr '\n' ' ')" "stdout: $(tail -n 5 "$out" | tr '\n' ' ')"
+  fi
+  local -a lines=()
+  mapfile -t lines <"$out"
+  [ "${#lines[@]}" -eq 1 ] ||
+    setup_error "${scenario}: expected exactly one record line on stdout, saw ${#lines[@]}" \
+      "stdout: $(tr '\n' ' ' <"$out")"
+  local line="${lines[0]}"
+  case "$line" in
+  "$prefix"?*) ;;
+  *) setup_error "${scenario}: record line does not carry exact prefix ${prefix}" "line=[$line]" ;;
+  esac
+  local body="${line#"$prefix"}"
+  record_is "$body" "${fields[@]}" ||
+    setup_error "${scenario}: record fields are absent, repeated, extra, reordered, or empty" "record=[$body]"
+  validate_record_body "$body" ||
+    setup_error "${scenario}: a record field value is malformed" "record=[$body]"
+  reject_near_misses "$body" "${fields[@]}"
+  printf '%s\n' "$line"
+  assert_expected "$body" "${expected#"$prefix"}"
+  printf '%s: fields and controls hold\n' "$scenario" >&2
+}
+
+# --- BASE: compile probe, declaration search, detector-validity controls ----------------------------
+
+readonly -a absent_names=(
+  LeanIn.Runtime.BlockingPool.submitContinuation
+  LeanIn.Runtime.spawnBlockingDirect
+)
+
+readonly -a absent_literals=(
+  'def submitContinuation'
+  'def spawnBlockingDirect'
+  'LeanIn.Runtime.BlockingPool.submitContinuation'
+  'LeanIn.Runtime.spawnBlockingDirect'
+)
+
+readonly -a control_literals=(
+  'def take'
+  'def shutdownAndWait'
+  'def spawnBlockingE'
+  'def spawnBlocking'
+  'def workerLoop'
+)
+
+count_literal() {
+  local literal="$1" errfile="$2"
+  { grep -rnFw --include='*.lean' -- "$literal" LeanIn 2>>"$errfile" || true; } | wc -l | tr -d ' '
+}
+
+run_base() {
+  command -v grep >/dev/null 2>&1 || setup_error "grep is absent"
+  [ -d LeanIn ] || setup_error "LeanIn source directory is absent"
+  [ -f lakefile.lean ] || setup_error "lakefile.lean is absent"
+  bounded_build lake build LeanIn LeanIn.Runtime.AtomicUInt64:c.o.export netuv \
+    >"$tmp/base-build.log" 2>&1 ||
+    setup_error "the base LeanIn library or probe loader dependencies did not build" \
+      "$(tail -n 40 "$tmp/base-build.log")"
+  local atomic_obj="$root_dir/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+  local netuv_lib="$root_dir/.lake/build/lib/libnetuv.a"
+  [ -f "$atomic_obj" ] || setup_error "missing interpreter object: $atomic_obj"
+  [ -f "$netuv_lib" ] || setup_error "missing socket shim archive: $netuv_lib"
+  command -v "${CC:-cc}" >/dev/null 2>&1 || setup_error "C compiler is absent"
+  timeout 300 "${CC:-cc}" -shared -fPIC -o "$tmp/base-loader.so" "$atomic_obj" "$netuv_lib" -luv \
+    >"$tmp/base-cc.log" 2>&1 ||
+    setup_error "the probe interpreter library did not build" "$(tail -n 20 "$tmp/base-cc.log")"
+
+  cat >"$tmp/base-absent.lean" <<'LEAN'
+import LeanIn
+#check LeanIn.Runtime.BlockingPool.submitContinuation
+#check LeanIn.Runtime.spawnBlockingDirect
+LEAN
+
+  cat >"$tmp/base-control.lean" <<'LEAN'
+import LeanIn
+#check LeanIn.Runtime.BlockingPool.new
+#check LeanIn.Runtime.BlockingPool.submit
+#check LeanIn.Runtime.BlockingPool.take
+#check LeanIn.Runtime.spawnBlockingE
+#check LeanIn.Runtime.Hooks.new
+#check LeanIn.Runtime.pending
+LEAN
+
+  local absent_status=0 control_status=0
+  bounded_build lake env lean --load-dynlib="$tmp/base-loader.so" --stdin -c "$tmp/base-absent.c" \
+    <"$tmp/base-absent.lean" >"$tmp/base-absent.log" 2>&1 || absent_status=$?
+  [ "$absent_status" -ne 124 ] ||
+    setup_error "the absence compile probe did not finish within ${build_watchdog}s"
+  bounded_build lake env lean --load-dynlib="$tmp/base-loader.so" --stdin -c "$tmp/base-control.c" \
+    <"$tmp/base-control.lean" >"$tmp/base-control.log" 2>&1 || control_status=$?
+  [ "$control_status" -ne 124 ] ||
+    setup_error "the control compile probe did not finish within ${build_watchdog}s"
+  [ "$control_status" -eq 0 ] ||
+    setup_error "the compile detector did not resolve existing declarations" \
+      "$(tail -n 20 "$tmp/base-control.log")"
+
+  local compile_absent=no
+  if [ "$absent_status" -eq 0 ]; then
+    compile_absent=no
+  else
+    if ! grep -Eqi 'unknown identifier|unknown constant' "$tmp/base-absent.log"; then
+      setup_error "the absence compile probe failed for a non-absence reason" \
+        "$(tail -n 20 "$tmp/base-absent.log")"
+    fi
+    local all_unknown=yes name
+    for name in "${absent_names[@]}"; do
+      if ! grep -Ei 'unknown identifier|unknown constant' "$tmp/base-absent.log" |
+        grep -Fq -- "\`$name\`"; then
+        all_unknown=no
+        break
+      fi
+    done
+    [ "$all_unknown" = yes ] && compile_absent=yes
+  fi
+
+  : >"$tmp/absent-search.err"
+  local absent_hits=0 hits literal
+  for literal in "${absent_literals[@]}"; do
+    hits="$(count_literal "$literal" "$tmp/absent-search.err")"
+    absent_hits=$((absent_hits + hits))
+  done
+  [ -s "$tmp/absent-search.err" ] &&
+    setup_error "the declaration search detector failed" "$(head -n 5 "$tmp/absent-search.err" | tr '\n' ' ')"
+  local source_absent=no
+  [ "$absent_hits" -eq 0 ] && source_absent=yes
+
+  : >"$tmp/control-search.err"
+  local control_hits
+  for literal in "${control_literals[@]}"; do
+    control_hits="$(count_literal "$literal" "$tmp/control-search.err")"
+    [ "$control_hits" -gt 0 ] ||
+      setup_error "the declaration search control found no hits for ${literal}"
+  done
+  [ -s "$tmp/control-search.err" ] &&
+    setup_error "the control declaration search detector failed" "$(head -n 5 "$tmp/control-search.err" | tr '\n' ' ')"
+
+  printf 'record:blockingdirectbase|case=BASE|compileAbsent=%s|sourceAbsent=%s|controlCompile=resolved|controlSource=present\n' \
+    "$compile_absent" "$source_absent"
+  if [ "$compile_absent" = yes ] && [ "$source_absent" = yes ]; then
+    exit 0
+  fi
+  exit 1
+}
+
+if [ "$scenario" = BASE ]; then
+  run_base
+fi
+
+run_ap_scenario ap6_fields expected_ap6

@@ -79,9 +79,9 @@ inductive Priority where
 /-- **The runtime's complete owner wake: the default context's wheel wake and every registered carrier loop.** A
 parked owner sits in one of two places, and the executor holds no handle to either: a carrier loop the shim
 registered, which `Io.wakeCarrierLoops` reaches, or the default context a `blockOnIo` driver owns, which that
-registry does not contain and whose park only the wheel wake ends. `Executor.setCarrierWake` installs this one
-callback, so the close and an accepted foreign commit release every owner park through the same bounded wake
-rather than through a second registry.
+registry does not contain and whose park only the wheel wake ends. Kept as the process-wide compatibility wake
+and the `Executor.setCarrierWake` fallback; the runtime-driven loop entries register a per-worker raw native
+wheel wake through `Executor.setWorkerWake` and wake only the target lane.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def wakeOwnerLoops : BaseIO Unit := Driver.wakeOwnerLoops
 
@@ -102,28 +102,26 @@ def sharedPush (e : Executor cap) : Task.Item → BaseIO Unit :=
     match ← Sched.Executor.tryPushInjectRaw e (Task.Item.sendable it).val with
     | .accepted =>
         -- A delivery from a thread outside this executor's lanes — a stock-task completion, a `Handle.spawn`,
-        -- an off-carrier resolution, the default pump — must also end the I/O loop's park, because a
-        -- single-carrier driver parks on the loop, not on the executor's condvar, and only this wake reaches it
-        -- there. The shim sends the wake whenever the loop and its wake handle are live, not only when the
-        -- loop is parked (`c.netuv.c:6158-6171`), so a busy driver's own pushes may also be woken. A carrier
-        -- may instead be parked in its own loop's bounded poll, which the executor's notification does not
-        -- reach, so every carrier loop is woken too. A delivery from a thread
-        -- bound to a lane of this executor needs neither while that lane is still driven: `carrierShift`'s
-        -- `LaneProvenance.withLane` wraps the whole driver loop, which continues taking and checks the shared
-        -- list before it can park or enter its native poll, reaching the accepted item eventually even though
-        -- `takeFor` serves its pinned and ordinary queues before the shared list. After the shift ends,
-        -- however, `launchCarrier` rebinds the same lane around `lp.shutdownAndFree`; no next take on that
-        -- lane is guaranteed, and teardown invokes outstanding raw callbacks whose non-pinned route can come
-        -- back here. Any active teardown therefore forces the all-loop wake, while only an on-lane push
+        -- an off-carrier resolution, the default pump — must also end an owner park reached through this
+        -- executor's lanes, because a single-carrier driver parks on its loop, not on the executor's condvar,
+        -- and its installed per-worker wake reaches that park. Every installed worker wake on this executor runs
+        -- once (or the installed `carrierWake` fallback once when no worker wake is installed); loops of other
+        -- executors are not woken. The shim sends a native wheel wake whenever the loop and its wake handle are
+        -- live, not only when the loop is parked, so a busy driver's own pushes may also be woken. A delivery
+        -- from a thread bound to a lane of this executor needs no wake while that lane is still driven:
+        -- `carrierShift`'s `LaneProvenance.withLane` wraps the whole driver loop, which continues taking and
+        -- checks the shared list before it can park or enter its native poll, reaching the accepted item
+        -- eventually even though `takeFor` serves its pinned and ordinary queues before the shared list. After
+        -- the shift ends, however, `launchCarrier` rebinds the same lane around `lp.shutdownAndFree`; no next
+        -- take on that lane is guaranteed, and teardown invokes outstanding raw callbacks whose non-pinned route
+        -- can come back here. Any active teardown therefore forces the lane wake, while only an on-lane push
         -- outside teardown may skip it.
-        let onLane ← match ← LeanIn.Sched.LaneProvenance.currentLane? with
-          | some (inst, _) => pure (inst == Sched.Executor.ownerInstanceId e)
-          | none => pure false
+        let onLane ← LeanIn.Sched.LaneProvenance.isInstance (Sched.Executor.ownerInstanceId e)
         let teardownDepth ← match ← carrierTeardownDepth? with
           | some depth => LeanIn.Runtime.AtomicUInt64.loadAcquire depth
           | none => pure (1 : UInt64)
         unless onLane && teardownDepth == 0 do
-          wakeOwnerLoops
+          Sched.Executor.wakeOwnerLanes e
     | .refused =>
         -- Consumed, not discarded through a Unit producer: the item was refused, so it is not on the shared
         -- list and the wakes have nothing to release.
@@ -187,9 +185,8 @@ driver drains instead of on the shared list, which any carrier could take from. 
 driver's on this route, so a carrier must not be started for it: the lane has one consumer, and this thread is
 the one that takes the completion. The push is the lane's **foreign** verb — the resolver may be the caller's
 own loop or another thread — so it sets the lane's readiness bit and broadcasts, which releases a caller parked
-in `Executor.waitForWork`. The two wake calls are the shared route's, so a driver parked in a loop's own poll is
-released too: the default wheel for a listener that stays on the default context, and every registered carrier
-loop for the fresh loop this call owns.
+in `Executor.waitForWork`. The accepted foreign push also takes its target lane's installed wake, so a driver
+parked in the loop it owns is released too; an owner-lane push takes the fast path and issues no wake.
 
 **A refused delivery is offered to the serving session that owns it, when this route carries one.** Worker `0`'s
 lane closes with the stop, but the stop is a drain and the chain this verb delivers for was admitted before the
@@ -202,11 +199,28 @@ private def callerRootPush (e : Executor cap) (session : Option Nat) : Task.Item
   fun it => do
     match ← Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable it).val with
     | .accepted =>
-        wakeOwnerLoops
+        -- The accepted push ran its targeted wake on the foreign path; the owner fast path issues none, so no
+        -- second wake is needed here.
+        pure ()
     | .refused =>
         match session with
         | some key => Sched.Executor.offerOwnerItem e key (Task.Item.sendable it).val
         | none     => pure ()
+
+/-- **Why a chosen-worker placement or target was refused.** A typed refusal rather than a fixed error message,
+so a caller can branch on the cause and an accepted placement is never confused with a refused one.
+-/
+inductive WorkerPlacementRefusal where
+  /-- The worker index lies outside the executor's lane range (`worker < e.workerCount` is required, with no
+  modulo normalization), or a target worker/loop description supplied to a route is invalid. -/
+  | invalidWorker
+  /-- The named worker or loop belongs to another executor or another worker, or the caller/acceptor is foreign
+  to the requested target. -/
+  | foreignWorker
+  /-- The executor is stopping or the target lane's pinned-cell admission has closed, so nothing was admitted
+  and no body ran. -/
+  | stoppedLane
+deriving Inhabited, BEq, Repr
 
 namespace Spawn
 
@@ -265,7 +279,9 @@ def spawnCallerLaneOn (e : Executor cap) (session : Option Nat) (a : Task.Async 
       (some fun item => Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable item).val))
   match ← Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable it).val with
   | .accepted =>
-      wakeOwnerLoops
+      -- `tryPushPinnedRaw` already ran the target lane's wake on its accepted foreign path and issued none on
+      -- its owner fast path.
+      pure ()
   | .refused =>
       throw (.userError spawnCallerLaneClosedMessage)
   return ⟨cell, cancel⟩
@@ -275,6 +291,43 @@ The `session = none` spelling of `spawnCallerLaneOn`; see that entry for what th
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def spawnCallerLane (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) :=
   spawnCallerLaneOn e none a
+
+/-- **Spawn a computation whose root is placed on a chosen worker's home lane.** The worker is an exact index:
+`worker < e.workerCount` is required, and an out-of-range worker returns `.error .invalidWorker` before a join
+cell, cancel token or item is allocated, with no modulo normalization onto another worker's lane. On a valid
+worker the root item is built like `Spawn.spawn` — its completion settles the returned handle through the
+running context's local route — but is enqueued on that worker's existing pinned cell through
+`Executor.tryPushHomeRaw` instead of worker `0`'s pool. The root context carries that worker's own local route
+(`Executor.route e worker`), the shared route `Executor.pushHome e worker`, the typed shared admission
+`Executor.tryPushHomeRaw e worker`, and its item action runs with the firing index the lane supplies. A
+legitimate firing of the item taken from worker `worker`'s lane supplies `worker`, so the first step and the
+continuations it schedules run on that worker; a mismatched or manual firing names its own index rather than
+forging the chosen worker.
+
+The push is the pinned lane's foreign verb, so it is safe from any thread and any lane; the explicit executor
+and worker authorize the target, and no caller-lane check refuses it. Acceptance sets the target lane's
+readiness, broadcasts when a waiter is parked, and runs only that worker's installed home wake, never
+`wakeOwnerLoops`; the accepted item is consumed by that worker's owner lane or by the stop drain. A closed
+admission returns `.error .stoppedLane` with nothing appended and no body run, and no handle is returned. A
+valid worker whose carrier has not started yet still admits the root, but nothing consumes it until that
+worker's owner lane is driven. The route opens no owner-poll session: a later delivery this root makes through
+its home shared route is refused once admission closes.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def spawnOn (e : Executor cap) (worker : Nat) (a : Task.Async α) :
+    IO (Except WorkerPlacementRefusal (Task.Task α)) := do
+  if worker >= e.workerCount then
+    return .error .invalidWorker
+  let cell ← Task.Join.new
+  let cancel ← Task.Cancel.new
+  let it := Task.Item.ofIndexed (some cancel)
+    (fun i => firedWithShared cancel e a
+      (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v)
+      (fun item => Sched.Executor.pushHome e worker (Task.Item.sendable item).val)
+      (some fun item => Sched.Executor.tryPushHomeRaw e worker (Task.Item.sendable item).val)
+      i)
+  match ← Sched.Executor.tryPushHomeRaw e worker (Task.Item.sendable it).val with
+  | .accepted => return .ok ⟨cell, cancel⟩
+  | .refused  => return .error .stoppedLane
 
 end Spawn
 
@@ -326,9 +379,10 @@ def handle (e : Sched.Executor α cap) [Inhabited α] : Handle α cap := ⟨e⟩
 only executor, whose items are steps — because the child's first step is what it enqueues; the item it builds
 carries the child's completion cell and the child's token, and its route is supplied by whichever carrier fires
 it. The step goes to the **shared list**, the queue an off-carrier thread can reach. The typed IO adapter throws
-the closed `IO.Error` on refusal before this function returns a handle; after acceptance, the wheel and carrier
-loops are woken so the root can run. `prio` is **ignored** on this route: the signature binds it and the body
-never reads it, so a handle's spawn is placed like any other shared push and no route consults `prio`.
+the closed `IO.Error` on refusal before this function returns a handle; after acceptance, this executor's
+installed lane wakes (or its carrier-wake fallback) are run so the root can run. `prio` is **ignored** on this
+route: the signature binds it and the body never reads it, so a handle's spawn is placed like any other shared
+push and no route consults `prio`.
 `Runtime.Spawn.spawn` is the route that selects a lane from a `Priority`.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Handle.spawn (h : Handle Task.Item cap) (_prio : Priority) (a : Task.Async α) : IO (Task.Task α) := do
@@ -337,7 +391,7 @@ def Handle.spawn (h : Handle Task.Item cap) (_prio : Priority) (a : Task.Async �
   let it := Task.Item.ofIndexed (some cancel)
     (fired cancel h.e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v))
   h.e.pushInjectIO (Task.Item.sendable it)
-  wakeOwnerLoops
+  Sched.Executor.wakeOwnerLanes h.e
   return ⟨cell, cancel⟩
 
 /- **One blocking submit's wait cell.** The outcome once the submitted computation's join cell settles, and
@@ -526,30 +580,43 @@ private def launchCarrier (e : Executor cap) (worker : Nat) (onStart onExit : Na
     (lp : Io.CarrierLoop) (ids : Std.Mutex (List UInt64)) :
     IO (_root_.Task (Except IO.Error Unit)) :=
   IO.asTask (do
-      let recordTid : IO Unit := ids.atomically do set ((← get) ++ [← IO.getTID])
+      -- Install this worker's targeted wake around the whole launch lifecycle, including teardown: teardown
+      -- invokes outstanding raw callbacks whose non-pinned shared pushes may come back here while the shift
+      -- has already restored its own slot. The previous slot is restored only after `shutdownAndFree` so no
+      -- stale wake names a freed loop. `carrierShift` saves and restores this same value for its own loop.
+      let wakeLane := (e.workerId worker).index
+      let wakePrev ← e.setWorkerWake wakeLane (some (npUvCtxWheelWake lp.nativeHandle))
       try
+        let recordTid : IO Unit := ids.atomically do set ((← get) ++ [← IO.getTID])
         try
-          onStart worker
+          try
+            onStart worker
+          finally
+            recordTid
+          try
+            lp.bindOwner
+            lp.bootstrap
+            Io.registerCarrierLoop lp
+            -- The shift's own entry binds this thread to worker `i`: the launched thread is that lane.
+            Driver.carrierShift e (fun idx it => it.fireWith idx) worker lp
+          finally
+            onExit worker
         finally
-          recordTid
-        try
-          lp.bindOwner
-          lp.bootstrap
-          Io.registerCarrierLoop lp
-          -- The shift's own entry binds this thread to worker `i`: the launched thread is that lane.
-          Driver.carrierShift e (fun idx it => it.fireWith idx) worker lp
+          let some depth ← carrierTeardownDepth?
+            | throw (IO.userError "Runtime.launchCarrier: the carrier teardown-depth cell was not initialised")
+          let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth 1
+          try
+            LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId wakeLane
+              lp.shutdownAndFree
         finally
-          onExit worker
+          try
+            Sched.Executor.clearHomeWake e worker lp.nativeHandle
+          finally
+            let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth (UInt64.ofNat 18446744073709551615)
+            pure ()
       finally
-        let some depth ← carrierTeardownDepth?
-          | throw (IO.userError "Runtime.launchCarrier: the carrier teardown-depth cell was not initialised")
-        let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth 1
-        try
-          LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId ((e.workerId worker).index)
-            lp.shutdownAndFree
-        finally
-          let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth (UInt64.ofNat 18446744073709551615)
-          pure ()) _root_.Task.Priority.dedicated
+        let _ ← e.setWorkerWake wakeLane wakePrev
+        e.noteCarrierExit) _root_.Task.Priority.dedicated
 
 /-- Install `lp`'s owner wake for `worker` of `e`: one no-op item pushed through the executor's foreign pinned
 lane. The push marks that lane ready and broadcasts to a carrier parked on the executor's condition variable,
@@ -568,12 +635,12 @@ private def startCarriersOn (e : Executor cap) (first p : Nat) (onStart onExit :
     IO (Carriers cap) := do
   if p > 0 && (first > e.workerCount || p > e.workerCount - first) then
     throw (IO.userError s!"Runtime.startCarriersFrom: carriers {first}..{first + p - 1} exceed the executor's {e.workerCount} workers")
-  -- A carrier parked in its own loop's poll is not reached by the executor's condition variable, so the close
-  -- must also end that park. The installed callback is the runtime's complete owner wake: every registered
-  -- carrier loop and the default context a `blockOnIo` driver owns, because the executor holds no per-instance
-  -- handle to either. It is installed on every carrier start — including a zero-carrier start, where it is never
-  -- needed — before any carrier thread runs, so a carrier that parks during startup is already reachable.
-  e.setCarrierWake wakeOwnerLoops
+  -- Each carrier installs its loop's raw native wheel wake as its worker's targeted wake in `launchCarrier` (and
+  -- again in `carrierShift`), so a stop wakes every lane of this executor and an accepted foreign push or commit
+  -- wakes its target lane without a process-wide registry. No executor-wide carrier wake is installed here.
+  -- Reset the carrier-exit count before any carrier thread runs, so a pre-shift failure still publishes its
+  -- exit after the reset.
+  e.resetCarrierExit
   let tids ← Std.Mutex.new ([] : List UInt64)
   let mut ts : Array (_root_.Task (Except IO.Error Unit)) := #[]
   let mut loops : Array (Nat × Io.CarrierLoop) := #[]
@@ -581,6 +648,8 @@ private def startCarriersOn (e : Executor cap) (first p : Nat) (onStart onExit :
     let worker := first + i
     let lp ← Io.CarrierLoop.newUnbound
     installOwnerWake e worker lp
+    Sched.Executor.installHomeWake e worker lp.nativeHandle
+      (do LeanIn.Runtime.wakeCarrierLoopIfRegistered lp)
     lp.installOwnerStopping (Sched.Executor.isStopping e)
     loops := loops.push (worker, lp)
     let t ← launchCarrier e worker onStart onExit lp tids
@@ -710,6 +779,26 @@ def Carriers.loopObservations (c : Carriers cap) : IO (List CarrierLoopObservati
       , pollCount := polls
       , signalWaiter := waiter }
     return observation
+
+/-- **The started carrier loop for an exact worker index, when this capability started one.** Scans the
+started loops in worker order with equality on `worker`: an unstarted or out-of-range worker returns `none`
+with no modulo normalization and no loop is allocated. The returned handle is the existing loop capability and
+transfers no ownership; read-only with no monadic effect.
+**Awaitability:** pure — pure accessor returning a value; no monadic effect. -/
+def Carriers.loopFor? (c : Carriers cap) (worker : Nat) : Option Io.CarrierLoop :=
+  match c.loops.find? (fun entry => entry.1 == worker) with
+  | some entry => some entry.2
+  | none       => none
+
+/-- **The targeted home-wake dispatch count per started carrier.** Returns one `(workerIndex, count)` pair per
+started carrier, in started-carrier order, where `count` is `Sched.Executor.homeWakeCount c.e workerIndex`:
+the number of accepted home pushes that invoked that worker's installed home wake. Read-only: it changes no
+counter, lane or loop state and reads no payload.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def Carriers.homeWakeCounts (c : Carriers cap) : IO (List (Nat × Nat)) := do
+  c.loops.toList.mapM fun entry => do
+    let count ← Sched.Executor.homeWakeCount c.e entry.1
+    return (entry.1, count)
 
 /-- **One started carrier, joining the loop observation with the executor's plain snapshot fields.** All
 fields are approximations read at snapshot time, not one globally atomic view: `pollCount` is the loop-layer
@@ -861,10 +950,10 @@ private def runDriving (e : Executor cap) (a : Task.Async α)
 `runWith`, `run`'s listener-bound branch and `runOn`. -/
 private def runDrivingShared (e : Executor cap) (a : Task.Async α)
     (drive : (IO Bool) → IO Unit) : IO α := do
-  -- The loop-driver entries own the loop that may park this thread, so the wake a foreign owner-stop commit
-  -- runs is installed before the root can commit and before the driver reads the executor. `startCarriersOn`
-  -- installs the same complete owner wake for the carrier route. The driver loops bind worker `0` themselves.
-  e.setCarrierWake wakeOwnerLoops
+  -- A driver that owns a loop registers worker `0`'s raw native wheel wake before it drives (`blockOnIo`,
+  -- `blockOnCarrierLoop`, `blockOnPinnedCarrierLoop`); a driver without a loop (`blockOnWith`) parks on the
+  -- executor's condvar, which the shared cell's notification reaches. The driver loops bind worker `0`
+  -- themselves.
   runDriving e a (sharedPush e) (submitRootShared e) drive
 
 /-- Run one computation to completion on the caller's thread and return its value, driving it with `now` and
@@ -918,6 +1007,8 @@ def runFresh (e : Executor cap) (a : Task.Async α) : IO α := do
     lp.bootstrap
     Io.registerCarrierLoop lp
     installOwnerWake e 0 lp
+    Sched.Executor.installHomeWake e 0 lp.nativeHandle
+      (do LeanIn.Runtime.wakeCarrierLoopIfRegistered lp)
     -- The root is fired here, on the calling thread, rather than handed to the shared list: the fresh loop is
     -- this call's own, so the root that binds a client to it runs on the thread that owns and drives it. Its
     -- shared-route verb is worker 0's lane, so an awaited delivery wakes this driver instead of landing on the
@@ -927,7 +1018,10 @@ def runFresh (e : Executor cap) (a : Task.Async α) : IO α := do
     runDriving e a (callerRootPush e none) (fun it => Driver.fireRoot e it)
       (fun finished => Driver.blockOnCarrierLoop e lp IO.monoNanosNow finished)
   finally
-    lp.shutdownAndFree
+    try
+      lp.shutdownAndFree
+    finally
+      Sched.Executor.clearHomeWake e 0 lp.nativeHandle
 
 /-- Run one computation to completion on the caller's thread and return its value.
 
@@ -978,7 +1072,12 @@ left parked when a call returns is serviced when the next call drives the loop. 
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def runOn (lp : Io.CarrierLoop) (e : Executor cap) (a : Task.Async α) : IO α := do
   installOwnerWake e 0 lp
-  runDrivingShared e a (fun finished => Driver.blockOnCarrierLoop e lp IO.monoNanosNow finished)
+  Sched.Executor.installHomeWake e 0 lp.nativeHandle
+    (do LeanIn.Runtime.wakeCarrierLoopIfRegistered lp)
+  try
+    runDrivingShared e a (fun finished => Driver.blockOnCarrierLoop e lp IO.monoNanosNow finished)
+  finally
+    Sched.Executor.clearHomeWake e 0 lp.nativeHandle
 
 /-- The refusal `withCarrierLoop` reports when the calling thread already owns a carrier loop. -/
 def withCarrierLoopNestedMessage : String :=

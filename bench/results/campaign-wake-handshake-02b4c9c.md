@@ -270,7 +270,7 @@ is introduced.
   `decision=keep-copy-reject-borrow` stated above. No raw-record result was invented or
   backfilled.
 - **No prior number withdrawn.** `docs/PERFORMANCE.md` §§1–17, §19.5 and A255 remain their own
-  commits' historical records; §21 does not retroactively compare against them. This campaign
+  commits' historical records; §22 does not retroactively compare against them. This campaign
   asserts no timing threshold and no unsupported speedup claim.
 
 ## File index
@@ -286,6 +286,6 @@ is introduced.
   `35d2ccab3641976d118a780a939d8c93cc6ecf54a0da0321e235f1e957e2d118`).
 - `tests/wake-handshake-write-contract.sh` / `tests/wake-handshake-write-contract.md` — WH7
   deterministic copy-cost fixture and its record.
-- `docs/PERFORMANCE.md` §21 — narrative record, tables, decision, limits and raw-record index.
+- `docs/PERFORMANCE.md` §22 — narrative record, tables, decision, limits and raw-record index.
 - External scratch (not committed): base/head source archives, build logs, driver binaries, echo
   server logs, `measure.stderr` and `wh7.log`.

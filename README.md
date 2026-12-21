@@ -211,7 +211,7 @@ The displayed echo rows were measured at host load 0.67–0.89 / 0.46–0.52 / 0
 
 ### Wake handshake, event-ready loop iteration and write-request allocation (measured on `02b4c9c` against `0ced2e6`)
 
-Measured on `0ced2e6 → 02b4c9c` with `bench/wake-handshake.sh`; method, ranges, host load and limits are in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §21. Deterministic observer counts are the primary evidence; the paired echo matrix is noisy.
+Measured on `0ced2e6 → 02b4c9c` with `bench/wake-handshake.sh`; method, ranges, host load and limits are in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §22. Deterministic observer counts are the primary evidence; the paired echo matrix is noisy.
 
 | experiment | observed (base `0ced2e6` → head `02b4c9c`) | decision | measured on |
 | --- | --- | --- | --- |

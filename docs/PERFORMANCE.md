@@ -5877,6 +5877,156 @@ same-session echo sweep was run for P280.
   no Node/Tokio/ceiling same-session sweep was run here. The head w1 rows are lower by
   only 0.07% main / 0.02% repeat; that tiny delta is not treated as a speedup claim.
 
+## L293: chosen-worker placement and rehome measurements (measured on `b8d9251`)
+
+### L293.1 Provenance and method
+
+These rows were measured on commit `b8d925133c146e99dcd3a75805480034a4422155` (`b8d9251`), on shared host `guanyin`, kernel `6.18.68`, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs, pinning `0-31`. The raw records are `bench/results/placement-b8d9251.txt` (40 validated `placement|protocol=1` records at commit `b8d9251`; measured-commit timestamp 2026-12-21T00:48:28Z, raw file birth metadata 2026-12-21T00:48:37.851271620Z and modification metadata 2026-12-21T00:48:49.946654429Z) and the metadata sidecar is `bench/results/campaign-placement-b8d9251.md`. Every record in that file carried `commit=b8d9251`, `dirty=0`, `workers=3`, `targets=2`, `requests=1000`, `connections=8`, and one of 5 paired rounds. The per-record `loadBefore`/`loadAfter` 1/5/15-minute load averages on `b8d9251` ranged from `1.87/3.22/3.30` to `2.20/3.33/3.33`.
+
+The command was run once on the committed tree `b8d9251` under the single machine-wide host lock (the driver takes no lock of its own and runs its build, compile and client work serially under the held lock):
+
+    flock -x /tmp/maren-heavy-build.lock -c 'nix develop -c bash bench/placement.sh --build --workload all --rounds 5 --workers 3 --targets 2 --connections 8 --requests 1000 --out bench/results/placement-b8d9251.txt'
+
+`--build` runs `nix develop -c lake build controls` under the same lock and compiles the committed `bench/placement.lean` caller into temporary scratch. Levels and load shapes on `b8d9251`: `--workers 3 --targets 2 --connections 8 --requests 1000 --rounds 5`, workloads `queued-placement` and `rehomed-serve`. The paired arms on `b8d9251` are: `queued-placement` pairs `queued-spawn-shared` (baseline `Runtime.Spawn.spawn`) against `queued-spawn-home-single` (`Runtime.Spawn.spawnOn e 1`, pair `queued-single`) and `queued-spawn-home-multi` (`Runtime.Spawn.spawnOn e (targetFor j)`, pair `queued-multi`); `rehomed-serve` pairs `serve-general` (baseline `Runtime.serveSingleOwner`) against `serve-rehomed-single` (`Runtime.serveRehomed` with target worker `1`, pair `serve-single`) and `serve-rehomed-multi` (targets `1` and `2`, pair `serve-multi`). Each pair runs 5 rounds in the one invocation, interleaving arm order AB on odd rounds and BA on even rounds with a fresh process per arm and round. Records are printed, never asserted for timing; no timing threshold or ratio is compared anywhere.
+
+### L293.2 Placement correctness on `b8d9251`
+
+All rows below are from commit `b8d9251` and held in every one of the 5 rounds; `bodyTargetTidMatch=1` in every record on `b8d9251`, with `bodyTargetTids` naming the started target owner TID or TID pair in each record. For queued arms `directHits`, `fallbacks`, `bytesIn` and `bytesOut` are recorded as `0` and are not applicable to that workload.
+
+| Workload / pair | Arm | `placedByWorker` | `bodyTargetWorkerMatches` | `accepted`/`settled` | `directHits`/`fallbacks` | `bytesIn`/`bytesOut` | Commit |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `queued-placement` / `queued-single` | `queued-spawn-shared` | `w0:1000` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `queued-placement` / `queued-single` | `queued-spawn-home-single` | `w1:1000` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `queued-placement` / `queued-multi` | `queued-spawn-shared` | `w0:1000` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `queued-placement` / `queued-multi` | `queued-spawn-home-multi` | `w1:500,w2:500` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `rehomed-serve` / `serve-single` | `serve-general` | `w0:8` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+| `rehomed-serve` / `serve-single` | `serve-rehomed-single` | `w1:8` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+| `rehomed-serve` / `serve-multi` | `serve-general` | `w0:8` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+| `rehomed-serve` / `serve-multi` | `serve-rehomed-multi` | `w1:4,w2:4` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+
+### L293.3 Printed timing ranges on `b8d9251`
+
+Ranges are minimum to maximum over the listed records on `b8d9251`; `nsPerOp` is printed as `floor(elapsedNs / requests)` for queued arms and `floor(elapsedNs / (requests * connections))` for serve arms (serve arm total exchanges = `requests * connections = 8000` per record on `b8d9251`). These rows are printed records, not asserted values, and no cross-arm ratio is computed from them.
+
+| Arm | Workload / pair | Records on `b8d9251` | `elapsedNs` range | `nsPerOp` range | Commit |
+| --- | --- | --- | --- | --- | --- |
+| `queued-spawn-shared` | `queued-placement` / `queued-single` | `5` | `5739554`–`6927527` | `5739`–`6927` | `b8d9251` |
+| `queued-spawn-home-single` | `queued-placement` / `queued-single` | `5` | `5363026`–`8553323` | `5363`–`8553` | `b8d9251` |
+| `queued-spawn-shared` | `queued-placement` / `queued-multi` | `5` | `4708670`–`7584408` | `4708`–`7584` | `b8d9251` |
+| `queued-spawn-home-multi` | `queued-placement` / `queued-multi` | `5` | `3252235`–`5993487` | `3252`–`5993` | `b8d9251` |
+| `serve-general` | `rehomed-serve` / `serve-single` | `5` | `161926077`–`166895222` | `20240`–`20861` | `b8d9251` |
+| `serve-rehomed-single` | `rehomed-serve` / `serve-single` | `5` | `771145713`–`1053360320` | `96393`–`131670` | `b8d9251` |
+| `serve-general` | `rehomed-serve` / `serve-multi` | `5` | `155497652`–`168744045` | `19437`–`21093` | `b8d9251` |
+| `serve-rehomed-multi` | `rehomed-serve` / `serve-multi` | `5` | `568943744`–`576914467` | `71117`–`72114` | `b8d9251` |
+
+### L293.4 Decision and limits
+
+**Decision on `b8d9251`:** keep the chosen-worker placement and rehomed serve routes. Placement correctness held in every recorded arm on `b8d9251` (`queued-spawn-shared` on `w0:1000`, `queued-spawn-home-single` on `w1:1000`, `queued-spawn-home-multi` on `w1:500,w2:500`, `serve-general` on `w0:8`, `serve-rehomed-single` on `w1:8`, `serve-rehomed-multi` on `w1:4,w2:4`, each with `bodyTargetWorkerMatches` equal to its total and `bodyTargetTidMatch=1`), and every serve raw exchange on `b8d9251` was recorded as a direct hit (`directHits=16000`, `fallbacks=0` per record, `bytesIn=144000`, `bytesOut=128000`). The printed timing ranges on `b8d9251` are not used to accept or reject the change: no throughput ratio, speedup or threshold claim is made from them, and placement correctness does not imply throughput.
+
+**Limits on `b8d9251`:** local loopback (`127.0.0.1`) same-host traffic only; no cloud worker, no second host, no HTTP codec and no `sc-http-lean` ceiling claim. The timing spans are the driver's declared spans on `b8d9251` (gate release through root settlement for queued arms; `announce` through serving return after draining all bodies for serve arms) and are printed, never asserted; no timing magnitude, cross-arm ratio or threshold is claimed. The documented drift guidance (about ±30%) applies to any comparison, so only paired interleaved arms within one invocation are comparable; records from a different commit are never substituted. `directHits`/`fallbacks` describe this suite's fixed framed request/reply shapes, not universal direct-view qualification. Multi-target counts `w1:500,w2:500` and `w1:4,w2:4` are round-robin accepted-ordinal placement counts, not a fairness claim beyond that rule. The `Carriers.homeWakeCounts` wake observation on the routing surface is a per-worker callback/dispatch count, not a scheduler fairness proof. Re-measurement trigger: if `LeanIn/Runtime/Basic.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Sched/Executor.lean`, the home-lane or owner-poll paths, or `bench/placement.sh`/`bench/placement.lean` change, measure a fresh clean commit and write new `bench/results/placement-<sha>.txt` and `bench/results/campaign-placement-<sha>.md` files; the `b8d9251` files remain as historical records.
+
+## O290: owner-origin settlement, owner-lane fast paths, targeted wake and TLS lane provenance (paired base `260dfda`, head `d86e73c`)
+
+These paired measurements were taken on 2026-12-21 UTC (window
+00:04:10Z–00:04:19Z) on shared host `guanyin` (NixOS 27.05 Axolotl, kernel
+`6.18.68`, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs,
+124.9 GiB RAM, loopback connections, no CPU pinning: `pinning=0-31` in every
+record). The measured base is commit
+`260dfda1988fcfa342b0ff178bab494389675663` (`260dfda`); the measured head is
+commit `d86e73c83fd9153522dad633547e1491fe1edb1c` (`d86e73c`). Both trees were
+built fresh with `nix develop -c lake build perfBench perfWorkloads` (Lean
+4.35.0; 132 jobs each) under `flock /tmp/maren-heavy-build.lock`: the base from
+a clean `git archive 260dfda1988fcfa342b0ff178bab494389675663` tree with no
+`.git` or `.lake`, the head from the worktree. The base extraction was removed
+after capture. Observed 1/5/15-minute load averages were
+`3.49–3.53 / 4.52–4.55 / 4.96–4.97`.
+
+**Method and exact commands.** The parameterized harness is
+`bench/results/owner-origin-paired-harness.sh`; it writes no repository files
+and prints each exact driver command, arm binary, commit, host load before/after,
+the raw `bench|...` line, and derived `paircycle` `nsPerOp` lines. For each
+`(scenario, n)` it runs 4 alternating cycles (cycles 1/3 `base-head`, cycles 2/4
+`head-base`), one invocation per arm per cycle, a 120-second watchdog and a
+recorded retry budget of 1 (none used): 32 bounded invocations total. The driver
+arguments were `perfBench --scenario wake-owner-lane --mode cps --carriers
+<1|8> --waiters 1 --stage full --iterations 1000 --repeat 1 --commit <arm sha>`
+and `perfWorkloads --scenario pinned-serve --mode cps --serve-workers <1|8>
+--serve-connections 2 --serve-refused 1 --iterations 1000 --repeat 1 --commit
+<arm sha>`, invoked directly with the arm tree's `.lake/build/lib` prepended to
+`LD_LIBRARY_PATH`. With `base` a fresh temporary directory outside the
+repository, the build and harness invocations were:
+
+```bash
+base=$(mktemp -d "${TMPDIR:-/tmp}/o290-base-XXXXXX")
+git archive 260dfda1988fcfa342b0ff178bab494389675663 | tar -x -C "$base"
+(cd "$base" && nix develop -c lake build perfBench perfWorkloads)
+(cd "$PWD" && nix develop -c lake build perfBench perfWorkloads)
+bash bench/results/owner-origin-paired-harness.sh perfbench wake-owner-lane cps 1 1000 1 4 \
+  "$base/.lake/build/bin/perfBench" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfBench" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+bash bench/results/owner-origin-paired-harness.sh perfbench wake-owner-lane cps 8 1000 1 4 \
+  "$base/.lake/build/bin/perfBench" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfBench" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+bash bench/results/owner-origin-paired-harness.sh workload pinned-serve cps 1 1000 1 4 \
+  "$base/.lake/build/bin/perfWorkloads" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfWorkloads" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+bash bench/results/owner-origin-paired-harness.sh workload pinned-serve cps 8 1000 1 4 \
+  "$base/.lake/build/bin/perfWorkloads" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfWorkloads" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+```
+
+The build lines and the four harness invocations ran each inside
+`flock /tmp/maren-heavy-build.lock` (one lock shell for the build series, one
+for the measurement series). The exact per-invocation driver command lines with
+absolute paths and the raw records are in
+`bench/results/owner-origin-paired-d86e73c.txt`; provenance, binary hashes and
+the full command record are in
+`bench/results/campaign-owner-origin-d86e73c.md`.
+
+**Observed paired results (ns/op, measured on head
+`d86e73c83fd9153522dad633547e1491fe1edb1c` against base
+`260dfda1988fcfa342b0ff178bab494389675663`, 2026-12-21 UTC):**
+
+| scenario | n | arm | cycle 1 | cycle 2 | cycle 3 | cycle 4 | range (ns/op) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| `wake-owner-lane` | 1 | base `260dfda` | 21,064 | 39,980 | 40,597 | 26,941 | 21,064–40,597 |
+| `wake-owner-lane` | 1 | head `d86e73c` | 29,873 | 36,483 | 22,015 | 22,502 | 22,015–36,483 |
+| `wake-owner-lane` | 8 | base `260dfda` | 46,942 | 56,833 | 37,706 | 64,071 | 37,706–64,071 |
+| `wake-owner-lane` | 8 | head `d86e73c` | 42,698 | 44,503 | 43,217 | 57,166 | 42,698–57,166 |
+| `pinned-serve` | 1 | base `260dfda` | 47,205 | 45,215 | 48,219 | 45,143 | 45,143–48,219 |
+| `pinned-serve` | 1 | head `d86e73c` | 39,813 | 39,784 | 43,017 | 45,014 | 39,784–45,014 |
+| `pinned-serve` | 8 | base `260dfda` | 86,090 | 86,909 | 91,631 | 105,463 | 86,090–105,463 |
+| `pinned-serve` | 8 | head `d86e73c` | 42,218 | 42,434 | 42,128 | 44,833 | 42,128–44,833 |
+
+**Decision.** Keep the owner-origin settlement, owner-lane fast-path,
+targeted-wake and TLS provenance change for the `pinned-serve` rows: head
+`nsPerOp` (measured on `d86e73c83fd9153522dad633547e1491fe1edb1c`) was lower
+than base `260dfda1988fcfa342b0ff178bab494389675663` in all four paired cycles
+at n=1 (`39,784–45,014` vs `45,143–48,219` ns/op) and n=8 (`42,128–44,833` vs
+`86,090–105,463` ns/op). The `wake-owner-lane` rows are **inconclusive**: at n=1
+head was lower in cycles 2–4 and higher in cycle 1; at n=8 head was lower in
+cycles 1, 2 and 4 and higher in cycle 3, and the ranges overlap at both levels.
+No timing threshold, throughput ratio or cross-run comparison is asserted.
+
+**Limits.** These are paired same-session observations only (32 invocations in
+one 00:04:10Z–00:04:19Z window under one host lock); no cross-run ratio is
+computed and no throughput or speedup claim is made. Host `guanyin` was shared
+with other jobs active, no CPU pinning was applied, and the pre-existing
+intermittent ~100 ms poll-timeout outliers can occur in paired scenarios on this
+host (see §19.5). `pinned-serve` has a known intermittent setup failure
+(`Io.Listener.abortAccept: the listener's accept side was not stopped (native
+status 0)`, exit 2) recorded in `bench/results/campaign-88d4b13.md`; it did not
+occur here, no retry was used, and a bounded retry budget of 1 is recorded in
+the raw file headers. Both scenarios are end-to-end (`wake-owner-lane` is a
+Channel owner-lane wake path; `pinned-serve` is loopback serving with two
+connections and one refused probe) and do not isolate per-instruction
+attribution of TLS lane provenance versus owner settlement commits versus
+targeted lane wakes. Four cycles per pair are a short sample.
+
+Exact raw record names: `bench/results/owner-origin-paired-d86e73c.txt`,
+`bench/results/campaign-owner-origin-d86e73c.md`,
+`bench/results/owner-origin-paired-harness.sh`.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method
@@ -6331,7 +6481,93 @@ command overwrites `async-<side>.cg` in its `--out` directory); `records.txt` ho
 parsed records for every shape, including the 8×125 and primary shapes. All scratch files
 remain outside the repository.
 
-## 21. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)
+______________________________________________________________________
+
+## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)
+
+Measured on 2026-12-21 on commit `0a295a9c66317cc1e21aa9dcf69091522dad7075` (`0a295a9`), on a shared
+Linux host: kernel `6.18.68`, CPU platform `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 online logical
+CPUs, observed process CPU list `0-31` (no CPU pinning by the harness), load averages recorded in
+the records spanning one-minute `5.04–5.05`, five-minute `3.60–3.62` and fifteen-minute `3.53–3.54`.
+All 48 `BENCH-RECORD` lines validated, repeat count 3, every invocation exited 0 with empty stderr;
+the observed series wall time was 36.30 s.
+
+### 21.1 Exact command, raw records and sidecar
+
+The single series ran under one global heavy-build lock; the harness itself does not acquire a lock:
+
+```bash
+flock /tmp/maren-heavy-build.lock bash -c 'cd <repo> && nix develop -c bash bench/async-primitives.sh --scenario all --repeat 3 --commit 0a295a9c66317cc1e21aa9dcf69091522dad7075 --out bench/results/async-primitives-0a295a9c66317cc1e21aa9dcf69091522dad7075.txt'
+```
+
+- Raw records: [`bench/results/async-primitives-0a295a9c66317cc1e21aa9dcf69091522dad7075.txt`](../bench/results/async-primitives-0a295a9c66317cc1e21aa9dcf69091522dad7075.txt) — 48 validated `bench|protocol=1|...` lines, `repeat=1..3`, `commit=0a295a9c66317cc1e21aa9dcf69091522dad7075`.
+- Metadata sidecar: [`bench/results/campaign-0a295a9c66317cc1e21aa9dcf69091522dad7075.md`](../bench/results/campaign-0a295a9c66317cc1e21aa9dcf69091522dad7075.md).
+
+The harness `bench/async-primitives.sh` compiles two standalone public-API drivers in a temporary
+directory. `ExistingBench` (`bench/async-primitives/ExistingBench.lean`) is the same source compiled
+against the base archive at `260dfda1988fcfa342b0ff178bab494389675663` and the candidate tree; within
+each scenario, for repeat `r = 1..3`, the base and candidate drivers run in base-then-candidate order
+on odd repeats and candidate-then-base order on even repeats. `NewPrimitivesBench`
+(`bench/async-primitives/NewPrimitivesBench.lean`) is candidate-only; its arms run in listed order on
+odd repeats and reversed order on even repeats, and each record carries the optional `arm=<token>`
+field after `loadAfter`. Each raw line is one invocation sample, so no ratio is taken across different
+repeats or invocations; the same-repeat cand/base (or arm/arm) ratios in the table pair only that
+repeat's two records, and the decision reads medians and ranges across the three repeats.
+
+### 21.2 Paired arms
+
+All values are `nsPerOp`, in repeat order 1–3 (ranges are min–max, medians across the three repeats).
+
+| Arm (N) | Base or arm A | Candidate or arm B | Same-repeat ratio | Decision |
+| --- | --- | --- | --- | --- |
+| `drain-settle` (N=4096) | base `19001 / 18817 / 18883` (range 18817–19001, median 18883) | candidate `6655 / 5670 / 5692` (range 5670–6655, median 5692) | cand/base `0.3502 / 0.3013 / 0.3014` | **Keep** `Std.HashMap` ticket storage: ~3.3× lower median (18883 → 5692 ns/op); expected O(1) settle against the base list scan. No timing assertion in contracts. |
+| `blocking-submit` (N=4096) | base `31019 / 31192 / 31571` (range 31019–31571, median 31192) | candidate `339 / 301 / 271` (range 271–339, median 301) | cand/base `0.0109 / 0.0096 / 0.0086` | **Keep** `Deque` queue: ~100× lower submit span (31192 → 301 ns/op); amortised pop with write-side reversal remains the stated limit. |
+| `wait-finished` / `run-carriers` (N=50, ns/run) | base `1451547 / 1441213 / 1474904` (range 1441213–1474904, median 1451547) | candidate `600277 / 639080 / 666681` (range 600277–666681, median 639080) | cand/base `0.4135 / 0.4434 / 0.4520` | **Keep** condition-variable waits (`waitFinished`, carrier wait and drain waits). Executor objects, gates and off-thread wakers are pre-created outside the timed span; the timed `runCarriers` calls still include per-run carrier startup/stop/join and the wait path, and the residual 1 ms native-drive cadence remains only in `Io.CarrierLoop.beginStopAndDrainRehomeDeliveries`. |
+| `take-empty` (N=500000) | base `344 / 346 / 344` (range 344–346, median 344) | candidate `254 / 253 / 249` (range 249–254, median 253) | cand/base `0.7384 / 0.7312 / 0.7238` | **Keep** the allocation trim; `take-empty` is a noisy microbenchmark with a host-noise limit, and no separate claim is made from it. |
+| `slot-lifecycle` (N=100000) | `slot` arm `387 / 389 / 392` (range 387–392, median 389) | `join` arm `414 / 418 / 411` (range 411–418, median 414) | slot/join median ≈ `0.94` (~6% lower `slot` arm) | **Keep** the reusable `Task.Slot` primitive; no claim beyond lower allocation than `Join`. |
+| `inline-spawn` (N=10000) | `inline` arm `336 / 299 / 279` (range 279–336, median 299) | `spawn-await` arm `3472 / 3217 / 3176` (range 3176–3472, median 3217) | median ≈ `10.8×` lower for `inline` | **Keep** `startInline`/`startInlineWithCancel`; limits: the synchronous path allocates the internal state cell, `startInline` allocates a fresh token, the deferred path uses the standard `Join`/handle, and the custom-`Task.Async` callback contract applies. |
+| `blocking-direct` (N=1000) | `direct` arm `10621 / 8141 / 10850` (range 8141–10850, median 10621) | `spawn` arm `12622 / 19846 / 11554` (range 11554–19846, median 12622) | median ≈ `1.19×`, noisy | **Keep** the direct API for its no-`Promise`/no-`Task`/no-`Join`/no-stop/no-`Hooks` path; no hard speed claim. |
+| `stream-mailbox` (N=20000) | `mailbox` arm `1351 / 1263 / 1259` (range 1259–1351, median 1263) | `mpsc` arm `379 / 419 / 403` (range 379–419, median 403) | mailbox/mpsc median ≈ `3.1×` raw `Mpsc` lower-bound baseline | **Keep** the bounded primitive for avoiding a per-job `Channel`+`Task` with owner wake/batch/tickets; per-submit `Slot`+ticket allocation remains, and no throughput win over raw `Mpsc` is claimed. |
+
+### 21.3 Decisions, omissions and limits
+
+- This campaign and the new primitives make **no general scheduler/progress proof claim** and
+  **no integrated serve-route claim**. The records are synthetic, use no live clock, and measure
+  the bounded arms above; they do not prove fairness, progress, or a serving-route speedup.
+- **AwaitSlot throughput is omitted**: AP2 and AP3 cover the await slot's lifecycle, owner-lane
+  behavior and cancellation; there is no throughput claim for `AwaitSlot`.
+- The base/candidate comparison is same-commit interleaved across repeats 1–3 (order alternated);
+  the candidate-only arms alternate arm order across repeats 1–3. Each record is one invocation
+  sample; no cross-invocation ratio is taken.
+- **Limits of the campaign:** the harness does not pin CPUs (`pinning=0-31` is the process CPU list
+  reported from `/proc/self/status`); the host was shared with load around 5; `take-empty` is a
+  noisy allocation/poll microbenchmark carrying the host-noise limit; `blocking-direct` is noisy
+  and carries no hard speed claim; `stream-mailbox`'s `mpsc` arm is the raw ring's honest
+  lower-bound baseline; for `wait-finished`, executor objects, gates and off-thread wakers are
+  pre-created outside the timed span, while the timed `runCarriers` calls still include per-run
+  carrier startup/stop/join and the wait path; and the residual 1 ms native-drive cadence remains
+  only in `Io.CarrierLoop.beginStopAndDrainRehomeDeliveries`.
+- **Wait and concurrency limits:** stopping-drain driver waits in `blockOnWith`/`blockOnIo`/
+  `blockOnCarrierLoop`/`blockOnPinnedCarrierLoop` use bounded native idle-wait polling via the
+  existing `Io.driveOnce`/`CarrierLoop.driveOnce` optional `idleWaitMs := some 5` (a 5 ms cap);
+  `Executor.drainAfterStop` remains the owner-poll condvar exception; the residual 1 ms native-drive
+  cadence remains only in `Io.CarrierLoop.beginStopAndDrainRehomeDeliveries`. `AwaitSlot` cleanup is
+  generation-scoped, and the StreamMailbox `accepted-vs-cancel` concurrent interleaving remains a
+  public-API race not deterministically forced by AP8 (AP8 covers deterministic settlement only:
+  queued/in-flight cancellation, parked pre-admission cancellation and completion/cancel orders).
+- **Evaluated/rejected/deferred:** reusing `Task.Cancel` or mutating `Task.Ctx` across awaits is
+  rejected as unsafe; `PinnedConn` integration of `AwaitSlot` is rejected/deferred (the `OwnerStop`
+  stop-hook list append and fresh `Ctx`/`Cancel` semantics remain); owner-lane event batching is
+  evaluated and deferred (existing event batching is unchanged); cross-call TLS `gettid` caching is
+  deferred (TLS lane binding is not changed); existing `spawnShared`, `Async.spawn`,
+  `spawnBlockingE`, `ParkedLane.Home` and `Task.Sync.Channel` are unchanged; the new primitives are
+  not wired into routes. No new `docs/decisions.md` Dxx entry is added (D40 remains last).
+- **Re-measurement trigger:** re-run `bench/async-primitives.sh` under the global lock when any
+  changed wait path, `Drain`/`BlockingPool` storage, `Task.Slot`/`AwaitSlot`/`InlineStart`/
+  `StreamMailbox`, or the harness changes; corrections are recorded as withdrawn with the
+  superseding commit and reason.
+
+## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)
 
 This section records the parked/pending wake handshake, event-ready loop iteration and
 write-request allocation measurements on head
@@ -6343,10 +6579,10 @@ online logical CPUs, `pinning=none`). The raw record is
 `5c4a298187e45b866da1859cf1528ec594ba1fc37b87fbb383218b58aa9694c5`); the sidecar is
 `bench/results/campaign-wake-handshake-02b4c9c.md`; the harness and C instrument are
 `bench/wake-handshake.sh` and `bench/wake-handshake.c`. Sections §1–§17, §18, §19 (including
-§19.5), §20 and A255 are unchanged: no earlier number is withdrawn, each remains the record
-of its own revisions, and §21 does not retroactively compare against them.
+§19.5), §20, L293, O290, A255 and §21 are unchanged: no earlier number is withdrawn, each
+remains the record of its own revisions, and §22 does not retroactively compare against them.
 
-### 21.1 Provenance, commands and method
+### 22.1 Provenance, commands and method
 
 - **Commits:** base `0ced2e6e601d4b009b0e5b911046fd41a4766158`; measured head
   `02b4c9c008740127b728c2d9f0e96c7bd8543707`. The header is stamped
@@ -6455,7 +6691,7 @@ Shapes and limits:
 - **WH7:** `nix develop -c bash tests/wake-handshake-write-contract.sh WH7` over the
   existing deterministic copy-cost fixture `tests/wake-handshake-write-contract.md`.
 
-### 21.2 Deterministic observer counts
+### 22.2 Deterministic observer counts
 
 Both sides ran under load `2.43/2.98/3.03` before and after. These are deterministic
 single-run observer counts and the primary evidence.
@@ -6478,7 +6714,7 @@ Limits of these counts: each side runs once; only link-wrapped symbol calls are 
 `__memcpy_chk` wrapper is recorded as `memcpy`; no timing relation or threshold is asserted.
 **Decision:** keep; these deterministic counts are the primary evidence.
 
-### 21.3 Paired queued-apply latency
+### 22.3 Paired queued-apply latency
 
 Per-cycle values in nanoseconds (same-session pairs; cycles 1, 3, 5 order `base-head`,
 cycles 2, 4, 6 order `head-base`). Host load across the 12 arms was
@@ -6498,11 +6734,11 @@ Six-cycle observed ranges (base `0ced2e6` / head `02b4c9c`): p50
 `100119213–100134451` / `641–851`; min `100019182–100082693` / `400–420`; samples over
 50 ms total `600` / `0`. These are paired observed readings, not a threshold or a general
 latency guarantee; the shape isolates the event-ready return with the measured call's own
-queue empty and the recorded event produced by the setup apply, as stated in 21.1.
+queue empty and the recorded event produced by the setup apply, as stated in 22.1.
 **Decision:** keep the event-ready return, with the deterministic counts as primary evidence;
 the paired readings claim no threshold and no guaranteed speedup.
 
-### 21.4 Paired echo throughput
+### 22.4 Paired echo throughput
 
 Six paired fresh-server cycles per shape; `headOverBase` is same-cycle head/base rps in
 cycle order 1–6; median of six is the average of the third and fourth sorted values. Load
@@ -6527,7 +6763,7 @@ outliers (`0.5118` `w2-c8` cycle 1, `0.7003` `w8-c8` cycle 1) and high outliers 
 host the paired throughput is **inconclusive; no throughput claim** and no timing threshold
 is asserted.
 
-### 21.5 Why the parked/pending handshake and event-ready return avoid the §19.5 failure
+### 22.5 Why the parked/pending handshake and event-ready return avoid the §19.5 failure
 
 §19.5 records an intermediate experiment that skipped owner-thread `uv_async_send` while
 the loop still entered `UV_RUN_ONCE` with queued work: a recorded event had no wake and
@@ -6555,8 +6791,8 @@ halves of that failure under one lock:
   unconditionally; base `push_submit`
   (`0ced2e6:c/netuv.c:3942-3982`) and `np_uv_ctx_writev_t`
   (`0ced2e6:c/netuv.c:6443-6498`) always called `uv_async_send`. The paired wake/mode
-  counts in 21.2 show the new parked-only send (owner unparked: 1 → 0) and the event-ready
-  mode (ONCE/NOWAIT: 1/0 → 0/1), and the paired queued-apply readings in 21.3 show the
+  counts in 22.2 show the new parked-only send (owner unparked: 1 → 0) and the event-ready
+  mode (ONCE/NOWAIT: 1/0 → 0/1), and the paired queued-apply readings in 22.3 show the
   observed consequence under the 100 ms cap.
 - The Lean side keeps the owner-loop elision aligned with that handshake:
   `Conn.deliverOn` calls `ConnImpl.wakeForeignOwnerLoop`, which skips `npUvCtxWheelWake`
@@ -6567,9 +6803,9 @@ halves of that failure under one lock:
   (`LeanIn/Runtime/Io.lean:3163-3169`).
 
 §19.5 stays historical as the record of its own revisions; no number there is withdrawn
-and §21 does not retroactively compare against it.
+and §22 does not retroactively compare against it.
 
-### 21.6 Borrowed-write copy cost (WH7)
+### 22.6 Borrowed-write copy cost (WH7)
 
 `tests/wake-handshake-write-contract.sh WH7` is the deterministic copy-cost instrument
 (pass-through link-wrapped `malloc`, `realloc`, `calloc`, `memcpy`, `__memcpy_chk`
@@ -6596,10 +6832,10 @@ block at submission so the caller's chunk array and payloads may go away or be o
 immediately; borrowing would hold Lean storage across an asynchronous libuv completion
 against a shim whose callbacks never enter Lean, which needs a marking-root/pinning and
 deferred-release protocol. Reopen the evaluation only if such a facility is introduced.
-The raw record contains no WH7 lines (see 21.7); the committed WH7 record is
+The raw record contains no WH7 lines (see 22.7); the committed WH7 record is
 `tests/wake-handshake-write-contract.md`.
 
-### 21.7 Decision, limits and raw-record index
+### 22.7 Decision, limits and raw-record index
 
 **Decision:** keep the five changes measured here — the parked/pending wake handshake with
 event-ready loop return; owner-thread/default-context `uv_async_send` elision; `Conn.deliverOn`
@@ -6625,6 +6861,6 @@ output went to external scratch, and the committed WH7 record remains
 `5c4a298187e45b866da1859cf1528ec594ba1fc37b87fbb383218b58aa9694c5`),
 `bench/results/campaign-wake-handshake-02b4c9c.md` (sidecar),
 `bench/wake-handshake.sh` (harness), `bench/wake-handshake.c` (C instrument),
-`bench/echo-client.rs` (compiled client), and §21 above. External scratch (not committed):
+`bench/echo-client.rs` (compiled client), and §22 above. External scratch (not committed):
 base/head archives, build logs, driver binaries, server logs, `measure.stderr` and
 `wh7.log`.

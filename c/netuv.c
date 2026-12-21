@@ -8393,3 +8393,63 @@ LEAN_EXPORT lean_object *np_uv_udp_recv_result(uint64_t handle, uint32_t id, uin
   free(payload);
   CTX_RETURN(lean_io_result_mk_ok(arr));
 }
+
+/* **The calling thread's runtime lane binding.** The scheduler's owner checks consult this binding, which names
+   the executor instance and normalized worker index whose lane the calling thread is running. It lives in a
+   trivial thread-local slot beside a presence flag: a thread reads or writes only its own binding, so no lock,
+   allocation or OS thread id is involved, and a thread that exits leaves no binding behind. The instance and
+   index are stored as 64-bit words; the runtime's executor serials and worker counts stay far below that bound,
+   while a Lean `Nat` above it is compared through its low 64 bits. */
+static _Thread_local uint64_t thread_lane_inst = 0;
+static _Thread_local uint64_t thread_lane_index = 0;
+static _Thread_local uint8_t thread_lane_bound = 0;
+
+/* Bind the calling thread to lane `(inst, index)`. */
+LEAN_EXPORT lean_object *np_lane_set(uint64_t inst, uint64_t index) {
+  thread_lane_inst = inst;
+  thread_lane_index = index;
+  thread_lane_bound = 1;
+  return lean_box(0);
+}
+
+/* Remove the calling thread's lane binding. */
+LEAN_EXPORT lean_object *np_lane_clear(void) {
+  thread_lane_inst = 0;
+  thread_lane_index = 0;
+  thread_lane_bound = 0;
+  return lean_box(0);
+}
+
+/* Whether the calling thread is bound to a lane. */
+LEAN_EXPORT uint8_t np_lane_bound(void) {
+  return thread_lane_bound;
+}
+
+/* The bound executor instance, valid only while `np_lane_bound` is nonzero. */
+LEAN_EXPORT uint64_t np_lane_inst(void) {
+  return thread_lane_inst;
+}
+
+/* The bound normalized worker index, valid only while `np_lane_bound` is nonzero. */
+LEAN_EXPORT uint64_t np_lane_index(void) {
+  return thread_lane_index;
+}
+
+/* Whether the calling thread is bound to exactly `(inst, index)`. */
+LEAN_EXPORT uint8_t np_lane_is(uint64_t inst, uint64_t index) {
+  return (thread_lane_bound && thread_lane_inst == inst && thread_lane_index == index) ? 1u : 0u;
+}
+
+/* Whether the calling thread is bound to `inst`, on any worker. */
+LEAN_EXPORT uint8_t np_lane_is_instance(uint64_t inst) {
+  return (thread_lane_bound && thread_lane_inst == inst) ? 1u : 0u;
+}
+
+/* Classify the calling thread's binding against `(inst, index)`: 0 unbound, 1 another executor, 2 another
+   worker of `inst`, 3 exactly `(inst, index)`. */
+LEAN_EXPORT uint8_t np_lane_classify(uint64_t inst, uint64_t index) {
+  if (!thread_lane_bound) return 0u;
+  if (thread_lane_inst != inst) return 1u;
+  if (thread_lane_index != index) return 2u;
+  return 3u;
+}

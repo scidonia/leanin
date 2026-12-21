@@ -222,6 +222,55 @@ readonly -a merged_collector_paths=(
   bench/wake-handshake.sh
   bench/results/wake-handshake-02b4c9c.txt
   bench/results/campaign-wake-handshake-02b4c9c.md
+  LeanIn.lean
+  LeanIn/Runtime/AwaitSlot.lean
+  LeanIn/Runtime/Basic.lean
+  LeanIn/Runtime/Blocking.lean
+  LeanIn/Runtime/Driver.lean
+  LeanIn/Runtime/InlineStart.lean
+  LeanIn/Runtime/Scope.lean
+  LeanIn/Runtime/StreamMailbox.lean
+  LeanIn/Sched/LaneProvenance.lean
+  LeanIn/Sched/PoolStep.lean
+  LeanIn/Task/Slot.lean
+  bench/async-primitives.sh
+  bench/async-primitives/ExistingBench.lean
+  bench/async-primitives/NewPrimitivesBench.lean
+  bench/placement.lean
+  bench/placement.sh
+  bench/results/async-primitives-0a295a9c66317cc1e21aa9dcf69091522dad7075.txt
+  bench/results/campaign-0a295a9c66317cc1e21aa9dcf69091522dad7075.md
+  bench/results/campaign-owner-origin-d86e73c.md
+  bench/results/campaign-placement-b8d9251.md
+  bench/results/owner-origin-paired-d86e73c.txt
+  bench/results/owner-origin-paired-harness.sh
+  bench/results/placement-b8d9251.txt
+  docs/design/21-async-executor-primitives.md
+  docs/pinned-conn.md
+  tests/async-primitives-doc-contract.md
+  tests/async-primitives-doc-contract.sh
+  tests/async-wait-contract.md
+  tests/async-wait-contract.sh
+  tests/await-slot-contract.lean
+  tests/await-slot-contract.md
+  tests/await-slot-contract.sh
+  tests/chosen-worker-placement-contract.md
+  tests/chosen-worker-placement-contract.sh
+  tests/direct-blocking-contract.lean
+  tests/direct-blocking-contract.md
+  tests/direct-blocking-contract.sh
+  tests/echo-allocation-contract.md
+  tests/echo-allocation-contract.sh
+  tests/inline-start-contract.lean
+  tests/inline-start-contract.md
+  tests/inline-start-contract.sh
+  tests/owner-origin-commit-contract.md
+  tests/owner-origin-commit-contract.sh
+  tests/rehomed-serve-contract.md
+  tests/rehomed-serve-contract.sh
+  tests/stream-mailbox-contract.lean
+  tests/stream-mailbox-contract.md
+  tests/stream-mailbox-contract.sh
 )
 
 scenario="${1:-}"
@@ -3165,7 +3214,7 @@ run_el8() {
   foreign_paths_filter "$work/owned.paths" "$work/owned.filtered"
   [ ! -s "$work/owned.filtered" ] ||
     setup_error "EL8 foreign-path filter rejected an owned path"
-  local foreign_rel="LeanIn/Runtime/Driver.lean"
+  local foreign_rel="LeanIn/Runtime/ForeignPathControl.lean"
   printf '%s\n' "$foreign_rel" >>"$work/owned.paths"
   foreign_paths_filter "$work/owned.paths" "$work/owned.filtered"
   [ "$(cat "$work/owned.filtered" 2>/dev/null || true)" = "$foreign_rel" ] ||
