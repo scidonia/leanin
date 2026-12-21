@@ -1933,7 +1933,7 @@ The pre-existing `ctl*` control anchors were evaluated and passed before that re
 failed; no build command was run. The same selector exits `0` on the implemented tree with the single validated
 record line all fields `1`.
 
-### OWN11 — reader-facing documentation selector (final eager fast-path, README/AGENTS/Net doc comments and P295)
+### OWN11 — reader-facing documentation selector (final eager fast-path, README/AGENTS/Net doc comments, P295 and P297)
 
 **Actor.** A reader or consumer of the final documentation and source doc-comments: the repository's
 documentation pages, `AGENTS.md`, `README.md`, the `LeanIn/Runtime/Net.lean` public send doc-comments and the
@@ -1968,17 +1968,7 @@ the README group asserts the command range/index row with `OWN8`/`OWN9`/`OWN10`/
 single/vector fast-path summary; the Net.lean group asserts both borrowed `uv_try_write`/`uv_try_writev`
 no-copy limits, `no per-send stop registration/mutex/wake`, the `(WH7 unchanged)` fallback, `no general
 zero-copy or async-borrow promise`, the old stale phrase absent with a `def sendOnDeliverRoute` affirmative
-control and line count `8510`; and the P295 group asserts the exact heading once, the top-level order
-`## P280:` < `## P292:` < `## O290:` < `## P295:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last
-top-level heading, numbered headings `## 1.`..`## 22.` in order, the measured commit
-`02a6d90b0e4389238d728316c33d6890be3d507b`, base `494592a7937e45527a676d200f78b5e298e671c5`, provenance
-window `15:07:00Z–15:18:36Z`, load span `0.86–1.95`, clean-archive provenance, both callgrind and measure
-spellings, raw totals/slopes, P295.3 campaign variance and deterministic symbols with the bounded paired raw
-pthread `pthread_mutex_lock@@GLIBC_2.2.5`/`pthread_mutex_unlock@@GLIBC_2.2.5` setup-floor band and zero
-fast-export arcs, fallback-control positive
-increments, the wall-inconclusive text, `**Decision:** keep the owner-lane eager send fast path`, the P292
-supersession and retained P292 heading/commit/decision, the comment-only proof phrases, and the P295 limits and
-no-threshold statements. A missing required file, malformed record or failed self-control is a setup error
+control and line count `8510`; and the P295/P297 group asserts the exact P295 and P297 headings once each, the top-level order `## P280:` < `## P292:` < `## O290:` < `## P295:` < `## P297:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last top-level heading, numbered headings `## 1.`..`## 22.` in order, the measured commits `2ecbab4af5491b26519e597522b139350da65455` and `1141cf43eb44188f6f35176e4cd71dced090b129`, P297 provenance/date/host/load/commands/scratch, the P297 callgrind Ir table including `| recv-fast | 0/1000 | head `2ecbab4` | 171,331,824 | 195,707,581 | 24,375.757 |`, the P297 symbol increments and probe records, the base red observation `pinned-owner-lane-contract: OWN12 assertion failed: OWN12 eager probe recv-fast ownerReadCalls (value 0, want 1)`, the remaining locks/registry/H1P/#298/metered-executor/no-lossless-cancelable-receive/no-threshold limits, and `**Decision:** keep the owner-lane eager pinned receive fast path on the deterministic callgrind/lock/registry evidence and OWN12 contracts; no public API/signature/semantic change is made, no wall time was measured, and no throughput claim is made.`, plus the pinned `docs/pinned-conn.md` owner-lane direct raw receive fast-path subsection literals (`## The owner-lane direct raw receive fast path`, the `Io.recvRaw`/`fastControlledRecv -> Io.recvWithdrawable` path, fallback/ticket voices, remaining locks/direct-gate/drain, H1P stop/Leaf.watchCancel/Task.Cancel.new residuals and #298 routing, no-lossless/no-recall/original-data-loss limit and no-public-API/no-threshold/no-speedup statement). It also asserts the updated AGENTS range `OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12`, the receive-fast-path summary and the `OWN12` pin, and the updated README command/table ranges and receive-fast-path summaries, while all existing P295/P292/Net/AGENTS/README anchors and the `OWN8` range/controls remain intact. A missing required file, malformed record or failed self-control is a setup error
 (exit 2); any claim/order/absence mismatch is the scenario's own assertion failure (exit 1) naming the key and
 literal. The selector prints one `record:pinnedOwnerLane|case=OWN11|...|done=1` line on success.
 
@@ -1991,10 +1981,12 @@ scratch:
 - the strict record-loader self-test: a valid synthetic all-1 record is accepted, while a missing record file,
   empty record, repeated record, extra line, wrong prefix, wrong case id, missing/repeated/extra/out-of-order
   key, empty member, non-bit values, `done=0` and missing `done` each exit 2;
-- the PERFORMANCE order self-control: a valid synthetic file with `## 1.`..`## 22.`, `P280` < `P292` < `O290` <
-  `P295` < `A255` < exact `## 21.` < exact `## 22.` last and one exact P295 heading is accepted, while
-  mutations moving P295 after A255, A255 after `## 21.`, `## 22.` before `## 21.`, adding a heading after
-  `## 22.`, duplicating the P295 heading, and swapping numbered headings are each rejected with exit 1;
+- the PERFORMANCE order self-control: a valid synthetic file with `## 1.`..`## 22.`,
+  `P280` < `P292` < `O290` < `P295` < `P297` < `A255` < exact `## 21.` < exact `## 22.`
+  last and one exact P295 and one exact P297 heading is accepted, while mutations
+  moving P295 after A255, P297 after A255, A255 after `## 21.`, `## 22.` before
+  `## 21.`, adding a heading after `## 22.`, duplicating the P295 or P297 heading,
+  and swapping numbered headings are each rejected with exit 1;
 - the literal checker: two required phrases are accepted and a removed phrase is rejected with exit 1;
 - the stale-absence control: the old phrase absent with its affirmative control present is accepted and the
   injected old phrase is rejected with exit 1;
@@ -2016,18 +2008,24 @@ The exact keys in order are `ctlIfaceDirectSendsHeading`, `ctlPconnDirectSendsHe
 `ifaceEagerHeading`, `ifaceEagerGate`, `ifaceEagerNoPerSend`, `ifaceEagerBorrowFallbackLimit`,
 `ifaceEagerOwnRefs`, `ifaceStaleAbsent`, `pconnEagerHeading`, `pconnEagerGate`, `pconnEagerNoPerSend`,
 `pconnEagerBorrowFallbackBullet`, `pconnEagerBorrowFallbackLimit`, `pconnEagerFailureVoice`, `pconnStaleAbsent`,
-`asyncEagerHeading`, `asyncEagerGate`, `asyncEagerNoPerSend`, `asyncEagerBorrowFallbackLimit`,
-`asyncEagerOwnRefs`, `asyncStaleAbsent`, `specEagerHeading`, `specEagerGate`, `specEagerNoPerSend`,
-`specEagerLimits`, `specEagerOwnRefs`, `specStaleAbsent`, `design06EagerHeading`, `design06EagerGate`,
-`design06EagerNoPerSend`, `design06EagerBorrowFallbackLimit`, `agentsOwnRange`, `agentsOwn11Detector`,
-`agentsEagerSummary`, `agentsOwn9Pin`, `agentsOwn10Pin`, `agentsOwn11Pin`, `readmeOwnRange`,
-`readmeEagerSummary`, `readmeIndexOwnRange`, `readmeIndexEagerSummary`, `netSendLimitBorrowed`,
-`netSendAllLimitBorrowed`, `netEagerNoPerSend`, `netFallbackWh7`, `netNoZeroCopyAsyncBorrow`, `netStaleAbsent`,
-`netLineCount`, `perfP295Heading`, `perfP295HeadingUnique`, `perfP295Order`, `perfNumberedOrder`,
-`perfA255BeforeSec21`, `perfSec22Last`, `perfP295MeasuredCommit`, `perfP295BaseCommit`, `perfP295Provenance`,
-`perfP295Slopes`, `perfP295Symbols`, `perfP295FallbackControl`, `perfP295WallInconclusive`,
-`perfP295DecisionKeep`, `perfP295P292Historical`, `perfP295CommentOnlyProof`, `perfP295NoThreshold`,
-`perfP295Limits`, `perfP292Retained` and final `done=1`.
+`pconnRecvEagerHeading`, `pconnRecvEagerPath`, `pconnRecvEagerFallback`, `pconnRecvEagerRemaining`,
+`pconnRecvEagerH1P`, `pconnRecvEagerLimit`, `pconnRecvEagerNoApiChange`, `asyncEagerHeading`, `asyncEagerGate`,
+`asyncEagerNoPerSend`, `asyncEagerBorrowFallbackLimit`, `asyncEagerOwnRefs`, `asyncStaleAbsent`,
+`specEagerHeading`, `specEagerGate`, `specEagerNoPerSend`, `specEagerLimits`, `specEagerOwnRefs`,
+`specStaleAbsent`, `design06EagerHeading`, `design06EagerGate`, `design06EagerNoPerSend`,
+`design06EagerBorrowFallbackLimit`, `agentsOwnRange`, `agentsOwn11Detector`, `agentsEagerSummary`,
+`agentsOwn9Pin`, `agentsOwn10Pin`, `agentsOwn11Pin`, `agentsOwn12Pin`, `agentsRecvEagerSummary`,
+`readmeOwnRange`, `readmeEagerSummary`, `readmeRecvEagerSummary`, `readmeIndexOwnRange`,
+`readmeIndexEagerSummary`, `readmeIndexRecvEagerSummary`, `netSendLimitBorrowed`, `netSendAllLimitBorrowed`,
+`netEagerNoPerSend`, `netFallbackWh7`, `netNoZeroCopyAsyncBorrow`, `netStaleAbsent`, `netLineCount`,
+`perfP295Heading`, `perfP295HeadingUnique`, `perfP295Order`, `perfNumberedOrder`, `perfA255BeforeSec21`,
+`perfSec22Last`, `perfP295MeasuredCommit`, `perfP295BaseCommit`, `perfP295Provenance`, `perfP295Slopes`,
+`perfP295Symbols`, `perfP295FallbackControl`, `perfP295WallInconclusive`, `perfP295DecisionKeep`,
+`perfP295P292Historical`, `perfP295CommentOnlyProof`, `perfP295NoThreshold`, `perfP295Limits`,
+`perfP292Retained`, `perfP297MeasuredCommit`, `perfP297BaseCommit`, `perfP297Provenance`, `perfP297Slopes`,
+`perfP297Symbols`, `perfP297BaseRed`, `perfP297Probes`, `perfP297RemainingLocks`, `perfP297H1PResiduals`,
+`perfP297Metered`, `perfP297NoLossless`, `perfP297DecisionKeep`, `perfP297NoThreshold`, `perfP297Limits`
+and final `done=1`.
 
 **Reachability / Base observation.** `red` at the pre-docs nominated base
 `02a6d90b0e4389238d728316c33d6890be3d507b` with the updated `tests/pinned-owner-lane-contract.{md,sh}` copied

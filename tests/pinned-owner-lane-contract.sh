@@ -592,6 +592,7 @@ if [ "$scenario" = "OWN11" ]; then
   }
 
   readonly OWN11_P295_HEADING='## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)'
+  readonly OWN11_P297_HEADING='## P297: owner-lane eager pinned receive fast path (measured on 2ecbab4 against 1141cf43)'
   readonly OWN11_SEC21='## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)'
   readonly OWN11_SEC22='## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)'
 
@@ -603,18 +604,25 @@ if [ "$scenario" = "OWN11" ]; then
     ifaceStaleAbsent
     pconnEagerHeading pconnEagerGate pconnEagerNoPerSend pconnEagerBorrowFallbackBullet
     pconnEagerBorrowFallbackLimit pconnEagerFailureVoice pconnStaleAbsent
+    pconnRecvEagerHeading pconnRecvEagerPath pconnRecvEagerFallback pconnRecvEagerRemaining pconnRecvEagerH1P
+    pconnRecvEagerLimit pconnRecvEagerNoApiChange
     asyncEagerHeading asyncEagerGate asyncEagerNoPerSend asyncEagerBorrowFallbackLimit asyncEagerOwnRefs
     asyncStaleAbsent
     specEagerHeading specEagerGate specEagerNoPerSend specEagerLimits specEagerOwnRefs specStaleAbsent
     design06EagerHeading design06EagerGate design06EagerNoPerSend design06EagerBorrowFallbackLimit
     agentsOwnRange agentsOwn11Detector agentsEagerSummary agentsOwn9Pin agentsOwn10Pin agentsOwn11Pin
-    readmeOwnRange readmeEagerSummary readmeIndexOwnRange readmeIndexEagerSummary
+    agentsOwn12Pin agentsRecvEagerSummary
+    readmeOwnRange readmeEagerSummary readmeRecvEagerSummary readmeIndexOwnRange readmeIndexEagerSummary
+    readmeIndexRecvEagerSummary
     netSendLimitBorrowed netSendAllLimitBorrowed netEagerNoPerSend netFallbackWh7 netNoZeroCopyAsyncBorrow
     netStaleAbsent netLineCount
     perfP295Heading perfP295HeadingUnique perfP295Order perfNumberedOrder perfA255BeforeSec21 perfSec22Last
     perfP295MeasuredCommit perfP295BaseCommit perfP295Provenance perfP295Slopes perfP295Symbols
     perfP295FallbackControl perfP295WallInconclusive perfP295DecisionKeep perfP295P292Historical
     perfP295CommentOnlyProof perfP295NoThreshold perfP295Limits perfP292Retained
+    perfP297MeasuredCommit perfP297BaseCommit perfP297Provenance perfP297Slopes perfP297Symbols
+    perfP297BaseRed perfP297Probes perfP297RemainingLocks perfP297H1PResiduals perfP297Metered
+    perfP297NoLossless perfP297DecisionKeep perfP297NoThreshold perfP297Limits
   )
 
   own11_tmp=""
@@ -739,6 +747,7 @@ if [ "$scenario" = "OWN11" ]; then
     awk -v sec21str="$OWN11_SEC21" -v sec22str="$OWN11_SEC22" '
       BEGIN {
         fence = 0; n = 0; p280 = 0; p292 = 0; o290 = 0; p295 = 0; p295n = 0
+        p297 = 0; p297n = 0
         a255 = 0; sec21 = 0; sec22 = 0; last = ""
       }
       /^```/ { fence = !fence; next }
@@ -749,15 +758,16 @@ if [ "$scenario" = "OWN11" ]; then
         if (substr($0, 1, 8) == "## P292:") p292 = n
         if (substr($0, 1, 8) == "## O290:") o290 = n
         if (substr($0, 1, 8) == "## P295:") { p295 = n; p295n++ }
+        if (substr($0, 1, 8) == "## P297:") { p297 = n; p297n++ }
         if (substr($0, 1, 8) == "## A255:") a255 = n
         if ($0 == sec21str) sec21 = n
         if ($0 == sec22str) sec22 = n
         last = $0
       }
       END {
-        ok = (p280 > 0 && p292 > 0 && o290 > 0 && p295 > 0 && a255 > 0 && sec21 > 0 && sec22 > 0)
-        ok = ok && p280 < p292 && p292 < o290 && o290 < p295 && p295 < a255 && a255 < sec21 && sec21 < sec22
-        ok = ok && p295n == 1 && last == sec22str
+        ok = (p280 > 0 && p292 > 0 && o290 > 0 && p295 > 0 && p297 > 0 && a255 > 0 && sec21 > 0 && sec22 > 0)
+        ok = ok && p280 < p292 && p292 < o290 && o290 < p295 && p295 < p297 && p297 < a255 && a255 < sec21 && sec21 < sec22
+        ok = ok && p295n == 1 && p297n == 1 && last == sec22str
         exit ok ? 0 : 1
       }
     ' "$file"
@@ -869,6 +879,7 @@ if [ "$scenario" = "OWN11" ]; then
       printf '%s\n' '## P292: synthetic heading'
       printf '%s\n' '## O290: synthetic heading'
       printf '%s\n' "$OWN11_P295_HEADING"
+      printf '%s\n' "$OWN11_P297_HEADING"
       printf '%s\n' '## A255: synthetic heading'
       printf '%s\n' "$OWN11_SEC21"
       printf '%s\n' "$OWN11_SEC22"
@@ -879,7 +890,8 @@ if [ "$scenario" = "OWN11" ]; then
         own11_check_field "$1" numbered "numbered headings 1..22 in order" &&
         own11_check_field "$1" a255sec21 "A255 before exact §21" &&
         own11_check_field "$1" sec22last "exact §22 is last top-level heading" &&
-        own11_check_field "$1" count1 "$OWN11_P295_HEADING"
+        own11_check_field "$1" count1 "$OWN11_P295_HEADING" &&
+        own11_check_field "$1" count1 "$OWN11_P297_HEADING"
     }
 
     own11_perf_ok "$perf"
@@ -897,6 +909,19 @@ if [ "$scenario" = "OWN11" ]; then
       own11_setup_error "cannot write the P295-after-A255 mutation"
     own11_perf_ok "$dir/perf_p295_after_a255"
     own11_expect_rc "P295 after A255 mutation rejected" 1 "$?"
+
+    awk -v p="$OWN11_P297_HEADING" -v a='## A255: synthetic heading' '
+      { lines[NR] = $0; if ($0 == p) pidx = NR; if ($0 == a) aidx = NR }
+      END {
+        for (i = 1; i <= NR; i++) {
+          if (i == pidx) { print lines[aidx]; print lines[pidx] }
+          else if (i == aidx) continue
+          else print lines[i]
+        }
+      }' "$perf" >"$dir/perf_p297_after_a255" ||
+      own11_setup_error "cannot write the P297-after-A255 mutation"
+    own11_perf_ok "$dir/perf_p297_after_a255"
+    own11_expect_rc "P297 after A255 mutation rejected" 1 "$?"
 
     own11_swap_lines "$perf" "$dir/perf_a255_after_sec21" '## A255: synthetic heading' "$OWN11_SEC21"
     own11_perf_ok "$dir/perf_a255_after_sec21"
@@ -916,6 +941,12 @@ if [ "$scenario" = "OWN11" ]; then
       own11_setup_error "cannot write the duplicate-P295 mutation"
     own11_perf_ok "$dir/perf_duplicate_p295"
     own11_expect_rc "duplicate P295 mutation rejected" 1 "$?"
+
+    awk -v p="$OWN11_P297_HEADING" '{ print; if ($0 == p) print }' "$perf" \
+      >"$dir/perf_duplicate_p297" ||
+      own11_setup_error "cannot write the duplicate-P297 mutation"
+    own11_perf_ok "$dir/perf_duplicate_p297"
+    own11_expect_rc "duplicate P297 mutation rejected" 1 "$?"
 
     own11_swap_lines "$perf" "$dir/perf_wrong_numbered" \
       '## 1. synthetic heading' '## 2. synthetic heading'
@@ -1042,16 +1073,16 @@ design06EagerGate	docs/design/06-io-and-timers.md	fq	The strictly lock-free gate
 design06EagerNoPerSend	docs/design/06-io-and-timers.md	fq	no per-send `Std.Mutex`/`Std.Condvar`, stop registration, raw/direct-slot registry, `Leaf.watchCancel` observer lock, `sub_lock`/submission wake/`uv_async_send`/wake-all, or payload malloc or copy
 design06EagerBorrowFallbackLimit	docs/design/06-io-and-timers.md	fq	the eager path borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes
 design06EagerBorrowFallbackLimit	docs/design/06-io-and-timers.md	fq	no lossless-cancelable write promise and no general weak-memory proof
-agentsOwnRange	AGENTS.md	fq	OWN5–OWN7, OWN9, OWN10, OWN11
+agentsOwnRange	AGENTS.md	fq	OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12
 agentsOwn11Detector	AGENTS.md	fq	OWN11 is the reader-facing documentation detector
 agentsEagerSummary	AGENTS.md	fq	owner-lane eager fast path shared by `PinnedConn.sendOnDeliverRoute`/`sendAllOnDeliverRoute`/`send`/`sendAll`
 agentsEagerSummary	AGENTS.md	fq	strictly lock-free gate, fixed per-connection native atomic write-order guard
 agentsOwn9Pin	AGENTS.md	fq	`OWN9` pins the deterministic callgrind/lock/alloc fast-path relations
 agentsOwn10Pin	AGENTS.md	fq	`OWN10` pins concurrent close/stop/cancel, refused-lane, no-resend and accepted-write-residual semantics with a same-run eager probe
 agentsOwn11Pin	AGENTS.md	fq	`OWN11` pins the reader-facing documentation
-readmeOwnRange	README.md	fq	OWN5–OWN7, OWN8, OWN9, OWN10, OWN11
+readmeOwnRange	README.md	fq	OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12
 readmeEagerSummary	README.md	fq	owner-lane eager single/vector send fast path
-readmeIndexOwnRange	README.md	fq	(OWN1a–OWN1f, OWN2a–OWN2c, OWN3a–OWN3c, OWN4a–OWN4b, OWN5–OWN7, OWN8, OWN9, OWN10, OWN11)
+readmeIndexOwnRange	README.md	fq	(OWN1a–OWN1f, OWN2a–OWN2c, OWN3a–OWN3c, OWN4a–OWN4b, OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12)
 readmeIndexEagerSummary	README.md	fq	owner-lane eager single/vector send fast path with lock-free gate and fallback/no-recall limits
 netSendLimitBorrowed	LeanIn/Runtime/Net.lean	fq	the owner-lane eager path uses one synchronous owner-thread borrowed `uv_try_write` with no copy
 netSendAllLimitBorrowed	LeanIn/Runtime/Net.lean	fq	the owner-lane eager path uses one synchronous owner-thread borrowed `uv_try_writev` with no copy
@@ -1062,7 +1093,7 @@ netStaleAbsent	LeanIn/Runtime/Net.lean	absent_control	no native zero-copy or bor
 netLineCount	LeanIn/Runtime/Net.lean	linecount	8510
 perfP295Heading	docs/PERFORMANCE.md	fxq	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
 perfP295HeadingUnique	docs/PERFORMANCE.md	count1	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
-perfP295Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<A255<sec21<sec22
+perfP295Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<P297<A255<sec21<sec22
 perfNumberedOrder	docs/PERFORMANCE.md	numbered	numbered headings 1..22 in order
 perfA255BeforeSec21	docs/PERFORMANCE.md	a255sec21	A255 before exact §21
 perfSec22Last	docs/PERFORMANCE.md	sec22last	exact §22 is last top-level heading
@@ -1109,6 +1140,64 @@ perfP295Limits	docs/PERFORMANCE.md	fq	accepted native bytes or an eager prefix c
 perfP292Retained	docs/PERFORMANCE.md	fxq	## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
 perfP292Retained	docs/PERFORMANCE.md	fq	The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
 perfP292Retained	docs/PERFORMANCE.md	fq	**Decision (reject as an Ir improvement; inconclusive):**
+pconnRecvEagerHeading	docs/pinned-conn.md	fxq	## The owner-lane direct raw receive fast path
+pconnRecvEagerPath	docs/pinned-conn.md	fq	`PinnedConn.recvOnDeliverRoute` and `PinnedConn.recv?` take the owner-lane direct raw receive fast path through `Io.recvRaw` when the connection's owner delivery route is open, and default no-controls `PinnedConn.recvWithPinned`, `PinnedConn.recvWith?` and `PinnedConn.recvAsync` take the matching owner-lane admission through `fastControlledRecv -> Io.recvWithdrawable`.
+pconnRecvEagerFallback	docs/pinned-conn.md	fq	a decline, timed, stall or strict-control receive, a direct-view connection or an awaited Join receive other than the receive's own withdrawal keeps the existing ticketed/general path with the same ticket and error voices; there is no public API, signature, typed-outcome or semantic change.
+pconnRecvEagerRemaining	docs/pinned-conn.md	fq	What remains on the eager receive submit/complete path is owner-thread TLS admission and the direct-gate atomics, the lazy per-entry atomic spin bit for exact-ticket cross-thread withdrawal versus owner completion, the lock-free global atomic `np_ticket_next`, the native loop `sub_lock` park/wake/application handshake (+2 `uv_mutex_lock` per read), foreign withdrawal's existing context-registry lock, and the direct gate/drain and existing fallback/timed/stalled/awaited/direct-view paths.
+pconnRecvEagerH1P	docs/pinned-conn.md	fq	Stop registration (`onStopItem`/`commitStopItemCore`, H1P 3.0/request), the `Leaf.watchCancel`/context-cancel observer (H1P 8.0/request) and `Task.Cancel.new` (inline 1/request, mailbox 2/request) are retained first-wins residuals; pinned scheduling, `ProcessWaits.register` and the mailbox mutex/pthread locks are outside this raw read/ticket fast path and routed to #298.
+pconnRecvEagerLimit	docs/pinned-conn.md	fq	withdrawing the Lean registration clears the exact owner-read callback and makes completion inert, but an accepted native libuv read cannot be recalled; bytes from a delivery with no consumer remain in the shim buffer for the next read, preserving the original data-loss rules, and there is no lossless-cancelable receive promise.
+pconnRecvEagerNoApiChange	docs/pinned-conn.md	fq	The receive fast path adds no public API or signature and makes no threshold, ratio or wall-time speedup claim.
+agentsOwn12Pin	AGENTS.md	fq	`OWN12` pins the caller-visible eager-receive behavior, callgrind evidence and receive-fast-path limits
+agentsRecvEagerSummary	AGENTS.md	fq	owner-lane eager pinned receive fast path shared by `PinnedConn.recvOnDeliverRoute`/`recv?`/`recvWith?`/`recvWithPinned`/`recvAsync`
+readmeRecvEagerSummary	README.md	fq	eager single/vector send fast path, eager pinned receive fast path and documentation checks
+readmeIndexRecvEagerSummary	README.md	fq	owner-lane eager pinned receive fast path with direct owner-read slot, remaining-lock limits and fallback/no-recall limits
+perfP297Heading	docs/PERFORMANCE.md	fxq	## P297: owner-lane eager pinned receive fast path (measured on 2ecbab4 against 1141cf43)
+perfP297HeadingUnique	docs/PERFORMANCE.md	count1	## P297: owner-lane eager pinned receive fast path (measured on 2ecbab4 against 1141cf43)
+perfP297Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<P297<A255<sec21<sec22
+perfP297MeasuredCommit	docs/PERFORMANCE.md	fq	2ecbab4af5491b26519e597522b139350da65455
+perfP297BaseCommit	docs/PERFORMANCE.md	fq	1141cf43eb44188f6f35176e4cd71dced090b129
+perfP297Provenance	docs/PERFORMANCE.md	fq	Measurements were taken on 2026-12-21 UTC on shared host `guanyin`, Linux `6.18.68` x86_64, 32 CPUs, valgrind 3.27.1 and Lean 4.35.0.
+perfP297Provenance	docs/PERFORMANCE.md	fq	head run start `2.13/2.83/2.64` and end `1.61/2.57/2.56`; base run start `1.56/2.55/2.55` and end `1.49/2.31/2.47`
+perfP297Provenance	docs/PERFORMANCE.md	fq	base controls built with `nix develop -c lake build controls`
+perfP297Provenance	docs/PERFORMANCE.md	fq	Runner scratch was `/tmp/p297-measure-head` and `/tmp/p297-measure-base`
+perfP297Provenance	docs/PERFORMANCE.md	fq	LEANIN_PINNED_OWNER_LANE_SCRATCH=/tmp/p297-measure-head
+perfP297Provenance	docs/PERFORMANCE.md	fq	LEANIN_PINNED_OWNER_LANE_WATCHDOG=600
+perfP297Provenance	docs/PERFORMANCE.md	fq	nix develop -c bash tests/pinned-owner-lane-contract.sh OWN12
+perfP297Slopes	docs/PERFORMANCE.md	fq	| recv-fast | 0/1000 | head `2ecbab4` | 171,331,824 | 195,707,581 | 24,375.757 |
+perfP297Slopes	docs/PERFORMANCE.md	fq	| recv-with-fast | 0/200 | base `1141cf43` | 171,341,558 | 181,031,843 | 48,451.425 |
+perfP297Slopes	docs/PERFORMANCE.md	fq	| recv-fallback | 0/1 | head `2ecbab4` | 170,042,946 | 170,010,074 | -32,872.0 |
+perfP297Symbols	docs/PERFORMANCE.md	fq	np_ctx_owner_read
+perfP297Symbols	docs/PERFORMANCE.md	fq	np_ctx_owner_read_take
+perfP297Symbols	docs/PERFORMANCE.md	fq	np_ctx_raw_register_t
+perfP297Symbols	docs/PERFORMANCE.md	fq	np_ctx_raw_take_t
+perfP297Symbols	docs/PERFORMANCE.md	fq	np_uv_ctx_read_t
+perfP297Symbols	docs/PERFORMANCE.md	fq	OwnerStop.register
+perfP297Symbols	docs/PERFORMANCE.md	fq	pthread_mutex_lock@@GLIBC_2.2.5
+perfP297Symbols	docs/PERFORMANCE.md	fq	uv_mutex_lock
+perfP297BaseRed	docs/PERFORMANCE.md	fq	pinned-owner-lane-contract: OWN12 assertion failed: OWN12 eager probe recv-fast ownerReadCalls (value 0, want 1)
+perfP297BaseRed	docs/PERFORMANCE.md	fq	Base red observation: base exited 1 after its behavior record completed and parsed
+perfP297BaseRed	docs/PERFORMANCE.md	fq	Head exited 0 with one validated OWN12 record.
+perfP297Probes	docs/PERFORMANCE.md	fq	pinnedSendMeasure|n=1|mode=recv-fast|sent=1|done=1
+perfP297Probes	docs/PERFORMANCE.md	fq	np_ctx_owner_read=1
+perfP297Probes	docs/PERFORMANCE.md	fq	stop-registration is positive on recv-with-fast (1) and recv-with-query-fast (2)
+perfP297RemainingLocks	docs/PERFORMANCE.md	fq	What remains on the eager submit/complete path and why: owner-thread TLS context admission (`np_ctx_owner_read` via `direct_admit_ctx`/`direct_gate` atomics), the tiny per-entry atomic spin bit for exact-ticket cross-thread withdrawal versus owner completion in the lazy owner-read slot array (no pthread/Lean mutex), the global atomic ticket mint (`np_ticket_next`, lock-free), and the native loop `ctx->sub_lock` park/wake/application handshake in `np_uv_ctx_run_once_timeout`/`apply_submits` (+2 `uv_mutex_lock`/read; raw pthread setup floor plus that).
+perfP297RemainingLocks	docs/PERFORMANCE.md	fq	Foreign withdrawal (`np_ctx_owner_read_take` from a cancel observer off the owner thread) uses `ctx_acquire`'s existing context-registry lock
+perfP297RemainingLocks	docs/PERFORMANCE.md	fq	direct gate/drain and existing fallback/timed/stalled/awaited/direct-view paths
+perfP297H1PResiduals	docs/PERFORMANCE.md	fq	H1P path accounting: `PinnedConn.recvWithPinned -> fastControlledRecv -> Io.recvWithdrawable` gets the owner-read fast path
+perfP297H1PResiduals	docs/PERFORMANCE.md	fq	retained first-wins residuals are stop registration (`onStopItem`/`commitStopItemCore`, H1P 3.0/request), `Leaf.watchCancel`/context-cancel observer (H1P 8.0/request), and `Task.Cancel.new` (inline 1/request, mailbox 2/request)
+perfP297H1PResiduals	docs/PERFORMANCE.md	fq	out of scope for this raw read/ticket fast path and routed to #298
+perfP297Metered	docs/PERFORMANCE.md	fq	Metered executor limit: `Sched.Executor.newMetered` adds its own per-fired-item `Executor.fireMetered` Lean basemutex counter lock
+perfP297Metered	docs/PERFORMANCE.md	fq	the receive callgrind fixture uses unmetered `Sched.Executor.new` to isolate the runtime receive path, so that metering lock is not attributed to the receive fast path.
+perfP297Metered	docs/PERFORMANCE.md	fq	`recv-fallback` retains the metered `connectPinned` harness and its positive general-path raw registry increments.
+perfP297NoLossless	docs/PERFORMANCE.md	fq	No lossless-cancelable receive promise: withdrawing the Lean registration clears the exact owner-read callback, and bytes from a delivery with no consumer remain in the shim buffer for the next read; an accepted native read cannot be recalled, and the original data-loss rules are preserved.
+perfP297NoLossless	docs/PERFORMANCE.md	fq	There is no public API, signature or semantic change.
+perfP297DecisionKeep	docs/PERFORMANCE.md	fq	**Decision:** keep the owner-lane eager pinned receive fast path on the deterministic callgrind/lock/registry evidence and OWN12 contracts; no public API/signature/semantic change is made, no wall time was measured, and no throughput claim is made.
+perfP297NoThreshold	docs/PERFORMANCE.md	fq	no threshold, ratio, wall-time speedup or cross-invocation guarantee is claimed.
+perfP297Limits	docs/PERFORMANCE.md	fq	Callgrind serializes execution and models no cache hierarchy
+perfP297Limits	docs/PERFORMANCE.md	fq	Whole-process Ir includes about 169.7
+perfP297Limits	docs/PERFORMANCE.md	fq	fixed startup/executor/loopback scaffolding and constant peer loopback setup/write
+perfP297Limits	docs/PERFORMANCE.md	fq	the single head/base callgrind run per side is deterministic symbol evidence, not a timing threshold or ratio claim.
+perfP297Limits	docs/PERFORMANCE.md	fq	an accepted native read cannot be recalled
 OWN11_FIELDS_EOF
 
     local rec="record:pinnedOwnerLane|case=OWN11"
