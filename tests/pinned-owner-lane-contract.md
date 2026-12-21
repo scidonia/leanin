@@ -895,3 +895,526 @@ admitted-lane post-close ready-stop outcome is pinned as `.cancelled` (`ready`).
    the harness clock's remote/wheel markers; the same-run armed scheduled controls (`scDataPendArmed`,
    `scStallPendArmed`, `genPendArmed`, `takePendArmed`, etc.) establish that the pending/waiter detectors are
    non-vacuous before zero pending/waiter absence assertions.
+
+## Direct pinned send contract (PinnedConn.sendOnDeliverRoute / sendAllOnDeliverRoute)
+
+`LeanIn.Runtime.PinnedConn.sendOnDeliverRoute (pc : PinnedConn) (data : ByteArray) :
+Pinned (Except LeanIn.Net.Error Unit)` and `LeanIn.Runtime.PinnedConn.sendAllOnDeliverRoute (pc : PinnedConn)
+(chunks : Array ByteArray) : Pinned (Except LeanIn.Net.Error Unit)` run a direct send or vectored sendAll in the
+calling `Pinned` step on the connection's owner lane and return the typed outcome as the pinned value. They add no
+`placeOn`, no compiled machine, no `awaitOp`, no `Join` cell or task await and no `Awaitable`/machine-op form. Their
+outcomes are `.ok ()` for a completed write, `.error (.io ...)` for a raw write or loop failure, registration-ticket
+exhaustion, a refused submission, or an absent/foreign owner-lane refusal before any socket submission,
+`.error .closed` for the owner-stop settlement, and `.error .cancelled` for the calling step's `ctx.cancel`
+cancellation token. An empty buffer or empty chunks array settles `.ok ()` once on the calling owner-lane step as an
+explicit no-op after the owner-lane check and before any stop registration or write submission; a non-empty array of
+zero-length chunks follows the normal write path. Each call is one submission in program order with no hidden
+coalescing, reordering, retry or resend. Existing `sendAsync`, `sendAllAsync`, `send` and `sendAll` keep their
+signatures and behavior.
+
+### Common fixture extension, mock/fake shape, harness pattern, and record rules
+
+**Caller boundary.** A public Lean caller in a temporary executable compiled from
+`tests/pinned-owner-lane/OWN5-caller.lean` and linked with the unchanged in-process peer fixture
+`tests/pinned-owner-lane/OWN1-peer.c` (compiled from the same source into temporary scratch). It uses only public
+`LeanIn.Runtime`, `LeanIn.Sched`, `LeanIn.Task`, and `Std` operations: `Runtime.PinnedConn.sendOnDeliverRoute`,
+`Runtime.PinnedConn.sendAllOnDeliverRoute`, `Runtime.PinnedConn.awaitLeaf`, `Runtime.PinnedConn.liftIO`,
+`Runtime.PinnedConn.close`, `Runtime.PinnedConn.send`, `Runtime.PinnedConn.sendAll` (if used as a compiled/shape
+contrast only), `Runtime.connectPinned`, `Runtime.loopback`, `Runtime.runFresh`, `Runtime.serveGroupCarriers`,
+`Runtime.sharedPush`, `Runtime.ownerIdentities`, `Runtime.Carriers.tids`, `Runtime.Pinned.start`,
+`Runtime.Pinned.spawn`, `Runtime.Pinned.cancel`, `Runtime.PinnedEntry.await`, `Runtime.Pinned.handle`,
+`Sched.Executor.newMetered`, `Sched.Executor.stop`, `Sched.Executor.metrics`, `Sched.Executor.ownerToken`,
+`Sched.Executor.ownerStop`, `Sched.Executor.workerId`, `Sched.Executor.tryPushPinnedRaw`, `LeanIn.Task.Ctx.at`,
+`LeanIn.Task.Local`, `LeanIn.Task.Cancel.new`/`isSet`, `LeanIn.Task.Task.mk`/`Task.cancel`,
+`LeanIn.Task.Join.new`/`resolveFirst?`/`onReady`/`waiterCount`, `LeanIn.Task.Async` helpers (`ofIO`, `await`),
+`LeanIn.Task.Item.ofAction`, `IO.getTID`, `IO.asTask`, and one-shot `Std.Mutex`/`Std.Condvar` fixture events.
+`PinnedConn.awaitLeaf` may be used solely as a public parking/continuation gate whose stored `LeafResult` resume is
+invoked by the same run to let the owner lane continue; its register callback performs bookkeeping. No private
+queue, environment, route table, flag, closed word, raw socket, or test hook is read; no private source is called.
+
+**Mock/fake shape.** One in-process raw loopback TCP fixture from the unchanged `OWN1-peer.c` on `127.0.0.1`
+with an ephemeral port (`ol_peer_start`, `ol_peer_write`, `ol_peer_shutdown`, `ol_peer_abort`,
+`ol_peer_close`, `ol_peer_read_all_hex`, `ol_peer_last_eof`) plus the routed-handler form
+`Runtime.serveGroupCarriers` on a fresh one-worker metered executor and outbound `ol_peer_connect` to the route
+port. Each connection episode uses a fresh one-worker metered executor (and a fresh `Runtime.runFresh` caller for
+the `connectPinned` episodes); routed episodes drive the owner carrier from the route's own carrier thread while
+the off-carrier caller/coordinator reads events or drains the peer. Synchronization uses one-shot
+`Std.Mutex`/`Std.Condvar` events, public `Task.Join` cells, owner-lane `Task.Item.ofAction` fences pushed through
+`Sched.Executor.tryPushPinnedRaw`, and `Std.Mutex` cells for public `awaitLeaf` resume handles. No live clock,
+timer, deadline, elapsed sleep, external network, non-loopback address, language model, HTTP or TLS is used. A
+watchdog (`timeout`) only bounds a hang and is never the `Then`. Peer drains for the `connectPinned` episodes run
+after the `Runtime.runFresh` driver returns, so the driver loop that owns the connection transport is free to
+process its close before the peer reads to EOF; a blocking peer read inside the driver step would stall that loop.
+
+**Large parked payloads.** For parked write-staging episodes the caller builds a fixed large payload of
+`16 * 1024 * 1024` bytes (`16777216`) of a repeated byte (`'a'`, `'c'`, `'d'` as named below) in a fresh local
+`ByteArray`/chunks value. The peer does not read until the scenario's drain point, so the write remains pending;
+the owner-lane fence after the submitting step proves the submission step has run and parked before the
+coordinator acts. The payload is never printed; only length, fixed head/tail hex samples and a uniform-byte bit
+are recorded. The `16 MiB` size is chosen to exceed ordinary loopback send/receive socket buffers; if a host
+buffers the entire payload and the write completes before the fence, the scenario reports that observed non-parked
+outcome as its own `Then` failure (exit 1), not a setup error.
+
+**Record rules.** Every scenario invocation prints exactly one line starting
+`record:pinnedOwnerLane|case=<selected id>|...|done=1` on stdout; no other stdout line. The shell loader checks
+prefix/case/exact key order/exact key count/final `done=1`, rejects missing/repeated/extra/malformed records and
+fields as exit 2, and runs a shell subshell self-test before parsing the real record (failure exit 2). The common
+grammar is extended as follows:
+
+- `*Result` is one of `ok|error|none` (`ok` = `.ok ()`, `error` = `.error e` with the accompanying `*ErrKind`
+  and `*ErrDetailLen`, `none` = not observed). `*ErrKind` keeps
+  `none|connect|dns|deadline|cancelled|busy|closed|io`; `*Exit` keeps `done|lost|refused`; `*Settlement` keeps
+  `none|refused|completed|failed|cancelled|laneStopped`; `*Kind` keeps `none|userError|other`.
+- Full payload `*Hex` fields are lower-case `[0-9a-f]*` paired with a decimal `*Len`; the shell asserts
+  `hex length == 2 * len`. Fixed-size sample fields named `*HeadHex`/`*TailHex` are lower-case hex for the exact
+  fixed head/tail byte strings and are asserted equal to the shell-computed expected hex (`expected_hex_of`)
+  rather than paired with their own length field.
+- `*Uniform` fields are `0|1`; the caller sets `1` only when every byte of the named middle fill region equals the
+  expected repeated byte. Counters, lengths, sizes and detail lengths are non-negative decimal; `*Tid` fields are
+  optional (`none` or a non-negative decimal; assertions require a present decimal and numeric equality); `*Text`
+  fields never contain `|` or newline (caller flattens); every record ends `done=1`.
+- Shell assertions check affirmative/present observations, nonzero counts/detail lengths, armed controls and
+  successful outcomes before absence/inertness assertions (empty peer, zero counters, late counts unchanged).
+  Numeric relations use `-eq`/`-gt`/`-ne`/`-lt` on parsed named fields, not string token presence; relations bind
+  both operands to their named fields (for example peer head/tail against the caller's constructed head/tail, or
+  peer hex against the exact combined payload expected byte string).
+
+**Per-scenario field validators.** The shell loader applies these exact domain checks before assertions:
+
+- **OWN5:** `check_nat_or_none` on `emptyCallerTid`, `emptyOwnerTid`, `emptyByteContTid`, `emptyVecContTid`,
+  `ownerTid`, `metric0Tid`, `foreignCallerTid`, `foreignBodyTid`, `foreignContTid`, `zeroChunkContTid`,
+  `send1ContTid`, `sendAllContTid`, `ownerByteEmptyContTid`, `ownerVecEmptyContTid`; `check_result` on
+  `emptyByteResult`, `emptyVecResult`, `foreignNonEmptyResult`, `foreignEmptyByteResult`, `foreignVectoredResult`,
+  `foreignEmptyChunksResult`, `zeroChunkResult`, `send1Result`, `sendAllResult`, `ownerByteEmptyResult`,
+  `ownerVecEmptyResult`; `check_err_kind` on `foreignNonEmptyErrKind`, `foreignEmptyByteErrKind`,
+  `foreignVectoredErrKind`, `foreignEmptyChunksErrKind`; `check_nat` on `emptyByteCount`, `emptyVecCount`,
+  `foreignCount`, `foreignNonEmptyDetailLen`, `foreignEmptyByteDetailLen`, `foreignVectoredDetailLen`,
+  `foreignEmptyChunksDetailLen`, `zeroChunkCount`, `send1Count`, `sendAllCount`, `ownerByteEmptyCount`,
+  `ownerVecEmptyCount`, `send1CountAfterLater`, `sendAllCountAfterLater`, `emptyPeerLen`, `send1Len`, `sendAllLen`,
+  `peerLen`; `check_hex` on `emptyPeerHex`, `send1Hex`, `sendAllHex`, `peerHex`; `check_bit` on `emptyPeerEof`,
+  `peerEof`; `check_exit` on `emptyExit`; `check_settlement` on `foreignSettlement`; `check_done`.
+- **OWN6:** `check_nat_or_none` on `closeCallerTid`, `closeOwnerTid`, `stopOwnerTid`, `stopMetricTid`,
+  `cancelOwnerTid`, `cancelMetricTid`, `cancelParkedContTid`, `cancelReadyContTid`, `cancelParentResumeTid`;
+  `check_result` on `closeByteResult`, `closeAllResult`, `closeEmptyByteResult`, `closeEmptyChunksResult`,
+  `cancelParkedResult`, `cancelReadyResult`; `check_err_kind` on `closeByteErrKind`, `closeAllErrKind`,
+  `cancelParkedErrKind`, `cancelReadyErrKind`; `check_nat` on `closeByteDetailLen`, `closeAllDetailLen`,
+  `closePeerLen`, `cancelParkedDetailLen`, `cancelParkedCount`, `cancelReadyDetailLen`, `cancelReadyCount`,
+  `cancelParkedCountAfterReady`, `cancelParkedCountFinal`, `cancelReadyCountFinal`; `check_bit` on
+  `stopSendStarted`, `stopFence`, `cancelParentResume`, `cancelDone`, `closePeerEof`; `check_kind` on
+  `stopRouteKind`; `check_text` on `stopRouteText`; `check_exit` on `closeExit`; `check_hex` on `closePeerHex`;
+  `check_done`.
+- **OWN7:** `check_nat_or_none` on `vecCallerTid`, `vecOwnerTid`, `vecContTid`, `dropOwnerTid`, `dropMetricTid`,
+  `dropContTid`, `dropParentResumeTid`, `nativeOwnerTid`, `nativeMetricTid`, `nativeContTid`,
+  `nativeParentResumeTid`; `check_result` on `vecResult`, `dropResult`, `nativeResult`; `check_err_kind` on
+  `nativeErrKind`; `check_nat` on `vecCount`, `vecSentLen`, `vecPeerLen`, `dropSentLen`, `dropCount`,
+  `dropAllocRuns`, `dropPeerLen`, `dropCountFinal`, `nativeSentLen`, `nativeDetailLen`, `nativeCount`,
+  `nativePeerLen`, `nativeCountFinal`; `check_hex` on `vecSentHex`, `vecPeerHex`, `dropSentHeadHex`,
+  `dropSentTailHex`, `dropPeerHeadHex`, `dropPeerTailHex`, `nativeSentHeadHex`, `nativeSentTailHex`,
+  `nativePeerHeadHex`, `nativePeerTailHex`; `check_bit` on `vecPeerEof`, `dropSentUniform`, `dropParentResume`,
+  `dropPeerUniform`, `dropDone`, `nativeSentUniform`, `nativeParentResume`, `nativePeerUniform`, `nativeLateFence`,
+  `nativeDone`; `check_exit` on `vecExit`; `check_done`.
+
+Exit 0: all selected scenario relations hold. Exit 1: the scenario's own `Then`/affirmative relation fails.
+Exit 2: setup condition (usage, missing repository file or built tree, build/compile/link failure, peer/route
+startup failure, watchdog timeout, caller nonzero exit, missing/repeated/extra/malformed record or field, or
+loader self-test failure).
+
+### Common Reachability / Base observation — `new surface` at `ceb8988`
+
+At the nominated base `ceb8988179e93196f99c182677cdea6aacb39cc3`, neither
+`PinnedConn.sendOnDeliverRoute` nor `PinnedConn.sendAllOnDeliverRoute` exists under any name. The observation was
+taken in an isolated throwaway archive outside the repository, with `OWN5-base-probe.lean` and
+`OWN5-base-control.lean` copied into the archive's `tests/pinned-owner-lane/`:
+
+```bash
+git -C <repo> archive ceb8988179e93196f99c182677cdea6aacb39cc3 | tar -x -C <fresh mktemp dir>
+mkdir -p <base>/tests/pinned-owner-lane
+cp tests/pinned-owner-lane/OWN5-base-probe.lean \
+   tests/pinned-owner-lane/OWN5-base-control.lean \
+   <base>/tests/pinned-owner-lane/
+flock -x /tmp/maren-heavy-build.lock -c 'cd <base> && nix develop -c lake build LeanIn'
+flock -x /tmp/maren-heavy-build.lock -c 'cd <base> && nix develop -c lake build controls'
+flock -x /tmp/maren-heavy-build.lock -c 'cd <base> && cc -shared -fPIC -o <base>/lp-atomic.so .lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export .lake/build/lib/libnetuv.a -luv'
+```
+
+`lake build LeanIn` exited `0` (`Build completed successfully (77 jobs)`); `lake build controls` exited `0`
+(`Build completed successfully (151 jobs)`); the `cc -shared` loader command exited `0`.
+
+**Absence evidence (search + public-import elaboration probe).**
+
+- `grep -rn 'sendOnDeliverRoute\|sendAllOnDeliverRoute' LeanIn/` in the archive exited `1` with zero output lines.
+- `grep -rnE '(^|[^A-Za-z0-9_])def (sendOnDeliverRoute|sendAllOnDeliverRoute)([^A-Za-z0-9_]|$)' LeanIn/Runtime/Net.lean`
+  in the archive exited `1` with zero output lines.
+- The public-import elaboration probe
+  `lake env lean tests/pinned-owner-lane/OWN5-base-probe.lean` without the interpreter loader exited `1` at the
+  import with:
+
+  ```
+  tests/pinned-owner-lane/OWN5-base-probe.lean:1:0: error: Could not find native implementation of external declaration 'LeanIn.Runtime.AtomicUInt64.new' (symbols 'lp_leanin_LeanIn_Runtime_AtomicUInt64_new___boxed' or 'lp_leanin_LeanIn_Runtime_AtomicUInt64_new').
+  ```
+
+  That is the loader prerequisite, not a name-resolution result. With the loader,
+  `lake env lean --load-dynlib=<base>/lp-atomic.so tests/pinned-owner-lane/OWN5-base-probe.lean` exited `1` with:
+
+  ```
+  tests/pinned-owner-lane/OWN5-base-probe.lean:3:31: error(lean.unknownIdentifier): Unknown constant `LeanIn.Runtime.PinnedConn.sendOnDeliverRoute`
+  tests/pinned-owner-lane/OWN5-base-probe.lean:5:34: error(lean.unknownIdentifier): Unknown constant `LeanIn.Runtime.PinnedConn.sendAllOnDeliverRoute`
+  ```
+
+  The probe carries only `import LeanIn.Runtime.Net` and the two `def probe...` bindings; it does not touch private
+  state.
+
+**Detector-validity control (separate role, same detectors).** On the same base archive, with the same searches and
+public-import/elaboration detector:
+
+- `grep -rn 'PinnedConn\.send\b' LeanIn/` exited `0` with 18 matching lines, including
+  `LeanIn/Runtime/Net.lean:3104` (`PinnedConn.requireOwner pc "PinnedConn.send"`) and `LeanIn/Exe/TcpClient.lean:576`.
+- `grep -rn 'PinnedConn\.sendAll\b' LeanIn/` exited `0` with matching lines at `LeanIn/Runtime/Net.lean:3111`
+  and `LeanIn/Test/Control.lean:1118`.
+- `grep -rn 'PinnedConn\.sendAsync' LeanIn/` exited `0` with `LeanIn/Runtime/Net.lean:2984`.
+- `grep -rn 'PinnedConn\.sendAllAsync' LeanIn/` exited `0` with `LeanIn/Runtime/Net.lean:3019`.
+- `grep -rn 'PinnedConn\.recvOnDeliverRoute' LeanIn/` exited `0` with `LeanIn/Runtime/Net.lean:3034`.
+- `lake env lean --load-dynlib=<base>/lp-atomic.so tests/pinned-owner-lane/OWN5-base-control.lean` exited `0` and
+  printed:
+
+  ```
+  LeanIn.Runtime.PinnedConn.send (pc : LeanIn.Runtime.PinnedConn) (data : ByteArray) : LeanIn.Runtime.Pinned Unit
+  LeanIn.Runtime.PinnedConn.sendAll (pc : LeanIn.Runtime.PinnedConn) (data : Array ByteArray) : LeanIn.Runtime.Pinned Unit
+  LeanIn.Runtime.PinnedConn.sendAsync (pc : LeanIn.Runtime.PinnedConn) (data : ByteArray) :
+    LeanIn.Task.EAsync LeanIn.Net.Error Unit
+  LeanIn.Runtime.PinnedConn.sendAllAsync (pc : LeanIn.Runtime.PinnedConn) (chunks : Array ByteArray) :
+    LeanIn.Task.EAsync LeanIn.Net.Error Unit
+  LeanIn.Runtime.PinnedConn.recvOnDeliverRoute (pc : LeanIn.Runtime.PinnedConn) (size : UInt64 := 65536) :
+    LeanIn.Runtime.Pinned (Option ByteArray)
+  ```
+
+This control carries only the detector-validity role; it does not establish absence.
+
+**Equivalent-exposure check (no existing public direct Pinned typed-outcome send/sendAll).** On the same base
+archive, public declaration anchors in `LeanIn/Runtime/Net.lean`:
+
+- `sendAsync` at `:2982` (`Task.EAsync LeanIn.Net.Error Unit`) calls `sendAsyncCore` and
+  `Io.sendWithdrawable`; it is a plain machine-awaitable operation needing `awaitOp`/a compiled machine or a
+  direct `await`/step bridge, not a `Pinned` monad spelling returning a typed outcome as the Pinned value.
+- `sendAllAsync` at `:3017` (`Task.EAsync LeanIn.Net.Error Unit`) is the same machine-awaitable shape over
+  `Io.sendAllWithdrawable`.
+- `recvOnDeliverRoute` at `:3032` is a `Pinned` receive returning `Pinned (Option ByteArray)` with errors on the
+  pinned `IO.Error` channel; there is no send counterpart in the base API.
+- `send` at `:3102` and `sendAll` at `:3109` are `Pinned Unit` operations calling `Io.send`/`Io.sendAll`, which
+  use the connection write-phase/close refusal and throw `IO.Error` on the pinned failure channel; they do not
+  return `Except LeanIn.Net.Error Unit` as a value, do not watch `ctx.cancel` for `.cancelled`, and do not expose
+  the raw-withdrawable settlement shape.
+- `grep -rn 'Pinned (Except LeanIn.Net.Error Unit)' LeanIn/` exited `1` with zero output lines. No public
+  declaration under `LeanIn.Runtime` returns `Pinned (Except LeanIn.Net.Error Unit)` for a send or sendAll, and no
+  direct Pinned send spelling accepts `ctx.cancel` and owner-stop typed settlement. No reconstructed baseline or
+  staged cut is used; the intended boundary is present on the implemented bytes and is pinned green by OWN5–OWN7.
+
+### OWN5 — owner-lane direct send and vectored sendAll: affinity, empty no-op, foreign refusal, exact bytes and order
+
+**Actor.** Two connection episodes executed by one public Lean caller: (a) a `Runtime.connectPinned` body on a
+fresh one-worker metered executor over an accepted loopback peer slot; (b) a `Runtime.serveGroupCarriers`
+handler on `e1` (one-worker) over one loopback peer connection, plus a foreign public Lean caller in
+`Runtime.runFresh` on a separate one-worker executor `e2` running a `Runtime.Pinned.start e2` body naming the
+handler's captured `PinnedConn`.
+
+**Boundary.** Public `Runtime.connectPinned`, `Runtime.PinnedConn.sendOnDeliverRoute`,
+`Runtime.PinnedConn.sendAllOnDeliverRoute`, `Runtime.PinnedConn.liftIO`, `Runtime.Pinned.start`,
+`Runtime.PinnedEntry.await`, `Runtime.serveGroupCarriers`, `Runtime.runFresh`; peer fixture `OWN1-peer.c`
+(`ol_peer_start`, `ol_peer_connect`, `ol_peer_read_all_hex`, `ol_peer_last_eof`, `ol_peer_close`).
+
+**Given.** Episode (a): one fresh executor `e0`, loopback listener slot 0, no data written by the peer; body calls
+`sendOnDeliverRoute pc ByteArray.empty` and `sendAllOnDeliverRoute pc #[]` once each and returns. Episode (b): fresh
+`e1` handler route, one outbound peer slot to the route, handler stores `pc` in a public `Std.Mutex (Option
+PinnedConn)` cell and signals `pcReady`, then blocks in `PinnedConn.liftIO (Event.wait foreignDone)` while the owner
+carrier is idle; foreign caller on `e2` runs one `Pinned.start e2` body naming the captured `pc` and calls four
+operations: non-empty single-buffer send `"own5-forbidden"`, empty `ByteArray` send, non-empty vectored send
+`#[ "own5-forbidden-vec".toUTF8 ]`, and empty chunks `sendAllOnDeliverRoute pc #[]`, recording each typed outcome.
+After the foreign run returns, the main caller signals `foreignDone`; the owner handler unblocks and calls, in
+order: non-empty zero-length chunk array `sendAllOnDeliverRoute pc #[ByteArray.empty]`, single-buffer send payload
+`"own5-a-"` (7 bytes), vectored send chunks `#[ "own5-b-".toUTF8, ByteArray.empty, "own5-c".toUTF8 ]` (13 bytes,
+concatenation `"own5-b-own5-c"`), then empty single-buffer send and empty chunks send again; records continuation
+TIDs and the count after all later calls. Peer does not read until the route closes; main then drains the peer
+slot, records exact hex/length/EOF and closes it.
+
+**When.** Episode (a) records `emptyCallerTid`, `emptyOwnerTid`, `emptyPeerHex`/`Len`/`Eof` and `emptyExit`
+from the `connectPinned` result. Episode (b) records owner/foreign TIDs, each operation's result/error
+kind/detail length/count/continuation TID, `send1Hex`/`Len`, `sendAllHex`/`Len`, `send1CountAfterLater`,
+`sendAllCountAfterLater`, and final peer hex/length/EOF after the route task completes. The coordinator waits
+for the owner completion signal, stops `e1` with `Sched.Executor.stop e1`, waits the route task, drains the
+peer slot with `ol_peer_read_all_hex` (cap 64), closes the peer and records `metric0Tid` from `e1.metrics`
+worker 0. In the same episode the foreign body's `Pinned.start` settlement and body/continuation TIDs are
+recorded.
+
+**Then.** Affirmative controls first:
+
+- Empty-only episode: `emptyCallerTid`, `emptyOwnerTid`, `emptyByteContTid`, `emptyVecContTid` present and all
+  equal; `emptyByteCount = 1`, `emptyVecCount = 1`; `emptyByteResult = ok`, `emptyVecResult = ok`;
+  `emptyExit = done`. Peer absence after the calls: `emptyPeerLen = 0`, `emptyPeerHex = ""`,
+  `emptyPeerEof = 1` (hex length relation checked).
+- Route episode lanes: `ownerTid`, `metric0Tid`, `foreignCallerTid`, `foreignBodyTid`, `foreignContTid`
+  present; `ownerTid = metric0Tid`; `foreignBodyTid = foreignCallerTid`; `foreignContTid = foreignCallerTid`;
+  `ownerTid != foreignBodyTid`; `foreignSettlement = completed`; `foreignCount = 4`.
+- Foreign refusals (all before any socket write, including empties): each of
+  `foreignNonEmptyResult`, `foreignEmptyByteResult`, `foreignVectoredResult`, `foreignEmptyChunksResult` is
+  `error`; each corresponding `*ErrKind = io`; each corresponding `*DetailLen > 0`.
+- Owner-lane continuations and outcomes: `zeroChunkResult = ok`, `zeroChunkCount = 1`,
+  `zeroChunkContTid = ownerTid`; `send1Result = ok`, `send1Count = 1`, `send1ContTid = ownerTid`;
+  `sendAllResult = ok`, `sendAllCount = 1`, `sendAllContTid = ownerTid`; `ownerByteEmptyResult = ok`,
+  `ownerByteEmptyCount = 1`, `ownerByteEmptyContTid = ownerTid`; `ownerVecEmptyResult = ok`,
+  `ownerVecEmptyCount = 1`, `ownerVecEmptyContTid = ownerTid`.
+- Exact payload/order relations: `send1Len = 7`, `send1Hex = hex("own5-a-")`; `sendAllLen = 13`,
+  `sendAllHex = hex("own5-b-own5-c")`; `peerLen = 20`, `peerHex = hex("own5-a-own5-b-own5-c")` (all hex
+  length relations checked); `peerEof = 1`.
+- Inertness/no-resend: `send1CountAfterLater = 1` and `sendAllCountAfterLater = 1` after the later empty
+  calls and submissions; the single peer byte string carries no duplicated payload.
+
+**Why.** Direct Pinned send/sendAll must run on the connection's owner lane with the typed outcome as the
+Pinned value and a single owner-lane continuation; a foreign-lane call (including an empty call) must refuse
+`.error (.io ...)` before touching the socket; empty ByteArray/chunks are no-ops after the owner-lane check;
+a non-empty zero-length chunk array follows the normal path; and exact bytes/order reach the peer with no hidden
+coalescing, retry or resend.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN5|emptyCallerTid=<n|none>|emptyOwnerTid=<n|none>|emptyByteResult=<ok|error|none>|emptyByteCount=<n>|emptyByteContTid=<n|none>|emptyVecResult=<ok|error|none>|emptyVecCount=<n>|emptyVecContTid=<n|none>|emptyPeerHex=<hex>|emptyPeerLen=<n>|emptyPeerEof=<0|1>|emptyExit=<done|lost|refused>|ownerTid=<n|none>|metric0Tid=<n|none>|foreignSettlement=<none|refused|completed|failed|cancelled|laneStopped>|foreignCallerTid=<n|none>|foreignBodyTid=<n|none>|foreignContTid=<n|none>|foreignCount=<n>|foreignNonEmptyResult=<ok|error|none>|foreignNonEmptyErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|foreignNonEmptyDetailLen=<n>|foreignEmptyByteResult=<ok|error|none>|foreignEmptyByteErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|foreignEmptyByteDetailLen=<n>|foreignVectoredResult=<ok|error|none>|foreignVectoredErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|foreignVectoredDetailLen=<n>|foreignEmptyChunksResult=<ok|error|none>|foreignEmptyChunksErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|foreignEmptyChunksDetailLen=<n>|zeroChunkResult=<ok|error|none>|zeroChunkCount=<n>|zeroChunkContTid=<n|none>|send1Result=<ok|error|none>|send1Count=<n>|send1ContTid=<n|none>|send1Hex=<hex>|send1Len=<n>|sendAllResult=<ok|error|none>|sendAllCount=<n>|sendAllContTid=<n|none>|sendAllHex=<hex>|sendAllLen=<n>|ownerByteEmptyResult=<ok|error|none>|ownerByteEmptyCount=<n>|ownerByteEmptyContTid=<n|none>|ownerVecEmptyResult=<ok|error|none>|ownerVecEmptyCount=<n>|ownerVecEmptyContTid=<n|none>|send1CountAfterLater=<n>|sendAllCountAfterLater=<n>|peerHex=<hex>|peerLen=<n>|peerEof=<0|1>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `ceb8988` — common base observation above.
+
+### OWN6 — error precedence and settlement: explicit close, parked owner stop, child cancellation (parked and ready)
+
+**Actor.** Three episodes in the `OWN5-caller` executable, each with a fresh one-worker metered executor and
+loopback peer: (a) a `Runtime.connectPinned` body; (b) a `Runtime.serveGroupCarriers` handler on a one-worker
+executor with the off-carrier caller acting as coordinator; (c) another served handler with a child spawned by
+public `Pinned.spawn` and cancelled by public `Pinned.cancel`, using a public `PinnedConn.awaitLeaf` gate.
+
+**Boundary.** Public `Runtime.connectPinned`, `PinnedConn.sendOnDeliverRoute`,
+`PinnedConn.sendAllOnDeliverRoute`, `PinnedConn.close`, `PinnedConn.liftIO`, `PinnedConn.awaitLeaf`,
+`Runtime.serveGroupCarriers`, `Runtime.Pinned.spawn`, `Runtime.Pinned.cancel`, `Sched.Executor.stop`,
+`Sched.Executor.tryPushPinnedRaw`, `Task.Item.ofAction`, peer fixture `OWN1-peer.c`.
+
+**Given.** (a) `connectPinned` body on executor `ec`: records `closeOwnerTid` via liftIO, calls
+`PinnedConn.close pc`, then calls in order `sendOnDeliverRoute pc "own6-close".toUTF8`,
+`sendAllOnDeliverRoute pc #[ "own6-close-a".toUTF8, "own6-close-b".toUTF8 ]`, then
+`sendOnDeliverRoute pc ByteArray.empty` and `sendAllOnDeliverRoute pc #[]`; returns the tuple of four outcomes
+to the connect callback (no `liftIO` after the close) and the peer is drained after the connection closes.
+(b) parked owner stop: handler on fresh `es` records `stopOwnerTid` and `stopSendStarted = 1` via liftIO, then
+calls `sendOnDeliverRoute pc` with a fresh `16 MiB` ByteArray (all `'a'`) while the outbound peer does not
+read. The coordinator waits for `stopSendStarted`, pushes a public owner-lane fence item via
+`Sched.Executor.tryPushPinnedRaw es 0 (Task.Item.ofAction (Event.signal stopParkedFence))`, waits for the fence
+signal (recording `stopFence = 1`; the handler's step has now submitted and parked), and then calls
+`Sched.Executor.stop es`. After the send returns its typed closed outcome, the handler (with no further liftIO,
+because the owner route is stopped) throws a pure `IO.userError` carrying the classification text
+`"OWN6-stop:err:closed"`, which the route reports as its terminal outcome. The coordinator waits the route task,
+closes the peer, and records the route outcome and `stopMetricTid` from `es.metrics` worker 0.
+(c) parked and ready context cancellation: handler on fresh `ek` records `cancelOwnerTid`, creates a public
+`Std.Mutex` resume cell, spawns a child with `Pinned.spawn` whose body constructs a fresh `16 MiB`
+`ByteArray` (all `'a'`), calls `sendOnDeliverRoute pc large`, records the first outcome via liftIO (after the
+call returns), then calls `sendOnDeliverRoute pc "own6-ready-cancel".toUTF8` again (the child's context token is
+now already set, exercising the ready context-cancellation branch), records that outcome, bumps a count,
+records its continuation TID, reads the stored `awaitLeaf` resume from the mutex and invokes it with
+`LeafResult.value ()`. After spawning the child, the handler queues an owner-lane fence item through
+`Sched.Executor.tryPushPinnedRaw ek 0`, parks in a public `PinnedConn.awaitLeaf` gate whose resume the
+coordinator invokes once the fence item runs (the child's first step has submitted and parked before the fence
+item), then calls `Pinned.cancel child (IO.userError "own6-cancel")` and waits in `PinnedConn.awaitLeaf pc
+(fun resume => store resume in the mutex)`; when resumed it records `cancelParentResume = 1`,
+`cancelParentResumeTid`, reads the two recorded counts (after-ready and final), and signals completion before
+returning. The coordinator waits for the gate fence, resumes the gate, waits for the completion signal, closes
+the peer, stops `ek`, waits the route task and records `cancelMetricTid`. The staged owner-lane order is child
+first step (submit and park), gate continuation (issue cancellation), cancellation item, then the parent's
+parked continuation; the peer does not read until the scenario ends.
+
+**When.** Episode (a) records close fields and peer hex/len/EOF; episode (b) records stop fields and the route
+classification; episode (c) records both cancellation results, counts, continuation TIDs, parent resume field,
+counts after the ready second call and after final resume, and route completion.
+
+**Then.** Affirmative controls first:
+
+- Explicit close (a): `closeCallerTid`, `closeOwnerTid` present and equal; `closeExit = done`;
+  `closeByteResult = error`, `closeByteErrKind = io`, `closeByteDetailLen > 0`;
+  `closeAllResult = error`, `closeAllErrKind = io`, `closeAllDetailLen > 0`;
+  `closeEmptyByteResult = ok`, `closeEmptyChunksResult = ok` (empty no-op after the lane check even after
+  close); absence: `closePeerLen = 0`, `closePeerHex = ""`, `closePeerEof = 1` (hex length relation checked).
+- Parked owner stop (b): `stopOwnerTid`, `stopMetricTid` present and equal; `stopSendStarted = 1`;
+  `stopFence = 1`; `stopRouteKind = userError`; `stopRouteText = "OWN6-stop:err:closed"`. The closed outcome
+  is the owner-stop registration's `.error .closed`, not the explicit-close `.io` or success.
+- Child cancellation, parked and ready (c): `cancelOwnerTid`, `cancelMetricTid` present and equal;
+  `cancelParkedResult = error`, `cancelParkedErrKind = cancelled`, `cancelParkedDetailLen = 0`,
+  `cancelParkedCount = 1`, `cancelParkedContTid = cancelOwnerTid`; `cancelReadyResult = error`,
+  `cancelReadyErrKind = cancelled`, `cancelReadyDetailLen = 0`, `cancelReadyCount = 1`,
+  `cancelReadyContTid = cancelOwnerTid`; `cancelParentResume = 1`, `cancelParentResumeTid = cancelOwnerTid`;
+  single-settlement/late inertness: `cancelParkedCountAfterReady = 1`, `cancelParkedCountFinal = 1`,
+  `cancelReadyCountFinal = 1`; `cancelDone = 1`.
+
+**Why.** Explicit connection close makes a subsequent non-empty direct send/sendAll fail on the write path with
+a typed `.error (.io detail)` (non-empty detail), while empty calls remain explicit no-ops; the owner-stop
+registration settlement on a parked write is `.error .closed`; a spawned child's parked write cancelled through
+its task token, and a subsequent ready call on the already-set context token, each settle `.error .cancelled`
+once on the owner lane; and the first winner holds against late completions/cancellation with no resend.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN6|closeCallerTid=<n|none>|closeOwnerTid=<n|none>|closeExit=<done|lost|refused>|closeByteResult=<ok|error|none>|closeByteErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|closeByteDetailLen=<n>|closeAllResult=<ok|error|none>|closeAllErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|closeAllDetailLen=<n>|closeEmptyByteResult=<ok|error|none>|closeEmptyChunksResult=<ok|error|none>|closePeerHex=<hex>|closePeerLen=<n>|closePeerEof=<0|1>|stopOwnerTid=<n|none>|stopMetricTid=<n|none>|stopSendStarted=<0|1>|stopFence=<0|1>|stopRouteKind=<none|userError|other>|stopRouteText=<text>|cancelOwnerTid=<n|none>|cancelMetricTid=<n|none>|cancelParkedResult=<ok|error|none>|cancelParkedErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|cancelParkedDetailLen=<n>|cancelParkedCount=<n>|cancelParkedContTid=<n|none>|cancelReadyResult=<ok|error|none>|cancelReadyErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|cancelReadyDetailLen=<n>|cancelReadyCount=<n>|cancelReadyContTid=<n|none>|cancelParentResume=<0|1>|cancelParentResumeTid=<n|none>|cancelParkedCountAfterReady=<n>|cancelParkedCountFinal=<n>|cancelReadyCountFinal=<n>|cancelDone=<0|1>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `ceb8988` — section above. Parked owner stop `.closed`,
+explicit-close `.io` and parked/ready child-context `.cancelled` are reachable at the public boundary; the
+non-admitted "ready owner close refused inline" start state is not reachable at the public Pinned boundary
+(limit below), and no scenario claims it.
+
+### OWN7 — vectored chunks exact order/bytes, chunk lifetime, withdrawn native write survival and late-completion inertness
+
+**Actor.** Three episodes in `OWN5-caller`, each with a fresh one-worker metered executor and loopback peer:
+(a) a `Runtime.connectPinned` body; (b) a `Runtime.serveGroupCarriers` handler with a spawned child and
+public `PinnedConn.awaitLeaf` gates, plus the off-carrier coordinator; (c) another served handler with a
+spawned, cancelled child and coordinator-drained peer.
+
+**Boundary.** Public `Runtime.connectPinned`, `PinnedConn.sendAllOnDeliverRoute`, `PinnedConn.sendOnDeliverRoute`,
+`PinnedConn.liftIO`, `PinnedConn.awaitLeaf`, `Runtime.Pinned.spawn`, `Runtime.Pinned.cancel`,
+`Runtime.serveGroupCarriers`, `Sched.Executor.tryPushPinnedRaw`, `Task.Item.ofAction`, peer fixture
+`OWN1-peer.c` (`ol_peer_read_all_hex`, `ol_peer_close`, `ol_peer_last_eof`).
+
+**Given.** (a) vectored normal path: body on fresh executor `ev` constructs local chunks
+`#[ "OWN7-a-".toUTF8, ByteArray.empty, "OWN7-b-".toUTF8, ByteArray.empty, "OWN7-c".toUTF8 ]`
+(20 bytes concatenated), records their hex/length, calls `sendAllOnDeliverRoute pc chunks` once, records outcome,
+count and continuation TID, returns; peer drains after close. (b) accepted vectored write with chunk/buffer
+lifetime: route handler on `ed` spawns a child whose body builds local chunks
+`#[ "OWN7-drop-head-".toUTF8, ByteArray.empty, <16 MiB of byte 0x64 ('d')>, ByteArray.empty,
+"-OWN7-drop-tail".toUTF8 ]` (total `16777246` bytes), records the sent length, fixed 15-byte head/tail hex and
+uniform bit, calls `sendAllOnDeliverRoute pc chunks` once, records the outcome and count, then reads the stored
+`awaitLeaf` resume and invokes it. The handler pushes an owner-lane fence item after spawning the child via
+`Sched.Executor.tryPushPinnedRaw ed 0 (Task.Item.ofAction (...))`; the fence allocates and immediately discards
+two fresh 4 MiB byte arrays (incrementing `dropAllocRuns`) and signals `dropParked`, then the handler parks in
+`PinnedConn.awaitLeaf pc` storing its resume. The coordinator waits `dropParked` (child submission has run and
+parked; local chunks are no longer referenced by the caller), then reads the peer with
+`ol_peer_read_all_hex` cap `16777246` while the connection remains open, recording peer length, fixed
+head/tail hex and middle uniform-byte bit. After the child completes and invokes the stored resume, the handler
+resumes, records parent resume field/TID and final count, signals `dropDone` and returns; coordinator closes the
+peer, stops `ed`, waits the route task and records `dropMetricTid`. (c) withdrawn/cancelled native write: route
+handler on `en` spawns a child that builds local chunks
+`#[ "OWN7-cancel-head-".toUTF8, ByteArray.empty, <16 MiB of byte 0x63 ('c')>, ByteArray.empty,
+"-OWN7-cancel-tail".toUTF8 ]` (total `16777250` bytes), calls `sendAllOnDeliverRoute pc chunks` once, and
+after it returns records outcome/count/continuation TID, then resumes the handler's parked `awaitLeaf`. After
+spawning the child, the handler queues an owner-lane fence item through `Sched.Executor.tryPushPinnedRaw en 0`,
+parks in a public `PinnedConn.awaitLeaf` gate whose resume the coordinator invokes once the fence item runs
+(the child's first step has submitted and parked before the fence item), then calls
+`Pinned.cancel child (IO.userError "own7-cancel")`, parks in another `awaitLeaf` (resume stored), and after
+resuming records `nativeParentResume`, its TID, signals `nativeChildDone`, then parks in a further
+`awaitLeaf` whose register callback stores the resume in another mutex cell and signals `nativeReady` before
+parking. The coordinator waits for the gate fence, resumes the gate, then waits `nativeChildDone` then
+`nativeReady` (the child's cancelled settlement and bookkeeping are done and the handler is parked while the
+native write is still pending and the peer silent), drains the peer with `ol_peer_read_all_hex` cap `16777250`
+while the connection remains open, records peer length/head/tail/uniform, pushes an owner-lane fence item to `en`
+worker 0 and waits for its `nativeLateFence` signal after the drain, then invokes the second stored `awaitLeaf`
+resume; the handler records the final count, signals `nativeDone`, returns; coordinator closes the peer, stops
+`en`, waits the route task and records `nativeMetricTid`.
+
+**When.** Episode (a) records vec fields and peer exact hex/len/EOF. Episode (b) records sent len/head/tail/
+uniform, outcome/count/cont TID, `dropAllocRuns`, peer len/head/tail/uniform, parent resume fields, final count
+and completion. Episode (c) records sent len/head/tail/uniform, outcome/err kind/detail len/count/cont TID,
+parent resume fields, peer len/head/tail/uniform, late fence, final count and completion.
+
+**Then.** Affirmative controls first:
+
+- Vectored exact order/bytes (a): `vecCallerTid`, `vecOwnerTid`, `vecContTid` present and all equal;
+  `vecResult = ok`, `vecCount = 1`; `vecSentLen = 20`,
+  `vecSentHex = hex("OWN7-a-OWN7-b-OWN7-c")`; `vecPeerLen = 20`,
+  `vecPeerHex = hex("OWN7-a-OWN7-b-OWN7-c")`; `vecPeerEof = 1`; `vecExit = done`. Multiple chunks including
+  two empty chunks arrive in exact array order with one completion and no coalescing/reordering/resend.
+- Accepted vectored write and chunk lifetime (b): `dropOwnerTid`, `dropMetricTid` present and equal;
+  `dropSentLen = 16777246`; `dropSentHeadHex = hex("OWN7-drop-head-")` (15 bytes);
+  `dropSentTailHex = hex("-OWN7-drop-tail")` (15 bytes); `dropSentUniform = 1`; `dropAllocRuns > 0`;
+  `dropResult = ok`, `dropCount = 1`, `dropContTid = dropOwnerTid`; `dropParentResume = 1`,
+  `dropParentResumeTid = dropOwnerTid`; `dropPeerLen = dropSentLen`,
+  `dropPeerHeadHex = dropSentHeadHex`, `dropPeerTailHex = dropSentTailHex`, `dropPeerUniform = 1`;
+  `dropCountFinal = 1`; `dropDone = 1`. The peer sees the complete exact payload after the child's local chunks
+  are released and after the owner-lane allocation fence, so the shim-copied block owns the accepted write.
+- Cancelled accepted native write (c): `nativeOwnerTid`, `nativeMetricTid` present and equal;
+  `nativeSentLen = 16777250`; `nativeSentHeadHex = hex("OWN7-cancel-head-")` (17 bytes);
+  `nativeSentTailHex = hex("-OWN7-cancel-tail")` (17 bytes); `nativeSentUniform = 1`;
+  `nativeResult = error`, `nativeErrKind = cancelled`, `nativeDetailLen = 0`, `nativeCount = 1`,
+  `nativeContTid = nativeOwnerTid`; `nativeParentResume = 1`,
+  `nativeParentResumeTid = nativeOwnerTid`; `nativePeerLen = nativeSentLen`,
+  `nativePeerHeadHex = nativeSentHeadHex`, `nativePeerTailHex = nativeSentTailHex`, `nativePeerUniform = 1`;
+  `nativeLateFence = 1`; `nativeCountFinal = 1`; `nativeDone = 1`. Withdrawing the Lean registration cannot
+  recall the accepted native write: the peer still receives the complete exact submitted bytes, while the
+  canceled operation settled once and the late completion after the drain fence changes no count and causes no
+  resend.
+
+**Why.** Vectored sendAll must submit all chunks as one write in array order, including zero-length chunks,
+with no hidden coalescing/reordering/retry/resend; the native shim must copy the bytes/chunks so the caller's
+buffers may be dropped after submission; an accepted native write survives cancellation/withdrawal of the Lean
+registration and still reaches the peer; and the single first-wins settlement leaves late completions inert.
+
+**Record line:**
+```
+record:pinnedOwnerLane|case=OWN7|vecCallerTid=<n|none>|vecOwnerTid=<n|none>|vecSentHex=<hex>|vecSentLen=<n>|vecResult=<ok|error|none>|vecCount=<n>|vecContTid=<n|none>|vecPeerHex=<hex>|vecPeerLen=<n>|vecPeerEof=<0|1>|vecExit=<done|lost|refused>|dropOwnerTid=<n|none>|dropMetricTid=<n|none>|dropSentLen=<n>|dropSentHeadHex=<hex>|dropSentTailHex=<hex>|dropSentUniform=<0|1>|dropResult=<ok|error|none>|dropCount=<n>|dropContTid=<n|none>|dropAllocRuns=<n>|dropPeerLen=<n>|dropPeerHeadHex=<hex>|dropPeerTailHex=<hex>|dropPeerUniform=<0|1>|dropParentResume=<0|1>|dropParentResumeTid=<n|none>|dropCountFinal=<n>|dropDone=<0|1>|nativeOwnerTid=<n|none>|nativeMetricTid=<n|none>|nativeSentLen=<n>|nativeSentHeadHex=<hex>|nativeSentTailHex=<hex>|nativeSentUniform=<0|1>|nativeResult=<ok|error|none>|nativeErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|nativeDetailLen=<n>|nativeCount=<n>|nativeContTid=<n|none>|nativeParentResume=<0|1>|nativeParentResumeTid=<n|none>|nativePeerLen=<n>|nativePeerHeadHex=<hex>|nativePeerTailHex=<hex>|nativePeerUniform=<0|1>|nativeLateFence=<0|1>|nativeCountFinal=<n>|nativeDone=<0|1>|done=1
+```
+
+**Reachability / Base observation.** `new surface` at `ceb8988` — section above.
+
+### Direct send scenario limits
+
+1. **Absent-lane refusal is not reachable at the public boundary.** Every public `Pinned` execution route
+   constructs a firing-lane identity for the body (`Pinned.start`/`startOn`, `serveGroupCarriers`,
+   `connectPinned`, `PinnedConn.route.run`), and the `Pinned` token has no public constructor, eliminator, or
+   run-with-env; no public entry supplies a `Pinned` computation with an absent firing lane. OWN5 pins the
+   reachable foreign-lane refusal (a body on another executor naming a captured connection), including the
+   foreign empty calls; the absent-lane half is checked by source inspection only.
+2. **Ready post-close owner stop does not settle `.closed` inline.** `Executor.onStopItem` retains a
+   post-stop registration from an admitted lane, so OWN6 pins `.error .closed` on the parked owner-stop path
+   (the close takes an installed registration); an explicit `PinnedConn.close` is distinct and yields the
+   write-path `.error (.io detail)` for non-empty sends, while empty sends remain explicit no-ops after the
+   owner-lane check. The non-admitted "ready close refused inline" start state is not reachable through public
+   Pinned routes and is not claimed.
+3. **Ready context cancellation is reached through the same child continuation.** A public Pinned body cannot
+   be started with an already-cancelled context token (its entry would park under the cancelled token), so
+   OWN6's ready cancellation is the second `sendOnDeliverRoute` call in the continuation of the first parked
+   cancellation whose token is now set; the second call observes `ctx.cancel` already set and returns
+   `.error .cancelled` once. No claim is made about starting a fresh Pinned body with a pre-set token. The
+   child cancellation uses the public same-owner `Pinned.cancel` request; `Pinned.cancelShared` is the
+   cross-lane spelling of the same `Task.cancel` path and is not separately staged because this scenario's
+   cancelling step and child share the owner lane.
+4. **No lossless-cancelable write promise.** Withdrawing the Lean write registration makes later completion
+   callbacks inert, but a native libuv write already accepted by a loop cannot be recalled. The peer may still
+   receive the submitted bytes after cancellation or explicit close; OWN7's withdrawn-native-write episode
+   pins that accepted bytes still reach the drained peer and that no second settlement or resend occurs. No
+   scenario asserts that cancellation prevents bytes from being delivered.
+5. **No hidden retry/coalescing/reordering; one submission per call.** A single call is one raw submission in
+   program order; zero-length chunks contribute no bytes; a non-empty array of zero-length chunks follows the
+   normal write path; a short write is completed by the loop as part of the same submission, with no hidden
+   retry or accumulation. OWN5/OWN7 pin exact peer bytes/order and count = 1; OWN7's large parked payloads pin
+   no duplicated resend.
+6. **Native shim copy, not zero-copy/borrowed-writev.** The shim copies the bytes or all chunks into one owned
+   block at submission; the caller's buffers may be dropped after submission. OWN7's drop episode builds
+   chunks in a local binding, lets that binding leave scope after the parked submission, runs an owner-lane
+   allocation/discard fence, and then requires exact peer bytes; the allocation count is an affirmative
+   activity control, not a GC assertion. There is no native zero-copy or borrowed-writev malloc-avoidance
+   promise, no general weak-memory proof, and no claim that allocated bytes were observed freed.
+7. **Owner-lane identity observation.** Continuation TID equalities compare recorded `IO.getTID` values against
+   worker-0 carrier metrics or the single-thread `Runtime.runFresh`/served route owner; they demonstrate the
+   continuation stays on the connection's owner lane for these single-lane episodes, not a general scheduling
+   or placement guarantee. No live clock, elapsed sleep, language model, HTTP, TLS, non-loopback address, or
+   private state is used.
+8. **No reader-facing docs/pin assertions.** These scenarios do not read `docs/`, `AGENTS.md`, CIG4/DM6/MD7,
+   or `tests/formal-impact-*`; documentation and pin updates are not part of this contract. No
+   `Awaitable`/machine-op classification is promised for the direct send operations; they are Pinned monad
+   operations returning the typed outcome as a value. Existing `send`, `sendAll`, `sendAsync` and
+   `sendAllAsync` signatures and behavior are preserved.
+9. **Parked staging uses a fixed large payload and an owner-lane fence.** The 16 MiB payloads are intended to
+   exceed ordinary loopback socket buffering while the peer does not read; the owner-lane fence after the
+   submitting step orders the coordinator's stop/drain after submission. If a host's socket buffering completes
+   the write before the fence, the observed record fails its own parked-write `Then` as exit 1 rather than a
+   setup error.
+10. **Error detail text is diagnostic except the fixed stop classification.** For `.io` errors the shell asserts
+    `ErrKind = io` and `DetailLen > 0` (not the carrier's exact text). For the owner-stop episode the handler's
+    own fixed classification text `OWN6-stop:err:closed` is the route's terminal outcome and is asserted exactly.
+11. **Parked child cancellation uses a public `awaitLeaf` gate.** A spawn and a cancel issued in the same
+    handler step enter the worker's local queue with the newer cancel item first, which would cancel the child
+    before its first step runs; OWN6(c) and OWN7(c) therefore queue an owner-lane fence item after spawning the
+    child and park the handler in a public `PinnedConn.awaitLeaf` gate whose resume the coordinator invokes once
+    the fence item has run. The fence item can only run after the child's first step has submitted and parked,
+    so the child's write is pending when the cancel item executes. No private scheduling state is read.
+12. **Connect episodes drain the peer after the driver returns.** The `connectPinned` episodes close their
+    connection during the body exit step and the `Runtime.runFresh` driver owns the transport loop; the peer's
+    blocking read to EOF runs after `Runtime.runFresh` returns so the loop can process the close first.

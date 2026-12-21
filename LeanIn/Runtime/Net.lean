@@ -3019,6 +3019,79 @@ def sendAllAsync (pc : PinnedConn) (chunks : Array ByteArray) :
   sendAsyncCore pc "PinnedConn.sendAllAsync" (chunks.size == 0)
     (fun resume => Io.sendAllWithdrawable (PinnedConn.raw pc) chunks resume)
 
+/-- **Send one buffer directly in a pinned step.** Runs inline in the calling `Pinned` step on the connection's
+owner lane — no `placeOn`, no compiled machine, no `awaitOp` and no `Join` cell or task await — and returns the
+typed outcome as a value: `.ok ()` means the whole buffer was written in one submission in program order (no
+short-write count in success); `.error (.io ...)` is a raw write or loop failure, registration-ticket
+exhaustion, a refused submission, or a foreign/absent-lane refusal (reported before any socket submission);
+`.error .closed` is the owner-stop settlement (the owner executor stopped, the owner stop registration was
+refused before submission, or the registered closed settlement was published); an explicit `PinnedConn.close` on
+a live owner executor followed by this operation reports `.error (.io detail)` with non-empty carrier detail
+rather than `.closed`; and `.error .cancelled` is the cancellation of the operation context's token. An empty
+buffer (`data.size = 0`) settles `.ok ()` once on the calling owner-lane step as an explicit no-op after the
+owner-lane check, without submitting a socket write or registering a stop settlement; the owner-lane check runs
+first, so an absent or foreign lane still refuses before any no-op success. There is no Clock, no deadline, no
+timer and no per-call control; `.deadline` and `.busy` are not produced. Each call is one submission in program
+order, with no hidden coalescing, reordering, retry or resend.
+
+The closed settlement item is registered before the write is submitted, so no close can fire without taking the
+registration; a refused registration settles `.error .closed` inline without submitting a write. Write
+completion, owner-stop settlement and context cancellation are arbitrated first-wins, and the single winner
+withdraws the Lean write registration, detaches the cancellation observer, retires the stop registration and
+settles once on the connection owner lane; late write completions, late close candidates and late cancellation
+are inert and never cause a second settlement or a resend.
+
+**Limit:** withdrawing this operation's Lean registration cannot recall a native libuv write request already
+accepted by a loop; the shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after
+submission, and a peer may still receive bytes submitted before close or cancellation; there is no
+lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and
+no general weak-memory proof.
+
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def sendOnDeliverRoute (pc : PinnedConn) (data : ByteArray) :
+    Pinned (Except LeanIn.Net.Error Unit) :=
+  Pinned.ofRun fun _ => ⟨fun k ctx =>
+    (sendAsyncCore pc "PinnedConn.sendOnDeliverRoute" (data.size == 0)
+      (fun resume => Io.sendWithdrawable (PinnedConn.raw pc) data resume)).step
+      (fun outcome ctx' => k (.ok outcome) ctx') ctx⟩
+
+/-- **Send several buffers as one write, directly in a pinned step.** Runs inline in the calling `Pinned` step
+on the connection's owner lane — no `placeOn`, no compiled machine, no `awaitOp` and no `Join` cell or task
+await — and returns the typed outcome as a value: `.ok ()` means every chunk was written in array order as one
+submission (no short-write count in success); `.error (.io ...)` is a raw write or loop failure,
+registration-ticket exhaustion, a refused submission, or a foreign/absent-lane refusal (reported before any
+socket submission); `.error .closed` is the owner-stop settlement (the owner executor stopped, the owner stop
+registration was refused before submission, or the registered closed settlement was published); an explicit
+`PinnedConn.close` on a live owner executor followed by this operation reports `.error (.io detail)` with
+non-empty carrier detail rather than `.closed`; and `.error .cancelled` is the cancellation of the operation
+context's token. An empty chunks array (`chunks.size = 0`) settles `.ok ()` once on the calling owner-lane step
+as an explicit no-op after the owner-lane check, without submitting a socket write or registering a stop
+settlement; the owner-lane check runs first, so an absent or foreign lane still refuses before any no-op
+success. A non-empty array of zero-length buffers follows the normal write path. There is no Clock, no
+deadline, no timer and no per-call control; `.deadline` and `.busy` are not produced. Each call is one
+submission in program order, with no hidden coalescing, reordering, retry or resend.
+
+The closed settlement item is registered before the write is submitted, so no close can fire without taking the
+registration; a refused registration settles `.error .closed` inline without submitting a write. Write
+completion, owner-stop settlement and context cancellation are arbitrated first-wins, and the single winner
+withdraws the Lean write registration, detaches the cancellation observer, retires the stop registration and
+settles once on the connection owner lane; late write completions, late close candidates and late cancellation
+are inert and never cause a second settlement or a resend.
+
+**Limit:** withdrawing this operation's Lean registration cannot recall a native libuv write request already
+accepted by a loop; the chunks are borrowed at the call and copied natively once at submission, so the caller's
+buffers may be dropped after submission, and a peer may still receive bytes submitted before close or
+cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc
+avoidance in this change, and no general weak-memory proof.
+
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def sendAllOnDeliverRoute (pc : PinnedConn) (chunks : Array ByteArray) :
+    Pinned (Except LeanIn.Net.Error Unit) :=
+  Pinned.ofRun fun _ => ⟨fun k ctx =>
+    (sendAsyncCore pc "PinnedConn.sendAllOnDeliverRoute" (chunks.size == 0)
+      (fun resume => Io.sendAllWithdrawable (PinnedConn.raw pc) chunks resume)).step
+      (fun outcome ctx' => k (.ok outcome) ctx') ctx⟩
+
 /-- **Receive on the connection's delivery route, pinned.** End of stream is `none`, which is not a failure. The completion follows the
 connection's recorded delivery route (`Conn.deliver`): the accepting worker's pinned lane for a
 `Runtime.serveGroupCarriers` connection, and inline on the delivering loop thread when no route is recorded (the

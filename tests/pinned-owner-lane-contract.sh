@@ -19,6 +19,11 @@
 # linked with the in-process loopback peer. The shell parses the caller's single structured record and owns
 # the assertions.
 #
+# OWN5-OWN7 drive the public `Runtime.PinnedConn.sendOnDeliverRoute` and
+# `Runtime.PinnedConn.sendAllOnDeliverRoute` from a temporary public-API-only caller compiled into mktemp
+# scratch and linked with the unchanged in-process loopback peer; the shell parses the caller's single
+# structured record and owns the assertions.
+#
 # Exit: 0 when the scenario's record holds; 1 when the scenario's own Then fails; 2 on a setup error (usage,
 # missing repository file or built tree, build/compile/link failure, peer/route startup failure, watchdog
 # timeout, caller nonzero exit, missing/repeated/extra/malformed record or field, or record-loader self-test
@@ -37,9 +42,9 @@ readonly watchdog="${LEANIN_PINNED_OWNER_LANE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b) ;;
+  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7) ;;
   *)
-    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b\n' "$0" >&2
+    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -156,6 +161,43 @@ readonly -a OWN4B_KEYS=(
   explErrDetailLen explCount explPendAfter explExit rwResumeTid rwClass rwHex rwLen rwSize rwCount
   rwAfterClose rwExit done
 )
+readonly -a OWN5_KEYS=(
+  emptyCallerTid emptyOwnerTid emptyByteResult emptyByteCount emptyByteContTid
+  emptyVecResult emptyVecCount emptyVecContTid emptyPeerHex emptyPeerLen
+  emptyPeerEof emptyExit ownerTid metric0Tid foreignSettlement
+  foreignCallerTid foreignBodyTid foreignContTid foreignCount foreignNonEmptyResult
+  foreignNonEmptyErrKind foreignNonEmptyDetailLen foreignEmptyByteResult
+  foreignEmptyByteErrKind foreignEmptyByteDetailLen foreignVectoredResult
+  foreignVectoredErrKind foreignVectoredDetailLen foreignEmptyChunksResult
+  foreignEmptyChunksErrKind foreignEmptyChunksDetailLen zeroChunkResult
+  zeroChunkCount zeroChunkContTid send1Result send1Count send1ContTid send1Hex
+  send1Len sendAllResult sendAllCount sendAllContTid sendAllHex sendAllLen
+  ownerByteEmptyResult ownerByteEmptyCount ownerByteEmptyContTid ownerVecEmptyResult
+  ownerVecEmptyCount ownerVecEmptyContTid send1CountAfterLater sendAllCountAfterLater
+  peerHex peerLen peerEof done
+)
+readonly -a OWN6_KEYS=(
+  closeCallerTid closeOwnerTid closeExit closeByteResult closeByteErrKind
+  closeByteDetailLen closeAllResult closeAllErrKind closeAllDetailLen
+  closeEmptyByteResult closeEmptyChunksResult closePeerHex closePeerLen closePeerEof
+  stopOwnerTid stopMetricTid stopSendStarted stopFence stopRouteKind stopRouteText
+  cancelOwnerTid cancelMetricTid cancelParkedResult cancelParkedErrKind
+  cancelParkedDetailLen cancelParkedCount cancelParkedContTid cancelReadyResult
+  cancelReadyErrKind cancelReadyDetailLen cancelReadyCount cancelReadyContTid
+  cancelParentResume cancelParentResumeTid cancelParkedCountAfterReady
+  cancelParkedCountFinal cancelReadyCountFinal cancelDone done
+)
+readonly -a OWN7_KEYS=(
+  vecCallerTid vecOwnerTid vecSentHex vecSentLen vecResult vecCount vecContTid
+  vecPeerHex vecPeerLen vecPeerEof vecExit dropOwnerTid dropMetricTid dropSentLen
+  dropSentHeadHex dropSentTailHex dropSentUniform dropResult dropCount dropContTid
+  dropAllocRuns dropPeerLen dropPeerHeadHex dropPeerTailHex dropPeerUniform
+  dropParentResume dropParentResumeTid dropCountFinal dropDone nativeOwnerTid
+  nativeMetricTid nativeSentLen nativeSentHeadHex nativeSentTailHex nativeSentUniform
+  nativeResult nativeErrKind nativeDetailLen nativeCount nativeContTid
+  nativeParentResume nativeParentResumeTid nativePeerLen nativePeerHeadHex
+  nativePeerTailHex nativePeerUniform nativeLateFence nativeCountFinal nativeDone done
+)
 
 case "$scenario" in
   OWN1a) scenario_keys=("${OWN1A_KEYS[@]}") ;;
@@ -172,6 +214,9 @@ case "$scenario" in
   OWN3c) scenario_keys=("${OWN3C_KEYS[@]}") ;;
   OWN4a) scenario_keys=("${OWN4A_KEYS[@]}") ;;
   OWN4b) scenario_keys=("${OWN4B_KEYS[@]}") ;;
+  OWN5) scenario_keys=("${OWN5_KEYS[@]}") ;;
+  OWN6) scenario_keys=("${OWN6_KEYS[@]}") ;;
+  OWN7) scenario_keys=("${OWN7_KEYS[@]}") ;;
 esac
 
 check_nat() {
@@ -249,6 +294,14 @@ check_post_result() {
   case "$(field "$record" "$key")" in
     value | error | none) ;;
     *) setup_error "record field '$key' is not value|error|none" "record=[$record]" ;;
+  esac
+}
+
+check_result() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    ok | error | none) ;;
+    *) setup_error "record field '$key' is not ok|error|none" "record=[$record]" ;;
   esac
 }
 
@@ -456,6 +509,86 @@ validate_fields() {
       done
       check_done
       ;;
+    OWN5)
+      for key in emptyCallerTid emptyOwnerTid emptyByteContTid emptyVecContTid ownerTid \
+          metric0Tid foreignCallerTid foreignBodyTid foreignContTid zeroChunkContTid \
+          send1ContTid sendAllContTid ownerByteEmptyContTid ownerVecEmptyContTid; do
+        check_nat_or_none "$key"
+      done
+      for key in emptyByteResult emptyVecResult foreignNonEmptyResult foreignEmptyByteResult \
+          foreignVectoredResult foreignEmptyChunksResult zeroChunkResult send1Result \
+          sendAllResult ownerByteEmptyResult ownerVecEmptyResult; do
+        check_result "$key"
+      done
+      for key in foreignNonEmptyErrKind foreignEmptyByteErrKind foreignVectoredErrKind \
+          foreignEmptyChunksErrKind; do
+        check_err_kind "$key"
+      done
+      for key in emptyByteCount emptyVecCount foreignCount foreignNonEmptyDetailLen \
+          foreignEmptyByteDetailLen foreignVectoredDetailLen foreignEmptyChunksDetailLen \
+          zeroChunkCount send1Count sendAllCount ownerByteEmptyCount ownerVecEmptyCount \
+          send1CountAfterLater sendAllCountAfterLater emptyPeerLen send1Len sendAllLen \
+          peerLen; do
+        check_nat "$key"
+      done
+      for key in emptyPeerHex send1Hex sendAllHex peerHex; do check_hex "$key"; done
+      for key in emptyPeerEof peerEof; do check_bit "$key"; done
+      check_exit emptyExit
+      check_settlement foreignSettlement
+      check_done
+      ;;
+    OWN6)
+      for key in closeCallerTid closeOwnerTid stopOwnerTid stopMetricTid cancelOwnerTid \
+          cancelMetricTid cancelParkedContTid cancelReadyContTid cancelParentResumeTid; do
+        check_nat_or_none "$key"
+      done
+      for key in closeByteResult closeAllResult closeEmptyByteResult closeEmptyChunksResult \
+          cancelParkedResult cancelReadyResult; do
+        check_result "$key"
+      done
+      for key in closeByteErrKind closeAllErrKind cancelParkedErrKind cancelReadyErrKind; do
+        check_err_kind "$key"
+      done
+      for key in closeByteDetailLen closeAllDetailLen closePeerLen cancelParkedDetailLen \
+          cancelParkedCount cancelReadyDetailLen cancelReadyCount \
+          cancelParkedCountAfterReady cancelParkedCountFinal cancelReadyCountFinal; do
+        check_nat "$key"
+      done
+      for key in stopSendStarted stopFence cancelParentResume cancelDone closePeerEof; do
+        check_bit "$key"
+      done
+      check_kind stopRouteKind
+      check_text stopRouteText
+      check_exit closeExit
+      check_hex closePeerHex
+      check_done
+      ;;
+    OWN7)
+      for key in vecCallerTid vecOwnerTid vecContTid dropOwnerTid dropMetricTid \
+          dropContTid dropParentResumeTid nativeOwnerTid nativeMetricTid nativeContTid \
+          nativeParentResumeTid; do
+        check_nat_or_none "$key"
+      done
+      for key in vecResult dropResult nativeResult; do check_result "$key"; done
+      check_err_kind nativeErrKind
+      for key in vecCount vecSentLen vecPeerLen dropSentLen dropCount dropAllocRuns \
+          dropPeerLen dropCountFinal nativeSentLen nativeDetailLen nativeCount \
+          nativePeerLen nativeCountFinal; do
+        check_nat "$key"
+      done
+      for key in vecSentHex vecPeerHex dropSentHeadHex dropSentTailHex dropPeerHeadHex \
+          dropPeerTailHex nativeSentHeadHex nativeSentTailHex nativePeerHeadHex \
+          nativePeerTailHex; do
+        check_hex "$key"
+      done
+      for key in vecPeerEof dropSentUniform dropParentResume dropPeerUniform dropDone \
+          nativeSentUniform nativeParentResume nativePeerUniform nativeLateFence \
+          nativeDone; do
+        check_bit "$key"
+      done
+      check_exit vecExit
+      check_done
+      ;;
     *)
       setup_error "unknown scenario id: $case_id"
       ;;
@@ -584,6 +717,9 @@ record_loader_selftest() {
         exit | *Exit) val=done ;;
         *Settlement) val=completed ;;
         *Hex) val=4142 ;;
+        rwWaiterAfterResult) val=1 ;;
+        *Result) val=ok ;;
+        *Kind) val=userError ;;
         peerSlotClosed | cellTokenUnset | readyTokenSet | genStopTokenUnset | \
           genAdvanceAfterCancel | readyAdvanceMoved | stopAdvanceAfter | deadlineAdvanceMoved | \
           deadlineAdvanceAfterLate | rwTokenSet | parkedLateWrite | takeStopTokenSet | \
@@ -607,6 +743,9 @@ record_loader_selftest() {
       OWN3c) keys=("${OWN3C_KEYS[@]}") ;;
       OWN4a) keys=("${OWN4A_KEYS[@]}") ;;
       OWN4b) keys=("${OWN4B_KEYS[@]}") ;;
+      OWN5) keys=("${OWN5_KEYS[@]}") ;;
+      OWN6) keys=("${OWN6_KEYS[@]}") ;;
+      OWN7) keys=("${OWN7_KEYS[@]}") ;;
     esac
     ( load_record_file "$file" "$case_id" "${keys[@]}" ) >/dev/null 2>&1
     rc=$?
@@ -662,6 +801,72 @@ record_loader_selftest() {
 
   printf '%s\n' "${valid4/peerSlotClosed=1/peerSlotClosed=2}" >"$dir/new_bad_bit"
   selftest_new_case OWN2c "$dir/new_bad_bit" "an out-of-domain bit on a new case" reject
+
+  local nid newkeys valid5 valid6 valid7
+  local -a newkeys
+  for nid in OWN5 OWN6 OWN7; do
+    case "$nid" in
+      OWN5) newkeys=("${OWN5_KEYS[@]}") ;;
+      OWN6) newkeys=("${OWN6_KEYS[@]}") ;;
+      OWN7) newkeys=("${OWN7_KEYS[@]}") ;;
+    esac
+    own2_mk_record "$nid" "${newkeys[@]}" >"$dir/valid_$nid"
+    selftest_new_case "$nid" "$dir/valid_$nid" "a well-formed $nid record" accept
+  done
+  valid5="$(cat "$dir/valid_OWN5")"
+  valid6="$(cat "$dir/valid_OWN6")"
+  valid7="$(cat "$dir/valid_OWN7")"
+
+  printf '%s\n' "${valid5/emptyByteResult=ok/emptyByteResult=bogus}" >"$dir/own5_bad_result"
+  selftest_new_case OWN5 "$dir/own5_bad_result" "a wrong Result on OWN5" reject
+  printf '%s\n' "${valid5/foreignNonEmptyErrKind=none/foreignNonEmptyErrKind=bogus}" >"$dir/own5_bad_err_kind"
+  selftest_new_case OWN5 "$dir/own5_bad_err_kind" "a wrong ErrKind on OWN5" reject
+  printf '%s\n' "${valid5/emptyExit=done/emptyExit=bogus}" >"$dir/own5_bad_exit"
+  selftest_new_case OWN5 "$dir/own5_bad_exit" "a wrong Exit on OWN5" reject
+  printf '%s\n' "${valid5/case=OWN5/case=OWN6}" >"$dir/own5_wrong_case"
+  selftest_new_case OWN5 "$dir/own5_wrong_case" "a wrong case id on OWN5" reject
+  printf '%s\n' "$valid5|extra=1" >"$dir/own5_extra_key"
+  selftest_new_case OWN5 "$dir/own5_extra_key" "an extra key on OWN5" reject
+  printf '%s\n' "${valid5/|emptyVecCount=1/}" >"$dir/own5_missing_key"
+  selftest_new_case OWN5 "$dir/own5_missing_key" "a missing key on OWN5" reject
+  printf '%s\n' "${valid5/|send1Count=1/|send1Count=1|send1Count=1}" >"$dir/own5_repeated_key"
+  selftest_new_case OWN5 "$dir/own5_repeated_key" "a repeated key on OWN5" reject
+  printf '%s\n' "${valid5/emptyPeerEof=1/emptyPeerEof=2}" >"$dir/own5_bad_bit"
+  selftest_new_case OWN5 "$dir/own5_bad_bit" "an out-of-domain bit on OWN5" reject
+
+  printf '%s\n' "${valid6/closeByteResult=ok/closeByteResult=bogus}" >"$dir/own6_bad_result"
+  selftest_new_case OWN6 "$dir/own6_bad_result" "a wrong Result on OWN6" reject
+  printf '%s\n' "${valid6/closeByteErrKind=none/closeByteErrKind=bogus}" >"$dir/own6_bad_err_kind"
+  selftest_new_case OWN6 "$dir/own6_bad_err_kind" "a wrong ErrKind on OWN6" reject
+  printf '%s\n' "${valid6/closeExit=done/closeExit=bogus}" >"$dir/own6_bad_exit"
+  selftest_new_case OWN6 "$dir/own6_bad_exit" "a wrong Exit on OWN6" reject
+  printf '%s\n' "${valid6/case=OWN6/case=OWN5}" >"$dir/own6_wrong_case"
+  selftest_new_case OWN6 "$dir/own6_wrong_case" "a wrong case id on OWN6" reject
+  printf '%s\n' "$valid6|extra=1" >"$dir/own6_extra_key"
+  selftest_new_case OWN6 "$dir/own6_extra_key" "an extra key on OWN6" reject
+  printf '%s\n' "${valid6/|cancelParkedCount=1/}" >"$dir/own6_missing_key"
+  selftest_new_case OWN6 "$dir/own6_missing_key" "a missing key on OWN6" reject
+  printf '%s\n' "${valid6/|stopFence=1/|stopFence=1|stopFence=1}" >"$dir/own6_repeated_key"
+  selftest_new_case OWN6 "$dir/own6_repeated_key" "a repeated key on OWN6" reject
+  printf '%s\n' "${valid6/stopFence=1/stopFence=2}" >"$dir/own6_bad_bit"
+  selftest_new_case OWN6 "$dir/own6_bad_bit" "an out-of-domain bit on OWN6" reject
+
+  printf '%s\n' "${valid7/vecResult=ok/vecResult=bogus}" >"$dir/own7_bad_result"
+  selftest_new_case OWN7 "$dir/own7_bad_result" "a wrong Result on OWN7" reject
+  printf '%s\n' "${valid7/nativeErrKind=none/nativeErrKind=bogus}" >"$dir/own7_bad_err_kind"
+  selftest_new_case OWN7 "$dir/own7_bad_err_kind" "a wrong ErrKind on OWN7" reject
+  printf '%s\n' "${valid7/vecExit=done/vecExit=bogus}" >"$dir/own7_bad_exit"
+  selftest_new_case OWN7 "$dir/own7_bad_exit" "a wrong Exit on OWN7" reject
+  printf '%s\n' "${valid7/case=OWN7/case=OWN6}" >"$dir/own7_wrong_case"
+  selftest_new_case OWN7 "$dir/own7_wrong_case" "a wrong case id on OWN7" reject
+  printf '%s\n' "$valid7|extra=1" >"$dir/own7_extra_key"
+  selftest_new_case OWN7 "$dir/own7_extra_key" "an extra key on OWN7" reject
+  printf '%s\n' "${valid7/|dropCount=1/}" >"$dir/own7_missing_key"
+  selftest_new_case OWN7 "$dir/own7_missing_key" "a missing key on OWN7" reject
+  printf '%s\n' "${valid7/|dropAllocRuns=1/|dropAllocRuns=1|dropAllocRuns=1}" >"$dir/own7_repeated_key"
+  selftest_new_case OWN7 "$dir/own7_repeated_key" "a repeated key on OWN7" reject
+  printf '%s\n' "${valid7/vecPeerEof=1/vecPeerEof=2}" >"$dir/own7_bad_bit"
+  selftest_new_case OWN7 "$dir/own7_bad_bit" "an out-of-domain bit on OWN7" reject
 }
 
 assert_present() {
@@ -727,6 +932,14 @@ assert_same_num() {
     assertion_failed "$what (fields $k1=$a and $k2=$b are not both present decimals)" "record=[$record]"
   fi
   [ "$a" -eq "$b" ] ||
+    assertion_failed "$what (field $k1=$a != $k2=$b)" "record=[$record]"
+}
+
+assert_field_eq() {
+  local k1="$1" k2="$2" what="$3" a b
+  a="$(field "$record" "$k1")"
+  b="$(field "$record" "$k2")"
+  [ "$a" = "$b" ] ||
     assertion_failed "$what (field $k1=$a != $k2=$b)" "record=[$record]"
 }
 
@@ -1159,6 +1372,180 @@ assert_own4b() {
   assert_num_eq rwAfterClose 1 "the late owner close re-settled the read-win receive"
 }
 
+assert_own5() {
+  local key expected_hex
+  for key in emptyCallerTid emptyOwnerTid emptyByteContTid emptyVecContTid; do
+    assert_present "$key" "the $key observation is absent"
+    assert_same_num "$key" emptyCallerTid "the $key identity differs from the empty caller identity"
+  done
+  assert_eq emptyByteResult ok "the empty ByteArray send did not return ok"
+  assert_eq emptyVecResult ok "the empty chunks send did not return ok"
+  assert_num_eq emptyByteCount 1 "the empty ByteArray send did not settle exactly once"
+  assert_num_eq emptyVecCount 1 "the empty chunks send did not settle exactly once"
+  assert_eq emptyExit done "the empty-only connect episode did not exit done"
+  assert_hex_len emptyPeerHex emptyPeerLen "the empty episode peer hex length does not match emptyPeerLen"
+  assert_num_eq emptyPeerLen 0 "the empty-only episode sent bytes to the peer"
+  assert_eq emptyPeerHex "" "the empty-only episode delivered peer bytes"
+  assert_eq emptyPeerEof 1 "the peer did not observe end of stream after the empty-only episode"
+
+  for key in ownerTid metric0Tid foreignCallerTid foreignBodyTid foreignContTid; do
+    assert_present "$key" "the $key observation is absent"
+  done
+  assert_same_num ownerTid metric0Tid "the handler owner identity differs from worker 0's carrier identity"
+  assert_same_num foreignBodyTid foreignCallerTid "the foreign body ran on a different identity than the foreign caller"
+  assert_same_num foreignContTid foreignCallerTid "the foreign continuation ran on a different identity than the foreign caller"
+  assert_num_ne ownerTid foreignBodyTid "the owner and foreign body identities are not distinct"
+  assert_eq foreignSettlement completed "the foreign pinned entry did not settle completed"
+  assert_num_eq foreignCount 4 "the foreign body did not record four operation outcomes"
+
+  for key in foreignNonEmpty foreignEmptyByte foreignVectored foreignEmptyChunks; do
+    assert_eq "${key}Result" error "the foreign $key call did not fail"
+    assert_eq "${key}ErrKind" io "the foreign $key refusal error is not io"
+    assert_num_gt "${key}DetailLen" 0 "the foreign $key refusal detail is empty"
+  done
+
+  for key in zeroChunk send1 sendAll ownerByteEmpty ownerVecEmpty; do
+    assert_eq "${key}Result" ok "the owner-lane $key call did not return ok"
+    assert_num_eq "${key}Count" 1 "the owner-lane $key call did not settle exactly once"
+    assert_same_num "${key}ContTid" ownerTid "the owner-lane $key continuation ran on a different identity"
+  done
+
+  expected_hex="$(expected_hex_of 'own5-a-')"
+  assert_eq send1Hex "$expected_hex" "the single send recorded unexpected bytes"
+  assert_num_eq send1Len 7 "the single send length is not 7"
+  assert_hex_len send1Hex send1Len "the single send hex length does not match send1Len"
+  expected_hex="$(expected_hex_of 'own5-b-own5-c')"
+  assert_eq sendAllHex "$expected_hex" "the vectored send recorded unexpected bytes"
+  assert_num_eq sendAllLen 13 "the vectored send length is not 13"
+  assert_hex_len sendAllHex sendAllLen "the vectored send hex length does not match sendAllLen"
+  expected_hex="$(expected_hex_of 'own5-a-own5-b-own5-c')"
+  assert_eq peerHex "$expected_hex" "the peer received unexpected bytes"
+  assert_num_eq peerLen 20 "the peer did not receive 20 bytes"
+  assert_hex_len peerHex peerLen "the peer hex length does not match peerLen"
+  assert_eq peerEof 1 "the peer did not observe end of stream after the route closed the connection"
+  assert_num_eq send1CountAfterLater 1 "the single send settled again or resent after later calls"
+  assert_num_eq sendAllCountAfterLater 1 "the vectored send settled again or resent after later calls"
+}
+
+assert_own6() {
+  assert_present closeCallerTid "the close caller identity is absent"
+  assert_present closeOwnerTid "the close owner identity is absent"
+  assert_same_num closeCallerTid closeOwnerTid "the close body owner identity differs from the caller identity"
+  assert_eq closeExit done "the explicit-close connect episode did not exit done"
+  assert_eq closeByteResult error "the post-close single send did not fail"
+  assert_eq closeByteErrKind io "the post-close single send error is not io"
+  assert_num_gt closeByteDetailLen 0 "the post-close single send error detail is empty"
+  assert_eq closeAllResult error "the post-close vectored send did not fail"
+  assert_eq closeAllErrKind io "the post-close vectored send error is not io"
+  assert_num_gt closeAllDetailLen 0 "the post-close vectored send error detail is empty"
+  assert_eq closeEmptyByteResult ok "the post-close empty ByteArray send did not return ok"
+  assert_eq closeEmptyChunksResult ok "the post-close empty chunks send did not return ok"
+  assert_hex_len closePeerHex closePeerLen "the close episode peer hex length does not match closePeerLen"
+  assert_num_eq closePeerLen 0 "the explicit-close episode delivered bytes to the peer"
+  assert_eq closePeerHex "" "the explicit-close episode delivered peer bytes"
+  assert_eq closePeerEof 1 "the peer did not observe end of stream after explicit close"
+
+  assert_present stopOwnerTid "the stop owner identity is absent"
+  assert_present stopMetricTid "the stop worker 0 identity is absent"
+  assert_same_num stopOwnerTid stopMetricTid "the stop handler owner identity differs from worker 0's carrier identity"
+  assert_eq stopSendStarted 1 "the parked stop handler did not record that its send started"
+  assert_eq stopFence 1 "the parked stop owner-lane fence did not run"
+  assert_eq stopRouteKind userError "the owner-stop route outcome is not a userError"
+  assert_eq stopRouteText "OWN6-stop:err:closed" "the parked owner-stop send did not settle .error .closed"
+
+  assert_present cancelOwnerTid "the cancel owner identity is absent"
+  assert_present cancelMetricTid "the cancel worker 0 identity is absent"
+  assert_same_num cancelOwnerTid cancelMetricTid "the cancel handler owner identity differs from worker 0's carrier identity"
+  assert_eq cancelParkedResult error "the parked child send did not fail"
+  assert_eq cancelParkedErrKind cancelled "the parked child send error is not cancelled"
+  assert_num_eq cancelParkedDetailLen 0 "the parked child cancellation carried an error detail"
+  assert_num_eq cancelParkedCount 1 "the parked child send did not settle exactly once"
+  assert_same_num cancelParkedContTid cancelOwnerTid "the parked child send continuation ran on a different identity"
+  assert_eq cancelReadyResult error "the ready cancelled send did not fail"
+  assert_eq cancelReadyErrKind cancelled "the ready cancelled send error is not cancelled"
+  assert_num_eq cancelReadyDetailLen 0 "the ready cancellation carried an error detail"
+  assert_num_eq cancelReadyCount 1 "the ready cancelled send did not settle exactly once"
+  assert_same_num cancelReadyContTid cancelOwnerTid "the ready cancelled send continuation ran on a different identity"
+  assert_eq cancelParentResume 1 "the parent awaitLeaf was not resumed"
+  assert_same_num cancelParentResumeTid cancelOwnerTid "the parent resume ran on a different identity"
+  assert_num_eq cancelParkedCountAfterReady 1 "the parked child send settled again or resent after the ready call"
+  assert_num_eq cancelParkedCountFinal 1 "the parked child send settled again or resent"
+  assert_num_eq cancelReadyCountFinal 1 "the ready cancelled send settled again"
+  assert_eq cancelDone 1 "the cancellation episode did not complete"
+}
+
+assert_own7() {
+  local expected_hex
+  local expected_drop_head expected_drop_tail expected_native_head expected_native_tail
+  for key in vecCallerTid vecOwnerTid vecContTid; do
+    assert_present "$key" "the $key observation is absent"
+    assert_same_num "$key" vecCallerTid "the $key identity differs from the vectored caller identity"
+  done
+  assert_eq vecResult ok "the vectored send did not return ok"
+  assert_num_eq vecCount 1 "the vectored send did not settle exactly once"
+  expected_hex="$(expected_hex_of 'OWN7-a-OWN7-b-OWN7-c')"
+  assert_eq vecSentHex "$expected_hex" "the vectored send recorded unexpected bytes"
+  assert_num_eq vecSentLen 20 "the vectored send length is not 20"
+  assert_hex_len vecSentHex vecSentLen "the vectored send hex length does not match vecSentLen"
+  assert_eq vecPeerHex "$expected_hex" "the vectored peer received unexpected bytes"
+  assert_num_eq vecPeerLen 20 "the vectored peer did not receive 20 bytes"
+  assert_hex_len vecPeerHex vecPeerLen "the vectored peer hex length does not match vecPeerLen"
+  assert_same_num vecPeerLen vecSentLen "the vectored peer byte count differs from the sent byte count"
+  assert_field_eq vecPeerHex vecSentHex "the vectored peer bytes differ from the sent bytes"
+  assert_eq vecPeerEof 1 "the vectored peer did not observe end of stream"
+  assert_eq vecExit done "the vectored connect episode did not exit done"
+
+  expected_drop_head="$(expected_hex_of 'OWN7-drop-head-')"
+  expected_drop_tail="$(expected_hex_of '-OWN7-drop-tail')"
+  assert_present dropOwnerTid "the drop owner identity is absent"
+  assert_present dropMetricTid "the drop worker 0 identity is absent"
+  assert_same_num dropOwnerTid dropMetricTid "the drop handler owner identity differs from worker 0's carrier identity"
+  assert_num_eq dropSentLen 16777246 "the drop payload length is not 16777246"
+  assert_eq dropSentHeadHex "$expected_drop_head" "the drop payload head hex differs"
+  assert_eq dropSentTailHex "$expected_drop_tail" "the drop payload tail hex differs"
+  assert_eq dropSentUniform 1 "the drop payload middle region is not uniform"
+  assert_num_gt dropAllocRuns 0 "the owner-lane allocation fence ran no allocation round"
+  assert_eq dropResult ok "the drop vectored send did not return ok"
+  assert_num_eq dropCount 1 "the drop vectored send did not settle exactly once"
+  assert_same_num dropContTid dropOwnerTid "the drop send continuation ran on a different identity"
+  assert_same_num dropPeerLen dropSentLen "the drop peer byte count differs from the sent byte count"
+  assert_eq dropPeerHeadHex "$expected_drop_head" "the drop peer head hex differs"
+  assert_field_eq dropPeerHeadHex dropSentHeadHex "the drop peer head differs from the sent head"
+  assert_eq dropPeerTailHex "$expected_drop_tail" "the drop peer tail hex differs"
+  assert_field_eq dropPeerTailHex dropSentTailHex "the drop peer tail differs from the sent tail"
+  assert_eq dropPeerUniform 1 "the drop peer middle region is not uniform"
+  assert_eq dropParentResume 1 "the drop parent awaitLeaf was not resumed"
+  assert_same_num dropParentResumeTid dropOwnerTid "the drop parent resume ran on a different identity"
+  assert_num_eq dropCountFinal 1 "the drop send settled again after resuming"
+  assert_eq dropDone 1 "the drop episode did not complete"
+
+  expected_native_head="$(expected_hex_of 'OWN7-cancel-head-')"
+  expected_native_tail="$(expected_hex_of '-OWN7-cancel-tail')"
+  assert_present nativeOwnerTid "the native owner identity is absent"
+  assert_present nativeMetricTid "the native worker 0 identity is absent"
+  assert_same_num nativeOwnerTid nativeMetricTid "the native handler owner identity differs from worker 0's carrier identity"
+  assert_num_eq nativeSentLen 16777250 "the native payload length is not 16777250"
+  assert_eq nativeSentHeadHex "$expected_native_head" "the native payload head hex differs"
+  assert_eq nativeSentTailHex "$expected_native_tail" "the native payload tail hex differs"
+  assert_eq nativeSentUniform 1 "the native payload middle region is not uniform"
+  assert_eq nativeResult error "the cancelled native send did not fail"
+  assert_eq nativeErrKind cancelled "the cancelled native send error is not cancelled"
+  assert_num_eq nativeDetailLen 0 "the cancelled native send carried an error detail"
+  assert_num_eq nativeCount 1 "the cancelled native send did not settle exactly once"
+  assert_same_num nativeContTid nativeOwnerTid "the cancelled native send continuation ran on a different identity"
+  assert_same_num nativePeerLen nativeSentLen "the native peer byte count differs from the sent byte count"
+  assert_eq nativePeerHeadHex "$expected_native_head" "the native peer head hex differs"
+  assert_field_eq nativePeerHeadHex nativeSentHeadHex "the native peer head differs from the sent head"
+  assert_eq nativePeerTailHex "$expected_native_tail" "the native peer tail hex differs"
+  assert_field_eq nativePeerTailHex nativeSentTailHex "the native peer tail differs from the sent tail"
+  assert_eq nativePeerUniform 1 "the native peer middle region is not uniform"
+  assert_eq nativeParentResume 1 "the native parent awaitLeaf was not resumed"
+  assert_same_num nativeParentResumeTid nativeOwnerTid "the native parent resume ran on a different identity"
+  assert_eq nativeLateFence 1 "the native late owner-lane fence did not run"
+  assert_num_eq nativeCountFinal 1 "the cancelled native send settled again or resent"
+  assert_eq nativeDone 1 "the native episode did not complete"
+}
+
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
 [[ -f LeanIn/Runtime/Net.lean ]] || setup_error "LeanIn/Runtime/Net.lean is absent"
@@ -1263,9 +1650,51 @@ build_own2_driver() {
   [ -x "$tmp/caller" ] || setup_error "the OWN2 caller was not produced"
 }
 
+build_own5_driver() {
+  local rsp="$repo_root/.lake/build/bin/controls.rsp"
+  local link="$tmp/link5.rsp" obj name
+  bounded_build lake build controls >"$tmp/build5.log" 2>&1 ||
+    setup_error "the controls executable did not build" "$(tail -n 20 "$tmp/build5.log")"
+  [ -f "$rsp" ] ||
+    setup_error "missing link response file: $rsp" "run: nix develop -c lake build controls"
+  [ -f "$atomic_obj" ] ||
+    setup_error "missing interpreter object: $atomic_obj" "run: nix develop -c lake build controls"
+  [ -f "$netuv_lib" ] ||
+    setup_error "missing socket shim archive: $netuv_lib" "run: nix develop -c lake build controls"
+  bounded_build cc -shared -fPIC -o "$loader_so" "$atomic_obj" "$netuv_lib" -luv \
+    >"$tmp/loader5.log" 2>&1 ||
+    setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/loader5.log")"
+
+  grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$rsp" >"$link" ||
+    setup_error "could not read the link response file: $rsp"
+  for name in Runtime/Basic Runtime/Io Runtime/Multi Runtime/VM Runtime/Leaf Runtime/Clock \
+    Runtime/Time Runtime/Net Task/Basic Task/Send Task/Error Sched/Basic Sched/Executor; do
+    if ! grep -q "LeanIn/$name\.c\.o\.export" "$link"; then
+      obj="$repo_root/.lake/build/ir/LeanIn/$name.c.o.export"
+      [ -f "$obj" ] ||
+        setup_error "the $name object is absent from the link response and the build tree" "$obj"
+      printf '"%s"\n' "$obj" >>"$link"
+    fi
+  done
+
+  bounded_build cc -c -O2 -I"$(lean --print-prefix)/include" -o "$tmp/OWN5-peer.o" \
+    tests/pinned-owner-lane/OWN1-peer.c >"$tmp/peer5.log" 2>&1 ||
+    setup_error "the loopback peer fixture did not compile" "$(tail -n 30 "$tmp/peer5.log")"
+
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN5-caller.c" \
+    <tests/pinned-owner-lane/OWN5-caller.lean >"$tmp/lean5.log" 2>&1 ||
+    setup_error "the OWN5 caller did not compile" "$(tail -n 60 "$tmp/lean5.log")"
+  [ -s "$tmp/OWN5-caller.c" ] || setup_error "the OWN5 caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/caller" "$tmp/OWN5-caller.c" "$tmp/OWN5-peer.o" "@$link" \
+    >"$tmp/link5.log" 2>&1 ||
+    setup_error "the OWN5 caller did not link" "$(tail -n 40 "$tmp/link5.log")"
+  [ -x "$tmp/caller" ] || setup_error "the OWN5 caller was not produced"
+}
+
 case "$scenario" in
   OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f) build_driver ;;
   OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b) build_own2_driver ;;
+  OWN5 | OWN6 | OWN7) build_own5_driver ;;
 esac
 
 timeout "$watchdog" "$tmp/caller" "$scenario" >"$tmp/run.log" 2>"$tmp/run.err"
@@ -1296,6 +1725,9 @@ case "$scenario" in
   OWN3c) assert_own3c ;;
   OWN4a) assert_own4a ;;
   OWN4b) assert_own4b ;;
+  OWN5) assert_own5 ;;
+  OWN6) assert_own6 ;;
+  OWN7) assert_own7 ;;
 esac
 
 printf '%s\n' "$record"
