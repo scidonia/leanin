@@ -240,8 +240,14 @@
 typedef struct loop_ctx loop_ctx;
 typedef struct ctx_entry ctx_entry;
 typedef struct ctx_owner ctx_owner;
+typedef struct conn conn_t;
 
-typedef struct {
+/* One write request: a heap allocation for a queued write, or the per-connection embedded slot a writev uses
+   after its try-write sent only a prefix or returned EAGAIN. `embedded` makes `on_write` return the slot
+   instead of freeing the request. */
+typedef struct { uv_write_t req; conn_t *c; char *p; uint64_t ticket; uint32_t id; int embedded; } write_req_t;
+
+struct conn {
   uv_tcp_t handle;
   /* A pipe-pair end's handle, when the slot is one: allocated for exactly that slot and NULL for a TCP
      connection. The slot is a TCP handle or an adopted pipe, never both, so a stream or close operation takes
@@ -286,7 +292,13 @@ typedef struct {
   uint64_t delivered_ticket;
   uint32_t id;   /* slot index plus a generation, the identity every event carries */
   loop_ctx *owner; /* the context whose loop, slot table and event queue own this handle */
-} conn_t;
+  /* The write request reserved before any byte of a writev is sent: when no write is queued and this slot is
+     idle, the writev path tries the whole block on the loop first, and a partial prefix or EAGAIN queues the
+     remainder through this request without allocating after the peer has seen bytes. `emb_write_busy` marks
+     it owned by an in-flight libuv write; `on_write` clears the flag instead of freeing the struct. */
+  write_req_t emb_write;
+  int emb_write_busy;
+};
 
 /* The stream and the handle of whichever kind this slot holds. A slot's `pipe` is non-NULL exactly when the
    slot was opened from a pipe-pair descriptor, so TCP paths that name `handle` directly stay unchanged. */
@@ -396,7 +408,6 @@ typedef struct {
   int stdio_fd[3];   /* SUB_PROCESS_SPAWN: caller-owned descriptor wired to the child's stdio slot, -1 for a pipe */
 } submit_t;
 
-typedef struct { uv_write_t req; conn_t *c; char *p; uint64_t ticket; uint32_t id; } write_req_t;
 typedef struct { uv_shutdown_t req; conn_t *c; uint64_t ticket; uint32_t id; } shutdown_req_t;
 typedef struct {
   uv_connect_t req;
@@ -3774,9 +3785,13 @@ static void on_write(uv_write_t *req, int status) {
   /* The slot may already name a successor. Only the connection that queued this write may have its in-flight
      counter adjusted; the completion itself always reports the write's own identity and ticket. */
   if (c->used && c->id == w->id && c->writes > 0) c->writes--;
+  if (w->embedded) {
+    if (c->emb_write_busy && c->emb_write.id == w->id && c->emb_write.ticket == w->ticket)
+      c->emb_write_busy = 0;
+  }
   free(w->p);
   push_ev(ctx, EV_WRITE, (uint64_t)w->id, (uint64_t)(int64_t)status, w->ticket);
-  free(w);
+  if (!w->embedded) free(w);
   ctx_cb_release(ctx);
 }
 
@@ -5424,7 +5439,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
            actual status. */
         write_req_t *wv = malloc(sizeof(write_req_t));
         if (wv == NULL) { free(s->buf); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket); break; }
-        wv->c = c; wv->p = s->buf; wv->id = s->id; wv->ticket = s->ticket;
+        wv->c = c; wv->p = s->buf; wv->id = s->id; wv->ticket = s->ticket; wv->embedded = 0;
         ctx_cb_acquire(ctx);
         uv_buf_t bv = uv_buf_init(s->buf, (unsigned int)s->n);
         int r = uv_write(&wv->req, conn_stream(c), &bv, 1, on_write);
@@ -5435,33 +5450,48 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
         }
         break;
       }
-      /* A nonzero context dispatches every writev on its owner loop. The request that will carry any remainder
-         is allocated before a byte is sent, so a partial write cannot leave an allocation failure to be reported
-         after a prefix. With no write already queued or in flight, try the block now; a full write completes
-         here, while a partial prefix or EAGAIN is queued before this dispatch returns, so a later submission
-         cannot overtake it. */
-      write_req_t *wv = malloc(sizeof(write_req_t));
-      if (wv == NULL) { free(s->buf); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket); break; }
-      wv->c = c; wv->p = s->buf; wv->id = s->id; wv->ticket = s->ticket;
+      /* A nonzero context dispatches every writev on its owner loop. With no write already queued or in flight
+         and the embedded slot idle, try the whole block before allocating anything: a full try-write completes
+         here with no request at all, while a partial prefix, EAGAIN or a non-EAGAIN error never allocates
+         either. A partial prefix or EAGAIN hands the remainder to the reserved embedded slot, which is
+         guaranteed available, so no byte is sent without a queued completion path. With a prior write queued
+         the request is heap-allocated before any byte is sent, so an allocation failure there reports ENOMEM
+         without a prefix on the wire. */
+      write_req_t *wv = NULL;
+      int embedded = 0;
       size_t sent = 0;
-      if (c->writes == 0) {
+      if (c->writes == 0 && !c->emb_write_busy) {
         uv_buf_t bv;
         bv.base = s->buf;
         bv.len = s->n;
         int r = uv_try_write(conn_stream(c), &bv, 1);
         if (r >= 0 && (size_t)r == s->n) {
-          free(wv); free(s->buf);
+          free(s->buf);
           push_ev(ctx, EV_WRITE, (uint64_t)s->id, 0, s->ticket);
           break;
         }
         if (r >= 0) {
           sent = (size_t)r;
-        } else if (r != UV_EAGAIN) {
-          free(wv); free(s->buf);
+          wv = &c->emb_write;
+          wv->embedded = 1;
+          c->emb_write_busy = 1;
+          embedded = 1;
+        } else if (r == UV_EAGAIN) {
+          wv = &c->emb_write;
+          wv->embedded = 1;
+          c->emb_write_busy = 1;
+          embedded = 1;
+        } else {
+          free(s->buf);
           push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)r, s->ticket);
           break;
         }
+      } else {
+        wv = malloc(sizeof(write_req_t));
+        if (wv == NULL) { free(s->buf); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket); break; }
+        wv->embedded = 0;
       }
+      wv->c = c; wv->p = s->buf; wv->id = s->id; wv->ticket = s->ticket;
       ctx_cb_acquire(ctx);
       c->writes++;
       uv_buf_t rem;
@@ -5470,7 +5500,9 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       int q = uv_write(&wv->req, conn_stream(c), &rem, 1, on_write);
       if (q != 0) {
         c->writes--;
-        free(wv->p); free(wv);
+        free(wv->p);
+        if (embedded) c->emb_write_busy = 0;
+        else free(wv);
         ctx_cb_release(ctx);
         push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)q, s->ticket);
       }
@@ -5483,7 +5515,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       if (gone) { free(s->p); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
       write_req_t *w = malloc(sizeof(write_req_t));
       if (w == NULL) { free(s->p); push_ev(ctx, EV_WRITE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket); break; }
-      w->c = c; w->p = s->p; w->id = s->id; w->ticket = s->ticket;
+      w->c = c; w->p = s->p; w->id = s->id; w->ticket = s->ticket; w->embedded = 0;
       ctx_cb_acquire(ctx);
       /* A nonzero context's writev dispatch avoids `uv_try_write` while any write is queued, so this plain
          write must count as queued: otherwise a later writev in the same dispatch pass could overtake it. */
