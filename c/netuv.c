@@ -298,6 +298,14 @@ struct conn {
      it owned by an in-flight libuv write; `on_write` clears the flag instead of freeing the struct. */
   write_req_t emb_write;
   int emb_write_busy;
+  /* Atomic owner-lane write-order guard: high 32 bits are the full public identity this guard belongs to,
+     low 31 bits count queued write/writev/shutdown/close/rehome submissions for that identity, and
+     bit 31 is the owner-thread eager claim. The eager export claims this word with one compare-exchange only
+     when it matches the exact live identity and the pending count is zero, so a concurrent queued submission
+     either increments before the claim (the eager attempt declines) or after it (the record is ordered after
+     the eager write). `slot_alloc` resets the word to the new identity, and a queued record's release only
+     decrements a guard whose identity still matches, so slot reuse never aliases a retired record. */
+  uint64_t write_guard;
 };
 
 /* The stream and the handle of whichever kind this slot holds. A slot's `pipe` is non-NULL exactly when the
@@ -2082,6 +2090,68 @@ static void direct_gate_reset(loop_ctx *ctx) {
   __atomic_store_n(&ctx->direct_closing, 0, __ATOMIC_SEQ_CST);
 }
 
+/* **Per-connection owner-lane write-order guard.** The word's high half names the connection's full public
+   identity, its low half carries a pending count of queued write-order records (bits 0..30) and the eager
+   claim bit (bit 31). Every submission that writes, shuts down, closes or moves a connection takes the word
+   before its record becomes visible, and every applied or dropped record releases it; the owner-thread eager
+   export claims it with one compare-exchange against the exact identity so a queued record is never overtaken
+   or reordered, and a stale identity or reused slot never inherits the previous occupant's count. */
+#define CONN_WRITE_CLAIM 0x80000000u
+#define CONN_WRITE_PENDING 0x7fffffffu
+#define OWNER_WRITE_MAX_IOV 64u
+#define OWNER_WRITE_DECLINE 0xffffffffffffffffULL
+#define OWNER_WRITE_ERR_TAG (1ULL << 32)
+
+static int conn_write_order_kind(int kind) {
+  return kind == SUB_WRITE || kind == SUB_WRITEV || kind == SUB_SHUTDOWN ||
+         kind == SUB_CLOSE || kind == SUB_REHOME || kind == SUB_REHOME_COMMIT;
+}
+
+/* Count one queued write-order record for this exact identity, when the slot still carries it. */
+static void conn_write_pending_inc(loop_ctx *ctx, uint32_t idx, uint32_t full_id) {
+  if (ctx == NULL || !ctx->mutex_up || full_id == 0 || idx >= MAX_CONN) return;
+  conn_t *c = &ctx->conns[idx];
+  uint64_t g = __atomic_load_n(&c->write_guard, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if ((uint32_t)(g >> 32) != full_id) return;
+    if (((uint32_t)g & CONN_WRITE_PENDING) == CONN_WRITE_PENDING) return;
+    uint64_t next = g + 1;
+    if (__atomic_compare_exchange_n(&c->write_guard, &g, next, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+  }
+}
+
+/* Release one applied or dropped write-order record's count, only while the identity still matches. */
+static void conn_write_pending_dec(loop_ctx *ctx, uint32_t idx, uint32_t full_id) {
+  if (ctx == NULL || full_id == 0 || idx >= MAX_CONN) return;
+  conn_t *c = &ctx->conns[idx];
+  uint64_t g = __atomic_load_n(&c->write_guard, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if ((uint32_t)(g >> 32) != full_id) return;
+    if (((uint32_t)g & CONN_WRITE_PENDING) == 0) return;
+    uint64_t next = g - 1;
+    if (__atomic_compare_exchange_n(&c->write_guard, &g, next, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+  }
+}
+
+/* Claim the eager write order for `full_id`: succeeds only on an idle guard naming that exact identity. */
+static int conn_write_claim(conn_t *c, uint32_t full_id) {
+  uint64_t expected = ((uint64_t)full_id) << 32;
+  return __atomic_compare_exchange_n(&c->write_guard, &expected,
+                                     expected | (uint64_t)CONN_WRITE_CLAIM, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* Release the eager claim while preserving any queued records admitted after the claim. */
+static void conn_write_unclaim(conn_t *c) {
+  __atomic_fetch_and(&c->write_guard, ~((uint64_t)CONN_WRITE_CLAIM), __ATOMIC_ACQ_REL);
+}
+
+static uint64_t owner_write_error(int status) {
+  return OWNER_WRITE_ERR_TAG | (uint64_t)(uint32_t)(int32_t)status;
+}
+
 static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticket,
                        char *p, size_t n, size_t want);
 
@@ -2607,6 +2677,7 @@ static int direct_push_writev(loop_ctx *ctx, uint32_t full_id, uint64_t ticket, 
     free(p);
     return 0;
   }
+  conn_write_pending_inc(ctx, full_id & CONN_IDX_MASK, full_id);
   submit_t *sv = &ctx->sub[ctx->sub_n++];
   sub_publish_locked(ctx);
   memset(sv, 0, sizeof(*sv));
@@ -3058,6 +3129,7 @@ static conn_t *slot_alloc(loop_ctx *ctx) {
       ctx->conns[i].idx = i;
       ctx->conns[i].owner = ctx;
       ctx->conns[i].id = id;
+      __atomic_store_n(&ctx->conns[i].write_guard, ((uint64_t)id) << 32, __ATOMIC_RELEASE);
       if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
       /* The slot's read/close callbacks may run long after the export that created it returned. */
       ctx_cb_acquire(ctx);
@@ -3091,6 +3163,7 @@ static void on_close(uv_handle_t *h) {
      naming it is refused under the queue lock until `slot_alloc` reuses and zeroes the slot. */
   c->read_ticket = 0; c->close_ticket = 0; c->writes = 0; c->shutting = 0;
   c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
+  __atomic_store_n(&c->write_guard, 0, __ATOMIC_RELEASE);
   c->id = 0;
   if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
   push_ev(ctx, EV_CLOSE, id, 0, close_ticket);
@@ -3114,6 +3187,7 @@ static void on_open_fail_close(uv_handle_t *h) {
   c->used = 0;
   c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
   c->io = 0; conn_set_rehoming(c, 0);
+  __atomic_store_n(&c->write_guard, 0, __ATOMIC_RELEASE);
   c->id = 0;
   c->owner = NULL;
   if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
@@ -3579,6 +3653,7 @@ static int push_rehome_commit(loop_ctx *source, uint64_t source_handle, uint32_t
     if (committed) {
       conn_set_reserved(c, 0);
       if (source->sub_reserved > 0) source->sub_reserved--;
+      conn_write_pending_inc(source, idx, full_id);
       submit_t *s = &source->sub[source->sub_n++];
       sub_publish_locked(source);
       memset(s, 0, sizeof(*s));
@@ -4008,6 +4083,7 @@ static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticke
     free(p);
     return 0;
   }
+  if (conn_op && conn_write_order_kind(kind)) conn_write_pending_inc(ctx, idx, full_id);
   submit_t *s = &ctx->sub[ctx->sub_n++];
   sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
@@ -4068,6 +4144,7 @@ static int push_rehome(loop_ctx *ctx, uint32_t full_id, uint64_t target, uint64_
     }
   }
   if (refuse) { uv_mutex_unlock(&ctx->sub_lock); return 0; }
+  conn_write_pending_inc(ctx, idx, full_id);
   submit_t *s = &ctx->sub[ctx->sub_n++];
   sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
@@ -4826,6 +4903,8 @@ static void rehome_target_refused(loop_ctx *ctx, submit_t *s, uint64_t reason) {
 }
 
 static void apply_submit(loop_ctx *ctx, submit_t *s) {
+  if (conn_write_order_kind(s->kind))
+    conn_write_pending_dec(ctx, s->id & CONN_IDX_MASK, s->id);
   /* Signal-watcher region: apply per-delivery signal watcher submissions on the loop thread. */
   if (s->kind == SUB_SIGNAL_WATCHER) { signal_watcher_apply_submit(ctx, s); return; }
   if (s->kind >= SUB_UDP_BIND && s->kind <= SUB_UDP_CLOSE) {
@@ -5621,6 +5700,8 @@ static void drain_submissions(loop_ctx *ctx) {
   if (!ctx->mutex_up) return;
   uv_mutex_lock(&ctx->sub_lock);
   for (int i = ctx->sub_head; i < ctx->sub_n; i++) {
+    if (conn_write_order_kind(ctx->sub[i].kind))
+      conn_write_pending_dec(ctx, ctx->sub[i].id & CONN_IDX_MASK, ctx->sub[i].id);
     free(ctx->sub[i].p);
     free(ctx->sub[i].buf);
     /* A queued spawn never started a child, so only its C copies and its reserved result remain to release. */
@@ -5648,6 +5729,8 @@ static void drain_submissions(loop_ctx *ctx) {
    loop nor be reported as a new-epoch completion. A dropped move record also releases the submission capacity
    it reserved, so a restarted loop's queue is not permanently shrunk by work that can never be applied. */
 static void drop_submit_payload(loop_ctx *ctx, submit_t *s) {
+  if (conn_write_order_kind(s->kind))
+    conn_write_pending_dec(ctx, s->id & CONN_IDX_MASK, s->id);
   free(s->p);
   free(s->buf);
   /* A spawn from a retired epoch never ran, and its reserved result belongs to a table the current epoch cannot
@@ -6591,6 +6674,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_writev_t(uint64_t handle, uint32_t full_id, l
     free(p);
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
+  conn_write_pending_inc(ctx, idx, full_id);
   submit_t *sv = &ctx->sub[ctx->sub_n++];
   sub_publish_locked(ctx);
   memset(sv, 0, sizeof(*sv));
@@ -6600,6 +6684,128 @@ LEAN_EXPORT lean_object *np_uv_ctx_writev_t(uint64_t handle, uint32_t full_id, l
   if (!ctx->stopping) sub_wake_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
+}
+
+/* Admit one owner-thread eager write attempt on a nonzero carrier context owned by the calling thread. The
+   owner admission and teardown gate are the direct-route ones; the per-connection write-order word is then
+   claimed only on the exact live identity with no queued write-order record. Returns 0 for every decline
+   without touching the connection or writing bytes. */
+static int owner_eager_admit(uint64_t handle, uint32_t full_id, loop_ctx **out_ctx,
+                             ctx_entry **out_ref, conn_t **out_c) {
+  *out_ctx = NULL;
+  *out_ref = NULL;
+  *out_c = NULL;
+  loop_ctx *ctx = NULL;
+  ctx_entry *ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ref)) return 0;
+  conn_t *c = NULL;
+  if (full_id == 0 || __atomic_load_n(&ctx->stopping_mirror, __ATOMIC_ACQUIRE) ||
+      ctx->loop == NULL)
+    goto decline;
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  if (idx >= MAX_CONN) goto decline;
+  c = &ctx->conns[idx];
+  if (!c->used || c->id != full_id || c->owner != ctx) goto decline;
+  if (conn_rehoming(c) || c->shutting) goto decline;
+  if (c->writes != 0 || c->emb_write_busy) goto decline;
+  if (uv_is_closing(conn_handle(c))) goto decline;
+  if (!conn_write_claim(c, full_id)) goto decline;
+  *out_ctx = ctx;
+  *out_ref = ref;
+  *out_c = c;
+  return 1;
+decline:
+  direct_admit_release(ctx, ref);
+  return 0;
+}
+
+/* **Owner-thread eager single-buffer write.** Borrows the Lean byte array for one synchronous `uv_try_write`
+   on the owner thread with no request allocation, copy, queued submission or wake. Returns a 64-bit status:
+   `OWNER_WRITE_DECLINE` for no attempt (the caller falls back with the full input), the count written for a
+   full or partial prefix, or `OWNER_WRITE_ERR_TAG | (uint32_t)(int32_t)status` for a libuv error. Sets
+   `CONN_IO_WRITE` once bytes are accepted (including a coherent empty write). */
+LEAN_EXPORT lean_object *np_ctx_owner_try_write(uint64_t handle, uint32_t full_id, lean_object *bytes) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ref = NULL;
+  conn_t *c = NULL;
+  if (!owner_eager_admit(handle, full_id, &ctx, &ref, &c))
+    return lean_io_result_mk_ok(lean_box_uint64(OWNER_WRITE_DECLINE));
+  uint64_t result = OWNER_WRITE_DECLINE;
+  size_t n = lean_sarray_size(bytes);
+  if (n == 0) {
+    c->io |= CONN_IO_WRITE;
+    result = 0;
+  } else if (n <= 0xFFFFFFFFu) {
+    uv_buf_t bv;
+    bv.base = lean_sarray_cptr(bytes);
+    bv.len = (unsigned int)n;
+    int r = uv_try_write(conn_stream(c), &bv, 1);
+    if (r > 0) {
+      c->io |= CONN_IO_WRITE;
+      result = (uint64_t)(size_t)r;
+    } else if (r == 0 || r == UV_EAGAIN) {
+      result = OWNER_WRITE_DECLINE;
+    } else {
+      c->io |= CONN_IO_WRITE;
+      result = owner_write_error(r);
+    }
+  }
+  conn_write_unclaim(c);
+  direct_admit_release(ctx, ref);
+  return lean_io_result_mk_ok(lean_box_uint64(result));
+}
+
+/* **Owner-thread eager vectored write.** Builds a bounded stack array of borrowed buffers from the nonzero
+   chunks in order and issues one `uv_try_write` with that actual array; zero-length chunks are skipped, and a
+   non-empty all-zero-length vector is a coherent success after the same preconditions. Status encoding and
+   `CONN_IO_WRITE` handling match the single-buffer export; an over-bound or overflowing shape declines to the
+   caller's fallback path without writing. */
+LEAN_EXPORT lean_object *np_ctx_owner_try_writev(uint64_t handle, uint32_t full_id, lean_object *chunks) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ref = NULL;
+  conn_t *c = NULL;
+  if (!owner_eager_admit(handle, full_id, &ctx, &ref, &c))
+    return lean_io_result_mk_ok(lean_box_uint64(OWNER_WRITE_DECLINE));
+  uint64_t result = OWNER_WRITE_DECLINE;
+  uv_buf_t bufs[OWNER_WRITE_MAX_IOV];
+  unsigned int nbufs = 0;
+  size_t total = 0;
+  int shape_ok = 1;
+  size_t k = lean_array_size(chunks);
+  for (size_t i = 0; i < k; i++) {
+    lean_object *b = lean_array_get_core(chunks, i);
+    size_t n = lean_sarray_size(b);
+    if (n == 0) continue;
+    if (n > 0xFFFFFFFFu || n > SIZE_MAX - total || total + n > 0xFFFFFFFFu ||
+        nbufs >= OWNER_WRITE_MAX_IOV) {
+      shape_ok = 0;
+      break;
+    }
+    bufs[nbufs].base = lean_sarray_cptr(b);
+    bufs[nbufs].len = (unsigned int)n;
+    nbufs++;
+    total += n;
+  }
+  if (shape_ok) {
+    if (nbufs == 0) {
+      c->io |= CONN_IO_WRITE;
+      result = 0;
+    } else {
+      int r = uv_try_write(conn_stream(c), bufs, nbufs);
+      if (r > 0) {
+        c->io |= CONN_IO_WRITE;
+        result = (uint64_t)(size_t)r;
+      } else if (r == 0 || r == UV_EAGAIN) {
+        result = OWNER_WRITE_DECLINE;
+      } else {
+        c->io |= CONN_IO_WRITE;
+        result = owner_write_error(r);
+      }
+    }
+  }
+  conn_write_unclaim(c);
+  direct_admit_release(ctx, ref);
+  return lean_io_result_mk_ok(lean_box_uint64(result));
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_shutdown_t(uint64_t handle, uint32_t full_id, uint64_t ticket) {

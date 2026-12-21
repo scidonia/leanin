@@ -142,7 +142,7 @@ contract](lane-handoff-core-contract.md) and the [pinned receive contract](pinne
 
 Every production `LEAN_EXPORT` primitive extracted from the six C seam files and every
 Lean extern in the production seam files has exactly one row and one surface. The
-production extraction has 255 C primitives and 247 Lean externs in 255 registry rows.
+production extraction has 257 C primitives and 249 Lean externs in 257 registry rows.
 Guarded test and benchmark probe exports do not appear. The unguarded test-driver
 export `np_uv_pipe_test_configure_next_pair` in `c/netuv.c` is registered under
 `loop-ffi` with no Lean production source; the other C-only primitives
@@ -172,6 +172,8 @@ export `np_uv_pipe_test_configure_next_pair` in `c/netuv.c` is registered under
 | `np_ctx_direct_take_all` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
 | `np_ctx_direct_write` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
 | `np_ctx_direct_writev` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_owner_try_write` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_ctx_owner_try_writev` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
 | `np_ctx_raw_count` | `c/netuv.c` | none | `raw-registry-withdraw` |
 | `np_ctx_raw_count_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
 | `np_ctx_raw_live` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
@@ -511,8 +513,8 @@ declarations and one or more resolving contract anchors; the union of mapped obl
 equals the eight declared `ObligationId` constructors and agrees with
 `obligationRegister`; every relative link resolves from this page; the registry has one
 row per primitive with exactly one surface id and its C source (or `none`), Lean source
-(or `none`) matching the extracted source sets; the guard-aware extraction yields 255
-production C primitives, 247 Lean externs and 255 registry rows and agrees exactly side
+(or `none`) matching the extracted source sets; the guard-aware extraction yields 257
+production C primitives, 249 Lean externs and 257 registry rows and agrees exactly side
 by side and as a union; the closure scan finds no extern outside the production seam
 files; the affirmative control holds; the test-guarded acceptance control is accepted
 without registering its export; each negative self-control is rejected by the same
