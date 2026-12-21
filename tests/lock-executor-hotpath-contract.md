@@ -795,9 +795,9 @@ working tree/index and untracked nonignored files.
   `LeanIn/Runtime/Io.lean`, and complete function-block hashes for `push_submit` and `np_uv_ctx_writev_t` in
   `c/netuv.c` so a conditional wrap inside either wake site cannot pass on a count alone.
 * **Token line-set invariants.** Sorted (`LC_ALL=C sort`) matching-line SHA-256 and exact line counts:
-  - `c/netuv.c` `uv_async_send`: 23 lines, `1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8`;
+  - `c/netuv.c` `uv_async_send`: 3 lines, `f8087620f352933ba7e62cd343418b15e3e4e4a56212bd6d7e6d12cfa662b748`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
-  - `c/netuv.c` `direct`: 295 lines, `2e447e7097bdeeafd9d106c976d1b8d1d1b042158ab2a4686bdbdfd1164ff138`;
+  - `c/netuv.c` `direct`: 297 lines, `0a80633fd51f9111cff5ec5984a9446d4acc34bb30ae59d20501f86316ce63f0`;
     `LeanIn/Runtime/Io.lean` `direct`: 215 lines, `927ab6a8630b53e62b9f3218f1b41be3594762df41a488265419acdfe92aeda9`
     (includes the merged D254 doc-comment lines plus the #287 direct teardown-gate comments and helpers,
     including the direct drain-done publication in `c/netuv.c`, and the #286 teardown-aggregation lines in
@@ -812,8 +812,8 @@ working tree/index and untracked nonignored files.
     `b8f57fbce1ba70dee6891e23af7f2741b5896db16ae51de4cdadd1569edf4340`.
 * **Submission-wake function blocks.** Extracted by brace-depth `awk` from the `push_submit` definition
   (discarding its forward declaration) and the `LEAN_EXPORT ... np_uv_ctx_writev_t` definition in `c/netuv.c`;
-  raw block SHA-256: `push_submit` `72e7eb8f3e8d876985fd34f49a4b17f76cf4bcf79676d783b66849f1baca0739`,
-  `np_uv_ctx_writev_t` `39c32dcc9f41cf1f9e883b0f5fd264ae844c74439e959972f31ae9f9b08cbe40`. The
+  raw block SHA-256: `push_submit` `caeebb53ab51aa776fe1e962078bb6a859a89d0c976f7e778922d677fedae29e`,
+  `np_uv_ctx_writev_t` `feaba41ec32da46a3bcf6bb649be2585bc85f09934fee220f28498f3a913d9ce`. The
   zero-count absence checks (`uv_async_send` in `LeanIn/Runtime/Io.lean`, `setDelivery` in `c/netuv.c`) first
   find a known-present token through the same fixed-grep detector (`withDefaultLease`, `uv_async_send`).
 * **D254 direct-route full-function block pins.** Every direct-route function body is pinned by raw-block
@@ -881,7 +881,7 @@ working tree/index and untracked nonignored files.
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;
   `c/pinned_cell.c` `3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60`;
   `leanin-core/c/sync_core.c` `1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a`.
-* **Submission wakes and removed hooks.** `grep -c uv_async_send c/netuv.c` is exactly `23`; the same
+* **Submission wakes and removed hooks.** `grep -c uv_async_send c/netuv.c` is exactly `3`; the same
   fixed-string detector finds `uv_async_send` nonempty as its positive control and, when git metadata is present,
   `git show c4373a601aeeeda8db413209c01520cfdc202e79:c/netuv.c` also yields `23`. The tokens
   `np_uv_default_driver`, `np_uv_default_driver_enter` and `np_uv_default_driver_leave` are absent from
@@ -891,9 +891,9 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 202-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the `raw-vm-multi-carrier` release paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 213-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the `raw-vm-multi-carrier` release paths, the wake-handshake contract and formal-impact paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
-  count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
+  count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-3 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git
   availability, repository usability and the base commit are required (otherwise setup `exit 2`).
 * **Status.** `0` all applicable assertions hold; `1` a hash, count, removed-hook or allowlist assertion fails;

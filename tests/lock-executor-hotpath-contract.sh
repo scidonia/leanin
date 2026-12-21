@@ -27,11 +27,12 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 202-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 213-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths
 # already changed at base eece636, the 14 E276 evidence paths, the 14 P280 evidence paths, the
-# 2 machine-await documentation paths and the leanin-core/leanin-core-proofs package split); without `.git`
+# 2 machine-await documentation paths, the 11 wake-handshake contract and formal-impact paths and
+# the leanin-core/leanin-core-proofs package split); without `.git`
 # metadata it runs the file
 # and symbol checks only.
 #
@@ -1148,8 +1149,8 @@ run_scope_pin() {
   if ! [[ "$async_count" =~ ^[0-9]+$ ]]; then
     setup_error "SCOPE: could not count uv_async_send in $scope_netuv"
   fi
-  if [ "$async_count" -ne 23 ]; then
-    assertion_failed "SCOPE: $scope_netuv uv_async_send line count is $async_count, expected 23"
+  if [ "$async_count" -ne 3 ]; then
+    assertion_failed "SCOPE: $scope_netuv uv_async_send line count is $async_count, expected 3"
   fi
   if ! grep -Fq -- 'uv_async_send' <<< "$netuv_text"; then
     assertion_failed "SCOPE: absence-detector positive control uv_async_send is absent from $scope_netuv"
@@ -1165,10 +1166,10 @@ run_scope_pin() {
       assertion_failed "SCOPE: $scope_io contains forbidden removed-driver token [$token]"
     fi
   done
-  scope_expect_lineset "$scope_netuv" "uv_async_send" 23 \
-    "1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8" "submission wake uv_async_send"
-  scope_expect_lineset "$scope_netuv" "direct" 295 \
-    "2e447e7097bdeeafd9d106c976d1b8d1d1b042158ab2a4686bdbdfd1164ff138" "D254 direct token"
+  scope_expect_lineset "$scope_netuv" "uv_async_send" 3 \
+    "f8087620f352933ba7e62cd343418b15e3e4e4a56212bd6d7e6d12cfa662b748" "submission wake uv_async_send"
+  scope_expect_lineset "$scope_netuv" "direct" 297 \
+    "0a80633fd51f9111cff5ec5984a9446d4acc34bb30ae59d20501f86316ce63f0" "D254 direct token"
   scope_expect_lineset "$scope_io" "direct" 215 \
     "927ab6a8630b53e62b9f3218f1b41be3594762df41a488265419acdfe92aeda9" "D254 direct token"
   scope_expect_lineset "$scope_io" "setDelivery" 15 \
@@ -1183,16 +1184,16 @@ run_scope_pin() {
     "D254 setDelivery absence"
   scope_function_block "$scope_netuv" push_submit
   push_submit_sha="$(printf '%s\n' "$SCOPE_BLOCK" | sha256sum | cut -d' ' -f1)"
-  if [ "$push_submit_sha" != "72e7eb8f3e8d876985fd34f49a4b17f76cf4bcf79676d783b66849f1baca0739" ]; then
+  if [ "$push_submit_sha" != "caeebb53ab51aa776fe1e962078bb6a859a89d0c976f7e778922d677fedae29e" ]; then
     assertion_failed "SCOPE: push_submit function block hash changed" \
-      "expected=72e7eb8f3e8d876985fd34f49a4b17f76cf4bcf79676d783b66849f1baca0739" \
+      "expected=caeebb53ab51aa776fe1e962078bb6a859a89d0c976f7e778922d677fedae29e" \
       "observed=$push_submit_sha"
   fi
   scope_function_block "$scope_netuv" np_uv_ctx_writev_t
   writev_sha="$(printf '%s\n' "$SCOPE_BLOCK" | sha256sum | cut -d' ' -f1)"
-  if [ "$writev_sha" != "39c32dcc9f41cf1f9e883b0f5fd264ae844c74439e959972f31ae9f9b08cbe40" ]; then
+  if [ "$writev_sha" != "feaba41ec32da46a3bcf6bb649be2585bc85f09934fee220f28498f3a913d9ce" ]; then
     assertion_failed "SCOPE: np_uv_ctx_writev_t function block hash changed" \
-      "expected=39c32dcc9f41cf1f9e883b0f5fd264ae844c74439e959972f31ae9f9b08cbe40" \
+      "expected=feaba41ec32da46a3bcf6bb649be2585bc85f09934fee220f28498f3a913d9ce" \
       "observed=$writev_sha"
   fi
   while IFS='|' read -r fn want_sha; do
@@ -1266,7 +1267,7 @@ direct_admit_release|fb529500b459bb6d6f2fe3000904b96075a9717b7088754f73a0e0d7df8
 np_ctx_direct_read|4cd1b3c064263bdc87cb76a1eebe711b531b417356390befe6b6f4a5a4f86fc3
 direct_copy_bytes|5cf05c397d372592178e039d9ee3b6b475f21576d0d933c3e02acbbfd884e120
 direct_copy_chunks|812fe9f006c531cdb55d7f47f8591722e25387449b8ebac284b63c82c70c8361
-direct_push_writev|eeb1b3acdb6a2811c3252e7eeeb444d4e66a38fd44fc0d3848a2ea2d16435fd1
+direct_push_writev|09d2825d73fa1cb06dc5b06a1fcca20c03c3b7b6a7cb2821b3974a141323fbaa
 np_ctx_direct_write|b93498aecab677eb130250ca8df51d698b5010a4af28c357c71fb266d2b8a936
 np_ctx_direct_writev|2aa193fb979c68bc7c0e265f19d1bb81830e64b89d7d8ade6f6af328094f1cc2
 direct_poll_result|208581dc3ff9a7263b836f5cdec65ce3afd6489eee4dd38ef5d2cf7d1ad2abcc
@@ -1533,6 +1534,18 @@ IODIRECTCALLERS
     # Machine-await documentation paths updated for the D40 last-entry pin.
     scope_allow[tests/machine-await-contract.sh]=1
     scope_allow[tests/machine-await-contract.md]=1
+    # W291 wake-handshake contract and formal-impact paths.
+    scope_allow[tests/wake-handshake-contract.md]=1
+    scope_allow[tests/wake-handshake-contract.sh]=1
+    scope_allow[tests/wake-handshake-driver.c]=1
+    scope_allow[tests/wake-handshake-lean-contract.lean]=1
+    scope_allow[tests/wake-handshake-lean-contract.md]=1
+    scope_allow[tests/wake-handshake-lean-contract.sh]=1
+    scope_allow[tests/wake-handshake-lean-observer.c]=1
+    scope_allow[tests/wake-handshake-write-contract.md]=1
+    scope_allow[tests/wake-handshake-write-contract.sh]=1
+    scope_allow[tests/wake-handshake-write-driver.c]=1
+    scope_allow[bench/results/w291-formal-impact.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
@@ -1542,9 +1555,9 @@ IODIRECTCALLERS
     git_checked="yes"
   fi
   if [ "$git_checked" = "yes" ]; then
-    printf 'SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 23, removed-driver-hook absence and changed-path allowlist verified\n'
+    printf 'SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 3, removed-driver-hook absence and changed-path allowlist verified\n'
   else
-    printf 'SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 23 and removed-driver-hook absence verified (no .git metadata: changed-path allowlist check skipped)\n'
+    printf 'SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 3 and removed-driver-hook absence verified (no .git metadata: changed-path allowlist check skipped)\n'
   fi
 }
 

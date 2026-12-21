@@ -207,6 +207,17 @@ readonly -a merged_collector_paths=(
   tests/raw-vm-multi-carrier-contract.sh
   tests/stop-drain-contract.md
   tests/stop-drain-contract.sh
+  bench/results/w291-formal-impact.md
+  tests/wake-handshake-contract.md
+  tests/wake-handshake-contract.sh
+  tests/wake-handshake-driver.c
+  tests/wake-handshake-lean-contract.lean
+  tests/wake-handshake-lean-contract.md
+  tests/wake-handshake-lean-contract.sh
+  tests/wake-handshake-lean-observer.c
+  tests/wake-handshake-write-contract.md
+  tests/wake-handshake-write-contract.sh
+  tests/wake-handshake-write-driver.c
 )
 
 scenario="${1:-}"

@@ -1302,7 +1302,8 @@ LEAN
     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=free \
     -Wl,--wrap=uv_async_init -Wl,--wrap=uv_async_send -Wl,--wrap=uv_loop_init \
     -Wl,--wrap=uv_signal_init -Wl,--wrap=uv_signal_start \
-    -Wl,--wrap=uv_accept -Wl,--wrap=uv_run -Wl,--wrap=uv_getaddrinfo -Wl,--wrap=uv_cancel \
+    -Wl,--wrap=uv_accept -Wl,--wrap=uv_run -Wl,--wrap=uv_mutex_unlock \
+    -Wl,--wrap=uv_getaddrinfo -Wl,--wrap=uv_cancel \
     -Wl,--wrap=uv_freeaddrinfo -Wl,--wrap=np_uv_ctx_events -Wl,--wrap=np_uv_read_t \
     -Wl,--wrap=np_uv_ctx_events_ticketed -Wl,--wrap=np_uv_ctx_take_t \
     -Wl,--wrap=np_uv_ctx_take -Wl,--wrap=np_uv_events -Wl,--wrap=np_uv_take -Wl,--wrap=dup \
