@@ -559,7 +559,7 @@ readonly build_watchdog="${LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG:-1800}"
 case "$scenario" in
   OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7) ;;
   *)
-    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7\n' "$0" >&2
+    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8\n' "$0" >&2
     exit 2
     ;;
 esac

@@ -508,7 +508,7 @@ shift || true
 [ "$#" -eq 0 ] || setup_error "unexpected argument: $1"
 case "$scenario" in
 OC1 | OC2 | OC3 | base) ;;
-*) setup_error "usage: $0 OC1|OC2|OC3|base" ;;
+*) setup_error "usage: $0 OC1|OC2|OC3|OC4|base" ;;
 esac
 
 readonly watchdog="${LEANIN_PINNED_OWNER_CELL_WATCHDOG:-300}"
