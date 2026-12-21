@@ -735,6 +735,12 @@ private structure DirectPoll where
 /-- Combined direct read: mint stamp, register the read slot and submit the native read under one context
 admission. Status 1 admitted; 0 occupied (fallback); 2 registration refused; 3 submission refused. The native
 side owns the callback on every path. -/
+@[extern "np_ctx_owner_read"] private opaque npCtxOwnerRead (ctx : UInt64) (id : UInt32)
+  (size : UInt64) (ticket : UInt64) (k : Except IO.Error Result → IO Unit) : IO UInt32
+
+@[extern "np_ctx_owner_read_take"] private opaque npCtxOwnerReadTake (ctx : UInt64) (id : UInt32)
+  (ticket : UInt64) : IO (Option (Except IO.Error Result → IO Unit))
+
 @[extern "np_ctx_direct_read"] private opaque npCtxDirectRead (ctx : UInt64) (id : UInt32)
   (size : UInt64) (deadline : UInt64) (k : Except IO.Error Result → IO Unit) : IO UInt32
 
@@ -1372,6 +1378,11 @@ private structure ConnImpl where
   operation submitted from a handler on another worker still reaches the loop that currently owns the
   connection: the context that accepted or connected it until a move, the target context after `Io.rehome`. -/
   ctx : UInt64
+  /-- Shared marker for an installed owner delivery route: stored to 1 by `Conn.setDelivery` when the
+  installed route carries a stop capability, and shared by a rehomed connection and a direct view. A raw
+  read takes the owner-lane direct fast path only when this marker is set, the context is nonzero and the
+  connection is not a direct view. -/
+  ownerRoute : LeanIn.Runtime.AtomicUInt64
   /-- The route an asynchronous completion resumes its suspended body through, published once. `Conn.serveBody`
   publishes the serving root's shared-route verb for both pushes from the body's first step on the ordinary
   exclusive path, so a completion the loop delivers is enqueued for a carrier instead of running the body's
@@ -1621,8 +1632,9 @@ private def connOf (id : UInt32) (loop : TableRef) (ctx : UInt64 := 0)
     (finishCapable : Bool := true) : IO Conn := do
   let route ← routeCellNew
   let life ← ConnLife.new
+  let ownerRoute ← LeanIn.Runtime.AtomicUInt64.new 0
   loop.registerConnLife id life
-  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop, pinned, owner, life,
+  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, ownerRoute, route, acceptedLoop, pinned, owner, life,
     false, none, none, none, finishCapable⟩
 
 /-- Build a stdio slot's connection from its spawn result word. `0` is the shim's no-connection sentinel for a
@@ -1641,8 +1653,8 @@ private def connOfRehomed (source : ConnImpl) (id : UInt32) (loop : TableRef)
   -- while the new slot gets a plain non-direct connection for the general path.
   let _ ← source.loop.takeConnLife source.id
   loop.registerConnLife id source.life
-  pure (Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, source.route, acceptedLoop, source.pinned, source.owner,
-    source.life, false, none, none, none, source.finishCapable⟩)
+  pure (Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, source.ownerRoute, source.route, acceptedLoop, source.pinned,
+    source.owner, source.life, false, none, none, none, source.finishCapable⟩)
 
 /-- **Build a direct single-owner view of an accepted connection.** Private: the view shares the accepted
 connection's slot, identity, loop, context and route cell, and adds the loop owner's thread id and the body's
@@ -1766,6 +1778,8 @@ def Conn.setDelivery (c : Conn)
   routeCellPublish ci.route
     { ownerPush := ownerPush, foreignPush := foreignPush,
       admissionPush := admissionPush, stopPush := stopPush, stopCap := stopCap }
+  if stopCap.isSome then
+    LeanIn.Runtime.AtomicUInt64.storeRelease ci.ownerRoute 1
 
 /-- **The item that publishes a parked cell's outcome and hands its waiters to the owner's route.**
 
@@ -2735,10 +2749,10 @@ structure CarrierLoop where
   private signalWaiterOutcome : Std.Mutex (Option SignalWaiterObservation)
   /-- The next connect token submitted on this loop. -/
   private connectNext : IO.Ref UInt32
-  /-- Completed bounded poll-and-dispatch passes the owner has run on this context. The foreign-stopper
-  retirement window reads this completed count, so a poll advance names a dispatch that has already
-  run; it is also reported by the per-loop observation. -/
-  private polls : Std.Mutex Nat
+  /-- Completed bounded poll-and-dispatch passes the owner has run on this context. The monotone count is a
+  lock-free atomic: the owner advance and the foreign-stopper retirement window read it without the loop's
+  Lean mutex. It is also reported by the per-loop observation. -/
+  private polls : LeanIn.Runtime.AtomicUInt64
   /-- The clock this loop's wheel reads: the live one until the first harness arm installs that clock's
   identity token and reading, after which the loop accepts deadlines only from that clock. A loop's wheel has
   one time base at a time, and a loop that has never been handed a harness deadline reads the live clock
@@ -2805,7 +2819,7 @@ private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO Carri
   let signalWaiter ← Std.Mutex.new (none : Option SignalWaiter)
   let signalWaiterOutcome ← Std.Mutex.new (none : Option SignalWaiterObservation)
   let connectNext ← IO.mkRef (1 : UInt32)
-  let polls ← Std.Mutex.new (0 : Nat)
+  let polls ← LeanIn.Runtime.AtomicUInt64.new 0
   let wheelDomain ← Std.Mutex.new ({} : WheelDomain)
   let readGate ← Std.Mutex.new true
   let ownerWake ← Std.Mutex.new (none : Option (BaseIO Unit))
@@ -2918,8 +2932,8 @@ private def CarrierLoop.wheelNow (l : CarrierLoop) : IO Nat := do
 foreign-stopper retirement window reads this completed count, so one advance means the wake's dispatch
 pass has finished; it is also reported by the per-loop observation.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
-def CarrierLoop.pollCount (l : CarrierLoop) : IO Nat :=
-  l.polls.atomically do pure (← get)
+def CarrierLoop.pollCount (l : CarrierLoop) : IO Nat := do
+  pure (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.polls).toNat
 
 /-- The last terminal signal-waiter resolution or refusal this loop recorded, for the read-only per-loop
 observation. Read-only: it changes no loop state and no decision reads it.
@@ -2930,8 +2944,9 @@ def CarrierLoop.signalWaiterObservation (l : CarrierLoop) : IO (Option SignalWai
 /-- Count one completed poll-and-dispatch pass of the owner: the increment happens after the native poll
 and the dispatch of the events it recorded, so the completed count the foreign-stopper retirement
 window reads cannot precede that dispatch. -/
-private def CarrierLoop.notePoll (l : CarrierLoop) : IO Unit :=
-  l.polls.atomically do modify (fun n => n + 1)
+private def CarrierLoop.notePoll (l : CarrierLoop) : IO Unit := do
+  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed l.polls 1
+  pure ()
 
 /-- The carrier-loop registry, in two views kept under one lock. `byThread` holds each carrier thread's current
 loop: a step that schedules a timer or watches a signal looks its own loop up there, and a thread with no entry
@@ -3608,12 +3623,12 @@ private def CarrierLoop.retireSignalWatchers (l : CarrierLoop) : IO Unit := do
   if ← l.ownsCurrentThread then
     retireSignalWatchersOn l.handle true
   else
-    let before ← l.polls.atomically do pure (← get)
+    let before ← LeanIn.Runtime.AtomicUInt64.loadAcquire l.polls
     wakeCarrierLoop l
     let mut seen := before
     let mut spins := 0
     while seen == before && spins < 5000000 do
-      seen ← l.polls.atomically do pure (← get)
+      seen ← LeanIn.Runtime.AtomicUInt64.loadAcquire l.polls
       spins := spins + 1
     retireSignalWatchersOn l.handle false
 
@@ -4079,36 +4094,25 @@ it. -/
 an API, and are never reused: a completion or withdrawal therefore matches only the registration it was issued
 for. General tickets occupy only the low half of the 64-bit word (`0x0000000000000001` through
 `0x7FFFFFFFFFFFFFFF`); the high bit belongs to the direct single-owner stamps minted per loop, so an event in
-one namespace can never match a registration in the other. The counter is a 64-bit cell advanced by the checked
-atomic increment in `c/netuv.c`: each success returns the prior value and stores prior + 1, so two carriers can
-never obtain the same ticket. `ticketExhausted` is the low-half cap and is never issued past: once the prior
-value reaches it every later call refuses instead of wrapping, with the same exhaustion voices as before. The
-increment is relaxed: tickets are prior-value counters only and publish no data. -/
-private def ticketExhausted : UInt64 := 0x7FFFFFFFFFFFFFFF
-
-/-- The Lean-owned ticket cell, created once during module initialization. The `Option` wrapper supplies the
-`Inhabited` instance `initialize` needs for an opaque cell type; the initializer fills it before any ticket can
-be issued and the reference never changes afterwards. -/
-private initialize ticketCell : IO.Ref (Option LeanIn.Runtime.AtomicUInt64) ← do
-  let cell ← LeanIn.Runtime.AtomicUInt64.new 0
-  IO.mkRef (some cell)
-
-/-- The checked increment, private to this module: `c/netuv.c` owns the compare-exchange loop. -/
-@[extern "np_atomic_u64_increment_checked"]
-private opaque ticketIncrementChecked (cell : @& LeanIn.Runtime.AtomicUInt64) : BaseIO UInt64
+one namespace can never match a registration in the other. The counter is a process-wide static word in
+`c/netuv.c` advanced by a relaxed compare-exchange loop in `np_ticket_next`, which returns the next ticket, or
+0 when the low half's ticket space is exhausted: each success moves the word by one, so two carriers can never
+obtain the same ticket. The low-half cap `0x7FFFFFFFFFFFFFFF` is never issued past: once the counter reaches it
+every later call refuses instead of wrapping, with the same exhaustion voices as before. The exchange is
+relaxed: tickets are counters only and publish no data. Lock-free and allocation-free. -/
+@[extern "np_ticket_next"]
+private opaque npTicketNext : BaseIO UInt64
 
 /-- A fresh registration ticket, or `none` once the low half's ticket space is exhausted. Nothing is published
-or submitted when this returns `none`. The word holds the last ticket issued, so the prior value for the next
-ticket is refused once it reaches the low-half cap `0x7FFFFFFFFFFFFFFF`; the high bit is reserved for the
-direct stamps. -/
+or submitted when this returns `none`. The native word holds the last ticket issued, so the next ticket is
+refused once it reaches the low-half cap `0x7FFFFFFFFFFFFFFF`; the high bit is reserved for the direct
+stamps. -/
 private def freshTicket : IO (Option UInt64) := do
-  let some cell ← ticketCell.get
-    | throw (IO.userError "Io: the registration-ticket allocator was initialized without a cell")
-  let prior ← ticketIncrementChecked cell
-  if prior >= ticketExhausted then
+  let ticket ← npTicketNext
+  if ticket == 0 then
     pure none
   else
-    pure (some (prior + 1))
+    pure (some ticket)
 
 /-- A fresh ticket for a caller that must fail loudly before publishing anything. -/
 private def requireTicket (what : String) : IO UInt64 := do
@@ -4597,6 +4601,35 @@ private def directWriteDone (ctx : UInt64) (id : UInt32) (stamp : UInt64) (statu
     | none   => pure ()
     unless (← npUvCtxCloseT ctx id 0) == 1 do
       throw (IO.userError "Io: the shim refused to close a write-broken connection")
+
+/-- **An owner-lane direct read completed.** The callback is exact-taken from the context's owner-read slot array
+by identity and ticket; a failed read closes the connection exactly as the general path does, a completion with
+no callback leaves bytes in the shim buffer, end of stream yields `none`, and data is taken with the same read
+ticket. A stale completion with no matching slot is dropped. -/
+private def ownerReadDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UInt64)
+    (n : Int) : IO Unit := do
+  let callback? ← npCtxOwnerReadTake ctx id ticket
+  if n < 0 then
+    let e ← libuvError "a socket read failed" n
+    match callback? with
+    | some k => k (.error e)
+    | none   => pure ()
+    if (← npUvCtxCloseT ctx id 0) == 0 then
+      throw (IO.userError "Io: the shim refused to close a read-broken connection")
+    markConnClosedById loop id
+  else
+    match callback? with
+    | none => pure ()
+    | some k =>
+        if n == 0 then
+          k (.ok (.read none))
+        else
+          let bytes ← npUvCtxTakeT ctx id (UInt64.ofNat n.toNat) ticket
+          if bytes.size != n.toNat then
+            k (.error (.userError
+              "Io: a read completion's bytes were not available for its registration ticket"))
+          else
+            k (.ok (.read (some bytes)))
 
 /-- **A read completed.** The bytes are taken here, on the loop thread, so they are still this connection's; a
 failed read closes the connection, because a socket that reported one is not coming back and its slot must be
@@ -5458,6 +5491,7 @@ private def dispatch (ctx : UInt64) (loop : TableRef)
     | 26 => udpRecvDone ctx loop conn (signed arg) ticket               -- a datagram receive completed (id in conn)
     | 27 => udpRecvClosed loop conn ticket                              -- an armed receive settled as none by close
     | 28 => udpCloseDone loop conn ticket                               -- a datagram close was acknowledged
+    | 29 => ownerReadDone ctx loop conn ticket (signed arg)             -- an owner-lane direct read completed
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
 /-- A due pop: the remaining wheel with no due entry, or the remaining wheel with the due timers removed. -/
@@ -5679,12 +5713,7 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) (idleWaitMs : Option 
       let nothingOne ← if ownedWorkOnly then
           match table? with
           | none => pure (!watchersArmed)
-          | some table =>
-              if !(← table.isBusy) then
-                pure (!watchersArmed)
-              else table.atomically do
-                  let t ← get
-                  pure (t.parked.isEmpty && !t.processLive && !watchersArmed)
+          | some table => pure (!(← table.isBusy) && !watchersArmed)
         else do
           let processLive ← match table? with
             | some table =>
@@ -5696,7 +5725,8 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) (idleWaitMs : Option 
       -- resolution libuv still holds: its callback is delivered only by a loop iteration, and a driver that
       -- claimed there was nothing to drive would strand it until the executor happened to wake again.
       let status ← npUvCtxPollStatus 0
-      let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0
+      let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0 ||
+        ((status >>> 34) &&& 1) != 0
       let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
       let nothing := nothingOne && !rawLive && resolveLive == 0
       if nothing && nextDue.isNone then
@@ -5935,17 +5965,12 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) (idleWaitMs :
       let nothingOne ← if ownedWorkOnly then
           match table? with
           | none => pure true
-          | some table =>
-              if !(← table.isBusy) then
-                pure (!signalArmed && !watchersArmed)
-              else
-                table.atomically do
-                  let t ← get
-                  pure (t.parked.isEmpty && !t.processLive && !signalArmed && !watchersArmed)
+          | some table => pure (!(← table.isBusy) && !signalArmed && !watchersArmed)
         else
           pure (table?.isNone && !signalArmed && !watchersArmed)
       let status ← npUvCtxPollStatus l.handle
-      let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0
+      let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0 ||
+        ((status >>> 34) &&& 1) != 0
       let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
       let nothing := nothingOne && !rawLive && resolveLive == 0 && !directLive
       if nothing && nextDue.isNone then
@@ -9281,6 +9306,25 @@ def ownerWritePlan (c : Conn) : OwnerWritePlan :=
       let word ← npCtxOwnerTryWritev ci.ctx ci.id chunks
       ownerWriteOutcomeOf ci word⟩
 
+/-- Whether a raw read on this connection may take the owner-lane direct fast path: a nonzero carrier context,
+not a direct view, with an installed owner delivery route carrying a stop capability. -/
+private def ownerReadRouteOpen (ci : ConnImpl) : IO Bool := do
+  if ci.ctx == 0 || ci.direct then
+    pure false
+  else
+    pure ((← LeanIn.Runtime.AtomicUInt64.loadAcquire ci.ownerRoute) != 0)
+
+/-- Wrap a raw read completion callback in the body's pre-delivery action and shared route delivery, with the
+operation's mismatch voice. Used by the general ticketed path and the owner-lane fast path alike. -/
+private def recvRawComplete (c : Conn) (what : String) (beforeDeliver : IO Unit)
+    (resume : Except IO.Error (Option ByteArray) → IO Unit) : Except IO.Error Result → IO Unit :=
+  fun r => do
+    beforeDeliver
+    c.deliver (resume (match r with
+      | .ok (.read d) => .ok d
+      | .ok _         => .error (.userError s!"{what}: the loop delivered a mismatched completion")
+      | .error e      => .error e))
+
 /-- **Receive, raw**: like `recv`, but no `Join` cell. The connection's recorded shared route, when it has one,
 enqueues the resume for a carrier; a connection without one resumes inline on the loop thread (the legacy and
 client shape). The bytes arrive by the same `read`/`readDone` shim path; only the delivery differs. -/
@@ -9288,12 +9332,7 @@ private def recvRawTicket (c : Conn) (size : UInt64) (ticket : UInt64)
     (resume : Except IO.Error (Option ByteArray) → IO Unit)
     (what : String := "Io.recvRaw") (beforeDeliver : IO Unit := pure ()) : IO Unit := do
   let ci := c.toImpl
-  let complete : Except IO.Error Result → IO Unit := fun r => do
-    beforeDeliver
-    c.deliver (resume (match r with
-      | .ok (.read d) => .ok d
-      | .ok _         => .error (.userError s!"{what}: the loop delivered a mismatched completion")
-      | .error e      => .error e))
+  let complete := recvRawComplete c what beforeDeliver resume
   if ci.ctx == 0 then
     registerRawCtx ci.ctx ci.id .read ticket complete
     unless (← npUvReadT ci.id size ticket) != 0 do
@@ -9342,6 +9381,17 @@ def recvRaw (c : Conn) (size : UInt64) (resume : Except IO.Error (Option ByteArr
         recvRawGeneral c size resume
         wakeDirectLoop ci
     | .refused e => resume (.error e)
+  else if ← ownerReadRouteOpen ci then
+    match ← freshTicket with
+    | some ticket =>
+        let complete := recvRawComplete c "Io.recvRaw" (pure ()) resume
+        if (← npCtxOwnerRead ci.ctx ci.id size ticket complete) == 1 then
+          pure ()
+        else
+          recvRawTicket c size ticket resume
+    | none =>
+        c.deliverForeign (resume (.error
+          (.userError "Io.recvRaw: the registration-ticket space is exhausted")))
   else
     recvRawGeneral c size resume
 
@@ -9357,12 +9407,21 @@ def recvWithdrawable (c : Conn) (size : UInt64)
   match ← freshTicket with
   | some ticket =>
       let settled ← LeanIn.Runtime.AtomicUInt64.new 0
-      recvRawTicket c size ticket resume (what := "Io.recvWithdrawable")
-        (beforeDeliver := LeanIn.Runtime.AtomicUInt64.storeRelease settled 1)
+      let beforeDeliver := LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+      let ownerAdmitted ←
+        if ← ownerReadRouteOpen ci then
+          let complete := recvRawComplete c "Io.recvWithdrawable" beforeDeliver resume
+          pure ((← npCtxOwnerRead ci.ctx ci.id size ticket complete) == 1)
+        else pure false
+      unless ownerAdmitted do
+        recvRawTicket c size ticket resume (what := "Io.recvWithdrawable") (beforeDeliver := beforeDeliver)
       if ci.direct then wakeDirectLoop ci
       let withdraw : IO Unit := do
         if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 0 then
-          if ci.ctx == 0 then withdrawRawTicket ci.id .read ticket
+          if ownerAdmitted then
+            let _ ← npCtxOwnerReadTake ci.ctx ci.id ticket
+            pure ()
+          else if ci.ctx == 0 then withdrawRawTicket ci.id .read ticket
           else withdrawRawCtx ci.ctx ci.id .read ticket
         else pure ()
       return withdraw

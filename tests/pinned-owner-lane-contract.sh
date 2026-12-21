@@ -30,6 +30,13 @@
 # public-API-only `OWN9-measure` executable in fresh processes under Valgrind callgrind for deterministic
 # lock/allocation/symbol assertions and the same-run eager fast-path probe.
 #
+# OWN12 drives the public `Runtime.PinnedConn.recvOnDeliverRoute`, `recv?`, `recvWith?`, `recvWithPinned`,
+# `recvAsync`, `close`, `liftIO`, `route.run`, `Pinned.start`, `PinnedEntry.await`, `serveGroupCarriers` and
+# `connectPinned` from a temporary public-API-only caller linked with the same peer fixture (exact/short/no-loss
+# bytes, EOF, close/stop/cancel first-wins typed outcomes and foreign-lane refusal), and runs the
+# `OWN9-measure` receive modes (`recv-fast`, `recv-with-fast`, `recv-with-query-fast`, `recv-fallback`) under
+# Valgrind callgrind for deterministic eager-path symbol and slope evidence.
+#
 # OWN8 and OWN11 are pure-text reader-facing documentation detectors: OWN8 pins the existing direct
 # receive/send and P292 documentation claims, and OWN11 pins the final eager fast-path limits, README/AGENTS
 # updates, Net.lean doc comments and the P295 measurement record. Neither reads a build tree or runs a
@@ -1133,9 +1140,9 @@ readonly build_watchdog="${LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG:-1800}"
 readonly measure_watchdog="${LEANIN_PINNED_OWNER_LANE_MEASURE_WATCHDOG:-600}"
 
 case "$scenario" in
-  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7 | OWN9 | OWN10) ;;
+  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7 | OWN9 | OWN10 | OWN12) ;;
   *)
-    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8|OWN9|OWN10|OWN11\n' "$0" >&2
+    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8|OWN9|OWN10|OWN11|OWN12\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -1327,6 +1334,36 @@ readonly -a OWN10_KEYS=(
   cancelParentResume cancelParentResumeTid cancelLateFence cancelCountFinal
   cancelDone done
 )
+readonly -a OWN12_KEYS=(
+  routeOwnerTid routeExactTid routeShortTid routeEofTid
+  routeExactClass routeExactHex routeExactLen routeExactSize routeExactCount
+  routeShortClass routeShortHex routeShortLen routeShortSize routeShortCount
+  routeEofClass routeEofCount
+  recvQOwnerTid recvQData1Tid recvQData2Tid recvQEofTid
+  recvQData1Class recvQData1Hex recvQData1Len recvQData1Size recvQData1Count
+  recvQData2Class recvQData2Hex recvQData2Len recvQData2Size recvQData2Count
+  recvQEofClass recvQEofCount
+  withPOwnerTid withPData1Tid withPData2Tid withPEofTid
+  withPData1Class withPData1Hex withPData1Len withPData1Size withPData1Count
+  withPLateStopTokenSet withPData1CountAfterStop
+  withPData2Class withPData2Hex withPData2Len withPData2Size withPData2Count
+  withPEofClass withPEofCount
+  withQOwnerTid withQData1Tid withQData2Tid withQEofTid
+  withQData1Class withQData1Hex withQData1Len withQData1Size withQData1Count
+  withQData2Class withQData2Hex withQData2Len withQData2Size withQData2Count
+  withQEofClass withQEofCount
+  asyncOwnerTid asyncData1Tid asyncData2Tid asyncEofTid
+  asyncData1Class asyncData1Hex asyncData1Len asyncData1Size asyncData1Count
+  asyncData2Class asyncData2Hex asyncData2Len asyncData2Size asyncData2Count
+  asyncEofClass asyncEofCount
+  closeOwnerTid closeClass closeErrKind closeDetailLen closeCount
+  stopOwnerTid stopClass stopErrKind stopDetailLen stopCount
+  cancelOwnerTid cancelClass cancelErrKind cancelDetailLen cancelCount cancelTokenSet
+  keepClass keepHex keepLen keepSize keepCount keepTid
+  withQCancelClass withQCancelErrKind withQCancelDetailLen withQCancelCount
+  foreignOwnerTid foreignCallerTid foreignBodyTid foreignSettlement foreignClass
+  foreignErrKind foreignDetailLen foreignCount done
+)
 
 case "$scenario" in
   OWN1a) scenario_keys=("${OWN1A_KEYS[@]}") ;;
@@ -1348,6 +1385,7 @@ case "$scenario" in
   OWN7) scenario_keys=("${OWN7_KEYS[@]}") ;;
   OWN9) scenario_keys=("${OWN9_KEYS[@]}") ;;
   OWN10) scenario_keys=("${OWN10_KEYS[@]}") ;;
+  OWN12) scenario_keys=("${OWN12_KEYS[@]}") ;;
 esac
 
 check_nat() {
@@ -1762,6 +1800,52 @@ validate_fields() {
       check_text stopRouteText
       check_done
       ;;
+    OWN12)
+      for key in routeOwnerTid routeExactTid routeShortTid routeEofTid \
+          recvQOwnerTid recvQData1Tid recvQData2Tid recvQEofTid \
+          withPOwnerTid withPData1Tid withPData2Tid withPEofTid \
+          withQOwnerTid withQData1Tid withQData2Tid withQEofTid \
+          asyncOwnerTid asyncData1Tid asyncData2Tid asyncEofTid \
+          closeOwnerTid stopOwnerTid cancelOwnerTid keepTid \
+          foreignOwnerTid foreignCallerTid foreignBodyTid; do
+        check_nat_or_none "$key"
+      done
+      for key in routeExactClass routeShortClass routeEofClass \
+          recvQData1Class recvQData2Class recvQEofClass \
+          withPData1Class withPData2Class withPEofClass \
+          withQData1Class withQData2Class withQEofClass \
+          asyncData1Class asyncData2Class asyncEofClass \
+          closeClass stopClass cancelClass keepClass withQCancelClass foreignClass; do
+        check_class "$key"
+      done
+      for key in closeErrKind stopErrKind cancelErrKind foreignErrKind withQCancelErrKind; do
+        check_err_kind "$key"
+      done
+      for key in routeExactHex routeShortHex recvQData1Hex recvQData2Hex \
+          withPData1Hex withPData2Hex withQData1Hex withQData2Hex \
+          asyncData1Hex asyncData2Hex keepHex; do
+        check_hex "$key"
+      done
+      for key in routeExactLen routeExactSize routeExactCount \
+          routeShortLen routeShortSize routeShortCount routeEofCount \
+          recvQData1Len recvQData1Size recvQData1Count \
+          recvQData2Len recvQData2Size recvQData2Count recvQEofCount \
+          withPData1Len withPData1Size withPData1Count withPData1CountAfterStop \
+          withPData2Len withPData2Size withPData2Count withPEofCount \
+          withQData1Len withQData1Size withQData1Count \
+          withQData2Len withQData2Size withQData2Count withQEofCount \
+          asyncData1Len asyncData1Size asyncData1Count \
+          asyncData2Len asyncData2Size asyncData2Count asyncEofCount \
+          closeDetailLen closeCount stopDetailLen stopCount \
+          cancelDetailLen cancelCount keepLen keepSize keepCount \
+          withQCancelDetailLen withQCancelCount foreignDetailLen foreignCount; do
+        check_nat "$key"
+      done
+      check_bit withPLateStopTokenSet
+      check_bit cancelTokenSet
+      check_settlement foreignSettlement
+      check_done
+      ;;
     OWN7)
       for key in vecCallerTid vecOwnerTid vecContTid dropOwnerTid dropMetricTid \
           dropContTid dropParentResumeTid nativeOwnerTid nativeMetricTid nativeContTid \
@@ -1947,6 +2031,7 @@ record_loader_selftest() {
       OWN7) keys=("${OWN7_KEYS[@]}") ;;
       OWN9) keys=("${OWN9_KEYS[@]}") ;;
       OWN10) keys=("${OWN10_KEYS[@]}") ;;
+      OWN12) keys=("${OWN12_KEYS[@]}") ;;
     esac
     ( load_record_file "$file" "$case_id" "${keys[@]}" ) >/dev/null 2>&1
     rc=$?
@@ -2003,15 +2088,16 @@ record_loader_selftest() {
   printf '%s\n' "${valid4/peerSlotClosed=1/peerSlotClosed=2}" >"$dir/new_bad_bit"
   selftest_new_case OWN2c "$dir/new_bad_bit" "an out-of-domain bit on a new case" reject
 
-  local nid newkeys valid5 valid6 valid7 valid9 valid10
+  local nid newkeys valid5 valid6 valid7 valid9 valid10 valid12
   local -a newkeys
-  for nid in OWN5 OWN6 OWN7 OWN9 OWN10; do
+  for nid in OWN5 OWN6 OWN7 OWN9 OWN10 OWN12; do
     case "$nid" in
       OWN5) newkeys=("${OWN5_KEYS[@]}") ;;
       OWN6) newkeys=("${OWN6_KEYS[@]}") ;;
       OWN7) newkeys=("${OWN7_KEYS[@]}") ;;
       OWN9) newkeys=("${OWN9_KEYS[@]}") ;;
       OWN10) newkeys=("${OWN10_KEYS[@]}") ;;
+      OWN12) newkeys=("${OWN12_KEYS[@]}") ;;
     esac
     own2_mk_record "$nid" "${newkeys[@]}" >"$dir/valid_$nid"
     selftest_new_case "$nid" "$dir/valid_$nid" "a well-formed $nid record" accept
@@ -2021,6 +2107,7 @@ record_loader_selftest() {
   valid7="$(cat "$dir/valid_OWN7")"
   valid9="$(cat "$dir/valid_OWN9")"
   valid10="$(cat "$dir/valid_OWN10")"
+  valid12="$(cat "$dir/valid_OWN12")"
 
   printf '%s\n' "${valid5/emptyByteResult=ok/emptyByteResult=bogus}" >"$dir/own5_bad_result"
   selftest_new_case OWN5 "$dir/own5_bad_result" "a wrong Result on OWN5" reject
@@ -2110,6 +2197,27 @@ record_loader_selftest() {
   selftest_new_case OWN10 "$dir/own10_bad_bit" "an out-of-domain bit on OWN10" reject
   printf '%s\n' "${valid10/foreignNonEmptyResult=ok/foreignNonEmptyResult=error}" >"$dir/own10_valid_error"
   selftest_new_case OWN10 "$dir/own10_valid_error" "a valid error Result on OWN10" accept
+
+  printf '%s\n' "${valid12/routeExactClass=data/routeExactClass=bogus}" >"$dir/own12_bad_class"
+  selftest_new_case OWN12 "$dir/own12_bad_class" "a wrong Class on OWN12" reject
+  printf '%s\n' "${valid12/closeErrKind=none/closeErrKind=bogus}" >"$dir/own12_bad_err_kind"
+  selftest_new_case OWN12 "$dir/own12_bad_err_kind" "a wrong ErrKind on OWN12" reject
+  printf '%s\n' "${valid12/foreignSettlement=completed/foreignSettlement=bogus}" >"$dir/own12_bad_settlement"
+  selftest_new_case OWN12 "$dir/own12_bad_settlement" "a wrong Settlement on OWN12" reject
+  printf '%s\n' "${valid12/case=OWN12/case=OWN9}" >"$dir/own12_wrong_case"
+  selftest_new_case OWN12 "$dir/own12_wrong_case" "a wrong case id on OWN12" reject
+  printf '%s\n' "$valid12|extra=1" >"$dir/own12_extra_key"
+  selftest_new_case OWN12 "$dir/own12_extra_key" "an extra key on OWN12" reject
+  printf '%s\n' "${valid12/|routeExactCount=1/}" >"$dir/own12_missing_key"
+  selftest_new_case OWN12 "$dir/own12_missing_key" "a missing key on OWN12" reject
+  printf '%s\n' "${valid12/|routeExactCount=1/|routeExactCount=1|routeExactCount=1}" >"$dir/own12_repeated_key"
+  selftest_new_case OWN12 "$dir/own12_repeated_key" "a repeated key on OWN12" reject
+  printf '%s\n' "${valid12/|routeOwnerTid=1|routeExactTid=1/|routeExactTid=1|routeOwnerTid=1}" >"$dir/own12_reordered_key"
+  selftest_new_case OWN12 "$dir/own12_reordered_key" "out-of-order keys on OWN12" reject
+  printf '%s\n' "${valid12/withPLateStopTokenSet=1/withPLateStopTokenSet=2}" >"$dir/own12_bad_bit"
+  selftest_new_case OWN12 "$dir/own12_bad_bit" "an out-of-domain bit on OWN12" reject
+  printf '%s\n' "${valid12/routeExactHex=4142/routeExactHex=41zz}" >"$dir/own12_bad_hex"
+  selftest_new_case OWN12 "$dir/own12_bad_hex" "a non-hex digit on OWN12" reject
 }
 
 assert_present() {
@@ -2248,6 +2356,16 @@ readonly -a CG_JOIN_SYMBOLS=(
   lp_leanin_LeanIn_Task_Join_resolveFirst___redArg
   lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_Join_deliverWaiters___redArg
 )
+readonly -a CG_RECV_DIRECT_SYMBOLS=(
+  np_ctx_direct_read np_ctx_direct_take np_ctx_direct_register np_uv_ctx_read_t
+  np_uv_ctx_write_t np_uv_ctx_writev_t np_ctx_direct_write np_ctx_direct_writev
+)
+readonly -a CG_FAST_WRITE_EXPORTS=(
+  np_ctx_owner_try_write np_ctx_owner_try_writev uv_try_write
+)
+readonly -a CG_FAST_READ_EXPORTS=(
+  np_ctx_owner_read np_ctx_owner_read_take np_uv_ctx_take_t
+)
 
 cg_build_queries() {
   local qfile="$1" sym caller callee
@@ -2255,6 +2373,7 @@ cg_build_queries() {
   for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}" \
       "${CG_LOCK_EXTRA_SYMBOLS[@]}" "${CG_RAW_REG_SYMBOLS[@]}" \
       "${CG_DIRECT_SYMBOLS[@]}" "${CG_STOP_SYMBOLS[@]}" "${CG_JOIN_SYMBOLS[@]}" \
+      "${CG_RECV_DIRECT_SYMBOLS[@]}" "${CG_FAST_READ_EXPORTS[@]}" \
       np_ctx_owner_try_write np_ctx_owner_try_writev uv_try_write; do
     printf 'total\t%s\n' "$sym" >>"$qfile"
   done
@@ -2398,7 +2517,8 @@ measure_load_record() {
   is_nat "$measure_n" || setup_error "measurement n is not decimal: [$measure_n]" "record=[$line]"
   is_nat "$measure_sent" || setup_error "measurement sent is not decimal: [$measure_sent]" "record=[$line]"
   case "$measure_mode" in
-    direct-byte | direct-vector | pinned-byte | pinned-vector | fallback-control) ;;
+    direct-byte | direct-vector | pinned-byte | pinned-vector | fallback-control | \
+      recv-fast | recv-with-fast | recv-with-query-fast | recv-fallback) ;;
     *) setup_error "measurement mode is not a known mode: [$measure_mode]" "record=[$line]" ;;
   esac
   measure_line="$line"
@@ -2470,6 +2590,19 @@ CGV_EOF
   rc=$?
   [ "$rc" -eq 0 ] ||
     setup_error "measurement loader self-test: a well-formed record was rejected with exit $rc"
+  local rmode
+  for rmode in recv-fast recv-with-fast recv-with-query-fast recv-fallback; do
+    printf 'pinnedSendMeasure|n=1|mode=%s|sent=1|done=1\n' "$rmode" >"$dir/m_valid_recv"
+    ( measure_load_record "$dir/m_valid_recv" ) >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 0 ] ||
+      setup_error "measurement loader self-test: a well-formed $rmode record was rejected with exit $rc"
+  done
+  printf 'pinnedSendMeasure|n=1|mode=recv-unknown|sent=1|done=1\n' >"$dir/m_unknown_mode"
+  ( measure_load_record "$dir/m_unknown_mode" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "measurement loader self-test: an unknown mode was not rejected with exit 2 (got $rc)"
   : >"$dir/m_missing"
   ( measure_load_record "$dir/m_missing" ) >/dev/null 2>&1
   rc=$?
@@ -3240,6 +3373,178 @@ assert_own10() {
   assert_eq cancelDone 1 "the cancel episode did not complete"
 }
 
+assert_own12() {
+  local key expected_hex
+  # Episode A: recvOnDeliverRoute exact/short/no-loss/EOF (eager route).
+  for key in routeOwnerTid routeExactTid routeShortTid routeEofTid; do
+    assert_present "$key" "the OWN12 route $key observation is absent"
+  done
+  assert_same_num routeOwnerTid routeExactTid "OWN12 routeExactTid differs from routeOwnerTid"
+  assert_same_num routeOwnerTid routeShortTid "OWN12 routeShortTid differs from routeOwnerTid"
+  assert_same_num routeOwnerTid routeEofTid "OWN12 routeEofTid differs from routeOwnerTid"
+  assert_eq routeExactClass data "OWN12 routeExact did not complete as data"
+  expected_hex="$(expected_hex_of 'OWN12-ab')"
+  assert_eq routeExactHex "$expected_hex" "OWN12 routeExact hex differs"
+  assert_num_eq routeExactLen 8 "OWN12 routeExact length is not 8"
+  assert_num_eq routeExactSize 8 "OWN12 routeExact requested size is not 8"
+  assert_num_eq routeExactCount 1 "OWN12 routeExact did not settle exactly once"
+  assert_hex_len routeExactHex routeExactLen "OWN12 routeExact hex length differs from routeExactLen"
+  assert_eq routeShortClass data "OWN12 routeShort did not complete as data"
+  expected_hex="$(expected_hex_of 'cd-efgh')"
+  assert_eq routeShortHex "$expected_hex" "OWN12 routeShort hex differs"
+  assert_num_eq routeShortLen 7 "OWN12 routeShort length is not 7"
+  assert_num_eq routeShortSize 64 "OWN12 routeShort requested size is not 64"
+  assert_num_eq routeShortCount 1 "OWN12 routeShort did not settle exactly once"
+  assert_hex_len routeShortHex routeShortLen "OWN12 routeShort hex length differs from routeShortLen"
+  assert_eq routeEofClass eof "OWN12 routeEof did not complete as eof"
+  assert_num_eq routeEofCount 1 "OWN12 routeEof did not settle exactly once"
+
+  # Episode B: recv? data/short/no-loss/EOF (eager route).
+  for key in recvQOwnerTid recvQData1Tid recvQData2Tid recvQEofTid; do
+    assert_present "$key" "the OWN12 recvQ $key observation is absent"
+  done
+  assert_same_num recvQOwnerTid recvQData1Tid "OWN12 recvQData1Tid differs from recvQOwnerTid"
+  assert_same_num recvQOwnerTid recvQData2Tid "OWN12 recvQData2Tid differs from recvQOwnerTid"
+  assert_same_num recvQOwnerTid recvQEofTid "OWN12 recvQEofTid differs from recvQOwnerTid"
+  assert_eq recvQData1Class data "OWN12 recvQData1 did not complete as data"
+  expected_hex="$(expected_hex_of 'recv')"
+  assert_eq recvQData1Hex "$expected_hex" "OWN12 recvQData1 hex differs"
+  assert_num_eq recvQData1Len 4 "OWN12 recvQData1 length is not 4"
+  assert_num_eq recvQData1Size 4 "OWN12 recvQData1 requested size is not 4"
+  assert_num_eq recvQData1Count 1 "OWN12 recvQData1 did not settle exactly once"
+  assert_hex_len recvQData1Hex recvQData1Len "OWN12 recvQData1 hex length differs from recvQData1Len"
+  assert_eq recvQData2Class data "OWN12 recvQData2 did not complete as data"
+  expected_hex="$(expected_hex_of '?-ok')"
+  assert_eq recvQData2Hex "$expected_hex" "OWN12 recvQData2 hex differs"
+  assert_num_eq recvQData2Len 4 "OWN12 recvQData2 length is not 4"
+  assert_num_eq recvQData2Size 64 "OWN12 recvQData2 requested size is not 64"
+  assert_num_eq recvQData2Count 1 "OWN12 recvQData2 did not settle exactly once"
+  assert_hex_len recvQData2Hex recvQData2Len "OWN12 recvQData2 hex length differs from recvQData2Len"
+  assert_eq recvQEofClass eof "OWN12 recvQEof did not complete as eof"
+  assert_num_eq recvQEofCount 1 "OWN12 recvQEof did not settle exactly once"
+
+  # Episode C: recvWithPinned default no-controls data, short, EOF, read-win vs late stop.
+  for key in withPOwnerTid withPData1Tid withPData2Tid withPEofTid; do
+    assert_present "$key" "the OWN12 withP $key observation is absent"
+  done
+  assert_same_num withPOwnerTid withPData1Tid "OWN12 withPData1Tid differs from withPOwnerTid"
+  assert_same_num withPOwnerTid withPData2Tid "OWN12 withPData2Tid differs from withPOwnerTid"
+  assert_same_num withPOwnerTid withPEofTid "OWN12 withPEofTid differs from withPOwnerTid"
+  assert_eq withPData1Class data "OWN12 withPData1 did not complete as data"
+  expected_hex="$(expected_hex_of 'with')"
+  assert_eq withPData1Hex "$expected_hex" "OWN12 withPData1 hex differs"
+  assert_num_eq withPData1Len 4 "OWN12 withPData1 length is not 4"
+  assert_num_eq withPData1Size 4 "OWN12 withPData1 requested size is not 4"
+  assert_num_eq withPData1Count 1 "OWN12 withPData1 did not settle exactly once"
+  assert_hex_len withPData1Hex withPData1Len "OWN12 withPData1 hex length differs from withPData1Len"
+  assert_eq withPLateStopTokenSet 1 "OWN12 late stop did not set its token"
+  assert_num_eq withPData1CountAfterStop 1 "OWN12 late stop resettled or replaced the data winner"
+  assert_eq withPData2Class data "OWN12 withPData2 did not complete as data"
+  expected_hex="$(expected_hex_of 'p-a')"
+  assert_eq withPData2Hex "$expected_hex" "OWN12 withPData2 hex differs"
+  assert_num_eq withPData2Len 3 "OWN12 withPData2 length is not 3"
+  assert_num_eq withPData2Size 64 "OWN12 withPData2 requested size is not 64"
+  assert_num_eq withPData2Count 1 "OWN12 withPData2 did not settle exactly once"
+  assert_hex_len withPData2Hex withPData2Len "OWN12 withPData2 hex length differs from withPData2Len"
+  assert_eq withPEofClass eof "OWN12 withPEof did not complete as eof"
+  assert_num_eq withPEofCount 1 "OWN12 withPEof did not settle exactly once"
+
+  # Episode D: recvWith? through route.run default no-controls.
+  for key in withQOwnerTid withQData1Tid withQData2Tid withQEofTid; do
+    assert_present "$key" "the OWN12 withQ $key observation is absent"
+  done
+  assert_same_num withQOwnerTid withQData1Tid "OWN12 withQData1Tid differs from withQOwnerTid"
+  assert_same_num withQOwnerTid withQData2Tid "OWN12 withQData2Tid differs from withQOwnerTid"
+  assert_same_num withQOwnerTid withQEofTid "OWN12 withQEofTid differs from withQOwnerTid"
+  assert_eq withQData1Class data "OWN12 withQData1 did not complete as data"
+  expected_hex="$(expected_hex_of 'with')"
+  assert_eq withQData1Hex "$expected_hex" "OWN12 withQData1 hex differs"
+  assert_num_eq withQData1Len 4 "OWN12 withQData1 length is not 4"
+  assert_num_eq withQData1Size 4 "OWN12 withQData1 requested size is not 4"
+  assert_num_eq withQData1Count 1 "OWN12 withQData1 did not settle exactly once"
+  assert_hex_len withQData1Hex withQData1Len "OWN12 withQData1 hex length differs from withQData1Len"
+  assert_eq withQData2Class data "OWN12 withQData2 did not complete as data"
+  expected_hex="$(expected_hex_of 'q')"
+  assert_eq withQData2Hex "$expected_hex" "OWN12 withQData2 hex differs"
+  assert_num_eq withQData2Len 1 "OWN12 withQData2 length is not 1"
+  assert_num_eq withQData2Size 64 "OWN12 withQData2 requested size is not 64"
+  assert_num_eq withQData2Count 1 "OWN12 withQData2 did not settle exactly once"
+  assert_hex_len withQData2Hex withQData2Len "OWN12 withQData2 hex length differs from withQData2Len"
+  assert_eq withQEofClass eof "OWN12 withQEof did not complete as eof"
+  assert_num_eq withQEofCount 1 "OWN12 withQEof did not settle exactly once"
+
+  # Episode F: recvAsync through route.run.
+  for key in asyncOwnerTid asyncData1Tid asyncData2Tid asyncEofTid; do
+    assert_present "$key" "the OWN12 async $key observation is absent"
+  done
+  assert_same_num asyncOwnerTid asyncData1Tid "OWN12 asyncData1Tid differs from asyncOwnerTid"
+  assert_same_num asyncOwnerTid asyncData2Tid "OWN12 asyncData2Tid differs from asyncOwnerTid"
+  assert_same_num asyncOwnerTid asyncEofTid "OWN12 asyncEofTid differs from asyncOwnerTid"
+  assert_eq asyncData1Class data "OWN12 asyncData1 did not complete as data"
+  expected_hex="$(expected_hex_of 'asyn')"
+  assert_eq asyncData1Hex "$expected_hex" "OWN12 asyncData1 hex differs"
+  assert_num_eq asyncData1Len 4 "OWN12 asyncData1 length is not 4"
+  assert_num_eq asyncData1Size 4 "OWN12 asyncData1 requested size is not 4"
+  assert_num_eq asyncData1Count 1 "OWN12 asyncData1 did not settle exactly once"
+  assert_hex_len asyncData1Hex asyncData1Len "OWN12 asyncData1 hex length differs from asyncData1Len"
+  assert_eq asyncData2Class data "OWN12 asyncData2 did not complete as data"
+  expected_hex="$(expected_hex_of 'c-ok')"
+  assert_eq asyncData2Hex "$expected_hex" "OWN12 asyncData2 hex differs"
+  assert_num_eq asyncData2Len 4 "OWN12 asyncData2 length is not 4"
+  assert_num_eq asyncData2Size 64 "OWN12 asyncData2 requested size is not 64"
+  assert_num_eq asyncData2Count 1 "OWN12 asyncData2 did not settle exactly once"
+  assert_hex_len asyncData2Hex asyncData2Len "OWN12 asyncData2 hex length differs from asyncData2Len"
+  assert_eq asyncEofClass eof "OWN12 asyncEof did not complete as eof"
+  assert_num_eq asyncEofCount 1 "OWN12 asyncEof did not settle exactly once"
+
+  # Episode E1: explicit close then recvWithPinned typed error.
+  assert_present closeOwnerTid "the OWN12 closeOwnerTid observation is absent"
+  assert_eq closeClass error "OWN12 close did not complete as error"
+  assert_eq closeErrKind io "OWN12 close error is not io"
+  assert_num_gt closeDetailLen 0 "OWN12 close error detail is empty"
+  assert_num_eq closeCount 1 "OWN12 close did not settle exactly once"
+
+  # Episode E2: parked recvWithPinned settled by coordinator stop with typed .closed.
+  assert_present stopOwnerTid "the OWN12 stopOwnerTid observation is absent"
+  assert_eq stopClass error "OWN12 stop did not complete as error"
+  assert_eq stopErrKind closed "OWN12 stop error is not closed"
+  assert_num_eq stopDetailLen 0 "OWN12 stop error carried a detail"
+  assert_num_eq stopCount 1 "OWN12 stop did not settle exactly once"
+
+  # Episode E3: cancel ready first-wins, recvWith? cancel, no-loss bytes after canceled consumer.
+  assert_present cancelOwnerTid "the OWN12 cancelOwnerTid observation is absent"
+  assert_eq cancelClass error "OWN12 cancel did not complete as error"
+  assert_eq cancelErrKind cancelled "OWN12 cancel error is not cancelled"
+  assert_num_eq cancelDetailLen 0 "OWN12 cancel error carried a detail"
+  assert_num_eq cancelCount 1 "OWN12 cancel did not settle exactly once"
+  assert_eq cancelTokenSet 1 "OWN12 cancel did not set its token"
+  assert_eq withQCancelClass error "OWN12 withQCancel did not complete as error"
+  assert_eq withQCancelErrKind cancelled "OWN12 withQCancel error is not cancelled"
+  assert_num_eq withQCancelDetailLen 0 "OWN12 withQCancel error carried a detail"
+  assert_num_eq withQCancelCount 1 "OWN12 withQCancel did not settle exactly once"
+  assert_eq keepClass data "OWN12 keep did not complete as data"
+  expected_hex="$(expected_hex_of 'OWN12-keep')"
+  assert_eq keepHex "$expected_hex" "OWN12 keep hex differs"
+  assert_num_eq keepLen 10 "OWN12 keep length is not 10"
+  assert_num_eq keepSize 64 "OWN12 keep requested size is not 64"
+  assert_num_eq keepCount 1 "OWN12 keep did not settle exactly once"
+  assert_hex_len keepHex keepLen "OWN12 keep hex length differs from keepLen"
+  assert_present keepTid "the OWN12 keepTid observation is absent"
+  assert_same_num keepTid cancelOwnerTid "OWN12 keepTid differs from cancelOwnerTid"
+
+  # Episode E4: foreign-lane refusal typed .io.
+  assert_present foreignOwnerTid "the OWN12 foreignOwnerTid observation is absent"
+  assert_present foreignCallerTid "the OWN12 foreignCallerTid observation is absent"
+  assert_present foreignBodyTid "the OWN12 foreignBodyTid observation is absent"
+  assert_same_num foreignBodyTid foreignCallerTid "OWN12 foreignBodyTid differs from foreignCallerTid"
+  assert_num_ne foreignOwnerTid foreignBodyTid "OWN12 foreign body ran on the owner identity"
+  assert_eq foreignSettlement completed "OWN12 foreign entry did not settle completed"
+  assert_eq foreignClass error "OWN12 foreign receive did not fail"
+  assert_eq foreignErrKind io "OWN12 foreign refusal is not io"
+  assert_num_gt foreignDetailLen 0 "OWN12 foreign refusal detail is empty"
+  assert_num_eq foreignCount 1 "OWN12 foreign receive did not settle exactly once"
+}
+
 declare -A MEASURE_N=() MEASURE_MODE=() MEASURE_SENT=() MEASURE_LINE=() CG_OUT=()
 
 run_callgrind_measure() {
@@ -3438,6 +3743,120 @@ assert_own10_probe() {
   assert_num_val_eq "OWN10 eager probe fastToForbiddenArcs" "$FAST_FORBIDDEN_SUM" 0
 }
 
+cg_probe_positive() {
+  local out="$1" what="$2"
+  shift 2
+  local sym v
+  for sym in "$@"; do
+    cg_get "$out" total "$sym"; v="$CG_VALUE"
+    if [ "$v" -gt 0 ]; then return 0; fi
+  done
+  assertion_failed "$what has no positive total"
+}
+
+collect_own12_measurements() {
+  cg_build_queries "$cg_queries"
+  run_callgrind_measure own12_probe recv-fast 1
+  run_callgrind_measure own12_probe_with recv-with-fast 1
+  run_callgrind_measure own12_probe_with_q recv-with-query-fast 1
+  run_callgrind_measure rf0 recv-fast 0
+  run_callgrind_measure rf1000 recv-fast 1000
+  run_callgrind_measure rwf0 recv-with-fast 0
+  run_callgrind_measure rwf200 recv-with-fast 200
+  run_callgrind_measure rfb0 recv-fallback 0
+  run_callgrind_measure rfb1 recv-fallback 1
+}
+
+assert_own12_measurements() {
+  local out out0 out1 sym probe_exact
+  # Eager path probes first (base red): exact record line and owner-read admission/withdrawal/take counts.
+  assert_measure_record own12_probe recv-fast 1 1
+  probe_exact=0
+  if [ "${MEASURE_LINE[own12_probe]:-}" = "pinnedSendMeasure|n=1|mode=recv-fast|sent=1|done=1" ]; then
+    probe_exact=1
+  fi
+  assert_num_val_eq "OWN12 eager probe recv-fast recordExact" "$probe_exact" 1
+  out="${CG_OUT[own12_probe]}"
+  cg_get "$out" total np_ctx_owner_read
+  assert_num_val_eq "OWN12 eager probe recv-fast ownerReadCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_ctx_owner_read_take
+  assert_num_val_eq "OWN12 eager probe recv-fast ownerReadTakeCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_uv_ctx_take_t
+  assert_num_val_eq "OWN12 eager probe recv-fast ctxTakeBytes" "$CG_VALUE" 1
+
+  assert_measure_record own12_probe_with recv-with-fast 1 1
+  probe_exact=0
+  if [ "${MEASURE_LINE[own12_probe_with]:-}" = "pinnedSendMeasure|n=1|mode=recv-with-fast|sent=1|done=1" ]; then
+    probe_exact=1
+  fi
+  assert_num_val_eq "OWN12 eager probe recv-with-fast recordExact" "$probe_exact" 1
+  out="${CG_OUT[own12_probe_with]}"
+  cg_get "$out" total np_ctx_owner_read
+  assert_num_val_eq "OWN12 eager probe recv-with-fast ownerReadCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_ctx_owner_read_take
+  assert_num_val_eq "OWN12 eager probe recv-with-fast ownerReadTakeCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_uv_ctx_take_t
+  assert_num_val_eq "OWN12 eager probe recv-with-fast ctxTakeBytes" "$CG_VALUE" 1
+  cg_probe_positive "$out" "OWN12 eager probe recv-with-fast stopRegistration" "${CG_STOP_SYMBOLS[@]}"
+
+  assert_measure_record own12_probe_with_q recv-with-query-fast 1 1
+  probe_exact=0
+  if [ "${MEASURE_LINE[own12_probe_with_q]:-}" = "pinnedSendMeasure|n=1|mode=recv-with-query-fast|sent=1|done=1" ]; then
+    probe_exact=1
+  fi
+  assert_num_val_eq "OWN12 eager probe recv-with-query-fast recordExact" "$probe_exact" 1
+  out="${CG_OUT[own12_probe_with_q]}"
+  cg_get "$out" total np_ctx_owner_read
+  assert_num_val_eq "OWN12 eager probe recv-with-query-fast ownerReadCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_ctx_owner_read_take
+  assert_num_val_eq "OWN12 eager probe recv-with-query-fast ownerReadTakeCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_uv_ctx_take_t
+  assert_num_val_eq "OWN12 eager probe recv-with-query-fast ctxTakeBytes" "$CG_VALUE" 1
+  cg_probe_positive "$out" "OWN12 eager probe recv-with-query-fast stopRegistration" "${CG_STOP_SYMBOLS[@]}"
+
+  # recv-fast N=0 vs N=1000 eager slopes.
+  assert_measure_record rf0 recv-fast 0 0
+  assert_measure_record rf1000 recv-fast 1000 1000
+  out0="${CG_OUT[rf0]}"
+  out1="${CG_OUT[rf1000]}"
+  assert_slope_eq "$out0" "$out1" "recv-fast ownerReadCalls" np_ctx_owner_read 1000
+  assert_slope_eq "$out0" "$out1" "recv-fast ownerReadTakeCalls" np_ctx_owner_read_take 1000
+  assert_slope_eq "$out0" "$out1" "recv-fast ctxTakeBytes" np_uv_ctx_take_t 1000
+  for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}"; do
+    assert_slope_zero "$out0" "$out1" "recv-fast forbidden lock/condvar" "$sym"
+  done
+  for sym in "${CG_RAW_REG_SYMBOLS[@]}" "${CG_RECV_DIRECT_SYMBOLS[@]}" \
+      "${CG_STOP_SYMBOLS[@]}" "${CG_JOIN_SYMBOLS[@]}" "${CG_FAST_WRITE_EXPORTS[@]}"; do
+    assert_slope_zero "$out0" "$out1" "recv-fast forbidden raw/direct/stop/join/write" "$sym"
+  done
+
+  # recv-with-fast N=0 vs N=200 eager slopes (retained stop registration is visible).
+  assert_measure_record rwf0 recv-with-fast 0 0
+  assert_measure_record rwf200 recv-with-fast 200 200
+  out0="${CG_OUT[rwf0]}"
+  out1="${CG_OUT[rwf200]}"
+  assert_slope_eq "$out0" "$out1" "recv-with-fast ownerReadCalls" np_ctx_owner_read 200
+  assert_slope_eq "$out0" "$out1" "recv-with-fast ownerReadTakeCalls" np_ctx_owner_read_take 200
+  assert_slope_eq "$out0" "$out1" "recv-with-fast ctxTakeBytes" np_uv_ctx_take_t 200
+  for sym in "${CG_RAW_REG_SYMBOLS[@]}" "${CG_RECV_DIRECT_SYMBOLS[@]}"; do
+    assert_slope_zero "$out0" "$out1" "recv-with-fast forbidden raw/direct" "$sym"
+  done
+  cg_any_positive_increment "$out0" "$out1" \
+    "OWN12 recv-with-fast stop registration family" "${CG_STOP_SYMBOLS[@]}"
+
+  # recv-fallback N=0 vs N=1 general-path affirmative control.
+  assert_measure_record rfb0 recv-fallback 0 0
+  assert_measure_record rfb1 recv-fallback 1 0
+  out0="${CG_OUT[rfb0]}"
+  out1="${CG_OUT[rfb1]}"
+  assert_slope_eq "$out0" "$out1" "recv-fallback ownerReadCalls" np_ctx_owner_read 1
+  assert_slope_eq "$out0" "$out1" "recv-fallback ownerReadTakeCalls" np_ctx_owner_read_take 0
+  assert_slope_eq "$out0" "$out1" "recv-fallback ctxTakeBytes" np_uv_ctx_take_t 0
+  assert_slope_eq "$out0" "$out1" "recv-fallback general read submission" np_uv_ctx_read_t 1
+  cg_any_positive_increment "$out0" "$out1" \
+    "OWN12 recv-fallback raw registry family" "${CG_RAW_REG_SYMBOLS[@]}"
+}
+
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
 [[ -f LeanIn/Runtime/Net.lean ]] || setup_error "LeanIn/Runtime/Net.lean is absent"
@@ -3458,7 +3877,7 @@ cg_queries="$tmp/cg-queries"
 
 record_loader_selftest
 case "$scenario" in
-  OWN9 | OWN10) cg_parser_selftest ;;
+  OWN9 | OWN10 | OWN12) cg_parser_selftest ;;
 esac
 
 readonly loader_so="$tmp/lp-atomic.so"
@@ -3644,6 +4063,18 @@ build_own10_driver() {
   [ -x "$tmp/caller" ] || setup_error "the OWN10 caller was not produced"
 }
 
+build_own12_driver() {
+  prepare_own9_common own12-caller
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN12-caller.c" \
+    <tests/pinned-owner-lane/OWN12-caller.lean >"$tmp/own12-caller-lean.log" 2>&1 ||
+    setup_error "the OWN12 caller did not compile" "$(tail -n 60 "$tmp/own12-caller-lean.log")"
+  [ -s "$tmp/OWN12-caller.c" ] || setup_error "the OWN12 caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/caller" "$tmp/OWN12-caller.c" \
+    "$tmp/own12-caller-peer.o" "@$tmp/own12-caller-link.rsp" >"$tmp/own12-caller-link.log" 2>&1 ||
+    setup_error "the OWN12 caller did not link" "$(tail -n 40 "$tmp/own12-caller-link.log")"
+  [ -x "$tmp/caller" ] || setup_error "the OWN12 caller was not produced"
+}
+
 build_own9_measure() {
   prepare_own9_common own9-measure
   bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN9-measure.c" \
@@ -3662,6 +4093,7 @@ case "$scenario" in
   OWN5 | OWN6 | OWN7) build_own5_driver ;;
   OWN9) build_own9_driver; build_own9_measure ;;
   OWN10) build_own10_driver; build_own9_measure ;;
+  OWN12) build_own12_driver; build_own9_measure ;;
 esac
 
 timeout "$watchdog" "$tmp/caller" "$scenario" >"$tmp/run.log" 2>"$tmp/run.err"
@@ -3697,6 +4129,7 @@ case "$scenario" in
   OWN7) assert_own7 ;;
   OWN9) assert_own9; collect_own9_measurements; assert_own9_measure ;;
   OWN10) assert_own10; collect_own10_probe; assert_own10_probe ;;
+  OWN12) assert_own12; collect_own12_measurements; assert_own12_measurements ;;
 esac
 
 printf '%s\n' "$record"

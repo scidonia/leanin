@@ -179,6 +179,9 @@
 #define EV_UDP_RECV 26
 #define EV_UDP_RECV_NONE 27
 #define EV_UDP_CLOSE 28
+/* Owner-lane direct raw read completion: the read was admitted directly from `np_ctx_owner_read` and its
+   callback lives in the context's owner-read slot array rather than the general raw registry. */
+#define EV_OWNER_READ 29
 
 #define SUB_READ 1
 #define MAX_BUF (256 * 1024)
@@ -306,6 +309,14 @@ struct conn {
      the eager write). `slot_alloc` resets the word to the new identity, and a queued record's release only
      decrements a guard whose identity still matches, so slot reuse never aliases a retired record. */
   uint64_t write_guard;
+  /* Atomic owner-lane read-order guard, the read-side mirror of `write_guard`: high 32 bits are the full
+     identity, low 31 bits count queued read/shutdown/close/rehome submissions for that identity, and bit 31
+     is the owner-thread eager claim. `np_ctx_owner_read` claims it only on the exact live identity with no
+     queued read-order record, so a queued read or close cannot be overtaken by the eager admission. */
+  uint64_t read_guard;
+  /* The private ticket of the read admitted through the owner-read slot array, if any; it lets the read event
+     be routed to `EV_OWNER_READ` so dispatch takes the callback from the slot array instead of the raw registry. */
+  uint64_t owner_read_ticket;
 };
 
 /* The stream and the handle of whichever kind this slot holds. A slot's `pipe` is non-NULL exactly when the
@@ -539,6 +550,25 @@ typedef struct {
 #define MAX_RAW_EXTRA MAX_CONN
 typedef struct { lean_object *k; uint64_t ticket; uint32_t id; } raw_entry_t;
 typedef struct { lean_object *k; uint64_t ticket; uint32_t id; uint32_t idx; uint32_t op; } raw_extra_t;
+/* One owner-lane direct raw read slot: the callback, its exact connection identity and private ticket, and a
+   tiny atomic spin bit used only to order a foreign exact-ticket withdrawal against owner completion. */
+typedef struct { lean_object *k; uint64_t ticket; uint32_t id; int lock; } owner_read_entry_t;
+
+/* Tiny atomic spin lock for one owner-read slot: only a cross-thread exact-ticket withdrawal and owner
+   completion contend on the same entry, so an uncontended acquire is one compare-exchange and no blocking
+   mutex is involved. */
+static void owner_read_lock(owner_read_entry_t *e) {
+  int expected = 0;
+  while (!__atomic_compare_exchange_n(&e->lock, &expected, 1, 0,
+                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    expected = 0;
+    sched_yield();
+  }
+}
+
+static void owner_read_unlock(owner_read_entry_t *e) {
+  __atomic_store_n(&e->lock, 0, __ATOMIC_RELEASE);
+}
 
 /* **The owner-only direct slot table.** A direct single-owner connection has at most one raw read and one raw
    write outstanding at a time, so the table has one slot per `(connection index, direction)` and takes no lock:
@@ -1000,6 +1030,30 @@ LEAN_EXPORT uint64_t np_atomic_u64_increment_checked(b_lean_obj_arg cell_arg) {
   return atomic_u64_increment_checked_on((atomic_u64_t *)lean_get_external_data(cell_arg));
 }
 
+/* **The process-wide registration-ticket source.** The word holds the last low-half ticket issued (0 before
+   the first), and is touched only through the `__atomic_*` builtins. `np_ticket_next` returns the next
+   nonzero ticket in `1..0x7FFFFFFFFFFFFFFF`, never reusing one and never wrapping, or 0 once every ticket in
+   that range has been issued. Both the load and the exchange are relaxed: a ticket is a prior-value counter
+   only and the call publishes nothing. The compare-exchange loop gives uniqueness: each success moves the
+   word from the value it read to that value plus one, so two callers cannot receive the same ticket, and a
+   caller that sees the cap returns 0 without advancing the word past it. No lock, no allocation. */
+#define NP_TICKET_CAP 0x7FFFFFFFFFFFFFFFULL
+static uint64_t g_ticket_next = 0;
+
+LEAN_EXPORT uint64_t np_ticket_next(void) {
+  uint64_t cur = __atomic_load_n(&g_ticket_next, __ATOMIC_RELAXED);
+  for (;;) {
+    if (cur >= NP_TICKET_CAP)
+      return 0;
+    uint64_t expected = cur;
+    if (__atomic_compare_exchange_n(&g_ticket_next, &expected, cur + 1, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return cur + 1;
+    /* A concurrent exchange moved the word; re-check the value it moved to against the cap. */
+    cur = expected;
+  }
+}
+
 /* **One loop context.** Every mutable part of the shim lives here: the libuv loop and its handles, the
    connection slot table, the submission queue, the event queue, the raw completion registry, the resolve
    slots and request table, the signal watcher, and the timing wheel timer. The default context below is what
@@ -1054,6 +1108,12 @@ struct loop_ctx {
      closes the loop and resets `stopping`. Ticketed registration admission checks it under `raw_lock`, so a
      registration admitted before stop is inserted and later drained while one that arrives after is refused. */
   int raw_closed;
+  /* The lazily allocated owner-lane direct raw read slot array, one entry per connection slot. The owner
+     thread stores a callback under the entry's tiny spin lock; a foreign withdrawal takes it under the same
+     lock by exact identity and ticket. `owner_read_live_mirror` is an atomic live count whose nonzero value
+     `np_uv_ctx_poll_status` exposes as bit 34 so the driver keeps polling while a read is outstanding. */
+  owner_read_entry_t *owner_reads;
+  uint64_t owner_read_live_mirror;
   /* The lazy owner-only direct slot table and its compact list of armed read slots. `direct_live_count` is
      maintained by every owner-thread insert/remove, and the two counters are relaxed atomics read only by the
      read-only per-loop observation. */
@@ -1595,6 +1655,18 @@ static void init_ctx_locks(loop_ctx *ctx) {
 static void init_default_locks(void) { init_ctx_locks(&g_default_ctx); }
 static uv_once_t g_default_locks_once = UV_ONCE_INIT;
 
+/* Lazily allocate the owner-read slot array. Only the context's owner thread calls this, and the array pointer
+   is published release/acquire so a foreign withdrawal thread observes a fully zeroed array or none. */
+static owner_read_entry_t *owner_reads_ensure(loop_ctx *ctx) {
+  owner_read_entry_t *arr = __atomic_load_n(&ctx->owner_reads, __ATOMIC_ACQUIRE);
+  if (arr != NULL) return arr;
+  arr = malloc((size_t)MAX_CONN * sizeof(*arr));
+  if (arr == NULL) return NULL;
+  memset(arr, 0, (size_t)MAX_CONN * sizeof(*arr));
+  __atomic_store_n(&ctx->owner_reads, arr, __ATOMIC_RELEASE);
+  return arr;
+}
+
 static void ensure_ctx_locks(loop_ctx *ctx) {
   if (ctx == &g_default_ctx) uv_once(&g_default_locks_once, init_default_locks);
 }
@@ -2107,6 +2179,55 @@ static int conn_write_order_kind(int kind) {
          kind == SUB_CLOSE || kind == SUB_REHOME || kind == SUB_REHOME_COMMIT;
 }
 
+#define CONN_READ_CLAIM 0x80000000u
+#define CONN_READ_PENDING 0x7fffffffu
+
+static int conn_read_order_kind(int kind) {
+  return kind == SUB_READ || kind == SUB_SHUTDOWN ||
+         kind == SUB_CLOSE || kind == SUB_REHOME || kind == SUB_REHOME_COMMIT;
+}
+
+/* Count one queued read-order record for this exact identity, when the slot still carries it. */
+static void conn_read_pending_inc(loop_ctx *ctx, uint32_t idx, uint32_t full_id) {
+  if (ctx == NULL || !ctx->mutex_up || full_id == 0 || idx >= MAX_CONN) return;
+  conn_t *c = &ctx->conns[idx];
+  uint64_t g = __atomic_load_n(&c->read_guard, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if ((uint32_t)(g >> 32) != full_id) return;
+    if (((uint32_t)g & CONN_READ_PENDING) == CONN_READ_PENDING) return;
+    uint64_t next = g + 1;
+    if (__atomic_compare_exchange_n(&c->read_guard, &g, next, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+  }
+}
+
+/* Release one applied or dropped read-order record's count, only while the identity still matches. */
+static void conn_read_pending_dec(loop_ctx *ctx, uint32_t idx, uint32_t full_id) {
+  if (ctx == NULL || full_id == 0 || idx >= MAX_CONN) return;
+  conn_t *c = &ctx->conns[idx];
+  uint64_t g = __atomic_load_n(&c->read_guard, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if ((uint32_t)(g >> 32) != full_id) return;
+    if (((uint32_t)g & CONN_READ_PENDING) == 0) return;
+    uint64_t next = g - 1;
+    if (__atomic_compare_exchange_n(&c->read_guard, &g, next, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+  }
+}
+
+/* Claim the eager read order for `full_id`: succeeds only on an idle guard naming that exact identity. */
+static int conn_read_claim(conn_t *c, uint32_t full_id) {
+  uint64_t expected = ((uint64_t)full_id) << 32;
+  return __atomic_compare_exchange_n(&c->read_guard, &expected,
+                                     expected | (uint64_t)CONN_READ_CLAIM, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* Release the eager read claim while preserving any queued records admitted after the claim. */
+static void conn_read_unclaim(conn_t *c) {
+  __atomic_fetch_and(&c->read_guard, ~((uint64_t)CONN_READ_CLAIM), __ATOMIC_ACQ_REL);
+}
+
 /* Count one queued write-order record for this exact identity, when the slot still carries it. */
 static void conn_write_pending_inc(loop_ctx *ctx, uint32_t idx, uint32_t full_id) {
   if (ctx == NULL || !ctx->mutex_up || full_id == 0 || idx >= MAX_CONN) return;
@@ -2230,6 +2351,21 @@ static void direct_drain(loop_ctx *ctx) {
   }
   ctx->direct_deadline_n = 0;
   ctx->direct_live_count = 0;
+  owner_read_entry_t *reads = __atomic_exchange_n(&ctx->owner_reads, NULL, __ATOMIC_ACQ_REL);
+  if (reads != NULL) {
+    for (size_t i = 0; i < MAX_CONN; i++) {
+      owner_read_entry_t *e = &reads[i];
+      owner_read_lock(e);
+      lean_object *k = e->k;
+      e->k = NULL;
+      e->id = 0;
+      e->ticket = 0;
+      owner_read_unlock(e);
+      if (k != NULL) lean_dec(k);
+    }
+    free(reads);
+  }
+  __atomic_store_n(&ctx->owner_read_live_mirror, 0, __ATOMIC_RELEASE);
 }
 
 /* Mint one high-bit direct stamp from the loop's owner-only monotone counter, or 0 when the context cannot be
@@ -2374,17 +2510,18 @@ LEAN_EXPORT lean_object *np_ctx_direct_clear(uint64_t handle, uint32_t full_id, 
   return lean_io_result_mk_ok(lean_box(cleared));
 }
 
-/* Take every direct callback the context still holds, clearing the table, its deadline list and its live
-   count. The array owns the callbacks; the caller invokes each with the teardown error. Teardown only: any
-   admitted caller may drain, but admission closes here and the drain waits for the owner's in-flight
-   direct-table accesses to retire before taking the entries. A second drain of the same closed incarnation
-   owns nothing because the first drain takes every entry and closing refuses new admission. */
+/* Take every direct callback and owner-lane read callback the context still holds, clearing the direct table,
+   its deadline list and live count and every owner-read slot under its entry lock. The array owns the
+   callbacks; the caller invokes each with the teardown error. Teardown only: any admitted caller may drain,
+   but admission closes here and the drain waits for the owner's in-flight direct-table accesses to retire
+   before taking the entries. A second drain of the same closed incarnation owns nothing because the first
+   drain takes every entry and closing refuses new admission. */
 LEAN_EXPORT lean_object *np_ctx_direct_take_all(uint64_t handle) {
   loop_ctx *ctx = NULL;
   ctx_entry *ctx_ref = NULL;
   if (!ctx_acquire(handle, &ctx, &ctx_ref))
     return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
-  lean_object **taken = malloc((size_t)MAX_DIRECT * sizeof(*taken));
+  lean_object **taken = malloc((size_t)(MAX_DIRECT + MAX_CONN) * sizeof(*taken));
   if (taken == NULL) {
     ctx_release(ctx_ref);
     return lean_io_result_mk_error(lean_mk_io_user_error(
@@ -2412,6 +2549,21 @@ LEAN_EXPORT lean_object *np_ctx_direct_take_all(uint64_t handle) {
   }
   ctx->direct_live_count = 0;
   ctx->direct_deadline_n = 0;
+  owner_read_entry_t *reads = __atomic_load_n(&ctx->owner_reads, __ATOMIC_ACQUIRE);
+  if (reads != NULL) {
+    for (size_t i = 0; i < MAX_CONN; i++) {
+      owner_read_entry_t *e = &reads[i];
+      owner_read_lock(e);
+      if (e->k != NULL) {
+        taken[n++] = e->k;
+        e->k = NULL;
+        e->id = 0;
+        e->ticket = 0;
+      }
+      owner_read_unlock(e);
+    }
+  }
+  __atomic_store_n(&ctx->owner_read_live_mirror, 0, __ATOMIC_RELEASE);
   direct_validate(ctx);
   __atomic_store_n(&ctx->direct_drain_done, 1, __ATOMIC_RELEASE);
   ctx_release(ctx_ref);
@@ -2943,6 +3095,17 @@ static void res_token_remove(uint32_t *tab, int *n, uint32_t token) {
   tab[i] = tab[--(*n)];
 }
 
+static void push_ev(loop_ctx *ctx, uint64_t kind, uint64_t conn, uint64_t arg, uint64_t ticket);
+
+/* Emit one read completion event, choosing the owner-read event kind exactly when this connection's owner-read
+   ticket matches the completion's ticket. All other reads keep the general `EV_READ` path. */
+static void push_read_event(conn_t *c, uint32_t id, uint64_t arg, uint64_t ticket) {
+  loop_ctx *ctx = c->owner;
+  uint64_t kind = (c->used && id != 0 && c->id == id && c->owner_read_ticket == ticket)
+    ? EV_OWNER_READ : EV_READ;
+  push_ev(ctx, kind, (uint64_t)id, arg, ticket);
+}
+
 static void push_ev(loop_ctx *ctx, uint64_t kind, uint64_t conn, uint64_t arg, uint64_t ticket) {
   if ((size_t)ctx->ev_n == ctx->ev_cap) {
     size_t cap = ctx->ev_cap ? ctx->ev_cap * 2 : 4096;
@@ -3130,6 +3293,7 @@ static conn_t *slot_alloc(loop_ctx *ctx) {
       ctx->conns[i].owner = ctx;
       ctx->conns[i].id = id;
       __atomic_store_n(&ctx->conns[i].write_guard, ((uint64_t)id) << 32, __ATOMIC_RELEASE);
+      __atomic_store_n(&ctx->conns[i].read_guard, ((uint64_t)id) << 32, __ATOMIC_RELEASE);
       if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
       /* The slot's read/close callbacks may run long after the export that created it returned. */
       ctx_cb_acquire(ctx);
@@ -3162,8 +3326,10 @@ static void on_close(uv_handle_t *h) {
   /* `rehoming` is deliberately not cleared: a successful move consumed this handle, and a stale submission
      naming it is refused under the queue lock until `slot_alloc` reuses and zeroes the slot. */
   c->read_ticket = 0; c->close_ticket = 0; c->writes = 0; c->shutting = 0;
+  c->owner_read_ticket = 0;
   c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
   __atomic_store_n(&c->write_guard, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&c->read_guard, 0, __ATOMIC_RELEASE);
   c->id = 0;
   if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
   push_ev(ctx, EV_CLOSE, id, 0, close_ticket);
@@ -3186,8 +3352,10 @@ static void on_open_fail_close(uv_handle_t *h) {
   if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
   c->used = 0;
   c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
+  c->owner_read_ticket = 0;
   c->io = 0; conn_set_rehoming(c, 0);
   __atomic_store_n(&c->write_guard, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&c->read_guard, 0, __ATOMIC_RELEASE);
   c->id = 0;
   c->owner = NULL;
   if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
@@ -3654,6 +3822,7 @@ static int push_rehome_commit(loop_ctx *source, uint64_t source_handle, uint32_t
       conn_set_reserved(c, 0);
       if (source->sub_reserved > 0) source->sub_reserved--;
       conn_write_pending_inc(source, idx, full_id);
+      conn_read_pending_inc(source, idx, full_id);
       submit_t *s = &source->sub[source->sub_n++];
       sub_publish_locked(source);
       memset(s, 0, sizeof(*s));
@@ -3811,20 +3980,20 @@ static void deliver_read(conn_t *c) {
     c->delivered_valid = 1;
     c->delivered_n = n;
     c->delivered_ticket = c->read_ticket;
-    push_ev(ctx, EV_READ, (uint64_t)c->id, (uint64_t)n, c->read_ticket);
+    push_read_event(c, c->id, (uint64_t)n, c->read_ticket);
     return;
   }
   if (c->eof) {
     uint64_t ticket = c->read_ticket;
     c->pending = 0; c->want = 0; c->read_ticket = 0;
-    push_ev(ctx, EV_READ, (uint64_t)c->id, 0, ticket);
+    push_read_event(c, c->id, 0, ticket);
     return;
   }
   if (c->rerr) {
     int e = c->rerr; c->rerr = 0; c->pending = 0; c->want = 0;
     uint64_t ticket = c->read_ticket;
     c->read_ticket = 0;
-    push_ev(ctx, EV_READ, (uint64_t)c->id, (uint64_t)(int64_t)e, ticket);
+    push_read_event(c, c->id, (uint64_t)(int64_t)e, ticket);
     return;
   }
 }
@@ -4084,6 +4253,7 @@ static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticke
     return 0;
   }
   if (conn_op && conn_write_order_kind(kind)) conn_write_pending_inc(ctx, idx, full_id);
+  if (conn_op && conn_read_order_kind(kind)) conn_read_pending_inc(ctx, idx, full_id);
   submit_t *s = &ctx->sub[ctx->sub_n++];
   sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
@@ -4145,6 +4315,7 @@ static int push_rehome(loop_ctx *ctx, uint32_t full_id, uint64_t target, uint64_
   }
   if (refuse) { uv_mutex_unlock(&ctx->sub_lock); return 0; }
   conn_write_pending_inc(ctx, idx, full_id);
+  conn_read_pending_inc(ctx, idx, full_id);
   submit_t *s = &ctx->sub[ctx->sub_n++];
   sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
@@ -4905,6 +5076,8 @@ static void rehome_target_refused(loop_ctx *ctx, submit_t *s, uint64_t reason) {
 static void apply_submit(loop_ctx *ctx, submit_t *s) {
   if (conn_write_order_kind(s->kind))
     conn_write_pending_dec(ctx, s->id & CONN_IDX_MASK, s->id);
+  if (conn_read_order_kind(s->kind))
+    conn_read_pending_dec(ctx, s->id & CONN_IDX_MASK, s->id);
   /* Signal-watcher region: apply per-delivery signal watcher submissions on the loop thread. */
   if (s->kind == SUB_SIGNAL_WATCHER) { signal_watcher_apply_submit(ctx, s); return; }
   if (s->kind >= SUB_UDP_BIND && s->kind <= SUB_UDP_CLOSE) {
@@ -5484,7 +5657,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     case SUB_READ:
       ctx->cnt[CNT_READ]++;
       if (!dead) c->io |= CONN_IO_READ;
-      if (gone) { push_ev(ctx, EV_READ, (uint64_t)s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
+      if (gone) { push_read_event(c, s->id, (uint64_t)(int64_t)UV_ECANCELED, s->ticket); break; }
       /* A delivery still unconsumed belongs to a read whose consumer is gone (its registration was swept or
          withdrawn). The delivered record names the old ticket, but the bytes are the stream's: clear the record
          and keep the bytes in the buffer so this read, or the next one, delivers them. The same ticket keeps the
@@ -5500,7 +5673,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       } else if (!c->reading) {
         if (uv_read_start(conn_stream(c), alloc_cb, on_read) != 0) {
           c->want = 0; c->pending = 0; c->read_ticket = 0;
-          push_ev(ctx, EV_READ, (uint64_t)s->id, (uint64_t)(int64_t)UV_EIO, s->ticket);
+          push_read_event(c, s->id, (uint64_t)(int64_t)UV_EIO, s->ticket);
         } else {
           c->reading = 1;
         }
@@ -5643,7 +5816,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
         if (c->pending) {
           uint64_t read_ticket = c->read_ticket;
           c->pending = 0; c->want = 0; c->read_ticket = 0;
-          push_ev(ctx, EV_READ, (uint64_t)c->id, (uint64_t)(int64_t)UV_ECANCELED, read_ticket);
+          push_read_event(c, c->id, (uint64_t)(int64_t)UV_ECANCELED, read_ticket);
         }
         c->close_ticket = s->ticket;
         if (c->shutting) { c->want = 0; uv_read_start(conn_stream(c), alloc_cb, on_drain); }
@@ -5702,6 +5875,8 @@ static void drain_submissions(loop_ctx *ctx) {
   for (int i = ctx->sub_head; i < ctx->sub_n; i++) {
     if (conn_write_order_kind(ctx->sub[i].kind))
       conn_write_pending_dec(ctx, ctx->sub[i].id & CONN_IDX_MASK, ctx->sub[i].id);
+    if (conn_read_order_kind(ctx->sub[i].kind))
+      conn_read_pending_dec(ctx, ctx->sub[i].id & CONN_IDX_MASK, ctx->sub[i].id);
     free(ctx->sub[i].p);
     free(ctx->sub[i].buf);
     /* A queued spawn never started a child, so only its C copies and its reserved result remain to release. */
@@ -5731,6 +5906,8 @@ static void drain_submissions(loop_ctx *ctx) {
 static void drop_submit_payload(loop_ctx *ctx, submit_t *s) {
   if (conn_write_order_kind(s->kind))
     conn_write_pending_dec(ctx, s->id & CONN_IDX_MASK, s->id);
+  if (conn_read_order_kind(s->kind))
+    conn_read_pending_dec(ctx, s->id & CONN_IDX_MASK, s->id);
   free(s->p);
   free(s->buf);
   /* A spawn from a retired epoch never ran, and its reserved result belongs to a table the current epoch cannot
@@ -6808,6 +6985,115 @@ LEAN_EXPORT lean_object *np_ctx_owner_try_writev(uint64_t handle, uint32_t full_
   return lean_io_result_mk_ok(lean_box_uint64(result));
 }
 
+/* **Owner-lane direct raw read admission.** One owner-thread call on a nonzero carrier context claims the
+   connection's read-order guard on the exact live identity with no queued read-order record, stores the
+   callback in the per-context owner-read slot and applies the read directly without taking `sub_lock` or the
+   raw registry. Returns 1 when admitted (the slot table owns `k`) and 0 on every decline (`k` is released);
+   a decline never touches the connection, so the caller falls back to the existing ticketed read path. */
+LEAN_EXPORT lean_object *np_ctx_owner_read(uint64_t handle, uint32_t full_id, uint64_t size,
+                                           uint64_t ticket, lean_object *k) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ctx_ref)) {
+    lean_dec(k);
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
+  uint32_t status = 0;
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  conn_t *c = NULL;
+  if (full_id != 0 && ticket != 0 && idx < MAX_CONN && ctx->loop != NULL &&
+      !__atomic_load_n(&ctx->stopping_mirror, __ATOMIC_ACQUIRE)) {
+    c = &ctx->conns[idx];
+    if (c->used && c->id == full_id && c->owner == ctx &&
+        !conn_rehoming(c) && !c->shutting &&
+        !uv_is_closing(conn_handle(c)) && (c->io & CONN_IO_CLOSE) == 0 &&
+        !c->pending && c->read_ticket == 0 && !c->delivered_valid) {
+      owner_read_entry_t *arr = owner_reads_ensure(ctx);
+      if (arr != NULL && conn_read_claim(c, full_id)) {
+        /* Recompute the connection checks under the claim: the claim excludes any earlier queued read-order
+           record, and the slot fields are owner-thread state with this thread still their only writer. */
+        if (!c->used || c->id != full_id || c->owner != ctx ||
+            conn_rehoming(c) || c->shutting ||
+            uv_is_closing(conn_handle(c)) || (c->io & CONN_IO_CLOSE) != 0 ||
+            c->pending || c->read_ticket != 0 || c->delivered_valid) {
+          conn_read_unclaim(c);
+        } else {
+          owner_read_entry_t *e = &arr[idx];
+          int stored = 0;
+          owner_read_lock(e);
+          if (e->k == NULL) {
+            if (!lean_is_scalar(k)) lean_mark_mt(k);
+            e->k = k;
+            e->ticket = ticket;
+            e->id = full_id;
+            stored = 1;
+          }
+          owner_read_unlock(e);
+          if (stored) {
+            __atomic_fetch_add(&ctx->owner_read_live_mirror, 1, __ATOMIC_ACQ_REL);
+            c->owner_read_ticket = ticket;
+            ctx->cnt[CNT_READ]++;
+            c->io |= CONN_IO_READ;
+            size_t want = (size_t)size;
+            if (want == 0 || want > MAX_READ) want = MAX_READ;
+            c->want = want;
+            c->pending = 1;
+            c->read_ticket = ticket;
+            if (c->len > 0 || c->eof || c->rerr) {
+              deliver_read(c);
+            } else if (!c->reading) {
+              if (uv_read_start(conn_stream(c), alloc_cb, on_read) != 0) {
+                c->want = 0; c->pending = 0; c->read_ticket = 0;
+                push_read_event(c, c->id, (uint64_t)(int64_t)UV_EIO, ticket);
+              } else {
+                c->reading = 1;
+              }
+            }
+            status = 1;
+          }
+          conn_read_unclaim(c);
+        }
+      }
+    }
+  }
+  if (status != 1) lean_dec(k);
+  direct_admit_release(ctx, ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint32(status));
+}
+
+/* **Take one owner-lane direct raw read callback.** Exact full identity and ticket match under the entry's
+   spin lock; usable from the owner thread at completion or from a foreign withdrawal thread, so it takes only
+   the context admission and never requires ownership. Leaves the slot empty and returns the callback as a
+   Lean `Option`; bytes stay in the connection buffer until the consumer takes them. */
+LEAN_EXPORT lean_object *np_ctx_owner_read_take(uint64_t handle, uint32_t full_id, uint64_t ticket) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  lean_object *k = NULL;
+  if (ctx_acquire(handle, &ctx, &ctx_ref)) {
+    uint32_t idx = full_id & CONN_IDX_MASK;
+    owner_read_entry_t *arr = __atomic_load_n(&ctx->owner_reads, __ATOMIC_ACQUIRE);
+    if (arr != NULL && full_id != 0 && ticket != 0 && idx < MAX_CONN) {
+      owner_read_entry_t *e = &arr[idx];
+      owner_read_lock(e);
+      if (e->k != NULL && e->id == full_id && e->ticket == ticket) {
+        k = e->k;
+        e->k = NULL;
+        e->id = 0;
+        e->ticket = 0;
+      }
+      owner_read_unlock(e);
+    }
+    if (k != NULL) {
+      __atomic_fetch_sub(&ctx->owner_read_live_mirror, 1, __ATOMIC_ACQ_REL);
+    }
+    ctx_release(ctx_ref);
+  }
+  lean_object *r;
+  if (k != NULL) { r = lean_alloc_ctor(1, 1, 0); lean_ctor_set(r, 0, k); }
+  else           { r = lean_alloc_ctor(0, 0, 0); }
+  return lean_io_result_mk_ok(r);
+}
+
 LEAN_EXPORT lean_object *np_uv_ctx_shutdown_t(uint64_t handle, uint32_t full_id, uint64_t ticket) {
   CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)push_submit(ctx, SUB_SHUTDOWN, full_id, ticket, NULL, 0, 0))));
@@ -7512,11 +7798,11 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve_live(uint64_t handle) {
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)live)));
 }
 
-/* **One context's per-poll status, for the runtime driver.** Packs the same three readings its separate
-   exports return — the live resolution count in the low 32 bits, bit 32 for an outstanding ticketed raw
-   registration, and bit 33 for an outstanding legacy raw registration — under one context admission, so a
-   driver pass takes one registry lock instead of three. The individual exports stay unchanged for their other
-   callers. */
+/* **One context's per-poll status, for the runtime driver.** Packs the readings its separate exports return —
+   the live resolution count in the low 32 bits, bit 32 for an outstanding ticketed raw registration, bit 33
+   for an outstanding legacy raw registration, and bit 34 for an outstanding owner-lane read slot — under one
+   context admission, so a driver pass takes one registry lock instead of three. The individual exports stay
+   unchanged for their other callers. */
 LEAN_EXPORT lean_object *np_uv_ctx_poll_status(uint64_t handle) {
   CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint64(0));
   /* Read the acquire-published mirrors without taking either lock: a stale nonzero only makes the driver take
@@ -7524,7 +7810,8 @@ LEAN_EXPORT lean_object *np_uv_ctx_poll_status(uint64_t handle) {
   uint64_t live = __atomic_load_n(&ctx->res_live_mirror, __ATOMIC_ACQUIRE);
   uint64_t ticketed = __atomic_load_n(&ctx->raw_live_mirror, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
   uint64_t legacy = __atomic_load_n(&ctx->raw_legacy_mirror, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
-  uint64_t packed = ((uint64_t)(uint32_t)live) | (ticketed << 32) | (legacy << 33);
+  uint64_t owner_read = __atomic_load_n(&ctx->owner_read_live_mirror, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
+  uint64_t packed = ((uint64_t)(uint32_t)live) | (ticketed << 32) | (legacy << 33) | (owner_read << 34);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint64(packed)));
 }
 
