@@ -268,6 +268,8 @@ classifier and has no declaration.
 | `LeanIn.Runtime.PinnedConn.recvWith?` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.PinnedConn.sendAllAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.PinnedConn.sendAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Runtime.StreamMailbox.awaitOwner` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Runtime.StreamMailbox.submit` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Time.never` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Time.sleep` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Time.withDeadline` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
@@ -436,11 +438,22 @@ classifier and has no declaration.
 | `LeanIn.Runtime.SharedWake.attach` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.SharedWake.close` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.SharedWake.new` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.Job.complete` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.Ticket.value?` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.attachOwner` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.cancel` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.close` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.destroy` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.new` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.sealData` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.takeBatch` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.trySubmit` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.Submitted.take?` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.Submitted.waiterCount` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.WakeRegistration.close` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Task.Join.value?` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Task.Join.waiterCount` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Task.Slot.value?` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Task.Sync.Channel.close` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Task.Sync.Channel.new` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Task.Sync.Channel.tryRecv` | io | synchronous IO action; not machine-awaitable. |
@@ -526,6 +539,8 @@ classifier and has no declaration.
 
 | Name | Class | Route |
 | --- | --- | --- |
+| `LeanIn.Runtime.AwaitSlot.new` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
+| `LeanIn.Runtime.AwaitSlot.start` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.Drain.Ticket.settle` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.Drain.admit` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.Drain.close` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
@@ -565,7 +580,11 @@ classifier and has no declaration.
 | `LeanIn.Runtime.Spawn.spawn` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.Spawn.spawnCallerLane` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.Spawn.spawnCallerLaneOn` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.Ticket.await` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Runtime.spawnBlockingDirect` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.spawnShared` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
+| `LeanIn.Runtime.startInline` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
+| `LeanIn.Runtime.startInlineWithCancel` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Async.await` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.currentOwnerLane?` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.finally` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
@@ -611,6 +630,10 @@ classifier and has no declaration.
 | `LeanIn.Task.Registry.new` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Registry.size` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Registry.spawn` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Task.Slot.await` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Task.Slot.complete` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
+| `LeanIn.Task.Slot.new` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
+| `LeanIn.Task.Slot.reset` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Sync.WaitGroup.add` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Sync.WaitGroup.done` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Sync.WaitGroup.new` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
@@ -689,6 +712,7 @@ classifier and has no declaration.
 | --- | --- | --- |
 | `LeanIn.Runtime.BlockingPool.finish` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.BlockingPool.submit` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
+| `LeanIn.Runtime.BlockingPool.submitContinuation` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.BlockingPool.take` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.BlockingPool.workerLoop` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.Conn.deliverOnOwner` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
@@ -750,6 +774,7 @@ classifier and has no declaration.
 | `LeanIn.Runtime.Listener.abortAcceptForeign` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.Listener.joinGroup` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.SharedWake.ownerWorker?` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
+| `LeanIn.Runtime.StreamMailbox.settle` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.VM.liftStep` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.VMOf.runK` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.WakeRegistration.isClosed` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
@@ -971,6 +996,8 @@ The verb replaces the hand-built SC6 recipe — composing `Runtime.Shared.ofEAsy
 **A compiled awaited item routes raw IO step throws through the failure channel.** For a non-pinned compiled machine awaiting a caller-supplied `Task.Async` computation through `Machine.awaitOp`/`LeanIn.Async.awaitOp`, the LeanIn `Machine.Awaitable` instance guards the awaited operation: a raw `IO.Error` thrown by (a) the computation's synchronous `op.step`, (b) an item carrying the awaited context token (`Task.Item.ofDeferred`), or (c) any item pushed through the awaited context's `resume`/`routeAt`/`resumeShared` routes — including cancel-less `Task.Item.ofAction` and items carrying another token — sets the awaited token so later queued steps are skipped and reaches the machine's failure channel once through `IntoRaise.ofIOError`, landing in the active `try` handler or the completion/direct-fail path. The wrapped route action keeps the item's outer cancellation skip (the item's own token is checked before the wrapped action runs); normal completion, typed failure, transport abort (its destination unchanged) and cancellation are unchanged; a throw after a result or after failure is rethrown rather than delivering failure twice. On the fail path compiled `finally do` finalizers run before delivery and a spawned child's `Task` handle settles with the failure value before `Task.select`/`Runtime.Leaf.race` returns, leaving no unsettled child handle. This adds no public effect verb, `Awaitable` instance or awaitability table row and leaves the classifier's recognized names and compiled-body effect/awaitability surface unchanged. The contract is [`tests/compiled-item-guard-contract.md`](../tests/compiled-item-guard-contract.md) CIG1–CIG3 (`nix develop -c bash tests/compiled-item-guard-contract.sh CIG1`, also CIG2 and CIG3); the guard is a runtime/task-layer mechanism on the existing trusted executor/carrier substrate, not a source-level end-to-end IO theorem, and it changes neither the transport-abort destination nor the proof trusted base.
 
 **Limits of the awaited-item guard.** The guard covers only the awaited `Task.Async` item under the LeanIn `Awaitable` instance above, and these boundaries remain unchanged: (1) a pinned-body machine's op-route awaits lower through `(PinnedConn.route c).awaitOp` in `LeanIn/Runtime/Net.lean`; its raw-throw propagation and fail-slot behavior are unchanged, so a raw throw from a pinned-body awaited item keeps that route's existing propagation and existing pinned MA contracts stay green; (2) direct public `LeanIn.Async.awaitOp` carries no failure channel and keeps raw-throw propagation; (3) generic hand-written `Task.Async.spawn` children whose result type carries no failure value cannot map a raw `IO.Error` to `α` — the caller-child contract stays as before, with no fabricated default value or new handle representation; (4) hand-written `Async.finallyWith` and `Process.withSpawn`/`withSpawnPinned` bodies run `body.step` unguarded in `Async.finallyWith`, so a raw IO-lift step-`throw` in a hand-written bracket body remains outside the finalizer guarantee, and the compiled awaited-item guard does not change that bracket guarantee; (5) a raw throw raised inline inside a callback invoked by an item whose route or token belongs to another context and which was not pushed through the awaited context routes remains outside.
+
+**Reusable completion slots, inline start and the stream mailbox are additive task-layer primitives.** `LeanIn.Task.Slot` is a reusable single-assignment completion cell (`new`, first-wins `complete`, synchronous `value?`, `reset` refusing while waiters remain, and `await` running inline when ready or registering one cancellation-watched waiter); `LeanIn.Runtime.AwaitSlot` is a single-flight owner-lane await slot (`new`, `start`) with typed `AwaitSlotRefusal` (`.busy`, `.noOwnerCapability`, `.closed`) and the stable closed error `AwaitSlot.closedError` (`"AwaitSlot: the owner stopped before the await settled"`); `LeanIn.Runtime.startInline`/`startInlineWithCancel` return `InlineStart` (`.completed` without a handle, or `.deferred` with a standard `Task.Task`); `LeanIn.Runtime.BlockingPool.submitContinuation` and `LeanIn.Runtime.spawnBlockingDirect` deliver a blocking action's outcome without a `Promise`/`Task`/`Join`/`Hooks` witness (a stopping pool throws `"BlockingPool.submitContinuation: the pool is shutting down"`); and `LeanIn.Runtime.StreamMailbox` is a bounded mailbox over the native `Mpsc` ring with opaque `StreamMailbox`/`Ticket`/`Job`, `SubmitResult` (`.submitted`/`.full`/`.closed`), strict `attachOwner`/`awaitOwner`, FIFO `takeBatch`, `sealData`/`close` and idempotent `cancel`/`destroy` settling unfinished tickets with `StreamMailbox.closedError` (`"StreamMailbox: the mailbox closed before the job completed"`). The `AwaitSlotRefusal` vocabulary is a typed refusal channel outside the D35 stable-voice table and adds no rows to it. These primitives are standalone and not wired into routes; their semantics, limits and evaluated alternatives are in [21 — Async executor primitives](design/21-async-executor-primitives.md).
 
 ### Episode drain over admission and tickets
 
