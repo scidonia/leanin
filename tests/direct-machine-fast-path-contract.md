@@ -604,9 +604,13 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D40.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 236`, `M2 = 242`, `M3a = 764`, `M3b = 479`, the page's pinned table and sum carry the
-    same four values and sum `1721` (215 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for the 2026-12-21 A294
+    `M1 = 245`, `M2 = 242`, `M3a = 771`, `M3b = 483`, the page's pinned table and sum carry the
+    same four values and sum `1741` (216 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-21 replay merge
+    combined census re-pin (A294's `236/242/764/479` plus O290's owner-origin fixture
+    `tests/owner-origin-commit-contract.sh` adding M1 +9, M3a +7 and M3b +4; totals
+    `236/242/764/479` -> `245/242/771/483`, sum `1721` -> `1741`, scope 215 -> 216 files, with
+    the withdrawn values retained), the 2026-12-21 A294
     async/executor primitives re-pin (the four new Lean contract fixtures
     `tests/await-slot-contract.lean` `9/3/9/11`, `tests/direct-blocking-contract.lean` `2/1/8/3`,
     `tests/inline-start-contract.lean` `8/2/6/9` and `tests/stream-mailbox-contract.lean` `2/8/10/3`

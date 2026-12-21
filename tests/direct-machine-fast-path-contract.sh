@@ -6859,22 +6859,22 @@ EOF
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"
   dm6_require_file "DM6 census page" "$census_md"
-  grep -Fxq 'check_equal "total M1" "$total_m1" 236' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M1=236"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 245' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=245"
   grep -Fxq 'check_equal "total M2" "$total_m2" 242' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M2=242"
-  grep -Fxq 'check_equal "total M3a" "$total_m3a" 764' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3a=764"
-  grep -Fxq 'check_equal "total M3b" "$total_m3b" 479' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3b=479"
+  grep -Fxq 'check_equal "total M3a" "$total_m3a" 771' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3a=771"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 483' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=483"
   for needle in \
-    '| M1 | 236 |' \
+    '| M1 | 245 |' \
     '| M2 | 242 |' \
-    '| M3a | 764 |' \
-    '| M3b | 479 |' \
-    'Sum of the four marker-line counts: 1721.' \
-    'M1=236 M2=242 M3a=764 M3b=479' \
-    'M1 = 236`, `M2 = 242`, `M3a = 764`, `M3b = 479' \
+    '| M3a | 771 |' \
+    '| M3b | 483 |' \
+    'Sum of the four marker-line counts: 1741.' \
+    'M1=245 M2=242 M3a=771 M3b=483' \
+    'M1 = 245`, `M2 = 242`, `M3a = 771`, `M3b = 483' \
     'tests/owner-lane-arms-contract.lean' \
     '4/4/20/20' \
     'tests/owner-lane-arms-contract.sh' \
@@ -6893,7 +6893,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=236|m2=242|m3a=764|m3b=479|sum=1721|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=245|m2=242|m3a=771|m3b=483|sum=1741|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \

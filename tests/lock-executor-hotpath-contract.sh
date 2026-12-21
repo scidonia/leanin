@@ -27,11 +27,12 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 234-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 239-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 32 A294 async/executor-primitives paths, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths
 # already changed at base eece636, the 14 E276 evidence paths, the 14 P280 evidence paths, the
-# 2 machine-await documentation paths and the leanin-core/leanin-core-proofs package split); without `.git`
+# 2 machine-await documentation paths, the 4 owner-origin commit and targeted-wake path entries, the
+# 3 owner-origin paired evidence paths and the leanin-core/leanin-core-proofs package split); without `.git`
 # metadata it runs the file
 # and symbol checks only.
 #
@@ -76,6 +77,7 @@ readonly inject_head_full="de2c552881bf11df27de983cfa6626356fb74a2c"
 readonly inject_head_short="de2c552"
 readonly inject_e276_heading='## E276: shared-executor and multi-carrier wake optimization (measured on `eece6363` and `425a9b5`)'
 readonly inject_a255_heading='## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)'
+readonly inject_a294_heading='## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)'
 readonly scope_base_full="c4373a601aeeeda8db413209c01520cfdc202e79"
 readonly scope_netuv="c/netuv.c"
 readonly scope_io="LeanIn/Runtime/Io.lean"
@@ -1099,11 +1101,11 @@ run_scope_pin() {
     "leanin-core/c/sync_core.c"
   )
   local -a protected_hashes=(
-    "1d4d25fa095532d52940cda62b4ee2456976511e7153ed947e3d73f92cf0c769"
+    "2753f8ba5842eb4a6111efb31abdf77c95692b122690a56aeebab01d7d006253"
     "3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db"
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
-    "70ed149333601b81bc257658535c03840306aa23c326fd88cfd973fe2cb35704"
+    "37047948913661e4d2189b2ab06d395ab8268fd4cec11485db4378c252001c7e"
     "83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660"
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
@@ -1566,6 +1568,12 @@ IODIRECTCALLERS
     scope_allow[tests/stream-mailbox-contract.lean]=1
     scope_allow[tests/stream-mailbox-contract.md]=1
     scope_allow[tests/stream-mailbox-contract.sh]=1
+    # Owner-origin commit contract, owner fast-path, targeted-wake and paired evidence paths.
+    scope_allow[tests/owner-origin-commit-contract.md]=1
+    scope_allow[tests/owner-origin-commit-contract.sh]=1
+    scope_allow[bench/results/owner-origin-paired-harness.sh]=1
+    scope_allow[bench/results/owner-origin-paired-d86e73c.txt]=1
+    scope_allow[bench/results/campaign-owner-origin-d86e73c.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
@@ -2436,6 +2444,10 @@ run_inject_evidence_pin() {
   if [ "$a255_count" -ne 1 ]; then
     setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: expected exactly one unchanged A255 heading, saw $a255_count"
   fi
+  a294_count="$(grep -Fxc -- "$inject_a294_heading" "$inject_docs" || true)"
+  if [ "$a294_count" -ne 1 ]; then
+    setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: expected exactly one unchanged §21 A294 heading, saw $a294_count"
+  fi
   p_count="$(grep -c '^## P280:' "$inject_docs" || true)"
   if [ "$p_count" -eq 0 ]; then
     setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: no ## P280: heading"
@@ -2446,22 +2458,26 @@ run_inject_evidence_pin() {
   n276="$(grep -n -Fx -- "$inject_e276_heading" "$inject_docs" | head -n1 | cut -d: -f1)"
   nA="$(grep -n -Fx -- "$inject_a255_heading" "$inject_docs" | head -n1 | cut -d: -f1)"
   nP="$(grep -n '^## P280:' "$inject_docs" | head -n1 | cut -d: -f1)"
+  n21="$(grep -n -Fx -- "$inject_a294_heading" "$inject_docs" | head -n1 | cut -d: -f1)"
   if [ "$n276" -ge "$nP" ] || [ "$nP" -ge "$nA" ]; then
     assertion_failed "docs P280 heading is not placed after E276 and before A255" "e276=$n276 p280=$nP a255=$nA"
+  fi
+  if [ "$n21" -le "$nA" ]; then
+    assertion_failed "docs §21 A294 heading is not placed after A255" "a255=$nA sec21=$n21"
   fi
   last_h2="$(grep -n '^## ' "$inject_docs" | tail -n1)"
   last_line_no="${last_h2%%:*}"
   last_line_text="${last_h2#*:}"
-  if [ "$last_line_no" != "$nA" ] || [ "$last_line_text" != "$inject_a255_heading" ]; then
-    assertion_failed "docs A255 heading is not the last top-level ## heading" "last=[$last_h2]"
+  if [ "$last_line_no" != "$n21" ] || [ "$last_line_text" != "$inject_a294_heading" ]; then
+    assertion_failed "docs §21 A294 heading is not the last top-level ## heading" "last=[$last_h2]"
   fi
   mapfile -t num_heads < <(grep -E '^## [0-9]+\. ' "$inject_docs" | sed -E 's/^## ([0-9]+)\..*/\1/')
-  if [ "${#num_heads[@]}" -ne 20 ]; then
-    assertion_failed "docs numbered section count is ${#num_heads[@]}, expected 20"
+  if [ "${#num_heads[@]}" -ne 21 ]; then
+    assertion_failed "docs numbered section count is ${#num_heads[@]}, expected 21"
   fi
-  for i in {1..20}; do
+  for i in {1..21}; do
     if [ "${num_heads[$((i - 1))]}" != "$i" ]; then
-      assertion_failed "docs numbered sections are not 1..20 in order at position $i" "got=${num_heads[$((i - 1))]}"
+      assertion_failed "docs numbered sections are not 1..21 in order at position $i" "got=${num_heads[$((i - 1))]}"
     fi
   done
 

@@ -639,8 +639,9 @@ running the pure file-text `INJECT-EVIDENCE` selector (no build, controls execut
 `bench/results/p280-clean-verify.txt` clean-tree verification receipt (produced on the final reviewed bytes)
 is a separate verification record from this measurement capture and is not required by this pin.
 
-**Given.** `docs/PERFORMANCE.md` carries numbered sections `§1`–`§20`, the intact `## E276:` and `## A255:`
-headings, and one `## P280:` section between E276 and A255; the committed P280 raw, profile, CPU, paired,
+**Given.** `docs/PERFORMANCE.md` carries numbered sections `§1`–`§21`, the intact `## E276:` and `## A255:`
+headings, the exact A294 `## 21.` heading after A255, and one `## P280:` section between E276 and A255; the
+committed P280 raw, profile, CPU, paired,
 sidecar and formal-impact files are present and nonempty.
 
 **When.** The `INJECT-EVIDENCE` selector parses the raw P280 records, derives formatted totals, Ir/request,
@@ -653,9 +654,10 @@ record-detector/PARSER self-test or controls executable is needed.
 **Then.** Every assertion below holds.
 
 * **Placement and old-section preservation.** `## P280:` appears exactly once after `## E276:` and before
-  `## A255:`; the existing E276 and A255 heading lines are unchanged (count one each); `## A255:` is the last
-  top-level `## ` heading in `docs/PERFORMANCE.md`; and the top-level numbered `## 1.`–`## 20.` headings are
-  exactly 20 in order 1..20.
+  `## A255:`; the existing E276 and A255 heading lines are unchanged (count one each); the exact A294
+  `## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)`
+  heading appears after `## A255:` as the last top-level `## ` heading in `docs/PERFORMANCE.md`; and the
+  top-level numbered `## 1.`–`## 21.` headings are exactly 21 in order 1..21.
 * **Provenance and raw headers.** Raw callgrind, CPU and paired records bind base `f6d09da`
   (`f6d09dae536d347972850f9231f586212bb702a4`) and head `de2c552`
   (`de2c552881bf11df27de983cfa6626356fb74a2c`); `docs/PERFORMANCE.md` P280.1 names both full and short commit
@@ -788,11 +790,12 @@ working tree/index and untracked nonignored files.
   `direct_entry_t` in `c/netuv.c`, `npCtxDirectPoll` in `LeanIn/Runtime/Io.lean`, and `setDelivery` in
   `LeanIn/Runtime/Io.lean` (absent in `c/netuv.c`), plus full-function block hashes for all direct-route
   helper declarations (including the direct teardown-gate helpers) and their caller/dispatch/completion blocks.
-  `A255` codegen/allocation: the protected
-  hashes of `LeanIn/Async.lean` (the merged release/0.28.0 W283 value; four protected files are at
-  their `c4373a6` base hashes, `LeanIn/Runtime/Basic.lean` and `LeanIn/Runtime/Driver.lean` are at
-  their A294 async/executor-primitives digests, and the `sync_core`/refinement/core files keep their
-  package digests),
+  `A255` codegen/allocation and owner-origin/targeted-wake: the protected
+  hashes of `LeanIn/Async.lean` (the merged release/0.28.0 W283 value; `LeanIn/Task/Sync.lean` is at its
+  `sync_core` migration digest, `LeanIn/Runtime/Basic.lean` and `LeanIn/Runtime/Driver.lean` are at their
+  combined A294 async/executor-primitives, owner-origin commit and targeted-wake digests, the
+  `sync_core`/refinement/core files keep their package digests, and the remaining four protected files are
+  at their `c4373a6` base hashes),
   `LeanIn/Task/Basic.lean`, `LeanIn/Exe/DefuncEcho.lean` (and the remaining protected library/core files). Submission wakes: `uv_async_send` line set in `c/netuv.c`, zero occurrences in
   `LeanIn/Runtime/Io.lean`, and complete function-block hashes for `push_submit` and `np_uv_ctx_writev_t` in
   `c/netuv.c` so a conditional wrap inside either wake site cannot pass on a count alone.
@@ -876,15 +879,15 @@ working tree/index and untracked nonignored files.
   `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`; `LeanIn/Async.lean` is pinned at the
   merged `release/0.28.0` W283 digest
   `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`, and L256 does not modify it;
-  `LeanIn/Runtime/Basic.lean` and `LeanIn/Runtime/Driver.lean` are pinned at the A294
-  async/executor-primitives digests
-  `1d4d25fa095532d52940cda62b4ee2456976511e7153ed947e3d73f92cf0c769` and
-  `70ed149333601b81bc257658535c03840306aa23c326fd88cfd973fe2cb35704`):
-  `LeanIn/Runtime/Basic.lean` `1d4d25fa095532d52940cda62b4ee2456976511e7153ed947e3d73f92cf0c769`;
+  `LeanIn/Runtime/Basic.lean` and `LeanIn/Runtime/Driver.lean` are pinned at the combined A294
+  async/executor-primitives, owner-origin commit and targeted-wake digests
+  `2753f8ba5842eb4a6111efb31abdf77c95692b122690a56aeebab01d7d006253` and
+  `37047948913661e4d2189b2ab06d395ab8268fd4cec11485db4378c252001c7e`):
+  `LeanIn/Runtime/Basic.lean` `2753f8ba5842eb4a6111efb31abdf77c95692b122690a56aeebab01d7d006253`;
   `LeanIn/Task/Sync.lean` `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`;
   `LeanIn/Sched/OwnerCell.lean` `cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5`;
   `LeanIn/Sched/Pool.lean` `739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804`;
-  `LeanIn/Runtime/Driver.lean` `70ed149333601b81bc257658535c03840306aa23c326fd88cfd973fe2cb35704`;
+  `LeanIn/Runtime/Driver.lean` `37047948913661e4d2189b2ab06d395ab8268fd4cec11485db4378c252001c7e`;
   `LeanIn/Async.lean` `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`;
   `LeanIn/Task/Basic.lean` `b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388`;
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;
@@ -900,7 +903,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 234-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the 32 A294 async/executor-primitives paths, the `raw-vm-multi-carrier` release paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 239-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the 32 A294 async/executor-primitives paths, the `raw-vm-multi-carrier` release paths, the owner-origin commit, targeted-wake and paired evidence paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git
