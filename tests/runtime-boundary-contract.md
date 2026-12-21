@@ -353,7 +353,7 @@ limit-description record is
 
 It binds each §4 table row's ID (first backticked cell) to its normalized description (second cell,
 internal whitespace collapsed) against the required description for that exact ID:
-`noCSourceProof` → "No C-source proof: the model does not prove `c/sync_core.c`, `c/lane_handoff_*.c`, `c/pinned_cell.c`, `c/netuv.c`, or any other C implementation.";
+`noCSourceProof` → "No C-source proof: the model does not prove `leanin-core/c/sync_core.c`, `c/lane_handoff_*.c`, `c/pinned_cell.c`, `c/netuv.c`, or any other C implementation.";
 `noNativeRuntimeProof` → "No native implementation proof: the model does not prove a native runtime, shell, external-class, reference-count, GC or finalizer implementation.";
 `noCompilerBoundaryProof` → "No Lean runtime/ABI/compiler/FFI semantics proof: the model does not prove Lean runtime ABI mapping, compiler lowering, wrapper refinement, or FFI semantics.";
 `noWeakMemoryProof` → "No weak-memory, linearizability, progress/fairness or concurrent-interleaving proof; atomic once-registration and mark-before-publication are model transitions under named assumptions.";
@@ -369,7 +369,7 @@ Verification pointers and shared updates. The five required limit terms are "no 
 "no native implementation proof", "no Lean runtime/compiler/FFI semantics proof", "no weak-memory
 proof" and "no obligation discharge". The eight required links are the model, contract text and
 fixture, adjacent `13-runtime-contract.md`, `09-proofs.md`, `../proof-strategy.md`,
-`../decisions.md`, and the shared `RuntimeContract.lean` surface, each resolved from `docs/design/`
+`../decisions.md`, and the shared `leanin-core/LeanInCore/Model/RuntimeContract.lean` surface, each resolved from `docs/design/`
 to an existing tracked path. The detector also requires the explicit no-claim statement and the
 absence of contradictory proof, discharge or public-API claims in the page body.
 

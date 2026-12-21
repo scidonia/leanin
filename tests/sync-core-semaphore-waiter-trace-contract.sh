@@ -11,9 +11,9 @@
 #   SWT5  documentation assumptions/limits detector with near-miss controls
 #   SWT6  test-only probe boundary and production-archive symbol check
 #
-# The fixture compiles a temporary -DNATIVE_SYNC_TEST build of c/sync_core.c, the test-only
-# tests/sync-core-semaphore-waiter-trace-driver.c and a temporary Lean harness importing
-# LeanIn.Model.RuntimeContract into a mktemp directory, then runs the harness. No Lake target is
+# The fixture compiles a temporary -DNATIVE_SYNC_TEST build of leanin-core/c/sync_core.c, the test-only
+# leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c and a temporary Lean harness importing
+# LeanInCoreProofs.Model.SyncCoreConcrete into a mktemp directory, then runs the harness. No Lake target is
 # added and no tracked file is written. Exit 2 is a setup failure (build, compile, link, parser,
 # watchdog or precondition failure); exit 1 is a scenario assertion/comparator mismatch; exit 0 is
 # every relation of the selected scenario holding.
@@ -128,9 +128,11 @@ run_harness_mode() {
 
 write_harness_source() {
   cat >"$tmp/C266Harness.lean" <<'HARNESS_LEAN'
-import LeanIn.Model.RuntimeContract
+import LeanInCoreProofs.Model.SyncCoreConcrete
+import LeanInCore.Model.RuntimeContract
 
-open LeanIn.Model.RuntimeContract
+open LeanInCore.Model.RuntimeContract
+open LeanInCoreProofs.Model.SyncCoreConcrete
 
 namespace C266Harness
 
@@ -1209,41 +1211,54 @@ HARNESS_LEAN
 
 build_harness() {
   [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
-  [[ -f c/sync_core.c ]] || setup_error "c/sync_core.c is absent"
-  [[ -f tests/sync-core-semaphore-waiter-trace-driver.c ]] ||
-    setup_error "tests/sync-core-semaphore-waiter-trace-driver.c is absent"
-  [[ -f LeanIn/Model/RuntimeContract.lean ]] ||
-    setup_error "LeanIn/Model/RuntimeContract.lean is absent"
+  [[ -f leanin-core/c/sync_core.c ]] || setup_error "leanin-core/c/sync_core.c is absent"
+  [[ -f leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c ]] ||
+    setup_error "leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c is absent"
+  [[ -f leanin-core/LeanInCore/Model/RuntimeContract.lean ]] ||
+    setup_error "leanin-core/LeanInCore/Model/RuntimeContract.lean is absent"
+  [[ -f leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean ]] ||
+    setup_error "leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean is absent"
 
-  bounded_build lake build LeanIn.Model.RuntimeContract:c >"$tmp/model-build.log" 2>&1 ||
-    setup_error "LeanIn.Model.RuntimeContract:c did not build" "$(tail -n 30 "$tmp/model-build.log")"
-  [[ -f .lake/build/ir/LeanIn/Model/RuntimeContract.c ]] ||
-    setup_error "the built concrete model C output is absent" "run: lake build LeanIn.Model.RuntimeContract:c"
-  [[ -f .lake/build/lib/lean/LeanIn/Model/RuntimeContract.olean ]] ||
+  (cd leanin-core && bounded_build lake build LeanInCore.Model.RuntimeContract:c) >"$tmp/model-build.log" 2>&1 ||
+    setup_error "LeanInCore.Model.RuntimeContract:c did not build" "$(tail -n 30 "$tmp/model-build.log")"
+  [[ -f leanin-core/.lake/build/ir/LeanInCore/Model/RuntimeContract.c ]] ||
+    setup_error "the built abstract model C output is absent" "run: cd leanin-core && lake build LeanInCore.Model.RuntimeContract:c"
+  (cd leanin-core-proofs && bounded_build lake build LeanInCoreProofs.Model.SyncCoreConcrete:c) >"$tmp/proof-model-build.log" 2>&1 ||
+    setup_error "LeanInCoreProofs.Model.SyncCoreConcrete:c did not build" "$(tail -n 30 "$tmp/proof-model-build.log")"
+  [[ -f leanin-core-proofs/.lake/build/ir/LeanInCoreProofs/Model/SyncCoreConcrete.c ]] ||
+    setup_error "the built concrete model C output is absent" "run: cd leanin-core-proofs && lake build LeanInCoreProofs.Model.SyncCoreConcrete:c"
+  [[ -f leanin-core-proofs/.lake/build/lib/lean/LeanInCoreProofs/Model/SyncCoreConcrete.olean ]] ||
     setup_error "the built concrete model olean is absent"
 
   local inc
   inc="$(lean --print-prefix)/include" || setup_error "lean --print-prefix failed"
 
   timeout 300 "${CC:-cc}" -c -O2 -fPIC -pthread -DNATIVE_SYNC_TEST -I"$inc" \
-    -o "$tmp/sync_core_test.o" c/sync_core.c >"$tmp/sync-core-compile.log" 2>&1 ||
-    setup_error "the test-native build of c/sync_core.c did not compile" "$(tail -n 30 "$tmp/sync-core-compile.log")"
+    -o "$tmp/sync_core_test.o" leanin-core/c/sync_core.c >"$tmp/sync-core-compile.log" 2>&1 ||
+    setup_error "the test-native build of leanin-core/c/sync_core.c did not compile" "$(tail -n 30 "$tmp/sync-core-compile.log")"
   [ -s "$tmp/sync_core_test.o" ] || setup_error "the test-native sync_core object is empty"
 
   timeout 300 "${CC:-cc}" -c -O2 -fPIC -pthread -I"$inc" \
-    -o "$tmp/driver.o" tests/sync-core-semaphore-waiter-trace-driver.c >"$tmp/driver-compile.log" 2>&1 ||
+    -o "$tmp/driver.o" leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c >"$tmp/driver-compile.log" 2>&1 ||
     setup_error "the semaphore trace driver did not compile" "$(tail -n 30 "$tmp/driver-compile.log")"
   [ -s "$tmp/driver.o" ] || setup_error "the semaphore trace driver object is empty"
 
   timeout "$build_watchdog" "${CC:-cc}" -c -O2 -fPIC -I"$inc" \
-    -o "$tmp/RuntimeContract.o" .lake/build/ir/LeanIn/Model/RuntimeContract.c \
+    -o "$tmp/RuntimeContract.o" leanin-core/.lake/build/ir/LeanInCore/Model/RuntimeContract.c \
     >"$tmp/model-c-compile.log" 2>&1 ||
-    setup_error "the built concrete model C output did not compile" "$(tail -n 30 "$tmp/model-c-compile.log")"
-  [ -s "$tmp/RuntimeContract.o" ] || setup_error "the concrete model object is empty"
+    setup_error "the built abstract model C output did not compile" "$(tail -n 30 "$tmp/model-c-compile.log")"
+  [ -s "$tmp/RuntimeContract.o" ] || setup_error "the abstract model object is empty"
+
+  timeout "$build_watchdog" "${CC:-cc}" -c -O2 -fPIC -I"$inc" \
+    -o "$tmp/SyncCoreConcrete.o" leanin-core-proofs/.lake/build/ir/LeanInCoreProofs/Model/SyncCoreConcrete.c \
+    >"$tmp/proof-model-c-compile.log" 2>&1 ||
+    setup_error "the built concrete model C output did not compile" "$(tail -n 30 "$tmp/proof-model-c-compile.log")"
+  [ -s "$tmp/SyncCoreConcrete.o" ] || setup_error "the concrete model object is empty"
 
   write_harness_source
-  LEAN_PATH="$repo_root/.lake/build/lib/lean" timeout "$build_watchdog" \
-    lake env lean --root="$tmp" -c "$tmp/C266Harness.c" "$tmp/C266Harness.lean" \
+  (cd leanin-core-proofs && LEAN_PATH="$repo_root/leanin-core-proofs/.lake/build/lib/lean:$repo_root/leanin-core/.lake/build/lib/lean" \
+    timeout "$build_watchdog" \
+    lake env lean --root="$tmp" -c "$tmp/C266Harness.c" "$tmp/C266Harness.lean") \
     >"$tmp/harness-lean.log" 2>&1 ||
     setup_error "the temporary Lean harness did not compile" "$(tail -n 30 "$tmp/harness-lean.log")"
   [ -s "$tmp/C266Harness.c" ] || setup_error "the temporary Lean harness produced no C output"
@@ -1253,7 +1268,7 @@ build_harness() {
     setup_error "the harness C output did not compile" "$(tail -n 30 "$tmp/harness-c-compile.log")"
 
   timeout "$build_watchdog" lake env leanc -o "$tmp/c266harness" \
-    "$tmp/C266Harness.o" "$tmp/RuntimeContract.o" "$tmp/driver.o" "$tmp/sync_core_test.o" -pthread \
+    "$tmp/C266Harness.o" "$tmp/RuntimeContract.o" "$tmp/SyncCoreConcrete.o" "$tmp/driver.o" "$tmp/sync_core_test.o" -pthread \
     >"$tmp/harness-link.log" 2>&1 ||
     setup_error "the temporary Lean harness did not link" "$(tail -n 30 "$tmp/harness-link.log")"
   [ -x "$tmp/c266harness" ] || setup_error "the temporary Lean harness executable is absent"
@@ -1702,11 +1717,11 @@ run_swt5() {
 # =====================================================================================================
 
 run_swt6() {
-  [[ -f c/sync_core.c ]] || setup_error "c/sync_core.c is absent"
+  [[ -f leanin-core/c/sync_core.c ]] || setup_error "leanin-core/c/sync_core.c is absent"
   bounded_build lake build sync_core >"$tmp/swt6-build.log" 2>&1 ||
     setup_error "the production sync_core archive did not build" "$(tail -n 30 "$tmp/swt6-build.log")"
 
-  local archive="$repo_root/.lake/build/lib/libsync_core.a"
+  local archive="$repo_root/leanin-core/.lake/build/lib/libsync_core.a"
   [ -f "$archive" ] || setup_error "production archive is absent: $archive"
   local objects
   objects="$(ar t "$archive" 2>/dev/null)" || setup_error "ar could not read $archive"
@@ -1740,10 +1755,10 @@ run_swt6() {
   local inc
   inc="$(lean --print-prefix)/include" || setup_error "lean --print-prefix failed"
   timeout 300 "${CC:-cc}" -c -O2 -fPIC -pthread -DNATIVE_SYNC_TEST -I"$inc" \
-    -o "$tmp/swt6-test.o" c/sync_core.c >"$tmp/swt6-test-compile.log" 2>&1 ||
+    -o "$tmp/swt6-test.o" leanin-core/c/sync_core.c >"$tmp/swt6-test-compile.log" 2>&1 ||
     setup_error "the test-native probe build did not compile" "$(tail -n 30 "$tmp/swt6-test-compile.log")"
   timeout 300 "${CC:-cc}" -c -O2 -fPIC -pthread -I"$inc" \
-    -o "$tmp/swt6-prod.o" c/sync_core.c >"$tmp/swt6-prod-compile.log" 2>&1 ||
+    -o "$tmp/swt6-prod.o" leanin-core/c/sync_core.c >"$tmp/swt6-prod-compile.log" 2>&1 ||
     setup_error "the production probe-less build did not compile" "$(tail -n 30 "$tmp/swt6-prod-compile.log")"
 
   local test_syms prod_syms probe
@@ -1778,16 +1793,16 @@ run_swt6() {
   local prod_pp_test=0 test_pp_matches=0
   for probe in "${probes[@]}"; do
     local c0 c1
-    c0="$(timeout 120 "${CC:-cc}" -E -P -I"$inc" c/sync_core.c 2>/dev/null | grep -cF -- "$probe" || true)"
-    c1="$(timeout 120 "${CC:-cc}" -E -P -DNATIVE_SYNC_TEST -I"$inc" c/sync_core.c 2>/dev/null | grep -cF -- "$probe" || true)"
+    c0="$(timeout 120 "${CC:-cc}" -E -P -I"$inc" leanin-core/c/sync_core.c 2>/dev/null | grep -cF -- "$probe" || true)"
+    c1="$(timeout 120 "${CC:-cc}" -E -P -DNATIVE_SYNC_TEST -I"$inc" leanin-core/c/sync_core.c 2>/dev/null | grep -cF -- "$probe" || true)"
     [ "$c0" -eq 0 ] || assertion_failed "production preprocessor output exposes $probe ($c0 occurrences)"
     [ "$c1" -ge 1 ] || assertion_failed "test-native preprocessor output omits $probe"
     prod_pp_test=$((prod_pp_test + c0))
     test_pp_matches=$((test_pp_matches + 1))
   done
   local prod_pp_ctrl test_pp_ctrl
-  prod_pp_ctrl="$(timeout 120 "${CC:-cc}" -E -P -I"$inc" c/sync_core.c 2>/dev/null | grep -cF 'np_sync_sem_new' || true)"
-  test_pp_ctrl="$(timeout 120 "${CC:-cc}" -E -P -DNATIVE_SYNC_TEST -I"$inc" c/sync_core.c 2>/dev/null | grep -cF 'np_sync_sem_new' || true)"
+  prod_pp_ctrl="$(timeout 120 "${CC:-cc}" -E -P -I"$inc" leanin-core/c/sync_core.c 2>/dev/null | grep -cF 'np_sync_sem_new' || true)"
+  test_pp_ctrl="$(timeout 120 "${CC:-cc}" -E -P -DNATIVE_SYNC_TEST -I"$inc" leanin-core/c/sync_core.c 2>/dev/null | grep -cF 'np_sync_sem_new' || true)"
   [ "$prod_pp_ctrl" -ge 1 ] && [ "$test_pp_ctrl" -ge 1 ] ||
     setup_error "preprocessor detector affirmative control failed for np_sync_sem_new"
 

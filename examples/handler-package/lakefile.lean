@@ -6,6 +6,7 @@ package handlerPackage where
   description := "An external package that authors LeanIn machine handlers against the public surface"
 
 require leanin from "../.."
+require «leanin-core» from "../../leanin-core"
 
 @[default_target]
 lean_lib HandlerPackage where

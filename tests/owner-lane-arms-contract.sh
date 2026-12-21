@@ -284,8 +284,11 @@ assert_recv_winner() {
 driver_built=""
 build_driver() {
   [ -n "$driver_built" ] && return 0
-  bounded_build lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc \
-    lane_handoff_spsc sync_core >"$tmp/build.log" 2>&1 ||
+  local -a build_targets=(LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core)
+  if [ -f leanin-core/lakefile.lean ]; then
+    build_targets+=(@leanin-core/LeanInCore:static.export)
+  fi
+  bounded_build lake build "${build_targets[@]}" >"$tmp/build.log" 2>&1 ||
     setup_error "the LeanIn library or native link archives did not build" "$(tail -n 30 "$tmp/build.log")"
   [ -f tests/owner-lane-arms-contract.lean ] ||
     setup_error "tests/owner-lane-arms-contract.lean is absent"
@@ -294,8 +297,9 @@ build_driver() {
     setup_error "the owner-lane arms driver did not compile" "$(tail -n 40 "$tmp/lean.log")"
   [ -s "$tmp/ownerLaneArms.c" ] || setup_error "the owner-lane arms driver produced no C output"
   bounded_build lake env leanc -o "$tmp/ownerLaneArms" "$tmp/ownerLaneArms.c" \
-    -L .lake/build/lib -lleanin_LeanIn -llane_handoff_mpsc -llane_handoff_spsc -lsync_core \
-    -llane_handoff_common -lpinned_cell -lnetuv -luv >"$tmp/link.log" 2>&1 ||
+    -L .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export \
+    .lake/build/lib/liblane_handoff_mpsc.a .lake/build/lib/liblane_handoff_spsc.a leanin-core/.lake/build/lib/libsync_core.a \
+    .lake/build/lib/liblane_handoff_common.a .lake/build/lib/libpinned_cell.a .lake/build/lib/libnetuv.a -luv >"$tmp/link.log" 2>&1 ||
     setup_error "the owner-lane arms driver did not link" "$(tail -n 30 "$tmp/link.log")"
   [ -x "$tmp/ownerLaneArms" ] || setup_error "the owner-lane arms driver executable was not produced"
   driver_built=1

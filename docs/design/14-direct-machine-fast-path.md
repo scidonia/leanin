@@ -125,8 +125,8 @@ paths still pay the wrappers recorded here.
   raw resume as its callback. The resume is invoked on the clock's fire thread; there is no cell, but
   the token is per wait and the continuation is the schedule callback rather than a machine-owned
   entry/select token.
-- **Channels, mutexes and semaphores** ([`LeanIn/Task/Sync.lean:697-1025`](../../LeanIn/Task/Sync.lean#L697-L1025)
-  and [`LeanIn/Task/Sync.lean:499-548`](../../LeanIn/Task/Sync.lean#L499-L548)):
+- **Channels, mutexes and semaphores** ([`LeanIn/Task/Sync.lean:530-901`](../../LeanIn/Task/Sync.lean#L530-L901)
+  and [`LeanIn/Task/Sync.lean:281-426`](../../LeanIn/Task/Sync.lean#L281-L426)):
   `Channel.send` and `Channel.recv` are `Task.Async` steps over the native `ChanCore`; `sendStep`
   takes the native try path (`chanTrySend`) and, on `.full`, allocates a native waiter node and a
   Lean `Item.ofDeferred` retry closure, then registers a stop registration or a `Cancel.watch`
@@ -183,7 +183,7 @@ continuation and that primitive changes.
 | --- | --- | --- | --- |
 | single-use immediate `Foo.spawn` + `RawCell.await` | collapse to the existing generated `Foo.spawnAwait` direct continuation; no completion cell is created | generated `spawnAwait` push of `runWithAbort` | `RawCell` and its waiter mutex/list; join waiter entry |
 | escaping spawn handle | a machine completion cell is kept, because the handle outlives the call site | `RawCell` (or owner-lane completion cell) | no cell removal while the handle escapes |
-| channel/mutex/semaphore | attempt the native ready operation in-step with a direct continuation: `trySend`/`tryRecv`/`tryLock`/`tryAcquire`; only park by registering a machine waiter descriptor (continuation + token + route/owner-stop capability) on the existing native waiter node/`ChanCore`/`SemCore` | native sync core (`c/sync_core.c`) try path and native waiter node | `Task.Async` closure/step, `awaitOp` `Task.Cancel`, synthetic `Task.Ctx`, `Item.ofDeferred` retry wrapper, `Task.Join` outcome cell, per-op `Cancel.watch` closure where the machine token/route carries it |
+| channel/mutex/semaphore | attempt the native ready operation in-step with a direct continuation: `trySend`/`tryRecv`/`tryLock`/`tryAcquire`; only park by registering a machine waiter descriptor (continuation + token + route/owner-stop capability) on the existing native waiter node/`ChanCore`/`SemCore` | native sync core (`leanin-core/c/sync_core.c`) try path and native waiter node | `Task.Async` closure/step, `awaitOp` `Task.Cancel`, synthetic `Task.Ctx`, `Item.ofDeferred` retry wrapper, `Task.Join` outcome cell, per-op `Cancel.watch` closure where the machine token/route carries it |
 | timer/pure sleep | arm `clock.scheduleCancel` with the machine continuation and a machine-owned token (one per entry/select, not per operation); store the retirement action in the selecting state; a pure sleep or timer needs no `RawCell`; the fire is executor-delivered via push | existing clock timer wheel (`Clock.scheduleCancel`) and executor push | per-op `Task.Cancel`, per-arm `RawCell`/`resolve` hop for the timer itself |
 | select | one shared first-wins machine claim state; scan ready arms in list order at call time over cells, channels and timers; register direct arm continuations; withdraw losing arms synchronously before running the winner continuation; a timer arm shares the claim state rather than resolving a `RawCell` | existing `Task.Join` cells, native channel/semaphore waiters and clock timer wheel | result `Task.Join`, `SelectState` `Std.Mutex`, watch-id `Std.Mutex`, `Task.Cancel.watch`, per-arm `Task.Cancel` and wrapper `Task.Ctx`, per-arm withdrawal closures |
 

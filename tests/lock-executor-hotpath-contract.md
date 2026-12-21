@@ -639,23 +639,30 @@ running the pure file-text `INJECT-EVIDENCE` selector (no build, controls execut
 `bench/results/p280-clean-verify.txt` clean-tree verification receipt (produced on the final reviewed bytes)
 is a separate verification record from this measurement capture and is not required by this pin.
 
-**Given.** `docs/PERFORMANCE.md` carries numbered sections `§1`–`§20`, the intact `## E276:` and `## A255:`
-headings, and one `## P280:` section between E276 and A255; the committed P280 raw, profile, CPU, paired,
+**Given.** `docs/PERFORMANCE.md` carries numbered sections `§1`–`§22`, the intact `## E276:` and `## A255:`
+headings, the exact A294 `## 21.` heading after A255, the exact W291 `## 22.` heading after §21 as the
+last top-level `## ` heading, and one `## P280:` section between E276 and A255; the
+committed P280 raw, profile, CPU, paired,
 sidecar and formal-impact files are present and nonempty.
 
 **When.** The `INJECT-EVIDENCE` selector parses the raw P280 records, derives formatted totals, Ir/request,
 deltas, shares, server µs/request and paired statistics from those raw rows, and checks the P280 record and
 sidecar/formal-impact content against the derived values. It also runs pure file-text affirmative/near-miss
-detector self-tests (heading order, exact-cell relation, forbidden affirmative-claim regex and its negated
+detector self-tests (P280 between E276 and A255, the exact section 21 heading immediately after A255 and
+the exact section 22 heading immediately after section 21 as the last top-level heading, exact-cell
+relation, forbidden affirmative-claim regex and its negated
 control, derived lane helper-sum relation and its near-miss control) before the file checks; no
 record-detector/PARSER self-test or controls executable is needed.
 
 **Then.** Every assertion below holds.
 
 * **Placement and old-section preservation.** `## P280:` appears exactly once after `## E276:` and before
-  `## A255:`; the existing E276 and A255 heading lines are unchanged (count one each); `## A255:` is the last
-  top-level `## ` heading in `docs/PERFORMANCE.md`; and the top-level numbered `## 1.`–`## 20.` headings are
-  exactly 20 in order 1..20.
+  `## A255:`; the existing E276 and A255 heading lines are unchanged (count one each); the exact A294
+  `## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)`
+  heading appears after `## A255:`, and the exact W291
+  `## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)`
+  heading follows §21 as the next and last top-level `## ` heading in `docs/PERFORMANCE.md`; and the
+  top-level numbered `## 1.`–`## 22.` headings are exactly 22 in order 1..22.
 * **Provenance and raw headers.** Raw callgrind, CPU and paired records bind base `f6d09da`
   (`f6d09dae536d347972850f9231f586212bb702a4`) and head `de2c552`
   (`de2c552881bf11df27de983cfa6626356fb74a2c`); `docs/PERFORMANCE.md` P280.1 names both full and short commit
@@ -762,7 +769,8 @@ clean-tree verification receipt (produced on the final reviewed bytes), which is
 
 **Why.** The P280 record must remain visibly positioned before A255, consistent with its committed raw evidence
 and formal-impact disposition, citing prior evidence with the correct scope and limits, and free of unsupported
-speedup or timing-threshold claims.
+speedup or timing-threshold claims. The appended sections 21 and 22 follow A255 (section 21 immediately after A255 and section 22 as the final top-level section) without changing the
+E276/P280/A255 records or any P280 raw-derived assertion.
 
 ## SCOPE — changed-path and protected-surface pin (C12)
 
@@ -788,20 +796,27 @@ working tree/index and untracked nonignored files.
   `direct_entry_t` in `c/netuv.c`, `npCtxDirectPoll` in `LeanIn/Runtime/Io.lean`, and `setDelivery` in
   `LeanIn/Runtime/Io.lean` (absent in `c/netuv.c`), plus full-function block hashes for all direct-route
   helper declarations (including the direct teardown-gate helpers) and their caller/dispatch/completion blocks.
-  `A255` codegen/allocation: the protected
-  hashes of `LeanIn/Async.lean` (the merged release/0.28.0 W283 value; the other eight protected files are at
-  their `c4373a6` base hashes, and `LeanIn/Runtime/Basic.lean` is at the E276 digest),
+  `A255` codegen/allocation and owner-origin/targeted-wake: the protected
+  hashes of `LeanIn/Async.lean` (the merged release/0.28.0 W283 value),
+  `LeanIn/Task/Sync.lean` (the `sync_core` migration digest),
+  `LeanIn/Runtime/Basic.lean` (the current combined replay digest
+  `e621dcba6e090fe09e9567cf72411f5b29b31b9390def880eea0863472c47ef2`, superseding the withdrawn
+  L293 `27188bb3065371aec2764ce143dcf62c86d6d7867abd7658110fb4ccdf1af6dc` and release
+  `2753f8ba5842eb4a6111efb31abdf77c95692b122690a56aeebab01d7d006253` digests) and
+  `LeanIn/Runtime/Driver.lean` (the release combined digest), the `sync_core`/refinement/core files
+  keep their package digests, and the remaining four protected files are at their `c4373a6` base hashes),
   `LeanIn/Task/Basic.lean`, `LeanIn/Exe/DefuncEcho.lean` (and the remaining protected library/core files). Submission wakes: `uv_async_send` line set in `c/netuv.c`, zero occurrences in
   `LeanIn/Runtime/Io.lean`, and complete function-block hashes for `push_submit` and `np_uv_ctx_writev_t` in
   `c/netuv.c` so a conditional wrap inside either wake site cannot pass on a count alone.
 * **Token line-set invariants.** Sorted (`LC_ALL=C sort`) matching-line SHA-256 and exact line counts:
-  - `c/netuv.c` `uv_async_send`: 23 lines, `1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8`;
+  - `c/netuv.c` `uv_async_send`: 3 lines, `f8087620f352933ba7e62cd343418b15e3e4e4a56212bd6d7e6d12cfa662b748`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
-  - `c/netuv.c` `direct`: 295 lines, `2e447e7097bdeeafd9d106c976d1b8d1d1b042158ab2a4686bdbdfd1164ff138`;
-    `LeanIn/Runtime/Io.lean` `direct`: 215 lines, `927ab6a8630b53e62b9f3218f1b41be3594762df41a488265419acdfe92aeda9`
+  - `c/netuv.c` `direct`: 297 lines, `0a80633fd51f9111cff5ec5984a9446d4acc34bb30ae59d20501f86316ce63f0`;
+    `LeanIn/Runtime/Io.lean` `direct`: 217 lines, `cbb705c589fcd2167e18725157bf5b616de5ee470d23aeddbaef405b9d7fe5bb`
     (includes the merged D254 doc-comment lines plus the #287 direct teardown-gate comments and helpers,
-    including the direct drain-done publication in `c/netuv.c`, and the #286 teardown-aggregation lines in
-    `LeanIn/Runtime/Io.lean`; the #287 gate edits and
+    including the direct drain-done publication in `c/netuv.c`, the #286 teardown-aggregation lines in
+    `LeanIn/Runtime/Io.lean` and the A294 loop-decision `DirectDue`/`NextDue` lines and updated
+    `CarrierLoop.driveOnce` combined-poll call; the #287 gate edits and
     #286 `drainDirectOn` edit changed those direct-route bodies, and their final bytes are pinned below while
     the untouched bodies stay byte-identical).
   - `LeanIn/Runtime/Io.lean` `setDelivery`: 15 lines,
@@ -809,11 +824,12 @@ working tree/index and untracked nonignored files.
   - `c/netuv.c` `direct_entry_t`: 12 lines,
     `a914c2d8a9fdb95430f66d17828603b73d7b3a50bdcf30abf18064a226166e44`.
   - `LeanIn/Runtime/Io.lean` `npCtxDirectPoll`: 2 lines,
-    `b8f57fbce1ba70dee6891e23af7f2741b5896db16ae51de4cdadd1569edf4340`.
+    `38cebff6e530c1d10505dca8dd4d72b927ee98ea089862d04577db1126bb5b57`
+    (includes the A294 `CarrierLoop.driveOnce` combined-poll call).
 * **Submission-wake function blocks.** Extracted by brace-depth `awk` from the `push_submit` definition
   (discarding its forward declaration) and the `LEAN_EXPORT ... np_uv_ctx_writev_t` definition in `c/netuv.c`;
-  raw block SHA-256: `push_submit` `72e7eb8f3e8d876985fd34f49a4b17f76cf4bcf79676d783b66849f1baca0739`,
-  `np_uv_ctx_writev_t` `39c32dcc9f41cf1f9e883b0f5fd264ae844c74439e959972f31ae9f9b08cbe40`. The
+  raw block SHA-256: `push_submit` `caeebb53ab51aa776fe1e962078bb6a859a89d0c976f7e778922d677fedae29e`,
+  `np_uv_ctx_writev_t` `feaba41ec32da46a3bcf6bb649be2585bc85f09934fee220f28498f3a913d9ce`. The
   zero-count absence checks (`uv_async_send` in `LeanIn/Runtime/Io.lean`, `setDelivery` in `c/netuv.c`) first
   find a known-present token through the same fixed-grep detector (`withDefaultLease`, `uv_async_send`).
 * **D254 direct-route full-function block pins.** Every direct-route function body is pinned by raw-block
@@ -856,30 +872,39 @@ working tree/index and untracked nonignored files.
     (`directReadAttempt`/`directWriteAttempt` dispatch arms including `.taken`/`.fallback`). All added blocks are
     byte-identical at base and final except `recvStallRaw`, whose base differs only in the L256 stall-mirror
     lines (`defaultLoopMirrors`/`defaultStallInsert`/`defaultStallErase`) while its direct dispatch lines are
-    unchanged, and `CarrierLoop.driveOnce`, whose base differs only in the E276 `drainAcceptRegs` result return
-    while its direct call and poll-result handoff lines are unchanged; these caller/dispatch/completion blocks
-    remain byte-identical at base `c4373a6` and final, and each pinned hash is the final full block. The Lean
+    unchanged, and `CarrierLoop.driveOnce`, whose base differs in the E276 `drainAcceptRegs` result return and
+    whose A294 loop-decision trim reworks the `npCtxDirectPoll` outcome, the optional `idleWaitMs` idle branch,
+    the `idleWaitMs`-clamped stopping-wait poll cap on native poll paths and the `NextDue`/`DirectDue` handoff;
+    the other caller/dispatch/completion blocks remain byte-identical at base
+    `c4373a6` and final, and each pinned hash is the final full block (`CarrierLoop.driveOnce` is pinned at
+    `8b420f28ec6e22acc9aee2d6963296f9b963b85a321e4272872e81d943c85ccd`). The Lean
     direct-route block `drainDirectOn` in the list above changed for #286 teardown aggregation and is likewise
     pinned to its final bytes.
     Token-free caller-arm mutations (for example `recvRaw`
     `.taken` → `.fallback`) fail in both git and no-git modes because these block checks run before the git
     branch.
-* **Protected file hashes.** The SHA-256 digest of each file equals its pinned digest (eight equal the
-  `c4373a6` base digest; `LeanIn/Async.lean` is pinned at the merged `release/0.28.0` W283 digest
+* **Protected file hashes.** The SHA-256 digest of each file equals its pinned digest (four equal the
+  `c4373a6` base digest; `LeanIn/Task/Sync.lean` is pinned at the `sync_core` package-migration digest
+  `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`; `LeanIn/Async.lean` is pinned at the
+  merged `release/0.28.0` W283 digest
   `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`, and L256 does not modify it;
-  `LeanIn/Runtime/Basic.lean` is pinned at the E276 digest
-  `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`):
-  `LeanIn/Runtime/Basic.lean` `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`;
-  `LeanIn/Task/Sync.lean` `bbbb3da413e83de33fc592c9e45df52247353a6d1d4847e60747771e41449d3e`;
+  `LeanIn/Runtime/Basic.lean` is pinned at the current combined replay digest
+  `e621dcba6e090fe09e9567cf72411f5b29b31b9390def880eea0863472c47ef2` and
+  `LeanIn/Runtime/Driver.lean` is pinned at the release combined digest
+  `37047948913661e4d2189b2ab06d395ab8268fd4cec11485db4378c252001c7e` (the withdrawn L293 Basic
+  `27188bb3065371aec2764ce143dcf62c86d6d7867abd7658110fb4ccdf1af6dc` and release Basic
+  `2753f8ba5842eb4a6111efb31abdf77c95692b122690a56aeebab01d7d006253` digests remain history):
+  `LeanIn/Runtime/Basic.lean` `e621dcba6e090fe09e9567cf72411f5b29b31b9390def880eea0863472c47ef2`;
+  `LeanIn/Task/Sync.lean` `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`;
   `LeanIn/Sched/OwnerCell.lean` `cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5`;
   `LeanIn/Sched/Pool.lean` `739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804`;
-  `LeanIn/Runtime/Driver.lean` `b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc`;
+  `LeanIn/Runtime/Driver.lean` `37047948913661e4d2189b2ab06d395ab8268fd4cec11485db4378c252001c7e`;
   `LeanIn/Async.lean` `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`;
   `LeanIn/Task/Basic.lean` `b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388`;
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;
   `c/pinned_cell.c` `3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60`;
-  `c/sync_core.c` `9554fd11dcbd4822415ca3079977486c532d3911db5b858c8507af2573de8025`.
-* **Submission wakes and removed hooks.** `grep -c uv_async_send c/netuv.c` is exactly `23`; the same
+  `leanin-core/c/sync_core.c` `1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a`.
+* **Submission wakes and removed hooks.** `grep -c uv_async_send c/netuv.c` is exactly `3`; the same
   fixed-string detector finds `uv_async_send` nonempty as its positive control and, when git metadata is present,
   `git show c4373a601aeeeda8db413209c01520cfdc202e79:c/netuv.c` also yields `23`. The tokens
   `np_uv_default_driver`, `np_uv_default_driver_enter` and `np_uv_default_driver_leave` are absent from
@@ -889,9 +914,9 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 161-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths and the two `tests/raw-vm-multi-carrier-contract.{md,sh}` paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 262-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the 32 A294 async/executor-primitives paths, the `raw-vm-multi-carrier` release paths, the 8 L293 chosen-worker placement, rehomed-serve and placement-measurement paths, the owner-origin commit, targeted-wake and paired evidence paths, the 11 wake-handshake contract and formal-impact paths, the 4 wake-handshake benchmark, harness and campaign-record paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
-  count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
+  count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-3 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git
   availability, repository usability and the base commit are required (otherwise setup `exit 2`).
 * **Status.** `0` all applicable assertions hold; `1` a hash, count, removed-hook or allowlist assertion fails;

@@ -5877,6 +5877,591 @@ same-session echo sweep was run for P280.
   no Node/Tokio/ceiling same-session sweep was run here. The head w1 rows are lower by
   only 0.07% main / 0.02% repeat; that tiny delta is not treated as a speedup claim.
 
+## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
+
+### P292.1 Provenance, sources, instruments and build shape
+
+The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
+The S1/C2 base is `260dfda1988fcfa342b0ff178bab494389675663` (`260dfda`); the
+S2/C4 base is `d90ca0e3f1e9e9a5de3e66c8f8b666367389c473` (`d90ca0e`). The
+measurements were taken on 2026-12-21 UTC (campaign 02:54Z–03:22Z; clean builds
+02:24Z–02:50Z) on shared host x86_64 Linux, 32 CPUs, valgrind 3.27.1
+(`callgrind_annotate` 3.27.1) and Lean 4.35.0. Host load average ranges were S1
+1.63–2.06, S2 1.52–2.02, S3 2.02–7.39 and S4 1.97–2.93.
+
+Clean base and head archives were extracted with `git archive` under external
+scratch with no warm `.lake`; measurement sources were copied into each archive
+before a clean build. All builds, compiles and measurement chunks ran under the
+single lock `flock -x /tmp/maren-heavy-build.lock` with one `nix develop` shell
+per series and the lock released between chunks. The measurement sources
+committed alongside this record are
+`tests/pinned-owner-lane/OWN1-measure.lean`,
+`tests/pinned-owner-lane/OWN2-measure.lean`,
+`tests/pinned-owner-lane/OWN5-measure.lean` and
+`tests/pinned-owner-cell/OC-measure.lean`. Raw `.cg` and `.annot` files were
+external scratch and are not committed; temporary archives, scratch binaries and
+objects under the external scratch directory were removed after the runs. Every
+reported measurement run exited 0 and printed its expected single record line.
+
+Build and compile shape (base archives built `controls`; head built
+`controls LeanIn:static pinned_cell` and compiled all four measurement sources):
+
+```bash
+git -C <worktree> archive <commit> | tar -x -C <archive>
+flock -x /tmp/maren-heavy-build.lock bash -c 'cd <archive> && nix develop -c lake build controls'
+flock -x /tmp/maren-heavy-build.lock bash -c 'cd <archive> && nix develop -c bash -c "set -e; lake build controls LeanIn:static pinned_cell
+  bash <compile-send.sh> <archive> <source> <tag> <tag>-own <peer>
+  bash <compile-oc.sh> <archive> <source> <tag>-oc"'
+```
+
+`compile-send.sh` builds `lp-atomic.so` from `AtomicUInt64.c.o.export`,
+`libnetuv.a` and `-luv`, prepares a link response from `controls.rsp`
+(excluding `LeanIn/Exe/Controls.c.o.export`, appending the standard 13
+runtime/sched exported objects when absent), compiles the source with
+`lake env lean --load-dynlib=<lp-atomic.so> --stdin -c`, and links with
+`lake env leanc` plus `OWN1-peer.o` where used; `base260` OWN1 links without a
+peer object because that pre-S1 archive has no `OWN1-peer.c`. `compile-oc.sh`
+compiles `OC-driver.c` with `cc -c -O2 -fPIC -pthread`, compiles the Lean source
+with `lake env lean --stdin -c`, and links with `lake env leanc -L .lake/build/lib
+-lleanin_LeanIn -lpinned_cell -lnetuv...` following the
+`pinned-owner-cell-contract.sh` recipe.
+
+Instruction runs used whole-process callgrind in the exact shape
+`valgrind --tool=callgrind --quiet --callgrind-out-file=<out> <binary> measure ...`,
+followed by `callgrind_annotate --auto=no --threshold=100 <file.cg> > <file.annot`;
+S4 additionally ran `callgrind_annotate --auto=no --threshold=100 --inclusive=yes`
+to produce `.incl.annot`. Ir totals are the first `PROGRAM TOTALS` row of the
+annotated file; call-arc counts are the `calls=` records of the `.cg` file;
+function self/inclusive rows are read from the annotated files. Symbol matching
+in tables is labelled (`Std_Mutex*`, `Std_Condvar*`) because mangled/helper
+symbols with those substrings include runtime helpers; exact primary API symbols
+are named where quoted.
+
+### P292.2 S1/C2 — Pinned combinator inlining (base `260dfda` vs head `2119db6`)
+
+Head `2119db6` then carried `@[inline]` on the `Pinned` helpers. This is the
+evaluated-only historical record: the paired measurement observed an increase,
+the attributes were rejected, and this change removes them, so final
+`LeanIn/Runtime/Net.lean` carries no `@[inline]` on `ofRun`, `run`, `ret`,
+`bind`, `fail` or `handle` and matches base `260dfda` attributes. No threshold
+or ratio claim is asserted beyond the observed paired samples.
+
+Command shape per pair (three callgrind pairs, each under one lock hold; all
+N=0/N=10000 runs in the ordered sequence below; the wall measurement was five
+alternating base/head direct runs at N=10000 in one host chunk):
+
+```bash
+for pair in 1 2 3; do
+  for n in 0 10000; do
+    for side in base head; do
+      valgrind --tool=callgrind --quiet --callgrind-out-file=<out>/s1/${side}-${n}-${pair}.cg \
+        <scratch>/${side}-own1 measure $n
+    done
+  done
+  for n in 0 10000; do for side in base head; do
+    callgrind_annotate --auto=no --threshold=100 <out>/s1/${side}-${n}-${pair}.cg \
+      > <out>/s1/${side}-${n}-${pair}.annot
+  done; done
+done
+```
+
+Raw callgrind totals and slopes (all three pairs):
+
+| pair | side | Ir(0) | Ir(10000) | slope Ir/step | `Pinned_bind` calls/step | `Pinned_ret` calls/step | `alloc_closure`/step | `alloc_small`/step |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | base | 3,728,934 | 26,003,813 | 2227.49 | 1.000 | 1.000 | 1.000 | 1.0004 |
+| 1 | head | 3,730,132 | 47,949,232 | 4421.91 | 0.000 | 0.000 | 3.000 | 1.0045 |
+| 2 | base | 3,728,934 | 26,006,568 | 2227.76 | 1.000 | 1.000 | 1.000 | 1.0005 |
+| 2 | head | 3,733,244 | 47,933,839 | 4420.06 | 0.000 | 0.000 | 3.000 | 1.0004 |
+| 3 | base | 3,728,934 | 26,003,385 | 2227.45 | 1.000 | 1.000 | 1.000 | 1.0004 |
+| 3 | head | 3,730,132 | 47,930,727 | 4420.06 | 0.000 | 0.000 | 3.000 | 1.0004 |
+
+- Base `Pinned_bind`/`Pinned_ret` call arcs are primary
+  `...Pinned_bind___redArg` 1/step and `...Pinned_ret___redArg` 1/step; at head
+  both symbols are absent/folded (0 arcs; inlined into the workload's recursive
+  chain). `lean_alloc_closure` rises from 1/step base to 3/step head;
+  `lean_alloc_small_object_core` is about 1.00/step both sides (base
+  10,004–10,005 per 10,000, head 10,004–10,045 per 10,000).
+- Head slope is about 4420–4422 Ir/step (`4420.06–4421.91`) versus base about
+  2227–2228 Ir/step (`2227.45–2227.76`), about 1.98× in this instrument. The
+  head instrument records also carry larger `ns` inside callgrind (base N=10000
+  about 136–138 ms versus head about 222–234 ms), consistent with more
+  instructions, but callgrind is not a wall-time instrument.
+
+Wall measurement (five alternating base/head pairs, N=10000, same host chunk):
+
+| pair | base ns | head ns | head−base ns |
+|---:|---:|---:|---:|
+| 1 | 4,386,373 | 11,407,274 | +7,020,901 |
+| 2 | 4,520,279 | 9,778,984 | +5,258,705 |
+| 3 | 5,384,775 | 10,201,438 | +4,816,663 |
+| 4 | 3,969,329 | 10,877,786 | +6,908,457 |
+| 5 | 5,236,713 | 9,674,815 | +4,438,102 |
+
+- **Decision (reject; removed):** the observed head codegen increased
+  whole-process Ir/step (about 1.98×) and wall time (about 2.2×;
+  base 3.97–5.38 ms versus head 9.67–11.41 ms at N=10000) on the defined
+  recursive `Pinned.bind`/`Pinned.ret` chain workload, and the `@[inline]`
+  attribute folded `Pinned_bind`/`Pinned_ret` symbols but raised
+  `lean_alloc_closure` from 1 to 3 per step in this binary. The attributes are
+  rejected and removed in this change; the final code has none. This is
+  evaluated-only and inconclusive for other `Pinned` shapes, with no threshold,
+  ratio or cross-invocation claim asserted.
+- **Limits:** shared-host load 1.63–2.06; whole-process Ir includes process
+  startup and loop/executor scaffolding; callgrind serialization and no cache
+  model; wall samples are paired in one host chunk only.
+
+### P292.3 S2/C4 — no-controls receive fast path (base `d90ca0e` vs head `2119db6`)
+
+Command chunk per pair (exact order per pair: default N=0 base/head, default
+N=1000 base/head, armed N=1000 head/base):
+
+```bash
+for pair in 1 2 3; do
+  for n in 0 1000; do for side in base head; do
+    valgrind --tool=callgrind --quiet --callgrind-out-file=<out>/s2/${side}-default-${n}-${pair}.cg \
+      <scratch>/${side}-own2 measure $n default
+  done; done
+  for side in head base; do
+    valgrind --tool=callgrind --quiet --callgrind-out-file=<out>/s2/${side}-armed-1000-${pair}.cg \
+      <scratch>/${side}-own2 measure 1000 armed
+  done
+  for f in <out>/s2/*-${pair}.cg; do
+    callgrind_annotate --auto=no --threshold=100 "$f" > "${f%.cg}.annot"
+  done
+done
+```
+
+Raw `PROGRAM TOTALS` Ir:
+
+| pair | base default 0 | base default 1000 | head default 0 | head default 1000 | head armed 1000 | base armed 1000 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 169,710,387 | 244,964,964 | 169,711,952 | 229,406,876 | 261,288,089 | 261,916,441 |
+| 2 | 169,771,686 | 244,967,393 | 169,777,507 | 229,403,983 | 261,354,553 | 261,913,819 |
+| 3 | 169,706,123 | 245,030,302 | 169,715,062 | 229,337,049 | 261,362,901 | 261,913,448 |
+
+Default paired slopes: pair 1 base 75,254.58 versus head 59,694.92 Ir/request
+(delta −15,559.66); pair 2 base 75,195.71 versus head 59,626.48
+(delta −15,569.23); pair 3 base 75,324.18 versus head 59,621.99
+(delta −15,702.19).
+
+Default symbol slopes per request (call-arc delta /1000; the self Ir column is
+the total self Ir change of annotated rows naming `PinnedConn_recvWith_x3f`
+helpers):
+
+| pair | side | `Std_Mutex_new` | `Std_Condvar*` rows | `lean_io_condvar_new` | `lean_io_basemutex_new` | `pthread_mutex_lock` | `alloc_closure` | `alloc_small` | `recvWith?` helper self Ir |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | base | 3.000 | 2.000 | 1.000 | 3.000 | 49.001 | 2.000 | 168.005 | 4305.99 |
+| 1 | head | 2.000 | 0.000 | 0.000 | 2.000 | 36.001 | 2.000 | 140.006 | 56.00 |
+| 2 | base | 3.000 | 2.000 | 1.000 | 3.000 | 49.004 | 2.000 | 168.027 | 4305.99 |
+| 2 | head | 2.000 | 0.000 | 0.000 | 2.000 | 36.001 | 2.000 | 140.005 | 56.00 |
+| 3 | base | 3.000 | 2.000 | 1.000 | 3.000 | 49.001 | 2.000 | 168.006 | 4305.99 |
+| 3 | head | 2.000 | 0.000 | 0.000 | 2.000 | 36.001 | 2.000 | 140.004 | 56.00 |
+
+- Attribution from `.cg` call arcs (pair 1): base has
+  `PinnedConn_recvWith_x3f___lam__31 -> l_Std_Mutex_new___redArg` 1,000 calls
+  and 1 fresh New/request with general arbitration rows; head has 0
+  `Std_Mutex_new`/`Std_Condvar` calls from `recvWith?`, and 1,000 calls to
+  `PinnedConn_fastControlledRecv` and its helper rows. The remaining 2.000
+  `Std_Mutex_new` and 2.000 `lean_io_basemutex_new` per request in head (and 2
+  of 3 in base) are `Task.Cancel.mint -> l_Std_Mutex_new___redArg` 2,000 calls
+  from the compiled machine `route.awaitOp` scaffold, present on both sides.
+  Base `Std_Condvar*` rows (2,000 arcs/1000 = 1 wait pair/request) and
+  `lean_io_condvar_new` 1,000/1000 are absent in head.
+
+Armed raw counts at N=1000 (no armed N=0 run in the defined instrument;
+per-request raw is approximately count/1000; subtract the same-side default N=0
+floor for an approximate per-request slope):
+
+| pair | side | Ir | `Std_Mutex_new` | `Std_Condvar*` rows | `lean_io_condvar_new` | `lean_io_basemutex_new` | `pthread_mutex_lock` | `alloc_closure` | `alloc_small` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | head | 261,288,089 | 5056 | 2000 | 1005 | 5058 | 57246 | 2008 | 540880 |
+| 1 | base | 261,916,441 | 5056 | 2000 | 1005 | 5058 | 57249 | 2008 | 540903 |
+| 2 | head | 261,354,553 | 5056 | 2000 | 1005 | 5058 | 57246 | 2008 | 540880 |
+| 2 | base | 261,913,819 | 5056 | 2000 | 1005 | 5058 | 57246 | 2008 | 540881 |
+| 3 | head | 261,362,901 | 5056 | 2000 | 1005 | 5058 | 57249 | 2008 | 540903 |
+| 3 | base | 261,913,448 | 5056 | 2000 | 1005 | 5058 | 57249 | 2008 | 540902 |
+
+- Default N=0 floor: 53 `Std_Mutex_new`, 55 `lean_io_basemutex_new`, 245
+  `pthread_mutex_lock`, 8 `alloc_closure`, about 330,855 `alloc_small`. Armed
+  N=1000 has about 5.056 `Std_Mutex_new` raw per request (about 5.00 after
+  floor), 2.000 `Std_Condvar*` wait rows/request and 1.000
+  `lean_io_condvar_new`/request on both sides, confirming the armed control
+  exercises the general mutex/condvar path non-vacuously and that head rows for
+  that control differ negligibly.
+- **Decision (keep):** the no-controls fast path is beneficial on this
+  workload: head default reduces Ir/request by about 15.56k (about 20.7% of the
+  base default slope) and removes the per-request `recvWith?` fresh
+  mutex/condvar (1 `Std_Mutex_new`, 1 `lean_io_condvar_new`, 2 `Std_Condvar*`
+  wait rows, 1 `lean_io_basemutex_new`, about 13 `pthread_mutex_lock` and about
+  28 `lean_alloc_small_object_core` per request). Outcomes were identical
+  `.ok (some (some [byte]))` ×N and `received=N` for every run; armed remains
+  non-vacuous with fresh lock/condvar work both sides. No threshold asserted.
+- **Limits:** shared-host load 1.52–2.02; no armed N=0 run was taken (armed
+  N=1000 raw counts are reported against the default N=0 floor); compiled
+  `route.awaitOp` adds 2 `Task.Cancel.mint` mutex creations and 2
+  `alloc_closure` per request on both sides (the remaining 2 `Std_Mutex_new`
+  per request are harness scaffold, present both sides), so table slopes are
+  whole-process rather than pure receive-engine cost; callgrind serialization;
+  the instrument is instruction counts, not time.
+
+### P292.4 S3/C5 — direct owner-lane send vs awaited send (head `2119db6`)
+
+Command chunk per pair (mode order per `(pair,n)` group: `direct-byte
+pinned-byte machine-byte direct-vector pinned-vector machine-vector`):
+
+```bash
+for pair in 1 2 3; do
+  for n in 0 1000; do
+    for mode in direct-byte pinned-byte machine-byte direct-vector pinned-vector machine-vector; do
+      valgrind --tool=callgrind --quiet --callgrind-out-file=<out>/s3/${mode}-${n}-${pair}.cg \
+        <scratch>/head-own5 measure $n $mode
+    done
+  done
+  for f in <out>/s3/*-${pair}.cg; do
+    callgrind_annotate --auto=no --threshold=100 "$f" > "${f%.cg}.annot"
+  done
+done
+```
+
+Raw `PROGRAM TOTALS` Ir and slopes (all N=1000-send runs completed
+`sent=1000|done=1`; N=0 runs `sent=0|done=1`):
+
+| pair | mode | Ir(0) | Ir(1000) | slope Ir/send |
+|---|---|---:|---:|---:|
+| 1 | direct-byte | 170,084,549 | 234,140,855 | 64,056.31 |
+| 1 | pinned-byte | 170,015,947 | 222,896,184 | 52,880.24 |
+| 1 | machine-byte | 170,052,845 | 247,005,703 | 76,952.86 |
+| 1 | direct-vector | 170,014,267 | 233,696,543 | 63,682.28 |
+| 1 | pinned-vector | 170,084,445 | 222,929,755 | 52,845.31 |
+| 1 | machine-vector | 170,119,437 | 246,506,173 | 76,386.74 |
+| 2 | direct-byte | 170,017,596 | 234,185,254 | 64,167.66 |
+| 2 | pinned-byte | 170,084,948 | 222,891,580 | 52,806.63 |
+| 2 | machine-byte | 170,049,881 | 247,068,065 | 77,018.18 |
+| 2 | direct-vector | 170,079,860 | 233,661,457 | 63,581.60 |
+| 2 | pinned-vector | 170,019,141 | 222,988,148 | 52,969.01 |
+| 2 | machine-vector | 170,057,626 | 246,562,666 | 76,505.04 |
+| 3 | direct-byte | 170,073,107 | 234,221,171 | 64,148.06 |
+| 3 | pinned-byte | 170,083,175 | 222,959,463 | 52,876.29 |
+| 3 | machine-byte | 170,046,832 | 247,010,112 | 76,963.28 |
+| 3 | direct-vector | 170,013,244 | 233,630,385 | 63,617.14 |
+| 3 | pinned-vector | 170,081,886 | 222,926,997 | 52,845.11 |
+| 3 | machine-vector | 170,052,253 | 246,497,483 | 76,445.23 |
+
+Per-message symbol slopes at pair 1 (call counts/request; primary API call
+counts are 1,000 per 1,000 sends = 1.000/request for every mode in every pair;
+pairs 2–3 symbol slopes are identical within ±0.1/request except where noted):
+
+| mode | `Std_Mutex*` calls | `Std_Condvar*` calls | `lean_io_basemutex_new` | `pthread_mutex_lock` | `alloc_closure` | `alloc_small` | primary API calls (N=1000) | I/O send call (N=1000) | other attributed |
+|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| direct-byte | 27.293 | 2.000 | 1.000 | 36.586 | 5.000 | 126.591 | `sendOnDeliverRoute`=1000 | `Io_sendWithdrawable`=1000 | `PinnedConn.sendAsync` absent as wrapper; `sendAsyncCore` shared; no Join rows |
+| pinned-byte | 15.253 | 0.000 | 1.000 | 21.506 | 5.000 | 113.511 | `PinnedConn.send`=1000 | 0 | `Io_send`=1/req; `Join_new`/`resolveFirst`/`onReady`/`deliver` rows ≈1/req |
+| machine-byte | 31.330 | 2.000 | 3.000 | 44.660 | 2.000 | 164.664 | `PinnedConn.sendAsync`=1000 | `Io_sendWithdrawable`=1000 | `PinnedConn.route`=1/req; wait-withdrawable rows; no Join cells |
+| direct-vector | 27.299 | 2.000 | 1.000 | 34.598 | 5.000 | 126.602 | `sendAllOnDeliverRoute`=1000 | `Io_sendAllWithdrawable`=1000 | `np_uv_ctx_writev_t`=1/req; no Join rows |
+| pinned-vector | 16.256 | 0.000 | 1.000 | 20.512 | 5.000 | 115.516 | `PinnedConn.sendAll`=1000 | 0 | `Io_sendAll`=1/req; `Io_sendAllWithRefusal`=1/req; `np_uv_ctx_writev_t`=1/req; Join rows ≈1/req |
+| machine-vector | 31.334 | 2.000 | 3.000 | 42.668 | 2.000 | 164.673 | `PinnedConn.sendAllAsync`=1000 | `Io_sendAllWithdrawable`=1000 | `PinnedConn.route`=1/req; `np_uv_ctx_writev_t`=1/req |
+
+- Pair-1 `Std_Mutex*` / `pthread_mutex_lock` / `alloc_small` slopes over pairs
+  1–3: direct-byte 27.271–27.319 / 36.542–36.638 / 126.546–126.642;
+  pinned-byte 15.250–15.253 / 21.500–21.506 / 113.503–113.511; machine-byte
+  31.328–31.337 / 44.656–44.673 / 164.660–164.677; direct-vector 27.257–27.299 /
+  34.513–34.598 / 126.517–126.602; pinned-vector 16.252–16.256 / 20.504–20.512 /
+  115.507–115.516; machine-vector 31.325–31.334 / 42.650–42.668 /
+  164.654–164.673.
+- Direct modes avoid the awaited `Join` cell/await rows as observed and use
+  `sendOnDeliverRoute`/`sendAllOnDeliverRoute` with
+  `Io.sendWithdrawable`/`Io.sendAllWithdrawable` (pair 1 calls:
+  `sendOnDeliverRoute`=1000 with `Io_sendWithdrawable`=1000, and
+  `sendAllOnDeliverRoute`=1000 with `Io_sendAllWithdrawable`=1000), while
+  pinned modes use `Io.send`/`Io.sendAll`/`Io.sendAllWithRefusal` with `Join`
+  rows. Direct modes nevertheless show more per-send mutex/Condvar/pthread-lock
+  and `alloc_small` rows than pinned modes (machine modes highest).
+- **Decision (reject as an Ir improvement; inconclusive):** all modes produced
+  identical outcomes (`sent=N`) and exact fixed 64-byte payload/chunk bytes at
+  the peer (64-byte payload / chunks 32, empty, 32). On this loopback workload
+  total Ir/send is higher for direct byte/vector (about 63.6–64.2k versus pinned
+  about 52.8–53.0k; machine about 76.4–77.0k), so the measurement does not
+  support a direct-path Ir/send reduction on this workload; it is a
+  reject-as-Ir-improvement/inconclusive result for other workloads, with no
+  threshold or ratio asserted. The direct surfaces
+  (`sendOnDeliverRoute`, `sendAllOnDeliverRoute`) are kept for their typed
+  contract/API value with explicit limits.
+- **Limits:** shared-host load 2.02–7.39 (pair 1 high load 6.62→7.39, pairs 2–3
+  lower at 3.27→2.57 and 2.44→2.02; callgrind Ir is deterministic instruction
+  counting but host load affects wall only); whole-process Ir includes the
+  `head-own5` peer reader thread/startup; the route handler/machine scaffolding
+  and loopback kernel copy are shared; callgrind serialization; no wall-time or
+  threshold claim.
+
+### P292.5 S4/C6 — owner-lane non-MT cell (head `2119db6`)
+
+Command chunk per pair; pairs 1 and 3 use mode order `owner-swap io-ref-set
+owner-published-swap owner-mark-on-publish owner-new-destroy`; pair 2 uses the
+reversed order `owner-new-destroy owner-mark-on-publish owner-published-swap
+io-ref-set owner-swap` to spread host drift:
+
+```bash
+for pair in 1 2 3; do
+  for n in 0 1000; do
+    for mode in <forward or reversed order above>; do
+      valgrind --tool=callgrind --quiet --callgrind-out-file=<out>/s4/${mode}-${n}-${pair}.cg \
+        <scratch>/head-oc measure $n $mode
+    done
+  done
+  for f in <out>/s4/*-${pair}.cg; do
+    callgrind_annotate --auto=no --threshold=100 "$f" > "${f%.cg}.annot"
+    callgrind_annotate --auto=no --threshold=100 --inclusive=yes "$f" > "${f%.cg}.incl.annot"
+  done
+done
+```
+
+Raw `PROGRAM TOTALS` Ir and slopes:
+
+| pair | mode | Ir(0) | Ir(1000) | slope Ir/op |
+|---|---|---:|---:|---:|
+| 1 | owner-swap | 168,730,704 | 170,440,599 | 1,709.89 |
+| 1 | io-ref-set | 168,794,586 | 170,656,606 | 1,862.02 |
+| 1 | owner-published-swap | 168,793,790 | 170,624,772 | 1,830.98 |
+| 1 | owner-mark-on-publish | 168,727,051 | 171,621,559 | 2,894.51 |
+| 1 | owner-new-destroy | 168,724,007 | 171,451,955 | 2,727.95 |
+| 2 | owner-swap | 168,727,594 | 170,509,266 | 1,781.67 |
+| 2 | io-ref-set | 168,729,031 | 170,656,606 | 1,927.58 |
+| 2 | owner-published-swap | 168,793,788 | 170,624,780 | 1,830.99 |
+| 2 | owner-mark-on-publish | 168,789,494 | 171,621,559 | 2,832.07 |
+| 2 | owner-new-destroy | 168,727,117 | 171,455,067 | 2,727.95 |
+| 3 | owner-swap | 168,730,706 | 170,506,154 | 1,775.45 |
+| 3 | io-ref-set | 168,725,919 | 170,725,273 | 1,999.35 |
+| 3 | owner-published-swap | 168,731,347 | 170,624,780 | 1,893.43 |
+| 3 | owner-mark-on-publish | 168,789,494 | 171,624,679 | 2,835.18 |
+| 3 | owner-new-destroy | 168,727,119 | 171,520,622 | 2,793.50 |
+
+Deterministic `lean_mark_mt` call counts and self/inclusive Ir per op (identical
+across all three pairs; N=0 includes about 6,692 runtime-startup mark calls,
+removed by the slope; N=0 raw counts are 6693 owner-swap, 6693 io-ref-set, 6694
+owner-published-swap, 6692 owner-mark-on-publish and 6692 owner-new-destroy):
+
+| mode | `lean_mark_mt` calls/op | self Ir/op | inclusive Ir/op |
+|---|---:|---:|---:|
+| owner-swap | 0.000 | 0.00 | 0.00 |
+| io-ref-set | 1.000 | 85.00 | 176.32 |
+| owner-published-swap | 1.000 | 85.00 | 168.00 |
+| owner-mark-on-publish | 2.000 | 170.00 | 336.00 |
+| owner-new-destroy | 1.000 | 85.00 | 180.45 |
+
+`owner-mark-on-publish` minus `owner-new-destroy` is exactly 1 `lean_mark_mt`
+call per `markOnPublish` call (2/op versus 1/op; the shared shell/payload
+creation mark accounts for the baseline 1/op), 85.00 self Ir/op and 155.55
+inclusive Ir/op (336.00 − 180.45).
+
+Other symbol call deltas (N=1000 minus N=0; per pair identical for direct
+symbols):
+
+| mode | `np_owner_lane_cell_new` | `cell_get` | `cell_swap` | `cell_set` | `cell_mark_on_publish` | `cell_destroy` | `lean_st_ref_swap` | `Std_Mutex*`/op | `basemutex_new`/op | `pthread_lock`/op | `alloc_closure`/op | `alloc_small`/op |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| owner-swap | 0 | 0 | 1000 | 0 | 0 | 0 | 0 | 0.000 | 0.000 | 0.000 | 0.000 | 3.003–3.005 |
+| io-ref-set | 0 | 0 | 0 | 0 | 0 | 0 | 1000 | 0.000 | 0.000 | 0.000 | 0.000 | 3.003 |
+| owner-published-swap | 0 | 0 | 1000 | 0 | 0 | 0 | 0 | 0.000 | 0.000 | 0.000 | 0.000 | 3.003–3.004 |
+| owner-mark-on-publish | 1000 | 1000 | 0 | 0 | 1000 | 1000 | 0 | 0.000 | 0.000 | 0.002 | 0.000 | 5.003–5.005 |
+| owner-new-destroy | 1000 | 1000 | 0 | 0 | 0 | 1000 | 0 | 0.000 | 0.000 | 0.002 | 0.000 | 5.004 |
+
+- Qualitatively: `owner-swap` has 0 `lean_mark_mt` calls/swap; `io-ref-set` 1/set;
+  `owner-published-swap` 1/swap (plus one fixed pre-loop `markOnPublish`
+  reflected in N=0 calls 6694 versus 6693); populated
+  `np_owner_lane_cell_swap` is 1.000/swap in `owner-swap` and
+  `owner-published-swap`; `np_owner_lane_cell_mark_on_publish` is 1.000/op in
+  `owner-mark-on-publish`; `lean_st_ref_swap` is 1.000/op in `io-ref-set` and
+  absent in the owner-cell swap modes. No fresh lock/condvar/basemutex/lock
+  symbols per op except 0.002 `pthread_mutex_lock`/op in the create/destroy pair
+  (startup floor variation). All runtime checks passed in every mode
+  (`ops=1000|done=1` and N=0 for all runs).
+- **Decision (keep):** keep the unpublished owner-lane cell and explicit
+  mark-on-publish behavior as meeting the expected qualitative mark counts
+  (`owner-swap` 0, `io-ref-set` 1, `owner-published-swap` 1 per swap,
+  `mark-on-publish` +1 over `new-destroy`), with observed lower total Ir/op for
+  unpublished `owner-swap` (about 1.71–1.78k) versus `io-ref-set` (about
+  1.86–2.00k) and `owner-published-swap` (about 1.83–1.89k). No threshold or
+  ratio claim.
+- **Limits:** shared-host load 1.97–2.93; pair 2 reversed mode order; whole-process
+  Ir includes about 168.7M fixed startup floor and pair-to-pair total Ir
+  variation of a few hundred k (e.g. `owner-mark-on-publish` N=0 varied 62k
+  across pairs while `lean_mark_mt` call counts and self/inclusive Ir deltas
+  were deterministic); callgrind serialization; no wall-time measurement for
+  S4; `IO.Ref` shell/ref retention and GC/finalizer timing are outside the
+  slope; the `io-ref-set` N=0 stored MT is 1 under the marked shell (observed),
+  so its runtime check always requires stored MT 1.
+
+### P292.6 Common limits
+
+- **Shared host and load:** all measurements ran on a shared host with other
+  jobs active and no CPU pinning; load-average ranges were S1 1.63–2.06, S2
+  1.52–2.02, S3 2.02–7.39 and S4 1.97–2.93. Exact per-chunk start/end and load
+  values stayed in external scratch logs, not committed.
+- **Instrument:** callgrind serializes execution and models no cache hierarchy;
+  whole-process Ir includes runtime startup, executor/loop scaffolding and the
+  measurement harness on both sides; instruction counts are not wall time. S1
+  wall samples are paired in one host chunk only. No threshold, ratio or
+  cross-invocation guarantee is asserted; the numbers are observed paired
+  samples for the named commits and workloads.
+- **Pinned send and receive limits:** no general weak-memory proof is taken; no
+  lossless-cancelable receive or write promise is made because a native request
+  already accepted by libuv cannot be recalled; the native shim owns a copy of
+  submitted bytes so there is no zero-copy promise, and a peer may still receive
+  bytes submitted before close or cancellation.
+- **Owner-lane cell limits:** `OwnerLaneCell` is owner-thread-only with no
+  runtime foreign-thread guard; an unpublished cell must be dropped or destroyed
+  on its owner thread, and cross-thread release of an unpublished value is
+  outside its contract.
+
+## L293: chosen-worker placement and rehome measurements (measured on `b8d9251`)
+
+### L293.1 Provenance and method
+
+These rows were measured on commit `b8d925133c146e99dcd3a75805480034a4422155` (`b8d9251`), on shared host `guanyin`, kernel `6.18.68`, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs, pinning `0-31`. The raw records are `bench/results/placement-b8d9251.txt` (40 validated `placement|protocol=1` records at commit `b8d9251`; measured-commit timestamp 2026-12-21T00:48:28Z, raw file birth metadata 2026-12-21T00:48:37.851271620Z and modification metadata 2026-12-21T00:48:49.946654429Z) and the metadata sidecar is `bench/results/campaign-placement-b8d9251.md`. Every record in that file carried `commit=b8d9251`, `dirty=0`, `workers=3`, `targets=2`, `requests=1000`, `connections=8`, and one of 5 paired rounds. The per-record `loadBefore`/`loadAfter` 1/5/15-minute load averages on `b8d9251` ranged from `1.87/3.22/3.30` to `2.20/3.33/3.33`.
+
+The command was run once on the committed tree `b8d9251` under the single machine-wide host lock (the driver takes no lock of its own and runs its build, compile and client work serially under the held lock):
+
+    flock -x /tmp/maren-heavy-build.lock -c 'nix develop -c bash bench/placement.sh --build --workload all --rounds 5 --workers 3 --targets 2 --connections 8 --requests 1000 --out bench/results/placement-b8d9251.txt'
+
+`--build` runs `nix develop -c lake build controls` under the same lock and compiles the committed `bench/placement.lean` caller into temporary scratch. Levels and load shapes on `b8d9251`: `--workers 3 --targets 2 --connections 8 --requests 1000 --rounds 5`, workloads `queued-placement` and `rehomed-serve`. The paired arms on `b8d9251` are: `queued-placement` pairs `queued-spawn-shared` (baseline `Runtime.Spawn.spawn`) against `queued-spawn-home-single` (`Runtime.Spawn.spawnOn e 1`, pair `queued-single`) and `queued-spawn-home-multi` (`Runtime.Spawn.spawnOn e (targetFor j)`, pair `queued-multi`); `rehomed-serve` pairs `serve-general` (baseline `Runtime.serveSingleOwner`) against `serve-rehomed-single` (`Runtime.serveRehomed` with target worker `1`, pair `serve-single`) and `serve-rehomed-multi` (targets `1` and `2`, pair `serve-multi`). Each pair runs 5 rounds in the one invocation, interleaving arm order AB on odd rounds and BA on even rounds with a fresh process per arm and round. Records are printed, never asserted for timing; no timing threshold or ratio is compared anywhere.
+
+### L293.2 Placement correctness on `b8d9251`
+
+All rows below are from commit `b8d9251` and held in every one of the 5 rounds; `bodyTargetTidMatch=1` in every record on `b8d9251`, with `bodyTargetTids` naming the started target owner TID or TID pair in each record. For queued arms `directHits`, `fallbacks`, `bytesIn` and `bytesOut` are recorded as `0` and are not applicable to that workload.
+
+| Workload / pair | Arm | `placedByWorker` | `bodyTargetWorkerMatches` | `accepted`/`settled` | `directHits`/`fallbacks` | `bytesIn`/`bytesOut` | Commit |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `queued-placement` / `queued-single` | `queued-spawn-shared` | `w0:1000` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `queued-placement` / `queued-single` | `queued-spawn-home-single` | `w1:1000` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `queued-placement` / `queued-multi` | `queued-spawn-shared` | `w0:1000` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `queued-placement` / `queued-multi` | `queued-spawn-home-multi` | `w1:500,w2:500` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `rehomed-serve` / `serve-single` | `serve-general` | `w0:8` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+| `rehomed-serve` / `serve-single` | `serve-rehomed-single` | `w1:8` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+| `rehomed-serve` / `serve-multi` | `serve-general` | `w0:8` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+| `rehomed-serve` / `serve-multi` | `serve-rehomed-multi` | `w1:4,w2:4` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+
+### L293.3 Printed timing ranges on `b8d9251`
+
+Ranges are minimum to maximum over the listed records on `b8d9251`; `nsPerOp` is printed as `floor(elapsedNs / requests)` for queued arms and `floor(elapsedNs / (requests * connections))` for serve arms (serve arm total exchanges = `requests * connections = 8000` per record on `b8d9251`). These rows are printed records, not asserted values, and no cross-arm ratio is computed from them.
+
+| Arm | Workload / pair | Records on `b8d9251` | `elapsedNs` range | `nsPerOp` range | Commit |
+| --- | --- | --- | --- | --- | --- |
+| `queued-spawn-shared` | `queued-placement` / `queued-single` | `5` | `5739554`–`6927527` | `5739`–`6927` | `b8d9251` |
+| `queued-spawn-home-single` | `queued-placement` / `queued-single` | `5` | `5363026`–`8553323` | `5363`–`8553` | `b8d9251` |
+| `queued-spawn-shared` | `queued-placement` / `queued-multi` | `5` | `4708670`–`7584408` | `4708`–`7584` | `b8d9251` |
+| `queued-spawn-home-multi` | `queued-placement` / `queued-multi` | `5` | `3252235`–`5993487` | `3252`–`5993` | `b8d9251` |
+| `serve-general` | `rehomed-serve` / `serve-single` | `5` | `161926077`–`166895222` | `20240`–`20861` | `b8d9251` |
+| `serve-rehomed-single` | `rehomed-serve` / `serve-single` | `5` | `771145713`–`1053360320` | `96393`–`131670` | `b8d9251` |
+| `serve-general` | `rehomed-serve` / `serve-multi` | `5` | `155497652`–`168744045` | `19437`–`21093` | `b8d9251` |
+| `serve-rehomed-multi` | `rehomed-serve` / `serve-multi` | `5` | `568943744`–`576914467` | `71117`–`72114` | `b8d9251` |
+
+### L293.4 Decision and limits
+
+**Decision on `b8d9251`:** keep the chosen-worker placement and rehomed serve routes. Placement correctness held in every recorded arm on `b8d9251` (`queued-spawn-shared` on `w0:1000`, `queued-spawn-home-single` on `w1:1000`, `queued-spawn-home-multi` on `w1:500,w2:500`, `serve-general` on `w0:8`, `serve-rehomed-single` on `w1:8`, `serve-rehomed-multi` on `w1:4,w2:4`, each with `bodyTargetWorkerMatches` equal to its total and `bodyTargetTidMatch=1`), and every serve raw exchange on `b8d9251` was recorded as a direct hit (`directHits=16000`, `fallbacks=0` per record, `bytesIn=144000`, `bytesOut=128000`). The printed timing ranges on `b8d9251` are not used to accept or reject the change: no throughput ratio, speedup or threshold claim is made from them, and placement correctness does not imply throughput.
+
+**Limits on `b8d9251`:** local loopback (`127.0.0.1`) same-host traffic only; no cloud worker, no second host, no HTTP codec and no `sc-http-lean` ceiling claim. The timing spans are the driver's declared spans on `b8d9251` (gate release through root settlement for queued arms; `announce` through serving return after draining all bodies for serve arms) and are printed, never asserted; no timing magnitude, cross-arm ratio or threshold is claimed. The documented drift guidance (about ±30%) applies to any comparison, so only paired interleaved arms within one invocation are comparable; records from a different commit are never substituted. `directHits`/`fallbacks` describe this suite's fixed framed request/reply shapes, not universal direct-view qualification. Multi-target counts `w1:500,w2:500` and `w1:4,w2:4` are round-robin accepted-ordinal placement counts, not a fairness claim beyond that rule. The `Carriers.homeWakeCounts` wake observation on the routing surface is a per-worker callback/dispatch count, not a scheduler fairness proof. Re-measurement trigger: if `LeanIn/Runtime/Basic.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Sched/Executor.lean`, the home-lane or owner-poll paths, or `bench/placement.sh`/`bench/placement.lean` change, measure a fresh clean commit and write new `bench/results/placement-<sha>.txt` and `bench/results/campaign-placement-<sha>.md` files; the `b8d9251` files remain as historical records.
+
+## O290: owner-origin settlement, owner-lane fast paths, targeted wake and TLS lane provenance (paired base `260dfda`, head `d86e73c`)
+
+These paired measurements were taken on 2026-12-21 UTC (window
+00:04:10Z–00:04:19Z) on shared host `guanyin` (NixOS 27.05 Axolotl, kernel
+`6.18.68`, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs,
+124.9 GiB RAM, loopback connections, no CPU pinning: `pinning=0-31` in every
+record). The measured base is commit
+`260dfda1988fcfa342b0ff178bab494389675663` (`260dfda`); the measured head is
+commit `d86e73c83fd9153522dad633547e1491fe1edb1c` (`d86e73c`). Both trees were
+built fresh with `nix develop -c lake build perfBench perfWorkloads` (Lean
+4.35.0; 132 jobs each) under `flock /tmp/maren-heavy-build.lock`: the base from
+a clean `git archive 260dfda1988fcfa342b0ff178bab494389675663` tree with no
+`.git` or `.lake`, the head from the worktree. The base extraction was removed
+after capture. Observed 1/5/15-minute load averages were
+`3.49–3.53 / 4.52–4.55 / 4.96–4.97`.
+
+**Method and exact commands.** The parameterized harness is
+`bench/results/owner-origin-paired-harness.sh`; it writes no repository files
+and prints each exact driver command, arm binary, commit, host load before/after,
+the raw `bench|...` line, and derived `paircycle` `nsPerOp` lines. For each
+`(scenario, n)` it runs 4 alternating cycles (cycles 1/3 `base-head`, cycles 2/4
+`head-base`), one invocation per arm per cycle, a 120-second watchdog and a
+recorded retry budget of 1 (none used): 32 bounded invocations total. The driver
+arguments were `perfBench --scenario wake-owner-lane --mode cps --carriers
+<1|8> --waiters 1 --stage full --iterations 1000 --repeat 1 --commit <arm sha>`
+and `perfWorkloads --scenario pinned-serve --mode cps --serve-workers <1|8>
+--serve-connections 2 --serve-refused 1 --iterations 1000 --repeat 1 --commit
+<arm sha>`, invoked directly with the arm tree's `.lake/build/lib` prepended to
+`LD_LIBRARY_PATH`. With `base` a fresh temporary directory outside the
+repository, the build and harness invocations were:
+
+```bash
+base=$(mktemp -d "${TMPDIR:-/tmp}/o290-base-XXXXXX")
+git archive 260dfda1988fcfa342b0ff178bab494389675663 | tar -x -C "$base"
+(cd "$base" && nix develop -c lake build perfBench perfWorkloads)
+(cd "$PWD" && nix develop -c lake build perfBench perfWorkloads)
+bash bench/results/owner-origin-paired-harness.sh perfbench wake-owner-lane cps 1 1000 1 4 \
+  "$base/.lake/build/bin/perfBench" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfBench" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+bash bench/results/owner-origin-paired-harness.sh perfbench wake-owner-lane cps 8 1000 1 4 \
+  "$base/.lake/build/bin/perfBench" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfBench" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+bash bench/results/owner-origin-paired-harness.sh workload pinned-serve cps 1 1000 1 4 \
+  "$base/.lake/build/bin/perfWorkloads" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfWorkloads" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+bash bench/results/owner-origin-paired-harness.sh workload pinned-serve cps 8 1000 1 4 \
+  "$base/.lake/build/bin/perfWorkloads" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfWorkloads" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+```
+
+The build lines and the four harness invocations ran each inside
+`flock /tmp/maren-heavy-build.lock` (one lock shell for the build series, one
+for the measurement series). The exact per-invocation driver command lines with
+absolute paths and the raw records are in
+`bench/results/owner-origin-paired-d86e73c.txt`; provenance, binary hashes and
+the full command record are in
+`bench/results/campaign-owner-origin-d86e73c.md`.
+
+**Observed paired results (ns/op, measured on head
+`d86e73c83fd9153522dad633547e1491fe1edb1c` against base
+`260dfda1988fcfa342b0ff178bab494389675663`, 2026-12-21 UTC):**
+
+| scenario | n | arm | cycle 1 | cycle 2 | cycle 3 | cycle 4 | range (ns/op) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| `wake-owner-lane` | 1 | base `260dfda` | 21,064 | 39,980 | 40,597 | 26,941 | 21,064–40,597 |
+| `wake-owner-lane` | 1 | head `d86e73c` | 29,873 | 36,483 | 22,015 | 22,502 | 22,015–36,483 |
+| `wake-owner-lane` | 8 | base `260dfda` | 46,942 | 56,833 | 37,706 | 64,071 | 37,706–64,071 |
+| `wake-owner-lane` | 8 | head `d86e73c` | 42,698 | 44,503 | 43,217 | 57,166 | 42,698–57,166 |
+| `pinned-serve` | 1 | base `260dfda` | 47,205 | 45,215 | 48,219 | 45,143 | 45,143–48,219 |
+| `pinned-serve` | 1 | head `d86e73c` | 39,813 | 39,784 | 43,017 | 45,014 | 39,784–45,014 |
+| `pinned-serve` | 8 | base `260dfda` | 86,090 | 86,909 | 91,631 | 105,463 | 86,090–105,463 |
+| `pinned-serve` | 8 | head `d86e73c` | 42,218 | 42,434 | 42,128 | 44,833 | 42,128–44,833 |
+
+**Decision.** Keep the owner-origin settlement, owner-lane fast-path,
+targeted-wake and TLS provenance change for the `pinned-serve` rows: head
+`nsPerOp` (measured on `d86e73c83fd9153522dad633547e1491fe1edb1c`) was lower
+than base `260dfda1988fcfa342b0ff178bab494389675663` in all four paired cycles
+at n=1 (`39,784–45,014` vs `45,143–48,219` ns/op) and n=8 (`42,128–44,833` vs
+`86,090–105,463` ns/op). The `wake-owner-lane` rows are **inconclusive**: at n=1
+head was lower in cycles 2–4 and higher in cycle 1; at n=8 head was lower in
+cycles 1, 2 and 4 and higher in cycle 3, and the ranges overlap at both levels.
+No timing threshold, throughput ratio or cross-run comparison is asserted.
+
+**Limits.** These are paired same-session observations only (32 invocations in
+one 00:04:10Z–00:04:19Z window under one host lock); no cross-run ratio is
+computed and no throughput or speedup claim is made. Host `guanyin` was shared
+with other jobs active, no CPU pinning was applied, and the pre-existing
+intermittent ~100 ms poll-timeout outliers can occur in paired scenarios on this
+host (see §19.5). `pinned-serve` has a known intermittent setup failure
+(`Io.Listener.abortAccept: the listener's accept side was not stopped (native
+status 0)`, exit 2) recorded in `bench/results/campaign-88d4b13.md`; it did not
+occur here, no retry was used, and a bounded retry budget of 1 is recorded in
+the raw file headers. Both scenarios are end-to-end (`wake-owner-lane` is a
+Channel owner-lane wake path; `pinned-serve` is loopback serving with two
+connections and one refused probe) and do not isolate per-instruction
+attribution of TLS lane provenance versus owner settlement commits versus
+targeted lane wakes. Four cycles per pair are a short sample.
+
+Exact raw record names: `bench/results/owner-origin-paired-d86e73c.txt`,
+`bench/results/campaign-owner-origin-d86e73c.md`,
+`bench/results/owner-origin-paired-harness.sh`.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method
@@ -6330,3 +6915,387 @@ each output directory (the workers-1 control on both sides, since each async MEA
 command overwrites `async-<side>.cg` in its `--out` directory); `records.txt` holds the
 parsed records for every shape, including the 8×125 and primary shapes. All scratch files
 remain outside the repository.
+
+______________________________________________________________________
+
+## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)
+
+Measured on 2026-12-21 on commit `0a295a9c66317cc1e21aa9dcf69091522dad7075` (`0a295a9`), on a shared
+Linux host: kernel `6.18.68`, CPU platform `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 online logical
+CPUs, observed process CPU list `0-31` (no CPU pinning by the harness), load averages recorded in
+the records spanning one-minute `5.04–5.05`, five-minute `3.60–3.62` and fifteen-minute `3.53–3.54`.
+All 48 `BENCH-RECORD` lines validated, repeat count 3, every invocation exited 0 with empty stderr;
+the observed series wall time was 36.30 s.
+
+### 21.1 Exact command, raw records and sidecar
+
+The single series ran under one global heavy-build lock; the harness itself does not acquire a lock:
+
+```bash
+flock /tmp/maren-heavy-build.lock bash -c 'cd <repo> && nix develop -c bash bench/async-primitives.sh --scenario all --repeat 3 --commit 0a295a9c66317cc1e21aa9dcf69091522dad7075 --out bench/results/async-primitives-0a295a9c66317cc1e21aa9dcf69091522dad7075.txt'
+```
+
+- Raw records: [`bench/results/async-primitives-0a295a9c66317cc1e21aa9dcf69091522dad7075.txt`](../bench/results/async-primitives-0a295a9c66317cc1e21aa9dcf69091522dad7075.txt) — 48 validated `bench|protocol=1|...` lines, `repeat=1..3`, `commit=0a295a9c66317cc1e21aa9dcf69091522dad7075`.
+- Metadata sidecar: [`bench/results/campaign-0a295a9c66317cc1e21aa9dcf69091522dad7075.md`](../bench/results/campaign-0a295a9c66317cc1e21aa9dcf69091522dad7075.md).
+
+The harness `bench/async-primitives.sh` compiles two standalone public-API drivers in a temporary
+directory. `ExistingBench` (`bench/async-primitives/ExistingBench.lean`) is the same source compiled
+against the base archive at `260dfda1988fcfa342b0ff178bab494389675663` and the candidate tree; within
+each scenario, for repeat `r = 1..3`, the base and candidate drivers run in base-then-candidate order
+on odd repeats and candidate-then-base order on even repeats. `NewPrimitivesBench`
+(`bench/async-primitives/NewPrimitivesBench.lean`) is candidate-only; its arms run in listed order on
+odd repeats and reversed order on even repeats, and each record carries the optional `arm=<token>`
+field after `loadAfter`. Each raw line is one invocation sample, so no ratio is taken across different
+repeats or invocations; the same-repeat cand/base (or arm/arm) ratios in the table pair only that
+repeat's two records, and the decision reads medians and ranges across the three repeats.
+
+### 21.2 Paired arms
+
+All values are `nsPerOp`, in repeat order 1–3 (ranges are min–max, medians across the three repeats).
+
+| Arm (N) | Base or arm A | Candidate or arm B | Same-repeat ratio | Decision |
+| --- | --- | --- | --- | --- |
+| `drain-settle` (N=4096) | base `19001 / 18817 / 18883` (range 18817–19001, median 18883) | candidate `6655 / 5670 / 5692` (range 5670–6655, median 5692) | cand/base `0.3502 / 0.3013 / 0.3014` | **Keep** `Std.HashMap` ticket storage: ~3.3× lower median (18883 → 5692 ns/op); expected O(1) settle against the base list scan. No timing assertion in contracts. |
+| `blocking-submit` (N=4096) | base `31019 / 31192 / 31571` (range 31019–31571, median 31192) | candidate `339 / 301 / 271` (range 271–339, median 301) | cand/base `0.0109 / 0.0096 / 0.0086` | **Keep** `Deque` queue: ~100× lower submit span (31192 → 301 ns/op); amortised pop with write-side reversal remains the stated limit. |
+| `wait-finished` / `run-carriers` (N=50, ns/run) | base `1451547 / 1441213 / 1474904` (range 1441213–1474904, median 1451547) | candidate `600277 / 639080 / 666681` (range 600277–666681, median 639080) | cand/base `0.4135 / 0.4434 / 0.4520` | **Keep** condition-variable waits (`waitFinished`, carrier wait and drain waits). Executor objects, gates and off-thread wakers are pre-created outside the timed span; the timed `runCarriers` calls still include per-run carrier startup/stop/join and the wait path, and the residual 1 ms native-drive cadence remains only in `Io.CarrierLoop.beginStopAndDrainRehomeDeliveries`. |
+| `take-empty` (N=500000) | base `344 / 346 / 344` (range 344–346, median 344) | candidate `254 / 253 / 249` (range 249–254, median 253) | cand/base `0.7384 / 0.7312 / 0.7238` | **Keep** the allocation trim; `take-empty` is a noisy microbenchmark with a host-noise limit, and no separate claim is made from it. |
+| `slot-lifecycle` (N=100000) | `slot` arm `387 / 389 / 392` (range 387–392, median 389) | `join` arm `414 / 418 / 411` (range 411–418, median 414) | slot/join median ≈ `0.94` (~6% lower `slot` arm) | **Keep** the reusable `Task.Slot` primitive; no claim beyond lower allocation than `Join`. |
+| `inline-spawn` (N=10000) | `inline` arm `336 / 299 / 279` (range 279–336, median 299) | `spawn-await` arm `3472 / 3217 / 3176` (range 3176–3472, median 3217) | median ≈ `10.8×` lower for `inline` | **Keep** `startInline`/`startInlineWithCancel`; limits: the synchronous path allocates the internal state cell, `startInline` allocates a fresh token, the deferred path uses the standard `Join`/handle, and the custom-`Task.Async` callback contract applies. |
+| `blocking-direct` (N=1000) | `direct` arm `10621 / 8141 / 10850` (range 8141–10850, median 10621) | `spawn` arm `12622 / 19846 / 11554` (range 11554–19846, median 12622) | median ≈ `1.19×`, noisy | **Keep** the direct API for its no-`Promise`/no-`Task`/no-`Join`/no-stop/no-`Hooks` path; no hard speed claim. |
+| `stream-mailbox` (N=20000) | `mailbox` arm `1351 / 1263 / 1259` (range 1259–1351, median 1263) | `mpsc` arm `379 / 419 / 403` (range 379–419, median 403) | mailbox/mpsc median ≈ `3.1×` raw `Mpsc` lower-bound baseline | **Keep** the bounded primitive for avoiding a per-job `Channel`+`Task` with owner wake/batch/tickets; per-submit `Slot`+ticket allocation remains, and no throughput win over raw `Mpsc` is claimed. |
+
+### 21.3 Decisions, omissions and limits
+
+- This campaign and the new primitives make **no general scheduler/progress proof claim** and
+  **no integrated serve-route claim**. The records are synthetic, use no live clock, and measure
+  the bounded arms above; they do not prove fairness, progress, or a serving-route speedup.
+- **AwaitSlot throughput is omitted**: AP2 and AP3 cover the await slot's lifecycle, owner-lane
+  behavior and cancellation; there is no throughput claim for `AwaitSlot`.
+- The base/candidate comparison is same-commit interleaved across repeats 1–3 (order alternated);
+  the candidate-only arms alternate arm order across repeats 1–3. Each record is one invocation
+  sample; no cross-invocation ratio is taken.
+- **Limits of the campaign:** the harness does not pin CPUs (`pinning=0-31` is the process CPU list
+  reported from `/proc/self/status`); the host was shared with load around 5; `take-empty` is a
+  noisy allocation/poll microbenchmark carrying the host-noise limit; `blocking-direct` is noisy
+  and carries no hard speed claim; `stream-mailbox`'s `mpsc` arm is the raw ring's honest
+  lower-bound baseline; for `wait-finished`, executor objects, gates and off-thread wakers are
+  pre-created outside the timed span, while the timed `runCarriers` calls still include per-run
+  carrier startup/stop/join and the wait path; and the residual 1 ms native-drive cadence remains
+  only in `Io.CarrierLoop.beginStopAndDrainRehomeDeliveries`.
+- **Wait and concurrency limits:** stopping-drain driver waits in `blockOnWith`/`blockOnIo`/
+  `blockOnCarrierLoop`/`blockOnPinnedCarrierLoop` use bounded native idle-wait polling via the
+  existing `Io.driveOnce`/`CarrierLoop.driveOnce` optional `idleWaitMs := some 5` (a 5 ms cap);
+  `Executor.drainAfterStop` remains the owner-poll condvar exception; the residual 1 ms native-drive
+  cadence remains only in `Io.CarrierLoop.beginStopAndDrainRehomeDeliveries`. `AwaitSlot` cleanup is
+  generation-scoped, and the StreamMailbox `accepted-vs-cancel` concurrent interleaving remains a
+  public-API race not deterministically forced by AP8 (AP8 covers deterministic settlement only:
+  queued/in-flight cancellation, parked pre-admission cancellation and completion/cancel orders).
+- **Evaluated/rejected/deferred:** reusing `Task.Cancel` or mutating `Task.Ctx` across awaits is
+  rejected as unsafe; `PinnedConn` integration of `AwaitSlot` is rejected/deferred (the `OwnerStop`
+  stop-hook list append and fresh `Ctx`/`Cancel` semantics remain); owner-lane event batching is
+  evaluated and deferred (existing event batching is unchanged); cross-call TLS `gettid` caching is
+  deferred (TLS lane binding is not changed); existing `spawnShared`, `Async.spawn`,
+  `spawnBlockingE`, `ParkedLane.Home` and `Task.Sync.Channel` are unchanged; the new primitives are
+  not wired into routes. No new `docs/decisions.md` Dxx entry is added (D40 remains last).
+- **Re-measurement trigger:** re-run `bench/async-primitives.sh` under the global lock when any
+  changed wait path, `Drain`/`BlockingPool` storage, `Task.Slot`/`AwaitSlot`/`InlineStart`/
+  `StreamMailbox`, or the harness changes; corrections are recorded as withdrawn with the
+  superseding commit and reason.
+
+## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)
+
+This section records the parked/pending wake handshake, event-ready loop iteration and
+write-request allocation measurements on head
+`02b4c9c008740127b728c2d9f0e96c7bd8543707` (`02b4c9c`) against base
+`0ced2e6e601d4b009b0e5b911046fd41a4766158` (`0ced2e6`), taken on 2026-12-21 (UTC) on the
+shared workstation `guanyin` (kernel `6.18.68`, AMD Ryzen 9 7950X3D 16-Core Processor, 32
+online logical CPUs, `pinning=none`). The raw record is
+`bench/results/wake-handshake-02b4c9c.txt` (45,497 bytes, 195 lines, SHA-256
+`5c4a298187e45b866da1859cf1528ec594ba1fc37b87fbb383218b58aa9694c5`); the sidecar is
+`bench/results/campaign-wake-handshake-02b4c9c.md`; the harness and C instrument are
+`bench/wake-handshake.sh` and `bench/wake-handshake.c`. Sections §1–§17, §18, §19 (including
+§19.5), §20, L293, O290, A255 and §21 are unchanged: no earlier number is withdrawn, each
+remains the record of its own revisions, and §22 does not retroactively compare against them.
+
+### 22.1 Provenance, commands and method
+
+- **Commits:** base `0ced2e6e601d4b009b0e5b911046fd41a4766158`; measured head
+  `02b4c9c008740127b728c2d9f0e96c7bd8543707`. The header is stamped
+  `2026-12-21T02:03:31Z`, c-wake `2026-12-21T02:03:35Z`, and echo arms run from
+  `2026-12-21T02:06:29Z` to `2026-12-21T02:10:27Z`.
+- **Host:** `guanyin`, kernel `6.18.68`, `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 online
+  logical CPUs, `pinning=none` (shared host).
+- **Toolchain:** Lean 4.35.0 (`x86_64-unknown-linux-gnu`, commit
+  `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Release); Lake 5.0.0-src+eb6cafb; gcc (GCC)
+  16.2.0; rustc 1.103.0-nightly (`1e69bab43`, 2026-12-19); pkg-config `libuv=absent` (the
+  driver links `-luv` through `leanc`).
+- **Clean archive builds:** both trees came from `git archive` outside the repository with
+  no `.lake` before building (`preBuildLakeAbsent=1`); `lake build netuv defuncEcho` exited
+  `0` on both (`baseBuildRc=0`, `headBuildRc=0`); the client came from
+  `rustc -O bench/echo-client.rs`; the C driver was compiled with
+  `cc -O2 -pthread -I<lean-prefix>/include -c bench/wake-handshake.c` and linked per arm
+  with `leanc -O2 -pthread <object> <arm>/.lake/build/lib/libnetuv.a -luv <wrap-flags>`.
+  Link wrappers were pass-through for `uv_async_init`, `uv_async_send`, `uv_run`,
+  `uv_loop_init`, `uv_timer_init`, `uv_timer_start`, `uv_timer_stop`, `uv_close`,
+  `uv_listen`, `uv_accept`, `malloc`, `realloc`, `calloc`, `memcpy`, `__memcpy_chk`
+  (recorded as `memcpy`), `uv_try_write` and `uv_write`.
+- **Source hashes:** base `c/netuv.c`
+  `c457092047a6d5ac32bae95dd876ba8651ea33056445c92d82ee8b4c3dc54a38`, head `c/netuv.c`
+  `cfb8dc2b600eb9d251acde78723909c5b7a895cf00f53c27f5bdb2753fae2535`; base
+  `LeanIn/Runtime/Io.lean`
+  `96a62543dc96464425fe9dc607f6d249058e9fe34b268b33b026b988dc973515`, head
+  `LeanIn/Runtime/Io.lean`
+  `1926b84855ecf2e8743dad18222dc2abb1f48eb65ec9c9a91b32e7b486ffd807`; harness
+  `8eecbc506e8fdfa8c3a9fdb87c6d8c8b8bf3e5e7e3a9025a2e30500a46fda0a9`; driver instrument
+  `b4c4e92ac5cb7b7aad2dd95024f9a432b3c47b236b97e6e82b1d44045554b868`; echo client
+  `35d2ccab3641976d118a780a939d8c93cc6ecf54a0da0321e235f1e957e2d118`.
+
+One outer lock and one development shell ran the build and measurement series (all binaries,
+logs and archives in external scratch; the only repository file the series wrote is
+`bench/results/wake-handshake-02b4c9c.txt`, created by the outer stdout redirect in the command
+block below). `header` takes its base and head commits as arguments; the harness reads
+`WAKE_BASE_COMMIT` and `WAKE_HEAD_COMMIT` for the `c-wake` and `echo` commit fields when set
+(otherwise falling back to `HEAD` and `HEAD~4`), and reads `WAKE_PREBUILD_NO_LAKE`, `WAKE_BASE_BUILD_RC` and
+`WAKE_HEAD_BUILD_RC` for the `header|build|...` provenance fields (otherwise `unset`). The block
+exports all five inputs: the measured full SHAs, and the recorded build provenance
+(`preBuildLakeAbsent=1`, `baseBuildRc=0`, `headBuildRc=0`), whose values are established by the
+separate `.lake` absence checks and the `set -e` clean builds that precede `header`. Run the block
+from the repository root; replace `<lock>` with the shared build-lock path and `<scratch>` with an
+empty external scratch directory:
+
+```text
+flock -x <lock> nix develop -c bash -c '
+set -euo pipefail
+scratch=<scratch>
+repo_root="$(pwd)"
+export WAKE_BASE_COMMIT=0ced2e6e601d4b009b0e5b911046fd41a4766158
+export WAKE_HEAD_COMMIT=02b4c9c008740127b728c2d9f0e96c7bd8543707
+mkdir -p "$scratch/base-src" "$scratch/head-src"
+git -C "$repo_root" archive 0ced2e6e601d4b009b0e5b911046fd41a4766158 | tar -x -C "$scratch/base-src"
+git -C "$repo_root" archive 02b4c9c008740127b728c2d9f0e96c7bd8543707 | tar -x -C "$scratch/head-src"
+[ ! -d "$scratch/base-src/.lake" ]
+[ ! -d "$scratch/head-src/.lake" ]
+export WAKE_PREBUILD_NO_LAKE=1
+(cd "$scratch/base-src" && lake build netuv defuncEcho) > "$scratch/base-build.log" 2>&1
+export WAKE_BASE_BUILD_RC=0
+(cd "$scratch/head-src" && lake build netuv defuncEcho) > "$scratch/head-build.log" 2>&1
+export WAKE_HEAD_BUILD_RC=0
+rustc -O "$repo_root/bench/echo-client.rs" -o "$scratch/echo-client"
+lean_prefix="$(lean --print-prefix)"
+cc -O2 -pthread -I"$lean_prefix/include" -c "$repo_root/bench/wake-handshake.c" -o "$scratch/wake-handshake.o"
+wrap_flags="-Wl,--wrap=uv_async_init -Wl,--wrap=uv_async_send -Wl,--wrap=uv_run -Wl,--wrap=uv_loop_init -Wl,--wrap=uv_timer_init -Wl,--wrap=uv_timer_start -Wl,--wrap=uv_timer_stop -Wl,--wrap=uv_close -Wl,--wrap=uv_listen -Wl,--wrap=uv_accept -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=calloc -Wl,--wrap=memcpy -Wl,--wrap=__memcpy_chk -Wl,--wrap=uv_try_write -Wl,--wrap=uv_write"
+leanc -O2 -pthread -o "$scratch/base-wakebench" "$scratch/wake-handshake.o" "$scratch/base-src/.lake/build/lib/libnetuv.a" -luv $wrap_flags
+leanc -O2 -pthread -o "$scratch/head-wakebench" "$scratch/wake-handshake.o" "$scratch/head-src/.lake/build/lib/libnetuv.a" -luv $wrap_flags
+{
+  bash "$repo_root/bench/wake-handshake.sh" header 0ced2e6e601d4b009b0e5b911046fd41a4766158 02b4c9c008740127b728c2d9f0e96c7bd8543707
+  bash "$repo_root/bench/wake-handshake.sh" c-wake "$scratch/base-wakebench" "$scratch/head-wakebench" 100 6
+  bash "$repo_root/bench/wake-handshake.sh" counts "$scratch/base-wakebench" "$scratch/head-wakebench"
+  i=0
+  for w in 1 2 4 8; do for c in 1 8; do
+    bash "$repo_root/bench/wake-handshake.sh" echo "$w" "$c" 5000 6 "$((20100 + i * 20))" \
+      "$scratch/base-src/.lake/build/bin/defuncEcho" "$scratch/head-src/.lake/build/bin/defuncEcho" "$scratch/echo-client"
+    i=$((i + 1))
+  done; done
+} > "$repo_root/bench/results/wake-handshake-02b4c9c.txt" 2>"$scratch/measure.stderr"
+bash "$repo_root/tests/wake-handshake-write-contract.sh" WH7 >>"$scratch/wh7.log" 2>&1
+'
+```
+
+Shapes and limits:
+
+- **`c-wake`:** 100 iterations × 6 paired cycles, fresh process per arm, alternating
+  `base head` / `head base`; one owner and one accepted loopback connection on a bound
+  nonzero context; a 16-byte one-chunk `np_uv_ctx_writev_t` write applied in a setup
+  `np_uv_ctx_run_once_timeout(ctx, 0)` that consumes the base arm's async wake while
+  leaving `ev_n > 0`; the measured call is
+  `np_uv_ctx_run_once_timeout(ctx, 100)` with `CLOCK_MONOTONIC` sampling around that call
+  only; peer and events are drained after the measured call. `p50`/`p99` are nearest-rank
+  over 100 samples, `over50ms` counts samples strictly above 50 ms, and `headOverBaseMax`
+  is the same-cycle head/base max ratio. **Limit:** the measured call's own queue is empty;
+  the recorded event came from the setup `apply_submits`, so this shape isolates the
+  event-ready return rather than general echo latency.
+- **`counts`:** four deterministic scenarios, one fresh process per side, over the real
+  `np_uv_ctx_*` ABI and a real loopback listener/connection; link-wrapped observer counts,
+  no timing relation.
+- **`echo`:** workers `{1, 2, 4, 8}` × connections `{1, 8}` (8 shapes), 5000 rounds per
+  connection (client `rounds=40000` at `conns=8`, `5000` at `conns=1`), 1024-byte payload,
+  `async` mode, 6 cycles, fresh `<defuncEcho> <port> async --bind-host 127.0.0.1
+  --workers <W>` server per arm, alternating order, compiled client, readiness by TCP
+  connect probe plus 0.1 s settle outside timing, `/proc/loadavg` before and after every
+  arm, ports starting at `20100 + 20 * shape_index`.
+- **WH7:** `nix develop -c bash tests/wake-handshake-write-contract.sh WH7` over the
+  existing deterministic copy-cost fixture `tests/wake-handshake-write-contract.md`.
+
+### 22.2 Deterministic observer counts
+
+Both sides ran under load `2.43/2.98/3.03` before and after. These are deterministic
+single-run observer counts and the primary evidence.
+
+| observation | observed (base `0ced2e6`) | observed (head `02b4c9c`) | instrument |
+| --- | --- | --- | --- |
+| `owner-unparked-writev` targeted / other `uv_async_send` | 1 / 0 | 0 / 0 | link-wrapped `uv_async_send`; conn 8192, ticket 33025 |
+| `owner-unparked-writev` next `uv_run` ONCE / NOWAIT | 1 / 0 | 0 / 1 | link-wrapped `uv_run`; wheel timer start/stop 1/1 on both sides |
+| `owner-unparked-writev` delivery | 1 event kind 3, conn 8192, arg 0, ticket 33025; peer 16 B exact | same | event drain + raw peer fd |
+| `parked-foreign-writev` parked entry, targeted / other sends | entered 1, 1 / 0 | entered 1, 1 / 0 | `uv_run` entry checkpoint + link-wrapped `uv_async_send`; same-run positive control |
+| `parked-foreign-writev` delivery | 1 event kind 3, conn 12288, arg 0, ticket 33281; peer 16 B exact | same | event drain + raw peer fd |
+| `owner-unparked-wheel-wake` targeted / other `uv_async_send` | 1 / 0 | 0 / 0 | link-wrapped `uv_async_send`; raw `BaseIO Unit` result 1 on both sides |
+| `owner-unparked-wheel-wake` next `uv_run` ONCE / NOWAIT | 1 / 0 | 0 / 1 | link-wrapped `uv_run`; wheel timer start/stop 1/1 on both sides |
+| `writev-full-trywrite-alloc` `pre_try_alloc_count` / size | 1 / 224 B | 0 / 0 B | link-wrapped `malloc`/`realloc`/`calloc` before first `uv_try_write`; block allocation 40 B and two submission `memcpy` calls totalling 40 B on both sides |
+| `writev-full-trywrite-alloc` apply calls | `uv_try_write` 1 (len 40, ret 40), `uv_write` 0 | same | link-wrapped `uv_try_write`/`uv_write`; event kind 3, conn 20480, arg 0, ticket 33793 |
+| `writev-full-trywrite-alloc` peer bytes | 40 B exact | 40 B exact | raw peer fd; peer exact on both sides |
+
+Limits of these counts: each side runs once; only link-wrapped symbol calls are counted
+(compiler-inlined copies and kernel/memory-bandwidth cost are outside the instrument); the
+`__memcpy_chk` wrapper is recorded as `memcpy`; no timing relation or threshold is asserted.
+**Decision:** keep; these deterministic counts are the primary evidence.
+
+### 22.3 Paired queued-apply latency
+
+Per-cycle values in nanoseconds (same-session pairs; cycles 1, 3, 5 order `base-head`,
+cycles 2, 4, 6 order `head-base`). Host load across the 12 arms was
+`1.33–2.47 / 2.67–3.13 / 2.92–3.08` (1/5/15-minute averages).
+
+| cycle | base `0ced2e6` p50 / p99 / max / min / over50ms | head `02b4c9c` p50 / p99 / max / min / over50ms | `headOverBaseMax` |
+| ---: | --- | --- | ---: |
+| 1 | 100111598 / 100119883 / 100122208 / 100074998 / 100 | 421 / 711 / 772 / 400 / 0 | 0.0000 |
+| 2 | 100114022 / 100118622 / 100119213 / 100033981 / 100 | 431 / 652 / 851 / 411 / 0 | 0.0000 |
+| 3 | 100114393 / 100120305 / 100120916 / 100082693 / 100 | 441 / 602 / 821 / 411 / 0 | 0.0000 |
+| 4 | 100114073 / 100121947 / 100122899 / 100019182 / 100 | 471 / 621 / 721 / 410 / 0 | 0.0000 |
+| 5 | 100116047 / 100127308 / 100134451 / 100024552 / 100 | 440 / 511 / 641 / 420 / 0 | 0.0000 |
+| 6 | 100114745 / 100119333 / 100124632 / 100023210 / 100 | 431 / 481 / 672 / 420 / 0 | 0.0000 |
+
+Six-cycle observed ranges (base `0ced2e6` / head `02b4c9c`): p50
+`100111598–100116047` / `421–471`; p99 `100118622–100127308` / `481–711`; max
+`100119213–100134451` / `641–851`; min `100019182–100082693` / `400–420`; samples over
+50 ms total `600` / `0`. These are paired observed readings, not a threshold or a general
+latency guarantee; the shape isolates the event-ready return with the measured call's own
+queue empty and the recorded event produced by the setup apply, as stated in 22.1.
+**Decision:** keep the event-ready return, with the deterministic counts as primary evidence;
+the paired readings claim no threshold and no guaranteed speedup.
+
+### 22.4 Paired echo throughput
+
+Six paired fresh-server cycles per shape; `headOverBase` is same-cycle head/base rps in
+cycle order 1–6; median of six is the average of the third and fourth sorted values. Load
+per shape is 1/5/15-minute averages; overall echo load across all 96 arms was
+`2.15–3.88 / 2.89–3.19 / 2.99–3.09`.
+
+| shape | `headOverBase` per cycle (base `0ced2e6` → head `02b4c9c`) | base `0ced2e6` rps median (range) | head `02b4c9c` rps median (range) | load 1/5/15m |
+| --- | --- | --- | --- | --- |
+| `w1-c1` | 1.1081, 1.0919, 1.1388, 1.0699, 1.2298, 1.1395 | 67937.2 (64346.3–69476.1) | 75959.8 (71947.5–79133.3) | 2.36–2.47 / 2.95–2.98 / 3.01–3.03 |
+| `w1-c8` | 1.0178, 0.8834, 1.0598, 1.0583, 0.7642, 1.0601 | 158512.5 (156386.6–162527.4) | 163226.5 (121110.8–172005.7) | 2.25–2.36 / 2.92–2.95 / 3.00–3.01 |
+| `w2-c1` | 1.0133, 1.1632, 0.9769, 2.6233, 0.9503, 2.5817 | 54400.7 (27280.4–70672.3) | 67653.6 (49660.2–74765.4) | 2.15 / 2.89 / 2.99 |
+| `w2-c8` | 0.5118, 0.8738, 1.1063, 1.1224, 0.9502, 0.8031 | 113767.6 (83148.8–123367.6) | 95955.5 (59586.5–117218.2) | 2.26–2.46 / 2.89–2.94 / 2.99–3.01 |
+| `w4-c1` | 1.2795, 1.0788, 0.7993, 2.7142, 1.0100, 1.1184 | 57582.4 (26220.9–64206.0) | 64584.9 (50545.0–71168.2) | 3.56 / 3.15 / 3.08 |
+| `w4-c8` | 1.0081, 1.0085, 1.0178, 0.8698, 1.2447, 1.0391 | 93170.1 (75664.4–99507.6) | 96470.8 (78621.5–100357.1) | 2.67–2.97 / 3.01–3.08 / 3.04–3.06 |
+| `w8-c1` | 1.1242, 1.4678, 1.1894, 1.0681, 1.0485, 2.5125 | 59399.2 (28060.4–64539.1) | 68853.6 (66094.2–70501.6) | 3.41–3.78 / 3.08–3.16 / 3.05–3.08 |
+| `w8-c8` | 0.7003, 1.1068, 1.0547, 0.9774, 1.1601, 0.7586 | 72706.4 (64881.4–83456.6) | 72414.4 (50699.0–80809.5) | 3.57–3.88 / 3.14–3.19 / 3.07–3.09 |
+
+**Decision:** ratios cross 1 for six of the eight shapes; `w1-c1` (`1.0699–1.2298`) and
+`w8-c1` (`1.0485–2.5125`) stay above 1 in all six cycles, while the matrix contains low
+outliers (`0.5118` `w2-c8` cycle 1, `0.7003` `w8-c8` cycle 1) and high outliers (`2.7142`
+`w4-c1` cycle 4, `2.6233` `w2-c1` cycle 4, `2.5817` `w2-c1` cycle 6). On a shared, loaded
+host the paired throughput is **inconclusive; no throughput claim** and no timing threshold
+is asserted.
+
+### 22.5 Why the parked/pending handshake and event-ready return avoid the §19.5 failure
+
+§19.5 records an intermediate experiment that skipped owner-thread `uv_async_send` while
+the loop still entered `UV_RUN_ONCE` with queued work: a recorded event had no wake and
+the poll waited out the 100 ms wheel cap, producing an echo regression (~333 ms workers 1
+/ ~132 ms workers 2), and that experiment was reverted completely. This design closes both
+halves of that failure under one lock:
+
+- The loop thread decides whether to park under `sub_lock`, rechecking stopping, pending
+  submissions, recorded events (`events_ready`) and the pending-wake bit there
+  (`c/netuv.c:1120-1126`, `c/netuv.c:6270-6348`). An unparked loop records `wake_pending`
+  and sends no async wake; a parked loop receives `uv_async_send` from the submitter or
+  waker under the same lock (`sub_wake_locked`, `c/netuv.c:1182-1186`). A queued
+  submission or explicit wake can therefore never fall between "checked pending" and
+  "entered the blocking poll".
+- `np_uv_ctx_run_once_timeout` applies submissions and drains resolve cancels; a requested
+  stop closes and drains with nonblocking `UV_RUN_NOWAIT` iterations, and queued submissions
+  (`sub_pending`) run nonblocking `UV_RUN_NOWAIT` iterations until applied. After the
+  `sub_lock` recheck, only `events_ready` or `wake_pending` take
+  `poll_with_wheel(..., UV_RUN_NOWAIT)` with the wheel timer armed and stopped when
+  `timeout_ms > 0`; it enters `UV_RUN_ONCE` only with nothing pending
+  (`c/netuv.c:6270-6348`).
+- Async-handle close and every send share `sub_lock`, with liveness checked under that
+  lock, so no send targets a closed handle or a freed loop.
+- Base `0ced2e6:c/netuv.c:6207-6244` had no `events_ready` check and entered `UV_RUN_ONCE`
+  unconditionally; base `push_submit`
+  (`0ced2e6:c/netuv.c:3942-3982`) and `np_uv_ctx_writev_t`
+  (`0ced2e6:c/netuv.c:6443-6498`) always called `uv_async_send`. The paired wake/mode
+  counts in 22.2 show the new parked-only send (owner unparked: 1 → 0) and the event-ready
+  mode (ONCE/NOWAIT: 1/0 → 0/1), and the paired queued-apply readings in 22.3 show the
+  observed consequence under the 100 ms cap.
+- The Lean side keeps the owner-loop elision aligned with that handshake:
+  `Conn.deliverOn` calls `ConnImpl.wakeForeignOwnerLoop`, which skips `npUvCtxWheelWake`
+  when the current thread is the owning loop's own thread (`ci.acceptedLoop`) and still
+  wakes on other threads for foreign/off-owner delivery
+  (`LeanIn/Runtime/Io.lean:1651-1654`), and `wakeCarrierLoops` snapshots handles
+  under the registry lock and releases it before per-loop native wakes
+  (`LeanIn/Runtime/Io.lean:3163-3169`).
+
+§19.5 stays historical as the record of its own revisions; no number there is withdrawn
+and §22 does not retroactively compare against it.
+
+### 22.6 Borrowed-write copy cost (WH7)
+
+`tests/wake-handshake-write-contract.sh WH7` is the deterministic copy-cost instrument
+(pass-through link-wrapped `malloc`, `realloc`, `calloc`, `memcpy`, `__memcpy_chk`
+recorded as `memcpy`, `uv_try_write`, `uv_write`, `uv_run` over the real shim
+`np_uv_ctx_writev_t` ABI and a real loopback connection). Command:
+`nix develop -c bash tests/wake-handshake-write-contract.sh WH7`.
+
+| shape | observed deterministic counts (measured on head `02b4c9c`; same shape assertions passed at base `0ced2e6`) |
+| --- | --- |
+| A: chunks `[17, 23, 0, 4000]` (3 non-empty, total 4040 B) | 1 copied-block allocation 4040 B; 3 submission `memcpy` calls totalling 4040 B at offsets `0:17`, `17:23`, `40:4000`; 0 apply-window block-overlapping `memcpy`; 1 `uv_try_write` with buffer base = block, length 4040, full return 4040; 0 `uv_write`; event kind 3 arg 0 ticket; exact 4040 peer bytes after caller mutation (`mutated=1`) |
+| B: chunks `[0, 0]` (total 0 B) | no copied block, no `memcpy`, no `uv_try_write`/`uv_write`, 0 peer bytes |
+| C: chunks `[524288, 524288]` (total 1048576 B, small accepted socket send buffer / peer receive buffer, no peer read during apply) | 1 copied-block allocation 1048576 B; 2 submission `memcpy` calls totalling 1048576 B at `0:524288`, `524288:524288`; 0 block-overlapping apply `memcpy`; 1 partial `uv_try_write` with `0 < try_ret < 1048576`; 1 `uv_write` from `block + try_ret` of length `1048576 - try_ret`; exact 1048576 peer bytes (`peer_exact=1`) |
+
+The fixture records `decision=keep-copy-reject-borrow` and `no_timing_threshold=1`.
+**Limits:** only wrapped symbol calls are counted (compiler-inlined copies and
+kernel/memory-bandwidth cost are outside the instrument); `__memcpy_chk` is recorded as
+`memcpy`; Shape C's partial return magnitude depends on kernel socket buffers, though its
+counts and remainder offset/length relation are exact; no timing threshold and no
+try-write allocation-count relation are asserted in WH7. **Decision:** keep the current
+one-block copy per non-empty vectored write and reject borrowing, conditional on the
+current absence of a GC-visible pinned/native buffer ownership facility with a
+callback-time release path. `np_uv_ctx_writev_t` copies all chunks into one contiguous
+block at submission so the caller's chunk array and payloads may go away or be overwritten
+immediately; borrowing would hold Lean storage across an asynchronous libuv completion
+against a shim whose callbacks never enter Lean, which needs a marking-root/pinning and
+deferred-release protocol. Reopen the evaluation only if such a facility is introduced.
+The raw record contains no WH7 lines (see 22.7); the committed WH7 record is
+`tests/wake-handshake-write-contract.md`.
+
+### 22.7 Decision, limits and raw-record index
+
+**Decision:** keep the five changes measured here — the parked/pending wake handshake with
+event-ready loop return; owner-thread/default-context `uv_async_send` elision; `Conn.deliverOn`
+owner-loop wheel-wake elision; `wakeCarrierLoops` registry lock release; and
+`uv_try_write`-before-malloc with borrowed writes kept as one-block copy — based on the
+deterministic contracts and observer counts as primary evidence and the paired observations
+with their stated noise limits. No timing threshold and no guaranteed speedup ratio is
+asserted.
+
+**Limits:** shared host `guanyin` with `pinning=none`, local loopback only, no external
+network and no external LLM; deterministic counts are single-run and observe wrapped
+symbols only; paired queued-apply latency isolates the event-ready return with an empty
+measured-call queue and a setup-recorded event, not general echo latency; paired echo
+ratios cross 1 and are inconclusive with no throughput claim and no cross-invocation ratio;
+WH7 copy counts observe wrapped symbol calls only and its partial-return magnitude depends
+on kernel socket buffers. The raw record `bench/results/wake-handshake-02b4c9c.txt` (195
+lines) contains header, cheader, `crun`, `ccycle`, `countsrun`, `whbench|counts`, `erun`
+and `ecycle` records and no WH7/borrowed-write summary lines; the WH7 re-verification
+output went to external scratch, and the committed WH7 record remains
+`tests/wake-handshake-write-contract.md`.
+
+**Raw-record index:** `bench/results/wake-handshake-02b4c9c.txt` (raw; SHA-256
+`5c4a298187e45b866da1859cf1528ec594ba1fc37b87fbb383218b58aa9694c5`),
+`bench/results/campaign-wake-handshake-02b4c9c.md` (sidecar),
+`bench/wake-handshake.sh` (harness), `bench/wake-handshake.c` (C instrument),
+`bench/echo-client.rs` (compiled client), and §22 above. External scratch (not committed):
+base/head archives, build logs, driver binaries, server logs, `measure.stderr` and
+`wh7.log`.

@@ -31,7 +31,9 @@ cd "$repo_root" || {
 
 readonly base_commit="f381966217d3c62fa86855e107cc12007a1401f6"
 readonly map_rel="tests/formal-impact-contract.md"
-readonly model_rel="LeanIn/Model/RuntimeContract.lean"
+readonly model_rel="leanin-core/LeanInCore/Model/RuntimeContract.lean"
+readonly proof_model_rel="leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean"
+readonly base_model_rel="LeanIn/Model/RuntimeContract.lean"
 readonly event_loop_model_rel="LeanIn/Model/EventLoopSeam.lean"
 
 scenario="${1:-}"
@@ -169,7 +171,9 @@ $mode ||= 'fi1';
 $disp_arg ||= '';
 $changed_list_arg ||= '';
 my $map_rel = "tests/formal-impact-contract.md";
-my $model_rel = "LeanIn/Model/RuntimeContract.lean";
+my $model_rel = "leanin-core/LeanInCore/Model/RuntimeContract.lean";
+my $proof_model_rel = "leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean";
+my $base_model_rel = "LeanIn/Model/RuntimeContract.lean";
 my $event_loop_model_rel = "LeanIn/Model/EventLoopSeam.lean";
 my @failures;
 my @facts;
@@ -286,7 +290,7 @@ sub heading_slugs {
 
 # --- C export extraction: guard-aware preprocessor over the six seam files -----------------------
 
-my @c_files = qw(c/netuv.c c/sync_core.c c/lane_handoff_common.c c/lane_handoff_spsc.c c/lane_handoff_mpsc.c c/pinned_cell.c);
+my @c_files = qw(c/netuv.c leanin-core/c/sync_core.c c/lane_handoff_common.c c/lane_handoff_spsc.c c/lane_handoff_mpsc.c c/pinned_cell.c);
 my %test_bench_macros = map { $_ => 1 } qw(NATIVE_SYNC_TEST PINNED_CELL_TEST PINNED_CELL_BENCH_ONLY);
 # Only the known target platform guard is modeled, with its explicit defined/value pair.
 # Other predefined platform/compiler macros stay unmodeled: they evaluate as undefined/0
@@ -779,6 +783,8 @@ sub strip_lean {
 my @fixed_lean_files = qw(
   LeanIn/Runtime/Io.lean
   LeanIn/Runtime/PinnedCell.lean
+  LeanIn/Runtime/OwnerLaneCell.lean
+  LeanIn/Sched/LaneProvenance.lean
   LeanIn/Runtime/AtomicUInt64.lean
   LeanIn/Runtime/VM.lean
   LeanIn/Runtime/LaneHandoff/Core.lean
@@ -787,24 +793,28 @@ my @fixed_lean_files = qw(
   LeanIn/Runtime/LaneHandoff/MpscControl.lean
   LeanIn/Task/Sync.lean
   LeanIn/Task/Basic.lean
+  leanin-core/LeanInCore/Native/SyncCore.lean
 );
 my %fixed_lean_set = map { $_ => 1 } @fixed_lean_files;
 
 sub extract_lean_externs {
   setup_fail("required directory is absent: LeanIn") unless -d "$root/LeanIn";
+  setup_fail("required directory is absent: leanin-core/LeanInCore") unless -d "$root/leanin-core/LeanInCore";
   for my $rel (@fixed_lean_files) {
     setup_fail("required Lean seam file is absent: $rel") unless -f "$root/$rel";
   }
   my @all_lean;
-  find({
-    no_chdir => 1,
-    wanted => sub {
-      return unless /\.lean$/;
-      my $rel = File::Spec->abs2rel($_, $root);
-      return if $rel =~ m{^LeanIn/(?:Test|Exe)/};
-      push @all_lean, $rel;
-    },
-  }, "$root/LeanIn");
+  for my $base ("$root/LeanIn", "$root/leanin-core/LeanInCore") {
+    find({
+      no_chdir => 1,
+      wanted => sub {
+        return unless /\.lean$/;
+        my $rel = File::Spec->abs2rel($_, $root);
+        return if $rel =~ m{(?:^|/)(?:Test|Exe)/};
+        push @all_lean, $rel;
+      },
+    }, $base);
+  }
   my %names;
   my %extern_files;
   for my $rel (sort @all_lean) {
@@ -868,6 +878,14 @@ while ($model =~ /^(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|part
   $declarations{$1} = 1;
 }
 setup_fail("model declaration parse produced no declarations: $model_rel") unless keys %declarations;
+
+my $proof_model = read_file_or_setup("$root/$proof_model_rel", $proof_model_rel);
+my $proof_model_declarations = 0;
+while ($proof_model =~ /^(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*(?:structure|inductive|def|theorem|abbrev|class|opaque|axiom|constant)\s+([A-Za-z_][A-Za-z0-9_.']*)/mg) {
+  $declarations{$1} = 1;
+  $proof_model_declarations++;
+}
+setup_fail("proof model declaration parse produced no declarations: $proof_model_rel") unless $proof_model_declarations;
 
 my $event_loop_model = read_file_or_setup("$root/$event_loop_model_rel", $event_loop_model_rel);
 my $event_loop_declarations = 0;
@@ -1124,7 +1142,7 @@ for my $name (sort keys %$c_names) {
   my $pinned_src = read_file_or_setup("$root/c/pinned_cell.c", "c/pinned_cell.c");
   fail("affirmative exclusion source control missing NP_CELL(is_destroyed)") unless $pinned_src =~ /NP_CELL\s*\(\s*is_destroyed\s*\)\s*\(/;
   fail("affirmative exclusion source control missing np_pinned_probe_") unless $pinned_src =~ /np_pinned_probe_/;
-  my $sync_src = read_file_or_setup("$root/c/sync_core.c", "c/sync_core.c");
+  my $sync_src = read_file_or_setup("$root/leanin-core/c/sync_core.c", "leanin-core/c/sync_core.c");
   fail("affirmative exclusion source control missing np_sync_test_") unless $sync_src =~ /np_sync_test_/;
 }
 for my $d (qw(ObjInv WakeInv IoSeamInv)) {
@@ -1407,11 +1425,18 @@ run_fi1() {
     "$repo_root" "$c_count" "$l_count" "$rows"
 
   local pristine="$tmp/fi1-tree"
-  mkdir -p "$pristine/c" "$pristine/LeanIn" "$pristine/tests" ||
+  mkdir -p "$pristine/c" "$pristine/LeanIn" "$pristine/tests" \
+    "$pristine/leanin-core/LeanInCore" "$pristine/leanin-core/c" \
+    "$pristine/leanin-core-proofs/LeanInCoreProofs/Model" ||
     setup_error "cannot create isolated copy tree"
   cp -R "$repo_root/c/." "$pristine/c/" || setup_error "cannot copy C seam files into isolated tree"
   cp -R "$repo_root/LeanIn/." "$pristine/LeanIn/" || setup_error "cannot copy Lean files into isolated tree"
   cp "$repo_root"/tests/*.md "$pristine/tests/" || setup_error "cannot copy behavior-contract pages into isolated tree"
+  cp -R "$repo_root/leanin-core/LeanInCore/." "$pristine/leanin-core/LeanInCore/" ||
+    setup_error "cannot copy leanin-core Lean seam files into isolated tree"
+  cp -R "$repo_root/leanin-core/c/." "$pristine/leanin-core/c/" ||
+    setup_error "cannot copy leanin-core C seam files into isolated tree"
+  cp "$repo_root/$proof_model_rel" "$pristine/$proof_model_rel" || setup_error "cannot copy concrete model into isolated tree"
 
   local case_dir case_work case_log case_rc
   run_negative() {
@@ -1477,7 +1502,7 @@ run_fi1() {
   # Acceptance control: a test-guarded export is recognized as non-production and accepted.
   case_dir="$tmp/fi1-case-test-guarded-export"
   cp -R "$pristine" "$case_dir" || setup_error "cannot copy isolated tree for test-guarded export control"
-  printf '\n#ifdef NATIVE_SYNC_TEST\nLEAN_EXPORT uint64_t np_f274_test_guarded_export(void) { return 0; }\n#endif\n' >>"$case_dir/c/sync_core.c"
+  printf '\n#ifdef NATIVE_SYNC_TEST\nLEAN_EXPORT uint64_t np_f274_test_guarded_export(void) { return 0; }\n#endif\n' >>"$case_dir/leanin-core/c/sync_core.c"
   case_work="$tmp/fi1-acc-test-guarded-export"
   case_log="$tmp/fi1-acc-test-guarded-export.log"
   run_detector fi1 "$case_dir" "$case_work" "$case_log" "" ""
@@ -1531,10 +1556,18 @@ write_disposition_file() {
 
 copy_isolated_tree() {
   local dest="$1"
-  mkdir -p "$dest/c" "$dest/LeanIn" "$dest/tests" || setup_error "cannot create isolated tree $dest"
+  mkdir -p "$dest/c" "$dest/LeanIn" "$dest/tests" \
+    "$dest/leanin-core/LeanInCore" "$dest/leanin-core/c" \
+    "$dest/leanin-core-proofs/LeanInCoreProofs/Model" ||
+    setup_error "cannot create isolated tree $dest"
   cp -R "$repo_root/c/." "$dest/c/" || setup_error "cannot copy C seam files into $dest"
   cp -R "$repo_root/LeanIn/." "$dest/LeanIn/" || setup_error "cannot copy Lean files into $dest"
   cp "$repo_root"/tests/*.md "$dest/tests/" || setup_error "cannot copy contract pages into $dest"
+  cp -R "$repo_root/leanin-core/LeanInCore/." "$dest/leanin-core/LeanInCore/" ||
+    setup_error "cannot copy leanin-core Lean seam files into $dest"
+  cp -R "$repo_root/leanin-core/c/." "$dest/leanin-core/c/" ||
+    setup_error "cannot copy leanin-core C seam files into $dest"
+  cp "$repo_root/$proof_model_rel" "$dest/$proof_model_rel" || setup_error "cannot copy concrete model into $dest"
 }
 
 run_dispose() {
@@ -1943,14 +1976,14 @@ run_base() {
     setup_error "base detector-validity control lacks tests/lower-layer-contract.md"
   [ -f "$root/tests/lower-layer-contract.sh" ] ||
     setup_error "base detector-validity control lacks tests/lower-layer-contract.sh"
-  [ -f "$root/$model_rel" ] || setup_error "base detector-validity control lacks $model_rel"
+  [ -f "$root/$base_model_rel" ] || setup_error "base detector-validity control lacks $base_model_rel"
   local lower_md lower_sh lower_model_mentions netuv_exports sync_externs obligations c1_heading
   lower_md="$(file_present "$root/tests/lower-layer-contract.md")"
   lower_sh="$(file_present "$root/tests/lower-layer-contract.sh")"
   lower_model_mentions="$({ grep -Ec 'ObligationId|obligationRegister' "$root/tests/lower-layer-contract.md" || true; } | tr -d ' ')"
   netuv_exports="$({ grep -c 'LEAN_EXPORT' "$root/c/netuv.c" || true; } | tr -d ' ')"
   sync_externs="$({ grep -c '@\[extern' "$root/LeanIn/Task/Sync.lean" || true; } | tr -d ' ')"
-  obligations="$(model_obligation_count "$root/$model_rel")"
+  obligations="$(model_obligation_count "$root/$base_model_rel")"
   c1_heading="$({ grep -c '^### C1 ' "$root/tests/lane-handoff-core-contract.md" || true; } | tr -d ' ')"
   [ "$lower_md" -eq 1 ] && [ "$lower_sh" -eq 1 ] || setup_error "file-presence control did not resolve base lower-layer fixture files"
   [ "$lower_model_mentions" -gt 0 ] || setup_error "obligation mention control did not resolve base lower-layer contract page"
@@ -1967,8 +2000,8 @@ run_base() {
   local obligation_register_matches primitive_table_header_matches
   native_sync_present="$(file_present "$root/tests/native-sync-contract.md")"
   lane_handoff_present="$(file_present "$root/tests/lane-handoff-core-contract.md")"
-  runtime_model_present="$(file_present "$root/$model_rel")"
-  obligation_register_matches="$({ grep -c 'obligationRegister' "$root/$model_rel" || true; } | tr -d ' ')"
+  runtime_model_present="$(file_present "$root/$base_model_rel")"
+  obligation_register_matches="$({ grep -c 'obligationRegister' "$root/$base_model_rel" || true; } | tr -d ' ')"
   primitive_table_header_matches="$(scoped_literal_count "$root" '| Primitive | C source |')"
   [ "$native_sync_present" -eq 1 ] && [ "$lane_handoff_present" -eq 1 ] && [ "$runtime_model_present" -eq 1 ] ||
     setup_error "equivalent-exposure check did not resolve base native contract pages and model"

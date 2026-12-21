@@ -128,22 +128,51 @@ require_tool() {
 require_tool nm
 require_tool readelf
 
-# production_extern_names — every non-benchmark extern_lib declared in the package lakefile.
-production_extern_names() {
+# root_extern_names — every non-benchmark extern_lib declared in the root package lakefile.
+root_extern_names() {
   sed -n 's/^[[:space:]]*extern_lib[[:space:]]\+\([A-Za-z0-9_]*\).*/\1/p' "$repo_root/lakefile.lean" |
     grep -v 'bench' || true
 }
 
-# build_loader — build the repository's shared library and production native archives under the build watchdog.
-build_loader() {
-  local log="$tmp/loader-build.log" names name
-  local -a targets=(LeanIn:shared)
-  names="$(production_extern_names)"
-  [ -n "$names" ] || setup_error "lakefile.lean declares no production extern_lib target"
+# core_extern_names — every extern_lib declared in the quoted leanin-core package lakefile.
+core_extern_names() {
+  sed -n 's/^[[:space:]]*extern_lib[[:space:]]\+\([A-Za-z0-9_]*\).*/\1/p' \
+    "$repo_root/leanin-core/lakefile.lean" || true
+}
+
+# production_extern_specs — one `name|repository-relative-archive-path` line per production extern_lib,
+# across the root and core packages. The core package's quoted name is checked before its extern_libs
+# are used: the sync_core archive belongs to `leanin-core`, not the root package.
+production_extern_specs() {
+  local name
+  [ -f "$repo_root/leanin-core/lakefile.lean" ] ||
+    setup_error "leanin-core/lakefile.lean is absent"
+  grep -Eq '^[[:space:]]*package[[:space:]]+«leanin-core»[[:space:]]+where' \
+    "$repo_root/leanin-core/lakefile.lean" ||
+    setup_error "leanin-core/lakefile.lean does not declare the quoted package «leanin-core»"
+  grep -Eq '^[[:space:]]*require[[:space:]]+«leanin-core»' "$repo_root/lakefile.lean" ||
+    setup_error "root lakefile.lean does not require the quoted package «leanin-core»"
   while IFS= read -r name; do
     [ -n "$name" ] || continue
+    printf '%s|%s\n' "$name" ".lake/build/lib/lib$name.a"
+  done < <(root_extern_names)
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    printf '%s|%s\n' "$name" "leanin-core/.lake/build/lib/lib$name.a"
+  done < <(core_extern_names)
+}
+
+# build_loader — build the repository's shared library and production native archives under the build watchdog.
+build_loader() {
+  local log="$tmp/loader-build.log" specs spec name
+  local -a targets=(LeanIn:shared)
+  specs="$(production_extern_specs)"
+  [ -n "$specs" ] || setup_error "lakefiles declare no production extern_lib target"
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    name="${spec%%|*}"
     targets+=("$name")
-  done <<<"$names"
+  done <<<"$specs"
   if ! bounded_build lake build "${targets[@]}" >"$log" 2>&1; then
     setup_error "LeanIn:shared or a production native archive did not build" "$(tail -n 20 "$log")"
   fi
@@ -190,14 +219,14 @@ run_probe_in_repo() {
 
 check_self_contained() {
   local loader="$repo_root/.lake/build/lib/libleanin_LeanIn.so"
-  local undefined needed shared_syms shared_undefined archive name missing names
-  undefined="$(nm -D --undefined-only "$loader" | awk '{print $NF}' | grep -E '^(np_|uv_)' || true)"
+  local undefined needed shared_syms shared_undefined archive name missing specs spec relpath
+  undefined="$(nm -D --undefined-only "$loader" | awk '{print $NF}' | grep -E '^(np_|uv_|lp_leanin_x2dcore_)' || true)"
   [ -z "$undefined" ] ||
-    assertion_failed "libleanin_LeanIn.so has unresolved native symbols" \
+    assertion_failed "libleanin_LeanIn.so has unresolved native or core Lean symbols" \
       "$(printf '%s\n' "$undefined" | head -n 12)"
   needed="$(readelf -d "$loader" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
-  if printf '%s\n' "$needed" | grep -Eq '^lib(netuv|pinned_cell|lane_handoff_|sync_core)'; then
-    assertion_failed "libleanin_LeanIn.so declares a LeanIn native library NEEDED entry" "$needed"
+  if printf '%s\n' "$needed" | grep -Eq '^lib(netuv|pinned_cell|lane_handoff_|sync_core|.*LeanInCore)'; then
+    assertion_failed "libleanin_LeanIn.so declares a LeanIn native or dependency shared-library NEEDED entry" "$needed"
   fi
   if nm -D --defined-only "$loader" | grep -Eq 'np_pinned_bench_cell_|np_pinned_probe_'; then
     assertion_failed "libleanin_LeanIn.so carries benchmark-only pinned_cell symbols"
@@ -206,22 +235,26 @@ check_self_contained() {
   nm -D --defined-only "$loader" | awk '{print $3}' | sort -u >"$shared_syms"
   shared_undefined="$tmp/shared-undefined.txt"
   nm -D --undefined-only "$loader" | awk '{print $NF}' | sort -u >"$shared_undefined"
-  names="$(production_extern_names)"
-  [ -n "$names" ] || setup_error "lakefile.lean declares no production extern_lib target"
-  while IFS= read -r name; do
-    [ -n "$name" ] || continue
-    archive="$repo_root/.lake/build/lib/lib$name.a"
+  specs="$(production_extern_specs)"
+  [ -n "$specs" ] || setup_error "lakefiles declare no production extern_lib target"
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    name="${spec%%|*}"
+    relpath="${spec#*|}"
+    archive="$repo_root/$relpath"
     [ -f "$archive" ] || setup_error "missing production native archive" "$archive"
     nm --defined-only "$archive" | awk '$2 ~ /^[TDBR]$/ {print $3}' | sort -u >"$tmp/archive-$name-symbols.txt"
     missing="$(comm -23 "$tmp/archive-$name-symbols.txt" "$shared_syms")"
     [ -z "$missing" ] ||
-      assertion_failed "libleanin_LeanIn.so lacks symbols defined by lib$name.a" \
+      assertion_failed "libleanin_LeanIn.so lacks symbols defined by $relpath" \
         "$(printf '%s\n' "$missing" | head -n 12)"
     missing="$(comm -12 "$tmp/archive-$name-symbols.txt" "$shared_undefined")"
     [ -z "$missing" ] ||
-      assertion_failed "libleanin_LeanIn.so leaves lib$name.a symbols unresolved" \
+      assertion_failed "libleanin_LeanIn.so leaves $relpath symbols unresolved" \
         "$(printf '%s\n' "$missing" | head -n 12)"
-  done <<<"$names"
+  done <<<"$specs"
+  [ -f "$repo_root/leanin-core/.lake/build/lib/libsync_core.a" ] ||
+    setup_error "missing core sync_core archive" "$repo_root/leanin-core/.lake/build/lib/libsync_core.a"
 }
 
 if [ "$scenario" = "NL1" ]; then
@@ -237,9 +270,17 @@ if [ "$scenario" = "NL2" ]; then
   require_tool lake
 
   leanin_copy="$tmp/leanin-copy"
-  mkdir -p "$leanin_copy" || setup_error "cannot create $leanin_copy"
+  mkdir -p "$leanin_copy/leanin-core" || setup_error "cannot create $leanin_copy"
   cp -R "$repo_root/LeanIn" "$leanin_copy/LeanIn" || setup_error "cannot copy LeanIn sources"
   cp -R "$repo_root/c" "$leanin_copy/c" || setup_error "cannot copy c sources"
+  cp -R "$repo_root/leanin-core/LeanInCore" "$leanin_copy/leanin-core/LeanInCore" ||
+    setup_error "cannot copy leanin-core Lean sources"
+  cp -R "$repo_root/leanin-core/c" "$leanin_copy/leanin-core/c" ||
+    setup_error "cannot copy leanin-core c sources"
+  cp "$repo_root/leanin-core/LeanInCore.lean" "$repo_root/leanin-core/lakefile.lean" \
+    "$repo_root/leanin-core/lean-toolchain" "$repo_root/leanin-core/lake-manifest.json" \
+    "$leanin_copy/leanin-core/" ||
+    setup_error "cannot copy leanin-core package files"
   cp "$repo_root/LeanIn.lean" "$repo_root/lakefile.lean" "$repo_root/lean-toolchain" \
     "$repo_root/lake-manifest.json" "$leanin_copy/" ||
     setup_error "cannot copy LeanIn package files"
@@ -310,7 +351,14 @@ if [ "$scenario" = "NL3" ]; then
   cp "$repo_root/.lake/build/lib/libleanin_LeanIn.so" "$closure/lib/libleanin_LeanIn.so" ||
     setup_error "cannot copy libleanin_LeanIn.so into the closure"
   cp -R "$repo_root/.lake/build/lib/lean" "$closure/lib/lean" ||
-    setup_error "cannot copy the compiled Lean tree into the closure"
+    setup_error "cannot copy the compiled root Lean tree into the closure"
+  [ -d "$repo_root/leanin-core/.lake/build/lib/lean" ] ||
+    setup_error "the compiled core Lean tree is absent" "$repo_root/leanin-core/.lake/build/lib/lean"
+  cp -R "$repo_root/leanin-core/.lake/build/lib/lean/." "$closure/lib/lean/" ||
+    setup_error "cannot merge the compiled core Lean tree into the closure"
+  [ -f "$closure/lib/lean/LeanInCore/Model/RuntimeContract.olean" ] ||
+    setup_error "the copied closure lacks the compiled core Lean tree" \
+      "$closure/lib/lean/LeanInCore/Model/RuntimeContract.olean"
   cp "$probe" "$arbitrary/InterpreterLoaderProbe.lean" ||
     setup_error "cannot copy the probe into the unrelated directory"
   siblings="$(find "$closure" -type f \( -name '*.so' -o -name '*.a' \) ! -path "$closure/lib/libleanin_LeanIn.so" -print)"

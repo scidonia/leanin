@@ -1,8 +1,9 @@
 # Native sync channel, semaphore, mutex and waiter-node contracts
 
-`c/sync_core.c` holds the native channel ring, its closed bit, its parked waiter lists and the native waiter
-nodes, along with the native semaphore and mutex cores and their shared waiter-node machinery, behind private
-extern bindings in `LeanIn/Task/Sync.lean`. This page fixes the behavior of that exported C ABI and of the
+`leanin-core/c/sync_core.c` holds the native channel ring, its closed bit, its parked waiter lists and the native waiter
+nodes, along with the native semaphore and mutex cores and their shared waiter-node machinery, behind the native
+extern bindings in `leanin-core/LeanInCore/Native/SyncCore.lean` with route and lifecycle policy in
+`LeanIn/Task/Sync.lean`. This page fixes the behavior of that exported C ABI and of the
 public `Task.Sync.Channel`, `Task.Sync.Semaphore` and `Task.Sync.Mutex` routes that use it.
 
 The checks drive two kinds of fixtures:
@@ -10,7 +11,7 @@ The checks drive two kinds of fixtures:
 - the native fixture (`tests/native-sync/fixture.lean`, `tests/native-sync/ns1.lean`,
   `tests/native-sync/ns2.lean`) re-declares the exported `np_sync_*` C externs and the read-only
   `np_sync_test_*` observation functions compiled only with `-DNATIVE_SYNC_TEST`. It links a temporary
-  test-native build of `c/sync_core.c` from a scratch directory and never imports a private Lean binding or
+  test-native build of `leanin-core/c/sync_core.c` from a scratch directory and never imports a private Lean binding or
   reads a private Lean field;
 - a public `Task.Sync.Channel` caller (inside `ns2.lean`) drives public channel operations on in-process
   executor, owner-stop and recording-route fixtures. Every action is a public operation; no waiter record,
@@ -22,7 +23,7 @@ are measured at the ABI rather than inferred from internal fields. No fixture re
 model or a live clock; capacity, ownership and lifecycle cases are deterministic, and synchronized gates
 order the public route and stop cases. Watchdogs bound hangs only and never stand in for an assertion.
 
-The production archive `.lake/build/lib/libsync_core.a` is inspected separately with `ar` and `nm`: the
+The production archive `leanin-core/.lake/build/lib/libsync_core.a` is inspected separately with `ar` and `nm`: the
 `sync_core.o` member must export the production `np_sync_*` entry points, and no `np_sync_test_*` probe symbol
 may be present. The script adds no lake target.
 
@@ -75,7 +76,7 @@ assertions observe the absent boundary only through the base observation above.
 ## NS1 — native channel ABI ownership, marking, capacity growth and teardown
 
 **Actor.** The native fixture driver in `tests/native-sync/ns1.lean`, linked with the temporary test-native
-build of `c/sync_core.c`.
+build of `leanin-core/c/sync_core.c`.
 
 **Boundary.** The exported C ABI (`np_sync_chan_new`, `np_sync_chan_try_send`, `np_sync_chan_try_recv`,
 `np_sync_chan_close`, `np_sync_chan_destroy`, `np_sync_node_new`, `np_sync_node_destroy`,
@@ -113,7 +114,7 @@ destroys channels, and lets channel, node and payload shells reach their finaliz
   once (`sentinel` finalizer count 2).
 - Class registration is observed through the class-ready probes, each shell through `is_mt=1`, and the
   empty-class publication path through the marked payload and waiter observations.
-- The production `libsync_core.a` carries `sync_core.o`, every production `np_sync_*` entry point and no
+- The production `leanin-core/.lake/build/lib/libsync_core.a` carries `sync_core.o`, every production `np_sync_*` entry point and no
   `np_sync_test_*` symbol.
 
 ## NS2 — native waiter node lifecycle and public channel route settlement
@@ -240,7 +241,7 @@ worker blocks retry execution and then cancel, and exercise a mutex through publ
   available permit; a mutex accepts one `tryLock`, refuses a second, parks a lock waiter that acquires on
   the supplied unlock push route with no item on the waiter route, and while that holder holds the mutex a
   further `tryLock` is false and after unlock it is true.
-- The production `libsync_core.a` carries `sync_core.o`, all channel/node/semaphore production entry points
+- The production `leanin-core/.lake/build/lib/libsync_core.a` carries `sync_core.o`, all channel/node/semaphore production entry points
   (25 required symbols) and no `np_sync_test_*` symbol.
 
 ### NS3 base observation
@@ -363,15 +364,15 @@ as its affirmative control, then scans each page for the required native-sync re
   `docs/primitive-theory.md`, and `sync primitives change the TCB in no way (D14).` in
   `docs/proof-strategy.md`) and `c/pinned_cell.c` in `docs/proof-strategy.md`. A control that does not match
   is status 2.
-- `docs/decisions.md` carries the `### D36` heading, `c/sync_core.c`, the `np_sync_chan_*`,
+- `docs/decisions.md` carries the `### D36` heading, `leanin-core/c/sync_core.c`, the `np_sync_chan_*`,
   `np_sync_sem_*` and `np_sync_node_*` family names, `pthread_mutex_t`, C11 `_Atomic`, `lean_mark_mt`, the
   `Historical note, superseded for the native core (D36).` D14/W6 history-preserving supersession, the
   NS1/NS4/`stress` controls and `**Limits.**`.
-- `docs/primitive-theory.md` carries the `## Native sync core` section with `c/sync_core.c`, the three
+- `docs/primitive-theory.md` carries the `## Native sync core` section with `leanin-core/c/sync_core.c`, the three
   family names, `pthread_mutex_t`, `C11 atomics`, `lean_mark_mt`, the
   `Superseded for the native core (D36).` note retaining the W6 historical record, NS1–NS3, NS4, `stress`,
   `No new Lean axiom or theorem is added` and `**Limits.**`.
-- `docs/proof-strategy.md` carries the bounded trusted row `(D36)` with `c/sync_core.c`, the three family
+- `docs/proof-strategy.md` carries the bounded trusted row `(D36)` with `leanin-core/c/sync_core.c`, the three family
   names, `pthread_mutex_t`, C11 `_Atomic`, `lean_mark_mt`, `NS1–NS4 and \`stress\`` and
   `not proved or refined`.
 - When any required literal is absent the missing-marker assertion ends at status 1 naming the missing

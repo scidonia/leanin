@@ -3,7 +3,7 @@
 This chapter pairs the concrete event-loop capability-seam model in
 [`LeanIn/Model/EventLoopSeam.lean`](../../LeanIn/Model/EventLoopSeam.lean) (`LeanIn.Model.EventLoopSeam`)
 with its named assumption register, its capability mapping and projection into
-[`LeanIn/Model/RuntimeContract.lean`](../../LeanIn/Model/RuntimeContract.lean), and its focused
+[`leanin-core/LeanInCore/Model/RuntimeContract.lean`](../../leanin-core/LeanInCore/Model/RuntimeContract.lean), and its focused
 conformance fixture in [`tests/event-loop-seam-contract.md`](../../tests/event-loop-seam-contract.md).
 It builds on the backend-neutral seam of [chapter 13](13-runtime-contract.md) and is anchored to the
 current adapter facts in [`c/netuv.c`](../../c/netuv.c) and
@@ -19,10 +19,10 @@ refinement relation, weak memory, progress or timing. The module is a new public
 surface under the existing `LeanIn.Model` library glob, and no runtime behavior, public runtime API
 route, build target, lakefile rule, adapter implementation or shared contract file changes here.
 
-Every declaration in [`LeanIn/Model/RuntimeContract.lean`](../../LeanIn/Model/RuntimeContract.lean)
+Every declaration in [`leanin-core/LeanInCore/Model/RuntimeContract.lean`](../../leanin-core/LeanInCore/Model/RuntimeContract.lean)
 and [chapter 13](13-runtime-contract.md) is reused as-is: the shared assumption register, the eight
 refinement obligations and the capability seam law are untouched. The model states its own
-assumptions explicitly and marks every one of them unverified.
+assumptions explicitly and marks every one of them unverified. Under the package split (D40), `LeanIn.Model.EventLoopSeam` stays in the `LeanIn` package and imports the abstract contract `LeanInCore.Model.RuntimeContract` from `«leanin-core»`; the concrete `sync_core` model and C trace drivers live in `«leanin-core-proofs»`, which ordinary LeanIn builds do not resolve or build. The boundary does not isolate Lean ABI/GC/refcount/mark-MT.
 
 ## Concrete loop, iteration and callback model
 
@@ -235,7 +235,9 @@ Anchored facts:
   runs Lean code from a thread Lean did not create.
 - `c/netuv.c:92-94` — submissions append a record to the owning context's queue under `ctx->sub_lock`
   and wake the loop with `uv_async_send`; the loop thread applies the queue at the top of
-  `np_uv_run_once`, before `uv_run`.
+  `np_uv_run_once`, before `uv_run`. The header comment at those lines predates the current
+  parked-only wake handshake; the current behavior is in `sub_wake_locked` and described in
+  [06 — I/O and timers](06-io-and-timers.md).
 - `c/netuv.c:108-112` — a connection slot is marked free only in `on_close` after its handle is
   closed; libuv delivers a pending read callback (`UV_ECANCELED`) before the close callback of the
   same handle in one loop iteration, so every event naming a slot is drained by Lean before that

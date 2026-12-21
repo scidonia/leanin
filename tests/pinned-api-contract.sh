@@ -42,20 +42,35 @@ setup_error() {
 mkdir -p "$repo_root/.lake" || setup_error "cannot create the package build directory"
 a4_loader_so="$repo_root/.lake/a4-loader-pinned-api.so"
 a4_leanin_lib="$repo_root/.lake/build/lib/libleanin_LeanIn.a"
+a4_core_lib="$repo_root/leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export"
+a4_sync_lib="$repo_root/leanin-core/.lake/build/lib/libsync_core.a"
 a4_netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
 a4_pinned_lib="$repo_root/.lake/build/lib/libpinned_cell.a"
-if ! timeout 1800 lake build LeanIn:static netuv pinned_cell >"$repo_root/.lake/a4-loader-pinned-api.build.log" 2>&1; then
+a4_lane_common_lib="$repo_root/.lake/build/lib/liblane_handoff_common.a"
+a4_lane_mpsc_lib="$repo_root/.lake/build/lib/liblane_handoff_mpsc.a"
+a4_lane_spsc_lib="$repo_root/.lake/build/lib/liblane_handoff_spsc.a"
+if ! timeout 1800 lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core @leanin-core/LeanInCore:static.export >"$repo_root/.lake/a4-loader-pinned-api.build.log" 2>&1; then
   setup_error "the loader's native dependencies did not build" \
     "$(tail -n 20 "$repo_root/.lake/a4-loader-pinned-api.build.log")"
 fi
 [ -f "$a4_leanin_lib" ] ||
   setup_error "missing library archive: $a4_leanin_lib" "run: lake build LeanIn:static"
+[ -f "$a4_core_lib" ] ||
+  setup_error "missing core exported archive: $a4_core_lib" "run: lake build @leanin-core/LeanInCore:static.export"
+[ -f "$a4_sync_lib" ] ||
+  setup_error "missing core sync archive: $a4_sync_lib" "run: lake build sync_core"
 [ -f "$a4_netuv_lib" ] ||
   setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
 [ -f "$a4_pinned_lib" ] ||
   setup_error "missing pinned-cell shim archive: $a4_pinned_lib" "run: lake build pinned_cell"
+[ -f "$a4_lane_common_lib" ] ||
+  setup_error "missing lane handoff archive: $a4_lane_common_lib" "run: lake build lane_handoff_common"
+[ -f "$a4_lane_mpsc_lib" ] ||
+  setup_error "missing lane handoff archive: $a4_lane_mpsc_lib" "run: lake build lane_handoff_mpsc"
+[ -f "$a4_lane_spsc_lib" ] ||
+  setup_error "missing lane handoff archive: $a4_lane_spsc_lib" "run: lake build lane_handoff_spsc"
 if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" \
-    -Wl,--whole-archive "$a4_leanin_lib" -Wl,--no-whole-archive "$a4_netuv_lib" "$a4_pinned_lib" -luv \
+    -Wl,--whole-archive "$a4_leanin_lib" "$a4_core_lib" -Wl,--no-whole-archive "$a4_netuv_lib" "$a4_pinned_lib" "$a4_lane_common_lib" "$a4_lane_mpsc_lib" "$a4_lane_spsc_lib" "$a4_sync_lib" -luv \
     >"$repo_root/.lake/a4-loader-pinned-api.log" 2>&1; then
   setup_error "the fixture's interpreter library did not build" \
     "$(tail -n 20 "$repo_root/.lake/a4-loader-pinned-api.log")"
@@ -789,9 +804,14 @@ for raw in open(rsp, "r"):
         continue
     if s.startswith('"') and s.endswith('"'):
         p = s[1:-1]
-        i = p.find("/.lake/")
-        if i != -1 and p.startswith("/"):
-            p = root + p[i:]
+        if p.startswith("/"):
+            j = p.find("/leanin-core/.lake/")
+            if j != -1:
+                p = root + "/leanin-core/.lake/" + p[j + len("/leanin-core/.lake/"):]
+            else:
+                i = p.find("/.lake/")
+                if i != -1:
+                    p = root + p[i:]
         s = '"' + p + '"'
     lines.append(s)
 open(out, "w").write("\n".join(lines) + "\n")
@@ -826,7 +846,7 @@ prepare_link() {
   [ -f "$rsp" ] || setup_error "missing link response: .lake/build/bin/controls.rsp"
   rewrite_link "$rsp" "$tmp/link.base"
   if ! check_link_paths "$tmp/link.base" >/dev/null 2>&1; then
-    timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell >"$tmp/net.build" 2>&1 ||
+    timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core @leanin-core/LeanInCore:static.export >"$tmp/net.build" 2>&1 ||
       setup_error "the runtime fixture's objects did not build" "$(tail -n 30 "$tmp/net.build")"
     rewrite_link "$rsp" "$tmp/link.base"
     check_link_paths "$tmp/link.base" >/dev/null ||
@@ -835,6 +855,9 @@ prepare_link() {
   [ -f "$a4_leanin_lib" ] ||
     setup_error "missing the whole-library support object: $a4_leanin_lib" \
       "run: lake build LeanIn:static"
+  [ -f "$a4_core_lib" ] ||
+    setup_error "missing the core exported support object: $a4_core_lib" \
+      "run: lake build @leanin-core/LeanInCore:static.export"
   grep -q -- '-lleanrt' "$tmp/link.base" ||
     setup_error "the link response omits the Lean runtime flags" \
       "the response was generated for a different toolchain"
@@ -852,7 +875,7 @@ build_stock_probe() {
   [ -s "$tmp/probe-stock.c" ] ||
     setup_error "the PA2–PA7 caller produced no C output"
   lake env leanc -o "$probe_stock" "$tmp/probe-stock.c" \
-    -Wl,--whole-archive "$a4_leanin_lib" -Wl,--no-whole-archive "@$tmp/link.base" \
+    -Wl,--whole-archive "$a4_leanin_lib" "$a4_core_lib" -Wl,--no-whole-archive "@$tmp/link.base" \
     >"$tmp/probe-stock.link.log" 2>&1 ||
     setup_error "the PA2–PA7 caller did not link" "$(tail -n 40 "$tmp/probe-stock.link.log")"
   [ -x "$probe_stock" ] || setup_error "the PA2–PA7 caller was not produced"
@@ -1693,7 +1716,7 @@ build_pa10_probe() {
   [ -s "$tmp/probe-pa10.c" ] ||
     setup_error "the PA10 caller produced no C output"
   lake env leanc -o "$probe_pa10" "$tmp/probe-pa10.c" \
-    -Wl,--whole-archive "$a4_leanin_lib" -Wl,--no-whole-archive "@$tmp/link.base" \
+    -Wl,--whole-archive "$a4_leanin_lib" "$a4_core_lib" -Wl,--no-whole-archive "@$tmp/link.base" \
     >"$tmp/probe-pa10.link.log" 2>&1 ||
     setup_error "the PA10 caller did not link" "$(tail -n 40 "$tmp/probe-pa10.link.log")"
   [ -x "$probe_pa10" ] || setup_error "the PA10 caller was not produced"

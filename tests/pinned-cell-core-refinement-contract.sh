@@ -1068,7 +1068,7 @@ build_harness() {
   [ -s "$tmp/PinnedCellCore.o" ] || setup_error "the concrete model object is empty"
 
   write_harness_source
-  LEAN_PATH="$repo_root/.lake/build/lib/lean" run_bounded "$build_watchdog" \
+  LEAN_PATH="$repo_root/.lake/build/lib/lean:$repo_root/leanin-core/.lake/build/lib/lean" run_bounded "$build_watchdog" \
     lake env lean --root="$tmp" -c "$tmp/PinnedCellHarness.c" "$tmp/PinnedCellHarness.lean" \
     >"$tmp/harness-lean.log" 2>&1 ||
     setup_error "the temporary Lean harness did not compile" "$(tail -n 40 "$tmp/harness-lean.log")"
@@ -1970,7 +1970,7 @@ run_pcc7() {
 
   write_axiom_auditor "$work/audit.lean" manifest "${manifest_full[@]}"
   local audit_rc=0
-  LEAN_PATH="$repo_root/.lake/build/lib/lean" run_bounded "$build_watchdog" \
+  LEAN_PATH="$repo_root/.lake/build/lib/lean:$repo_root/leanin-core/.lake/build/lib/lean" run_bounded "$build_watchdog" \
     lake env lean "$work/audit.lean" >"$work/audit.log" 2>&1 || audit_rc=$?
   if [ "$audit_rc" -eq 124 ]; then
     setup_error "the theorem axiom auditor exceeded its watchdog ($build_watchdog s)"
@@ -1986,7 +1986,7 @@ run_pcc7() {
 
   write_axiom_auditor "$work/forbidden-control.lean" control "pccForbiddenUses"
   local control_rc=0
-  LEAN_PATH="$repo_root/.lake/build/lib/lean" run_bounded "$build_watchdog" \
+  LEAN_PATH="$repo_root/.lake/build/lib/lean:$repo_root/leanin-core/.lake/build/lib/lean" run_bounded "$build_watchdog" \
     lake env lean "$work/forbidden-control.lean" >"$work/forbidden-control.log" 2>&1 || control_rc=$?
   if [ "$control_rc" -eq 124 ]; then
     setup_error "the forbidden-axiom control exceeded its watchdog ($build_watchdog s)"

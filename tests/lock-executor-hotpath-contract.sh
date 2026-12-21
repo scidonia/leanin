@@ -27,10 +27,16 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 161-entry union of the 11 original L256 paths plus
-# LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
-# stop-drain-owned paths, the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths
-# already changed at base eece636, the 14 E276 evidence paths and the 14 P280 evidence paths); without `.git`
+# path allowlist against the base commit (the exact 287-entry union of the 11 original L256 paths plus
+# LeanIn/Runtime/Basic.lean, the 8 L293 placement/rehome paths, the 32 A294 async/executor-primitives
+# paths, the 16 merged release/0.26.0 and authorized integration paths, the 4 stop-drain-owned paths,
+# the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths already changed at base
+# eece636, the 14 E276 evidence paths, the 14 P280 evidence paths, the 2 machine-await documentation
+# paths, the 4 owner-origin commit and targeted-wake path entries, the 3 owner-origin paired evidence
+# paths, the 11 wake-handshake contract and formal-impact paths, the 4 wake-handshake benchmark,
+# harness and campaign-record paths, the leanin-core/leanin-core-proofs package split and the
+# 25 new P292 pinned owner-lane/owner-cell contract and measurement paths (LeanIn.lean is shared
+# with the A294 paths)); without `.git`
 # metadata it runs the file
 # and symbol checks only.
 #
@@ -75,6 +81,8 @@ readonly inject_head_full="de2c552881bf11df27de983cfa6626356fb74a2c"
 readonly inject_head_short="de2c552"
 readonly inject_e276_heading='## E276: shared-executor and multi-carrier wake optimization (measured on `eece6363` and `425a9b5`)'
 readonly inject_a255_heading='## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)'
+readonly inject_a294_heading='## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)'
+readonly inject_s22_heading='## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)'
 readonly scope_base_full="c4373a601aeeeda8db413209c01520cfdc202e79"
 readonly scope_netuv="c/netuv.c"
 readonly scope_io="LeanIn/Runtime/Io.lean"
@@ -1095,18 +1103,18 @@ run_scope_pin() {
     "LeanIn/Task/Basic.lean"
     "LeanIn/Exe/DefuncEcho.lean"
     "c/pinned_cell.c"
-    "c/sync_core.c"
+    "leanin-core/c/sync_core.c"
   )
   local -a protected_hashes=(
-    "3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede"
-    "bbbb3da413e83de33fc592c9e45df52247353a6d1d4847e60747771e41449d3e"
+    "e621dcba6e090fe09e9567cf72411f5b29b31b9390def880eea0863472c47ef2"
+    "3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db"
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
-    "b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc"
+    "37047948913661e4d2189b2ab06d395ab8268fd4cec11485db4378c252001c7e"
     "83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660"
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
-    "3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60"
+    "98d288e4078c983f2a0fc723fec13325d86eb317c608194fbd7128f34a1490b6"
     "1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a"
   )
   local -a scope_forbidden=(
@@ -1147,8 +1155,8 @@ run_scope_pin() {
   if ! [[ "$async_count" =~ ^[0-9]+$ ]]; then
     setup_error "SCOPE: could not count uv_async_send in $scope_netuv"
   fi
-  if [ "$async_count" -ne 23 ]; then
-    assertion_failed "SCOPE: $scope_netuv uv_async_send line count is $async_count, expected 23"
+  if [ "$async_count" -ne 3 ]; then
+    assertion_failed "SCOPE: $scope_netuv uv_async_send line count is $async_count, expected 3"
   fi
   if ! grep -Fq -- 'uv_async_send' <<< "$netuv_text"; then
     assertion_failed "SCOPE: absence-detector positive control uv_async_send is absent from $scope_netuv"
@@ -1164,34 +1172,34 @@ run_scope_pin() {
       assertion_failed "SCOPE: $scope_io contains forbidden removed-driver token [$token]"
     fi
   done
-  scope_expect_lineset "$scope_netuv" "uv_async_send" 23 \
-    "1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8" "submission wake uv_async_send"
-  scope_expect_lineset "$scope_netuv" "direct" 295 \
-    "2e447e7097bdeeafd9d106c976d1b8d1d1b042158ab2a4686bdbdfd1164ff138" "D254 direct token"
-  scope_expect_lineset "$scope_io" "direct" 215 \
-    "927ab6a8630b53e62b9f3218f1b41be3594762df41a488265419acdfe92aeda9" "D254 direct token"
+  scope_expect_lineset "$scope_netuv" "uv_async_send" 3 \
+    "f8087620f352933ba7e62cd343418b15e3e4e4a56212bd6d7e6d12cfa662b748" "submission wake uv_async_send"
+  scope_expect_lineset "$scope_netuv" "direct" 297 \
+    "0a80633fd51f9111cff5ec5984a9446d4acc34bb30ae59d20501f86316ce63f0" "D254 direct token"
+  scope_expect_lineset "$scope_io" "direct" 217 \
+    "cbb705c589fcd2167e18725157bf5b616de5ee470d23aeddbaef405b9d7fe5bb" "D254 direct token"
   scope_expect_lineset "$scope_io" "setDelivery" 15 \
     "bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed" "D254 setDelivery token"
   scope_expect_lineset "$scope_netuv" "direct_entry_t" 12 \
     "a914c2d8a9fdb95430f66d17828603b73d7b3a50bdcf30abf18064a226166e44" "D254 direct_entry_t token"
   scope_expect_lineset "$scope_io" "npCtxDirectPoll" 2 \
-    "b8f57fbce1ba70dee6891e23af7f2741b5896db16ae51de4cdadd1569edf4340" "D254 npCtxDirectPoll token"
+    "38cebff6e530c1d10505dca8dd4d72b927ee98ea089862d04577db1126bb5b57" "D254 npCtxDirectPoll token"
   scope_expect_zero_with_control "$scope_io" "uv_async_send" "withDefaultLease" \
     "submission wake uv_async_send absence"
   scope_expect_zero_with_control "$scope_netuv" "setDelivery" "uv_async_send" \
     "D254 setDelivery absence"
   scope_function_block "$scope_netuv" push_submit
   push_submit_sha="$(printf '%s\n' "$SCOPE_BLOCK" | sha256sum | cut -d' ' -f1)"
-  if [ "$push_submit_sha" != "72e7eb8f3e8d876985fd34f49a4b17f76cf4bcf79676d783b66849f1baca0739" ]; then
+  if [ "$push_submit_sha" != "caeebb53ab51aa776fe1e962078bb6a859a89d0c976f7e778922d677fedae29e" ]; then
     assertion_failed "SCOPE: push_submit function block hash changed" \
-      "expected=72e7eb8f3e8d876985fd34f49a4b17f76cf4bcf79676d783b66849f1baca0739" \
+      "expected=caeebb53ab51aa776fe1e962078bb6a859a89d0c976f7e778922d677fedae29e" \
       "observed=$push_submit_sha"
   fi
   scope_function_block "$scope_netuv" np_uv_ctx_writev_t
   writev_sha="$(printf '%s\n' "$SCOPE_BLOCK" | sha256sum | cut -d' ' -f1)"
-  if [ "$writev_sha" != "39c32dcc9f41cf1f9e883b0f5fd264ae844c74439e959972f31ae9f9b08cbe40" ]; then
+  if [ "$writev_sha" != "feaba41ec32da46a3bcf6bb649be2585bc85f09934fee220f28498f3a913d9ce" ]; then
     assertion_failed "SCOPE: np_uv_ctx_writev_t function block hash changed" \
-      "expected=39c32dcc9f41cf1f9e883b0f5fd264ae844c74439e959972f31ae9f9b08cbe40" \
+      "expected=feaba41ec32da46a3bcf6bb649be2585bc85f09934fee220f28498f3a913d9ce" \
       "observed=$writev_sha"
   fi
   while IFS='|' read -r fn want_sha; do
@@ -1265,7 +1273,7 @@ direct_admit_release|fb529500b459bb6d6f2fe3000904b96075a9717b7088754f73a0e0d7df8
 np_ctx_direct_read|4cd1b3c064263bdc87cb76a1eebe711b531b417356390befe6b6f4a5a4f86fc3
 direct_copy_bytes|5cf05c397d372592178e039d9ee3b6b475f21576d0d933c3e02acbbfd884e120
 direct_copy_chunks|812fe9f006c531cdb55d7f47f8591722e25387449b8ebac284b63c82c70c8361
-direct_push_writev|eeb1b3acdb6a2811c3252e7eeeb444d4e66a38fd44fc0d3848a2ea2d16435fd1
+direct_push_writev|09d2825d73fa1cb06dc5b06a1fcca20c03c3b7b6a7cb2821b3974a141323fbaa
 np_ctx_direct_write|b93498aecab677eb130250ca8df51d698b5010a4af28c357c71fb266d2b8a936
 np_ctx_direct_writev|2aa193fb979c68bc7c0e265f19d1bb81830e64b89d7d8ade6f6af328094f1cc2
 direct_poll_result|208581dc3ff9a7263b836f5cdec65ce3afd6489eee4dd38ef5d2cf7d1ad2abcc
@@ -1284,7 +1292,7 @@ npCtxDirectPoll|0cb57f1e6da7da3d054ab938423d8cebcd4e014f5799fe0d7bb4a6968aa568da
 rawRegistrySelfTest|0b287ba7d5f23bd7ce6509d4c8ccf2e2ba6566f6b78e6514d778f15f597c2de4
 readDone|6fe9b0f80860bfa3a331ce7d13569f98e7855bf41289415fd4dc845de327d49e
 opDone|ea25f33ba26c1c9a20f81d1a3e141058f685a03de1b2ed27f2e28bf5c59c7c3d
-CarrierLoop.driveOnce|d5865763a550b00337db3b8abf770139f0e1e8d106a9bd23ddf292d06f1a0889
+CarrierLoop.driveOnce|8b420f28ec6e22acc9aee2d6963296f9b963b85a321e4272872e81d943c85ccd
 connectPipePinnedAttempt|3b7195beaefb264f96c3a0a185e4f1a4ccd0ad6f509381edaf5f6b41a711fb82
 connectPinnedAttempt|0c68acbb99888f094eb268bbd43081634989e7a0dad58be5674b75c72aa98978
 recvRaw|276da1f7949cd7d447b5da16262f6f03dffaa525cf9240370636af7f6fb00960
@@ -1356,6 +1364,7 @@ IODIRECTCALLERS
     scope_allow[tests/connected-stream-finish-contract.md]=1
     scope_allow[tests/connected-stream-finish-contract.sh]=1
     scope_allow[tests/stream-contract.md]=1
+    scope_allow[docs/releases/0.28.1.md]=1
     scope_allow[docs/releases/0.28.0.md]=1
     scope_allow[LeanIn/Runtime/VM.lean]=1
     scope_allow[docs/design/14-direct-machine-fast-path.md]=1
@@ -1490,6 +1499,137 @@ IODIRECTCALLERS
     scope_allow[tests/spsc-core-refinement-contract.md]=1
     scope_allow[tests/spsc-core-refinement-contract.sh]=1
     scope_allow[tests/spsc-core-refinement-driver.c]=1
+    scope_allow[lake-manifest.json]=1
+    scope_allow[leanin-core/LeanInCore.lean]=1
+    scope_allow[leanin-core/LeanInCore/Model/RuntimeContract.lean]=1
+    scope_allow[leanin-core/lake-manifest.json]=1
+    scope_allow[leanin-core/lakefile.lean]=1
+    scope_allow[leanin-core/lean-toolchain]=1
+    scope_allow[leanin-core-proofs/LeanInCoreProofs.lean]=1
+    scope_allow[leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean]=1
+    scope_allow[leanin-core-proofs/C/sync-core-channel-trace-driver.c]=1
+    scope_allow[leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c]=1
+    scope_allow[leanin-core-proofs/lake-manifest.json]=1
+    scope_allow[leanin-core-proofs/lakefile.lean]=1
+    scope_allow[leanin-core-proofs/lean-toolchain]=1
+    scope_allow[LeanIn/Task/Sync.lean]=1
+    scope_allow[bench/PROTOCOL.md]=1
+    scope_allow[bench/dispatch.sh]=1
+    scope_allow[docs/channels.md]=1
+    scope_allow[leanin-core/LeanInCore/Native/SyncCore.lean]=1
+    scope_allow[leanin-core/LeanInCore/Sync/Ops.lean]=1
+    scope_allow[leanin-core/c/sync_core.c]=1
+    scope_allow[tests/core-package-contract.md]=1
+    scope_allow[tests/core-package-contract.sh]=1
+    scope_allow[tests/effect-naming-contract.sh]=1
+    scope_allow[tests/lane-benchmark-contract.md]=1
+    scope_allow[tests/lane-benchmark-contract.sh]=1
+    scope_allow[tests/lane-integration-contract.md]=1
+    scope_allow[tests/lane-integration-contract.sh]=1
+    scope_allow[tests/mpsc-handoff-contract.sh]=1
+    scope_allow[tests/mpsc-handoff-contract.md]=1
+    scope_allow[tests/mpsc-handoff/bench.sh]=1
+    scope_allow[tests/native-sync-contract.md]=1
+    scope_allow[tests/native-sync-contract.sh]=1
+    scope_allow[tests/native-sync/fixture.lean]=1
+    scope_allow[tests/vm-errors-contract.sh]=1
+    scope_allow[tests/channel-mailbox-contract.sh]=1
+    scope_allow[tests/channel-mailbox-contract.md]=1
+    scope_allow[tests/channel-owner-route-contract.sh]=1
+    scope_allow[tests/channel-owner-route-contract.md]=1
+    # Machine-await documentation paths updated for the D40 last-entry pin.
+    scope_allow[tests/machine-await-contract.sh]=1
+    scope_allow[tests/machine-await-contract.md]=1
+    # P292 pinned owner-lane and owner-cell contract and measurement paths.
+    scope_allow[LeanIn.lean]=1
+    scope_allow[LeanIn/Runtime/OwnerLaneCell.lean]=1
+    scope_allow[tests/pinned-owner-cell-contract.md]=1
+    scope_allow[tests/pinned-owner-cell-contract.sh]=1
+    scope_allow[tests/pinned-owner-cell/OC-base-control.lean]=1
+    scope_allow[tests/pinned-owner-cell/OC-base-module-probe.lean]=1
+    scope_allow[tests/pinned-owner-cell/OC-base-probe.lean]=1
+    scope_allow[tests/pinned-owner-cell/OC-caller.lean]=1
+    scope_allow[tests/pinned-owner-cell/OC-driver.c]=1
+    scope_allow[tests/pinned-owner-cell/OC-measure.lean]=1
+    scope_allow[tests/pinned-owner-lane-contract.md]=1
+    scope_allow[tests/pinned-owner-lane-contract.sh]=1
+    scope_allow[tests/pinned-owner-lane/OWN1-base-control.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN1-base-probe.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN1-caller.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN1-measure.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN1-peer.c]=1
+    scope_allow[tests/pinned-owner-lane/OWN2-base-control.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN2-base-probe.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN2-caller.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN2-measure.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN5-base-control.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN5-base-probe.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN5-caller.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN5-measure.lean]=1
+    scope_allow[tests/pinned-private-lane.sh]=1
+    # W291 wake-handshake contract and formal-impact paths.
+    scope_allow[tests/wake-handshake-contract.md]=1
+    scope_allow[tests/wake-handshake-contract.sh]=1
+    scope_allow[tests/wake-handshake-driver.c]=1
+    scope_allow[tests/wake-handshake-lean-contract.lean]=1
+    scope_allow[tests/wake-handshake-lean-contract.md]=1
+    scope_allow[tests/wake-handshake-lean-contract.sh]=1
+    scope_allow[tests/wake-handshake-lean-observer.c]=1
+    scope_allow[tests/wake-handshake-write-contract.md]=1
+    scope_allow[tests/wake-handshake-write-contract.sh]=1
+    scope_allow[tests/wake-handshake-write-driver.c]=1
+    scope_allow[bench/results/w291-formal-impact.md]=1
+    scope_allow[bench/wake-handshake.c]=1
+    scope_allow[bench/wake-handshake.sh]=1
+    scope_allow[bench/results/wake-handshake-02b4c9c.txt]=1
+    scope_allow[bench/results/campaign-wake-handshake-02b4c9c.md]=1
+    # L293 chosen-worker placement, rehomed serve and placement measurement paths.
+    scope_allow[tests/chosen-worker-placement-contract.md]=1
+    scope_allow[tests/chosen-worker-placement-contract.sh]=1
+    scope_allow[tests/rehomed-serve-contract.md]=1
+    scope_allow[tests/rehomed-serve-contract.sh]=1
+    scope_allow[bench/placement.sh]=1
+    scope_allow[bench/placement.lean]=1
+    scope_allow[bench/results/placement-b8d9251.txt]=1
+    scope_allow[bench/results/campaign-placement-b8d9251.md]=1
+    # A294 async/executor-primitives paths.
+    scope_allow[LeanIn/Runtime/AwaitSlot.lean]=1
+    scope_allow[LeanIn/Runtime/Blocking.lean]=1
+    scope_allow[LeanIn/Runtime/Driver.lean]=1
+    scope_allow[LeanIn/Runtime/InlineStart.lean]=1
+    scope_allow[LeanIn/Runtime/Scope.lean]=1
+    scope_allow[LeanIn/Runtime/StreamMailbox.lean]=1
+    scope_allow[LeanIn/Sched/LaneProvenance.lean]=1
+    scope_allow[LeanIn/Sched/PoolStep.lean]=1
+    scope_allow[LeanIn/Task/Slot.lean]=1
+    scope_allow[bench/async-primitives.sh]=1
+    scope_allow[bench/async-primitives/ExistingBench.lean]=1
+    scope_allow[bench/async-primitives/NewPrimitivesBench.lean]=1
+    scope_allow[bench/results/async-primitives-0a295a9c66317cc1e21aa9dcf69091522dad7075.txt]=1
+    scope_allow[bench/results/campaign-0a295a9c66317cc1e21aa9dcf69091522dad7075.md]=1
+    scope_allow[docs/design/21-async-executor-primitives.md]=1
+    scope_allow[tests/async-primitives-doc-contract.md]=1
+    scope_allow[tests/async-primitives-doc-contract.sh]=1
+    scope_allow[tests/async-wait-contract.md]=1
+    scope_allow[tests/async-wait-contract.sh]=1
+    scope_allow[tests/await-slot-contract.lean]=1
+    scope_allow[tests/await-slot-contract.md]=1
+    scope_allow[tests/await-slot-contract.sh]=1
+    scope_allow[tests/direct-blocking-contract.lean]=1
+    scope_allow[tests/direct-blocking-contract.md]=1
+    scope_allow[tests/direct-blocking-contract.sh]=1
+    scope_allow[tests/inline-start-contract.lean]=1
+    scope_allow[tests/inline-start-contract.md]=1
+    scope_allow[tests/inline-start-contract.sh]=1
+    scope_allow[tests/stream-mailbox-contract.lean]=1
+    scope_allow[tests/stream-mailbox-contract.md]=1
+    scope_allow[tests/stream-mailbox-contract.sh]=1
+    # Owner-origin commit contract, owner-fast-path, targeted-wake and paired evidence paths.
+    scope_allow[tests/owner-origin-commit-contract.md]=1
+    scope_allow[tests/owner-origin-commit-contract.sh]=1
+    scope_allow[bench/results/owner-origin-paired-harness.sh]=1
+    scope_allow[bench/results/owner-origin-paired-d86e73c.txt]=1
+    scope_allow[bench/results/campaign-owner-origin-d86e73c.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
@@ -1499,9 +1639,9 @@ IODIRECTCALLERS
     git_checked="yes"
   fi
   if [ "$git_checked" = "yes" ]; then
-    printf 'SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 23, removed-driver-hook absence and changed-path allowlist verified\n'
+    printf 'SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 3, removed-driver-hook absence and changed-path allowlist verified\n'
   else
-    printf 'SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 23 and removed-driver-hook absence verified (no .git metadata: changed-path allowlist check skipped)\n'
+    printf 'SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 3 and removed-driver-hook absence verified (no .git metadata: changed-path allowlist check skipped)\n'
   fi
 }
 
@@ -2252,6 +2392,29 @@ inject_p280_between_e276_a255() {
   [ "$n276" -lt "$nP" ] && [ "$nP" -lt "$nA" ]
 }
 
+inject_s22_follows_sec21_and_is_last() {
+  local text="$1" a255="$2" sec21="$3" sec22="$4"
+  local nA n21 n22 a_count s21_count s22_count last_h2 prev_h2 prev21_h2
+  [ -n "$a255" ] && [ -n "$sec21" ] && [ -n "$sec22" ] || return 1
+  a_count="$(grep -Fxc -- "$a255" <<< "$text" || true)"
+  s21_count="$(grep -Fxc -- "$sec21" <<< "$text" || true)"
+  s22_count="$(grep -Fxc -- "$sec22" <<< "$text" || true)"
+  [ "$a_count" -eq 1 ] && [ "$s21_count" -eq 1 ] && [ "$s22_count" -eq 1 ] || return 1
+  nA="$(grep -n -Fx -- "$a255" <<< "$text" | head -n1 | cut -d: -f1)"
+  n21="$(grep -n -Fx -- "$sec21" <<< "$text" | head -n1 | cut -d: -f1)"
+  n22="$(grep -n -Fx -- "$sec22" <<< "$text" | head -n1 | cut -d: -f1)"
+  [ -n "$nA" ] && [ -n "$n21" ] && [ -n "$n22" ] && [ "$nA" -lt "$n21" ] && [ "$n21" -lt "$n22" ] || return 1
+  last_h2="$(grep -n '^## ' <<< "$text" | tail -n1)"
+  [ -n "$last_h2" ] || return 1
+  [ "${last_h2%%:*}" = "$n22" ] && [ "${last_h2#*:}" = "$sec22" ] || return 1
+  prev_h2="$(grep -n '^## ' <<< "$text" | awk -F: -v n="$n22" '$1 < n { prev=$0 } END { print prev }')"
+  [ -n "$prev_h2" ] || return 1
+  [ "${prev_h2%%:*}" = "$n21" ] && [ "${prev_h2#*:}" = "$sec21" ] || return 1
+  prev21_h2="$(grep -n '^## ' <<< "$text" | awk -F: -v n="$n21" '$1 < n { prev=$0 } END { print prev }')"
+  [ -n "$prev21_h2" ] || return 1
+  [ "${prev21_h2%%:*}" = "$nA" ] && [ "${prev21_h2#*:}" = "$a255" ]
+}
+
 inject_forbidden_claim_pattern='(throughput|rps)[[:space:]]+(speedup|gain|improvement)[[:space:]]+of[[:space:]]+[0-9]|[0-9.]+%[[:space:]]+(faster|higher[[:space:]]+throughput)|(wall-clock)[[:space:]]+(speedup|improvement)[[:space:]]+of[[:space:]]+[0-9]|timing[[:space:]]+threshold[[:space:]]+(of|at)[[:space:]]+[0-9]'
 
 inject_has_forbidden_claim() {
@@ -2270,6 +2433,30 @@ inject_self_test() {
   fi
   if ! inject_p280_between_e276_a255 $'## E276: x\n## P280: z\n## A255: y'; then
     setup_error "INJECT-EVIDENCE: detector self-test failed: heading-order check rejected canonical order"
+  fi
+  if ! inject_s22_follows_sec21_and_is_last $'## E276: x\n## P280: z\n## A255: y\n## 21. z\n## 22. w' "## A255: y" "## 21. z" "## 22. w"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21/section-22 placement check rejected canonical order"
+  fi
+  if inject_s22_follows_sec21_and_is_last $'## 21. z\n## A255: y\n## 22. w' "## A255: y" "## 21. z" "## 22. w"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21/section-22 placement check accepted section 21 before A255"
+  fi
+  if inject_s22_follows_sec21_and_is_last $'## A255: y\n## other\n## 21. z\n## 22. w' "## A255: y" "## 21. z" "## 22. w"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21/section-22 placement check accepted a heading between A255 and section 21"
+  fi
+  if inject_s22_follows_sec21_and_is_last $'## A255: y\n## 22. w\n## 21. z' "## A255: y" "## 21. z" "## 22. w"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21/section-22 placement check accepted section 22 before section 21"
+  fi
+  if inject_s22_follows_sec21_and_is_last $'## A255: y\n## 21. z\n## other\n## 22. w' "## A255: y" "## 21. z" "## 22. w"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21/section-22 placement check accepted a heading between section 21 and section 22"
+  fi
+  if inject_s22_follows_sec21_and_is_last $'## A255: y\n## 21. z\n## 22. w\n## Later: x' "## A255: y" "## 21. z" "## 22. w"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21/section-22 placement check accepted a later top-level heading"
+  fi
+  if inject_s22_follows_sec21_and_is_last $'## A255: y\n## 21. z\n## 22. w\n## 22. w' "## A255: y" "## 21. z" "## 22. w"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21/section-22 placement check accepted a duplicate section 22 heading"
+  fi
+  if inject_s22_follows_sec21_and_is_last $'## A255: y\n## 21. z\n## 22. w\n## 21. z' "## A255: y" "## 21. z" "## 22. w"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21/section-22 placement check accepted a duplicate section 21 heading"
   fi
   if ! inject_contains "| 21,916,799 | 10,701.6 |" "| 21,916,799 | 10,701.6 |"; then
     setup_error "INJECT-EVIDENCE: detector self-test failed: cell-literal control missed present text"
@@ -2301,7 +2488,7 @@ run_inject_evidence_pin() {
   local docs_text callgrind_text cpu_text echo_text campaign_text campaign_flat formal_text
   local section_p280 section_p280_1 section_p280_2 section_p280_3 section_p280_4 section_p280_5 section_p280_6
   local flat_p280 flat_p280_1 flat_p280_2 flat_p280_3 flat_p280_4 flat_p280_5 flat_p280_6
-  local n276 nA nP e276_count a255_count p_count last_h2 last_line_no last_line_text
+  local n276 nA nP s21_count n21 s22_count n22 e276_count a255_count p_count last_h2 last_line_no last_line_text
   local cg_base_full cg_head_full
   local profile_path ptext first_line label c_full c_short cap_lines samples report_print samples_cell
   local bucket bline bcount pct perf_symbol
@@ -2360,6 +2547,10 @@ run_inject_evidence_pin() {
   if [ "$a255_count" -ne 1 ]; then
     setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: expected exactly one unchanged A255 heading, saw $a255_count"
   fi
+  a294_count="$(grep -Fxc -- "$inject_a294_heading" "$inject_docs" || true)"
+  if [ "$a294_count" -ne 1 ]; then
+    setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: expected exactly one unchanged §21 A294 heading, saw $a294_count"
+  fi
   p_count="$(grep -c '^## P280:' "$inject_docs" || true)"
   if [ "$p_count" -eq 0 ]; then
     setup_error "INJECT-EVIDENCE: malformed docs/PERFORMANCE.md: no ## P280: heading"
@@ -2370,22 +2561,38 @@ run_inject_evidence_pin() {
   n276="$(grep -n -Fx -- "$inject_e276_heading" "$inject_docs" | head -n1 | cut -d: -f1)"
   nA="$(grep -n -Fx -- "$inject_a255_heading" "$inject_docs" | head -n1 | cut -d: -f1)"
   nP="$(grep -n '^## P280:' "$inject_docs" | head -n1 | cut -d: -f1)"
+  n21="$(grep -n -Fx -- "$inject_a294_heading" "$inject_docs" | head -n1 | cut -d: -f1)"
   if [ "$n276" -ge "$nP" ] || [ "$nP" -ge "$nA" ]; then
     assertion_failed "docs P280 heading is not placed after E276 and before A255" "e276=$n276 p280=$nP a255=$nA"
   fi
+  if [ "$n21" -le "$nA" ]; then
+    assertion_failed "docs §21 A294 heading is not placed after A255" "a255=$nA sec21=$n21"
+  fi
+  s22_count="$(grep -Fxc -- "$inject_s22_heading" "$inject_docs" || true)"
+  n22="$(grep -n -Fx -- "$inject_s22_heading" "$inject_docs" | head -n1 | cut -d: -f1)"
   last_h2="$(grep -n '^## ' "$inject_docs" | tail -n1)"
   last_line_no="${last_h2%%:*}"
   last_line_text="${last_h2#*:}"
-  if [ "$last_line_no" != "$nA" ] || [ "$last_line_text" != "$inject_a255_heading" ]; then
-    assertion_failed "docs A255 heading is not the last top-level ## heading" "last=[$last_h2]"
+  if [ "$s22_count" -ne 1 ]; then
+    assertion_failed "docs/PERFORMANCE.md has $s22_count exact section 22 heading, expected exactly 1" "expected=[$inject_s22_heading]"
+  fi
+  if [ "$n21" -ge "$n22" ]; then
+    assertion_failed "docs §21 A294 heading is not placed before section 22" "sec21=$n21 sec22=$n22"
+  fi
+  if [ "$last_line_no" != "$n22" ] || [ "$last_line_text" != "$inject_s22_heading" ]; then
+    assertion_failed "docs section 22 heading is not the last top-level ## heading" "last=[$last_h2] sec22=$n22"
+  fi
+  if ! inject_s22_follows_sec21_and_is_last "$docs_text" "$inject_a255_heading" "$inject_a294_heading" "$inject_s22_heading"; then
+    assertion_failed "docs section 22 heading is not exactly once immediately after §21 A294 and the last top-level ## heading" \
+      "a255=$nA sec21=$n21 sec22=$n22 last=[$last_h2]"
   fi
   mapfile -t num_heads < <(grep -E '^## [0-9]+\. ' "$inject_docs" | sed -E 's/^## ([0-9]+)\..*/\1/')
-  if [ "${#num_heads[@]}" -ne 20 ]; then
-    assertion_failed "docs numbered section count is ${#num_heads[@]}, expected 20"
+  if [ "${#num_heads[@]}" -ne 22 ]; then
+    assertion_failed "docs numbered section count is ${#num_heads[@]}, expected 22"
   fi
-  for i in {1..20}; do
+  for i in {1..22}; do
     if [ "${num_heads[$((i - 1))]}" != "$i" ]; then
-      assertion_failed "docs numbered sections are not 1..20 in order at position $i" "got=${num_heads[$((i - 1))]}"
+      assertion_failed "docs numbered sections are not 1..22 in order at position $i" "got=${num_heads[$((i - 1))]}"
     fi
   done
 

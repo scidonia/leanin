@@ -207,7 +207,11 @@ driver=""
 library_built=""
 build_library() {
   [ -n "$library_built" ] && return 0
-  bounded_build lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core \
+  local -a build_targets=(LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core)
+  if [ -f leanin-core/lakefile.lean ]; then
+    build_targets+=(@leanin-core/LeanInCore:static.export)
+  fi
+  bounded_build lake build "${build_targets[@]}" \
     >"$tmp/library-build.log" 2>&1 ||
     setup_error "the LeanIn library or native link archives did not build" \
       "$(tail -n 40 "$tmp/library-build.log")"
@@ -223,8 +227,9 @@ build_driver() {
     setup_error "the lane-integration caller did not compile" "$(tail -n 60 "$tmp/lean.log")"
   [ -s "$tmp/LaneIntegration.c" ] || setup_error "the lane-integration caller produced no C output"
   bounded_build lake env leanc -o "$tmp/laneIntegration" "$tmp/LaneIntegration.c" \
-    -L .lake/build/lib -lleanin_LeanIn -llane_handoff_mpsc -llane_handoff_spsc -lsync_core \
-    -llane_handoff_common -lpinned_cell -lnetuv -luv >"$tmp/link.log" 2>&1 ||
+    -L .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export \
+    .lake/build/lib/liblane_handoff_mpsc.a .lake/build/lib/liblane_handoff_spsc.a leanin-core/.lake/build/lib/libsync_core.a \
+    .lake/build/lib/liblane_handoff_common.a .lake/build/lib/libpinned_cell.a .lake/build/lib/libnetuv.a -luv >"$tmp/link.log" 2>&1 ||
     setup_error "the lane-integration caller did not link" "$(tail -n 40 "$tmp/link.log")"
   [ -x "$tmp/laneIntegration" ] || setup_error "the lane-integration caller executable was not produced"
   driver="$tmp/laneIntegration"
@@ -2568,7 +2573,7 @@ li8_check_decisions() {
   local root="$1"
   local doc="$root/docs/decisions.md"
   local title='D37 — Lane-handoff cores are native trusted state machines behind private externs, with public adapters and controls exposing SPSC/MPSC without changing ParkedLane or Channel.'
-  local settled_line open_line d37_line d36_line d39_line last_dxx rc=0
+  local settled_line open_line d37_line d36_line d39_line d40_line last_dxx rc=0
   local sec="$tmp/li8-d37-section.md" open_sec="$tmp/li8-open-section.md" open_block="$tmp/li8-open-block.txt"
   settled_line="$(li8_find_heading "$doc" 2 "Settled")" ||
     assertion_failed "docs-surface: decisions missing heading [## Settled]"
@@ -2585,12 +2590,14 @@ li8_check_decisions() {
   [ -n "$d38_line" ] || assertion_failed "docs-surface: decisions missing D38 heading"
   d39_line="$(awk '/^### D39 / { print NR; exit }' "$doc")"
   [ -n "$d39_line" ] || assertion_failed "docs-surface: decisions missing D39 heading"
-  [ "$settled_line" -lt "$d36_line" ] && [ "$d36_line" -lt "$d37_line" ] && [ "$d37_line" -lt "$d38_line" ] && [ "$d38_line" -lt "$d39_line" ] && [ "$d39_line" -lt "$open_line" ] ||
-    assertion_failed "docs-surface: D37/D38/D39 headings are not structurally in order before Open under Settled" \
-      "settled=$settled_line d36=$d36_line d37=$d37_line d38=$d38_line d39=$d39_line open=$open_line"
+  d40_line="$(awk '/^### D40 / { print NR; exit }' "$doc")"
+  [ -n "$d40_line" ] || assertion_failed "docs-surface: decisions missing D40 heading"
+  [ "$settled_line" -lt "$d36_line" ] && [ "$d36_line" -lt "$d37_line" ] && [ "$d37_line" -lt "$d38_line" ] && [ "$d38_line" -lt "$d39_line" ] && [ "$d39_line" -lt "$d40_line" ] && [ "$d40_line" -lt "$open_line" ] ||
+    assertion_failed "docs-surface: D37/D38/D39/D40 headings are not structurally in order before Open under Settled" \
+      "settled=$settled_line d36=$d36_line d37=$d37_line d38=$d38_line d39=$d39_line d40=$d40_line open=$open_line"
   last_dxx="$(awk -v open="$open_line" '/^### D[0-9]+ / { if (NR < open) last=NR } END { print last+0 }' "$doc")"
-  [ "$last_dxx" -eq "$d39_line" ] ||
-    assertion_failed "docs-surface: D39 is not the last Dxx heading before Open" "last=$last_dxx d39=$d39_line"
+  [ "$last_dxx" -eq "$d40_line" ] ||
+    assertion_failed "docs-surface: D40 is not the last Dxx heading before Open" "last=$last_dxx d40=$d40_line"
   li8_section "$doc" 3 "$title" "$sec" "decisions D37 section"
   li8_expect_paragraph "$sec" '**What it decides.**' "decisions D37 What it decides" <<'EOF'
 `LeanIn/Runtime/LaneHandoff` keeps the queue-neutral vocabulary in `Core.lean`
@@ -2749,7 +2756,7 @@ EOF
   li8_section "$doc" 2 "Open" "$open_sec" "decisions Open section"
   li8_locate_block "$open_sec" 'The register has no open design decision' "$open_block" "decisions Open paragraph"
   li8_expect_literals "decisions Open paragraph" "$open_block" <<'EOF'
-D39 is this register's last entry
+D40 is this register's last entry
 D37's limits remain recorded in D37 above
 native lane-handoff and adapter state machines are trusted, tested evidence rather than proved or refined
 SPSC has no blocking external consumer (explicit `deliverWake` pump only)
@@ -2777,7 +2784,7 @@ li8_check_primitive() {
 **Current exceptions (D36, D37):**
 native sync core's trusted C state machine (`D36`) uses C11 `_Atomic` words beside its `pthread_mutex_t`
 lane-handoff native cores (`D37`) use C11 `_Atomic` slot states and a packed `tail_armed`/`head` ring word beside their `pthread_mutex_t` coordinator and `eventfd` doorbell
-Both sit behind private bindings and are never exposed to Lean
+The sync core's generic bindings live in `LeanInCore.Native.SyncCore`; the lane-handoff bindings remain private to their Lean adapters; neither is part of the public `Task.Sync` API
 recorded under "Native sync core" and "Lane-handoff native cores and wake adapters"
 no Lean atomics primitive or axiom is added
 EOF
@@ -3439,8 +3446,8 @@ li8_run_negatives() {
   li8_neg_check "remove decisions D37 heading" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n23"; li8_neg_prepare "$dest"
-  li8_replace_literal "$dest/docs/decisions.md" 'D39 is this register' 'D36 is this register'
-  li8_neg_check "change Open last-entry reference from D39 to D36" "$dest"; li8_neg_count=$((li8_neg_count + 1))
+  li8_replace_literal "$dest/docs/decisions.md" 'D40 is this register' 'D36 is this register'
+  li8_neg_check "change Open last-entry reference from D40 to D36" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n24"; li8_neg_prepare "$dest"
   li8_replace_literal "$dest/docs/decisions.md" 'no latency, fairness, throughput or sub-microsecond end-to-end dispatch claim is made (measurements belong to the benchmark records, not this decision)' 'a throughput claim is made'
@@ -3557,14 +3564,14 @@ li8_run_negatives() {
   dest="$base/n52"; li8_neg_prepare "$dest"
   awk '
     $0 == "## Open" && !done {
-      print "### D40 — Synthetic"
+      print "### D41 — Synthetic"
       print ""
       done=1
     }
     { print }
-  ' "$dest/docs/decisions.md" >"$dest/docs/decisions.md.tmp" || setup_error "docs-surface: could not insert synthetic D40 heading"
+  ' "$dest/docs/decisions.md" >"$dest/docs/decisions.md.tmp" || setup_error "docs-surface: could not insert synthetic D41 heading"
   mv "$dest/docs/decisions.md.tmp" "$dest/docs/decisions.md" || setup_error "docs-surface: could not replace decisions copy"
-  li8_neg_check "insert later D40 heading before Open" "$dest"; li8_neg_count=$((li8_neg_count + 1))
+  li8_neg_check "insert later D41 heading before Open" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 }
 
 run_li8() {
@@ -3943,9 +3950,9 @@ base_cli_stage_lines=0
 base_cli_record_lines=0
 
 detect_base_lane_cli() {
-  local exe="$1" out="$2" err="$3" rc=0 first
-  shift 3
-  timeout "$watchdog" "$exe" "$@" >"$out" 2>"$err" || rc=$?
+  local exe="$1" out="$2" err="$3" lib_dir="$4" rc=0 first
+  shift 4
+  timeout "$watchdog" env LD_LIBRARY_PATH="$lib_dir" "$exe" "$@" >"$out" 2>"$err" || rc=$?
   [ "$rc" -ne 124 ] ||
     setup_error "the base controls CLI detector did not finish before the watchdog" \
       "args: $*" "$(tail -n 20 "$out")"
@@ -4229,13 +4236,13 @@ LEAN
   local s2_list_exit s2_list_lines s2_list_cases s2_list_stage s2_list_record
   local s2_own_exit s2_own_lines s2_own_cases s2_own_stage s2_own_record
   local s2_ext_exit s2_ext_lines s2_ext_cases s2_ext_stage s2_ext_record
-  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-list.out" "$tmp/base-lh-list.err" --lane-handoff list
+  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-list.out" "$tmp/base-lh-list.err" "$base_tree/.lake/build/lib" --lane-handoff list
   s2_list_exit="$base_cli_rc"; s2_list_lines="$base_cli_line_count"
   s2_list_cases="$base_cli_cases_lines"; s2_list_stage="$base_cli_stage_lines"; s2_list_record="$base_cli_record_lines"
-  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-own.out" "$tmp/base-lh-own.err" --lane-handoff spsc-ownership
+  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-own.out" "$tmp/base-lh-own.err" "$base_tree/.lake/build/lib" --lane-handoff spsc-ownership
   s2_own_exit="$base_cli_rc"; s2_own_lines="$base_cli_line_count"
   s2_own_cases="$base_cli_cases_lines"; s2_own_stage="$base_cli_stage_lines"; s2_own_record="$base_cli_record_lines"
-  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-ext.out" "$tmp/base-lh-ext.err" --lane-handoff adapter-external
+  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-ext.out" "$tmp/base-lh-ext.err" "$base_tree/.lake/build/lib" --lane-handoff adapter-external
   s2_ext_exit="$base_cli_rc"; s2_ext_lines="$base_cli_line_count"
   s2_ext_cases="$base_cli_cases_lines"; s2_ext_stage="$base_cli_stage_lines"; s2_ext_record="$base_cli_record_lines"
   printf 'li|role=absence-evidence|surface=lane-handoff|baseCommit=%s|recordLaneHandoffMatches=%s|laneHandoffCaseMarkerMatches=%s|laneHandoffFlagMatches=%s|laneHandoffModeMatches=%s|lhWithCaseMatches=%s|laneHandoffLiteralControlsMatches=%s|laneHandoffLiteralLeanInMatches=%s|laneHandoffLiteralCoreMatches=%s|caseNameMatches=%s|caseNamesChecked=%s|baseControlParkedBranch=%s|baseControlLaneHandoffBranch=%s|baseControlsExeLaneHandoffLiteral=%s|baseControlsExeDefaultRoute=%s|baseControlLaneHandoffSection=%s|baseHandoffDirEntries=%s|baseHandoffDirExtras=%s|baseCliListExit=%s|baseCliListHeader=%s|baseCliListLines=%s|baseCliListCasesLine=%s|baseCliListStageLine=%s|baseCliListRecordLine=%s|baseCliOwnershipExit=%s|baseCliOwnershipHeader=%s|baseCliOwnershipLines=%s|baseCliOwnershipCasesLine=%s|baseCliOwnershipStageLine=%s|baseCliOwnershipRecordLine=%s|baseCliExternalExit=%s|baseCliExternalHeader=%s|baseCliExternalLines=%s|baseCliExternalCasesLine=%s|baseCliExternalStageLine=%s|baseCliExternalRecordLine=%s|done=1\n' \
@@ -4251,7 +4258,7 @@ LEAN
 
   # Role 2 — detector-validity control on the same CLI, grep/file and compile detectors.
   local s2_pk1_out="$tmp/base-pk1.out" s2_pk1_err="$tmp/base-pk1.err" s2_pk1_rc=0 s2_pk1_record_count s2_pk1_line
-  timeout "$watchdog" "$s2_base_controls" --parked-lane PK1 >"$s2_pk1_out" 2>"$s2_pk1_err" || s2_pk1_rc=$?
+  timeout "$watchdog" env LD_LIBRARY_PATH="$base_tree/.lake/build/lib" "$s2_base_controls" --parked-lane PK1 >"$s2_pk1_out" 2>"$s2_pk1_err" || s2_pk1_rc=$?
   [ "$s2_pk1_rc" -ne 124 ] ||
     setup_error "the base PK1 preservation control did not finish before the watchdog" "$(tail -n 20 "$s2_pk1_err")"
   [ "$s2_pk1_rc" -eq 0 ] ||

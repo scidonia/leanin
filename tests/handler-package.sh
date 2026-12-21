@@ -24,7 +24,7 @@ if ! (cd examples/handler-package && lake build handlerCheck >/dev/null 2>&1); t
   exit 2
 fi
 
-out="$(cd examples/handler-package && ./.lake/build/bin/handlerCheck)"
+out="$(cd examples/handler-package && LD_LIBRARY_PATH="$here/.lake/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./.lake/build/bin/handlerCheck)"
 rc=$?
 printf '%s\n' "$out"
 

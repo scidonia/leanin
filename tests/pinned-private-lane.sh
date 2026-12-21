@@ -204,8 +204,19 @@ build_library() {
 # objects, the same way the pinned lane's other contracts do.
 build_caller() {
   local module="$1" exe="$2" c link_args
+  local sync_core_obj="$repo_root/leanin-core/.lake/build/ir/LeanInCore/Native/SyncCore.c.o.export"
+  local ops_obj="$repo_root/leanin-core/.lake/build/ir/LeanInCore/Sync/Ops.c.o.export"
+  local sync_core_lib="$repo_root/leanin-core/.lake/build/lib/libsync_core.a"
   c="$tmp/$module.c"
   build_library
+  if [ ! -f "$sync_core_obj" ] || [ ! -f "$ops_obj" ] || [ ! -f "$sync_core_lib" ]; then
+    bounded_build lake build LeanIn:shared >"$tmp/core-build.log" 2>&1 ||
+      setup_error "the dependency Lean objects needed to link the caller did not build" \
+        "$(tail -n 30 "$tmp/core-build.log")"
+  fi
+  [ -f "$sync_core_obj" ] || setup_error "the SyncCore Lean object is absent: $sync_core_obj"
+  [ -f "$ops_obj" ] || setup_error "the Ops Lean object is absent: $ops_obj"
+  [ -f "$sync_core_lib" ] || setup_error "the sync_core native archive is absent: $sync_core_lib"
   bounded_build lake env lean --stdin -c "$c" <"$tmp/$module.lean" >"$tmp/$module.lean.log" 2>&1 ||
     setup_error "the $module caller did not compile" "$(tail -n 40 "$tmp/$module.lean.log")"
   [ -s "$c" ] || setup_error "the $module caller produced no C output"
@@ -213,7 +224,8 @@ build_caller() {
   if [ -n "$candidate_cell_source" ]; then
     link_args+=(-lpinned_cell)
   fi
-  link_args+=(-lnetuv -luv)
+  link_args+=(-lnetuv -luv -pthread "$sync_core_obj" "$ops_obj" \
+    -L "$repo_root/leanin-core/.lake/build/lib" -lsync_core)
   bounded_build lake env leanc -o "$exe" "$c" "${link_args[@]}" >"$tmp/$module.link.log" 2>&1 ||
     setup_error "the $module caller did not link" "$(tail -n 30 "$tmp/$module.link.log")"
   [ -x "$exe" ] || setup_error "the $module caller executable was not produced"

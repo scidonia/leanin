@@ -1,0 +1,2252 @@
+#!/usr/bin/env bash
+#
+# Behavior contract for the owner-lane synchronous IO lift on pinned computations,
+# see tests/pinned-owner-lane-contract.md.
+#
+# Resolve the local packages and build the controls executable once in a clean checkout; the guard below
+# checks `.lake`/`.lake/packages`, which this setup step creates:
+#
+#   nix develop -c lake build controls
+#
+# Then run one scenario:
+#
+#   nix develop -c bash tests/pinned-owner-lane-contract.sh OWN1a
+#
+# OWN1a-OWN1f drive the public `Runtime.PinnedConn.liftIO`, `Runtime.PinnedConn.awaitLeaf`,
+# `Runtime.PinnedConn.acceptedLoopId?`, `Runtime.PinnedConn.close`, `Runtime.PinnedConn.send`,
+# `Runtime.Pinned.handle`, `Runtime.Pinned.start`/`startOn`, `Runtime.PinnedEntry.await`, and
+# `Runtime.serveGroupCarriers` from a temporary public-API-only caller compiled into mktemp scratch and
+# linked with the in-process loopback peer. The shell parses the caller's single structured record and owns
+# the assertions.
+#
+# OWN5-OWN7 drive the public `Runtime.PinnedConn.sendOnDeliverRoute` and
+# `Runtime.PinnedConn.sendAllOnDeliverRoute` from a temporary public-API-only caller compiled into mktemp
+# scratch and linked with the unchanged in-process loopback peer; the shell parses the caller's single
+# structured record and owns the assertions.
+#
+# Exit: 0 when the scenario's record holds; 1 when the scenario's own Then fails; 2 on a setup error (usage,
+# missing repository file or built tree, build/compile/link failure, peer/route startup failure, watchdog
+# timeout, caller nonzero exit, missing/repeated/extra/malformed record or field, or record-loader self-test
+# failure).
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root" || {
+  printf 'setup error: cannot enter %s\n' "$repo_root" >&2
+  exit 2
+}
+
+readonly scenario="${1:-}"
+if [ "$scenario" = "OWN8" ]; then
+  own8_setup_error() {
+    printf 'pinned-owner-lane-contract: SETUP ERROR: %s\n' "$1" >&2
+    shift
+    for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+    exit 2
+  }
+
+  own8_assertion_failed() {
+    printf 'pinned-owner-lane-contract: OWN8 assertion failed: %s\n' "$1" >&2
+    shift
+    for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+    exit 1
+  }
+
+  readonly -a OWN8_KEYS=(
+    ctlIfaceRecvWithRow ctlIfaceRecvRow ctlAsyncPinnedBody ctlAsyncControlledHeading
+    ctlSpecOpRouteRow ctlSpecControlledRow ctlSpecPlainRow ctlSpecChannelMatrixExclusion
+    ctlPconnLimitsHeading ctlPconnRecvWithHeading ctlPconnRecvAsyncHeading
+    ctlPerfP280Heading ctlPerfA255Heading ctlPerfSection20
+    ifaceLiftIORow ifaceRecvWithPinnedRow ifaceSendAllOnDeliverRouteRow ifaceSendOnDeliverRouteRow
+    ifaceRetainedRecvAsyncRow ifaceRetainedSendRow ifaceRetainedSendAllRow ifaceRetainedTimeoutRow
+    ifaceRetainedAfterSubmitRow ifaceRetainedReceiveOps ifaceRetainedStreamNote
+    ifaceLiftIOHeading ifaceLiftIONoReg ifaceLiftIOPrecedence ifaceRecvWithPinnedHeading
+    ifaceRecvWithPinnedDefault ifaceRecvWithPinnedLate ifaceRecvWithPinnedLimit
+    ifaceDirectSendsHeading ifaceDirectSendsLimit ifaceInliningHeading ifaceInliningNoAttribute
+    ifaceInliningEvaluated ifaceInliningNotRetained ifaceInliningResidual ifaceInliningNoRepChange
+    pconnLiftIOSectionHeading pconnLiftIOLimit pconnRecvWithPinnedHeading pconnRecvWithPinnedLimit
+    pconnDirectSendsHeading pconnDirectSendsLimit pconnDirectSendsBullet
+    pconnRetainedRecvWithLimit pconnRetainedRecvAsyncLimit pconnRetainedSendAsyncHeading
+    pconnRetainedSendAsyncLimit
+    asyncDirectOpsHeading asyncDirectOpsLiftIO asyncDirectOpsNoReg asyncDirectOpsRecv
+    asyncDirectOpsRecvDefault asyncDirectOpsSend asyncDirectOpsSendAll asyncDirectOpsLimit
+    asyncInliningHeading asyncInliningNoAttribute asyncInliningResidual asyncRetainedLowering
+    asyncRetainedCloseText
+    specDirectOpsHeading specDirectOpsNoCompiler specDirectOpsRows specDirectOpsRecvLimit
+    specDirectOpsSendLimit specDirectOpsNoWeak specInliningHeading specInliningEvaluated
+    specInliningNoAttribute specInliningResidual specRetainedControlledStatus specRetainedPlainStatus
+    perfP292Heading perfP280BeforeP292 perfP292BeforeA255 perfCommit perfBaseS1 perfBaseS2 perfDate
+    perfHost perfLoad perfCleanArchive perfCommandShape perfCommandChunk perfCallgrind perfPaired
+    perfAlternating perfOrdered perfReversed perfSlopes perfPairedSlopes perfProgramTotalsSlopes
+    perfS1Decision perfS2Decision perfS3Decision perfS4Decision perfSliceLimits
+    perfCommonLimitsHeading perfCommonSharedHost perfCommonInstrument perfCommonPinnedNoWeak
+    perfCommonPinnedNoLossless perfCommonPinnedNativeCopy perfCommonPinnedPeer perfCommonCellLimits
+    perfCommonPairedThreshold perfNoThresholdS1 perfNoThresholdS2 perfNoThresholdS3 perfNoThresholdS4
+    perfNoThresholdCommon
+    agentsLaneEntry agentsCellEntry
+    perfA255BeforeSec21 perfSec22Last
+  )
+
+  own8_tmp=""
+
+  own8_require_file() {
+    [ -f "$1" ] || own8_setup_error "required documentation file is absent: $1"
+  }
+
+  own8_load_record() {
+    local file="$1" case_id="$2"
+    local -a lines=() tokens=()
+    local line i key tok val
+    [ -f "$file" ] || own8_setup_error "stdout capture is absent: $file"
+    mapfile -t lines <"$file" || own8_setup_error "cannot read stdout capture: $file"
+    [ "${#lines[@]}" -eq 1 ] ||
+      own8_setup_error "expected exactly one stdout line, found ${#lines[@]}" \
+        "$(head -n 5 "$file" 2>/dev/null)"
+    line="${lines[0]}"
+    [ -n "$line" ] || own8_setup_error "record line is empty"
+    case "$line" in
+      '|'* | *'|' | *'||'*) own8_setup_error "record has an empty member" "record=[$line]" ;;
+    esac
+    IFS='|' read -r -a tokens <<<"$line"
+    [ "${tokens[0]:-}" = "record:pinnedOwnerLane" ] ||
+      own8_setup_error "record does not begin with record:pinnedOwnerLane" "record=[$line]"
+    [ "${tokens[1]:-}" = "case=$case_id" ] ||
+      own8_setup_error "record does not carry case=$case_id" "record=[$line]"
+    [ "${#tokens[@]}" -eq "$((2 + ${#OWN8_KEYS[@]} + 1))" ] ||
+      own8_setup_error "record has ${#tokens[@]} members, expected $((2 + ${#OWN8_KEYS[@]} + 1))" \
+        "record=[$line]"
+    [ "${tokens[${#tokens[@]}-1]:-}" = "done=1" ] ||
+      own8_setup_error "record does not end with done=1" "record=[$line]"
+    for i in "${!OWN8_KEYS[@]}"; do
+      key="${OWN8_KEYS[$i]}"
+      tok="${tokens[$((i + 2))]}"
+      case "$tok" in
+        "$key="*) val="${tok#"$key="}" ;;
+        *) own8_setup_error "record member $((i + 2)) is not a $key field" "record=[$line]" ;;
+      esac
+      case "$val" in
+        0 | 1) ;;
+        *) own8_setup_error "record field '$key' is '$val', not 0 or 1" "record=[$line]" ;;
+      esac
+    done
+    own8_record="$line"
+  }
+
+  own8_record_loader_selftest() {
+    local dir="$own8_tmp/selftest" valid key
+    mkdir -p "$dir" || own8_setup_error "cannot create the record-loader self-test directory"
+    valid='record:pinnedOwnerLane|case=OWN8'
+    for key in "${OWN8_KEYS[@]}"; do valid="$valid|$key=1"; done
+    valid="$valid|done=1"
+
+    own8_selftest_case() {
+      local file="$1" desc="$2" expect="$3" rc
+      ( own8_load_record "$file" OWN8 ) >/dev/null 2>&1
+      rc=$?
+      if [ "$expect" = "reject" ]; then
+        [ "$rc" -eq 2 ] ||
+          own8_setup_error "record-loader self-test: $desc was not rejected with exit 2 (got $rc)"
+      else
+        [ "$rc" -eq 0 ] ||
+          own8_setup_error "record-loader self-test: $desc was rejected with exit $rc"
+      fi
+    }
+
+    printf '%s\n' "$valid" >"$dir/valid"
+    own8_selftest_case "$dir/valid" "a well-formed record" accept
+
+    own8_selftest_case "$dir/absent_record" "a missing record file" reject
+    : >"$dir/empty_record"
+    own8_selftest_case "$dir/empty_record" "an empty record file" reject
+
+    printf '%s\n%s\n' "$valid" "$valid" >"$dir/repeated_record"
+    own8_selftest_case "$dir/repeated_record" "a repeated record" reject
+    printf '%s\nextra\n' "$valid" >"$dir/extra_line"
+    own8_selftest_case "$dir/extra_line" "an extra stdout line" reject
+
+    printf '%s\n' "${valid/record:pinnedOwnerLane/record:pinnedOwnerLaneX}" >"$dir/wrong_prefix"
+    own8_selftest_case "$dir/wrong_prefix" "a wrong record prefix" reject
+    printf '%s\n' "${valid/case=OWN8/case=OWN9}" >"$dir/wrong_case"
+    own8_selftest_case "$dir/wrong_case" "a wrong case id" reject
+
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/}" >"$dir/missing_key"
+    own8_selftest_case "$dir/missing_key" "a missing key" reject
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/|ctlIfaceRecvWithRow=1|ctlIfaceRecvWithRow=1}" \
+      >"$dir/repeated_key"
+    own8_selftest_case "$dir/repeated_key" "a repeated key" reject
+    printf '%s\n' "${valid/|done=1/|extra=1|done=1}" >"$dir/extra_key"
+    own8_selftest_case "$dir/extra_key" "an extra key" reject
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1|ctlIfaceRecvRow=1/|ctlIfaceRecvRow=1|ctlIfaceRecvWithRow=1}" \
+      >"$dir/out_of_order"
+    own8_selftest_case "$dir/out_of_order" "keys out of order" reject
+
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/|ctlIfaceRecvWithRow=1|}" >"$dir/empty_member"
+    own8_selftest_case "$dir/empty_member" "an empty member" reject
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/|ctlIfaceRecvWithRow=2}" >"$dir/non_bit_2"
+    own8_selftest_case "$dir/non_bit_2" "a non-bit value 2" reject
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/|ctlIfaceRecvWithRow=yes}" >"$dir/non_bit_yes"
+    own8_selftest_case "$dir/non_bit_yes" "a non-bit value yes" reject
+    printf '%s\n' "${valid/|ctlIfaceRecvWithRow=1/|ctlIfaceRecvWithRow=}" >"$dir/empty_value"
+    own8_selftest_case "$dir/empty_value" "an empty field value" reject
+
+    printf '%s\n' "${valid/|done=1/|done=0}" >"$dir/wrong_done"
+    own8_selftest_case "$dir/wrong_done" "done=0" reject
+    printf '%s\n' "${valid/|done=1/}" >"$dir/missing_done"
+    own8_selftest_case "$dir/missing_done" "a missing done member" reject
+  }
+
+  own8_check_field() {
+    local file="$1" mode="$2" literal="$3"
+    case "$mode" in
+      fq) grep -Fq -- "$literal" "$file" ;;
+      fxq) grep -Fxq -- "$literal" "$file" ;;
+      p292)
+        OWN8_LIT="$literal" awk '
+          BEGIN { insec = 0; found = 0 }
+          /^## P292:/ { insec = 1; next }
+          insec && /^## / { exit }
+          insec && index($0, ENVIRON["OWN8_LIT"]) > 0 { found = 1 }
+          END { exit found ? 0 : 1 }
+        ' "$file"
+        ;;
+      p292count)
+        OWN8_LIT="$literal" awk '
+          BEGIN { insec = 0; n = 0 }
+          /^## P292:/ { insec = 1; next }
+          insec && /^## / { exit }
+          insec && index($0, ENVIRON["OWN8_LIT"]) > 0 { n++ }
+          END { exit (n >= 4) ? 0 : 1 }
+        ' "$file"
+        ;;
+      p280p292)
+        awk '
+          BEGIN { fence = 0; n = 0; p280 = 0; p292 = 0 }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / {
+            n++
+            if (substr($0, 1, 8) == "## P280:") p280 = n
+            if (substr($0, 1, 8) == "## P292:") p292 = n
+          }
+          END { exit (p280 > 0 && p292 > 0 && p280 < p292) ? 0 : 1 }
+        ' "$file"
+        ;;
+      p292a255)
+        awk '
+          BEGIN { fence = 0; n = 0; p292 = 0; a255 = 0 }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / {
+            n++
+            if (substr($0, 1, 8) == "## P292:") p292 = n
+            if (substr($0, 1, 8) == "## A255:") a255 = n
+          }
+          END { exit (p292 > 0 && a255 > 0 && p292 < a255) ? 0 : 1 }
+        ' "$file"
+        ;;
+      a255sec21)
+        awk '
+          BEGIN { fence = 0; n = 0; a255 = 0; sec21 = 0 }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / {
+            n++
+            if (substr($0, 1, 8) == "## A255:") a255 = n
+            if ($0 == "## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)") sec21 = n
+          }
+          END { exit (a255 > 0 && sec21 > 0 && a255 < sec21) ? 0 : 1 }
+        ' "$file"
+        ;;
+      sec22last)
+        awk '
+          BEGIN { fence = 0; last = "" }
+          /^```/ { fence = !fence; next }
+          fence { next }
+          /^## / { last = $0 }
+          END { exit (last == "## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)") ? 0 : 1 }
+        ' "$file"
+        ;;
+      *) own8_setup_error "unknown detector mode: $mode" ;;
+    esac
+  }
+
+  own8_main() {
+    [ "$#" -eq 1 ] || own8_setup_error "unexpected argument: ${2:-}" "usage: $0 OWN8"
+    own8_require_file "docs/interface.md"
+    own8_require_file "docs/pinned-conn.md"
+    own8_require_file "docs/async-guide.md"
+    own8_require_file "docs/design/12-machine-spec.md"
+    own8_require_file "docs/PERFORMANCE.md"
+    own8_require_file "AGENTS.md"
+
+    own8_tmp="$(mktemp -d)" || own8_setup_error "cannot create a temporary directory"
+    trap 'rm -rf "$own8_tmp"' EXIT
+    own8_record_loader_selftest
+
+    local rec="record:pinnedOwnerLane|case=OWN8"
+    local -a own8_values=()
+    local key file mode literal val i=0
+    while IFS=$'\t' read -r key file mode literal; do
+      [ -n "$key" ] || continue
+      if own8_check_field "$file" "$mode" "$literal"; then val=1; else val=0; fi
+      own8_values+=("$val")
+      rec="$rec|$key=$val"
+    done <<'OWN8_FIELDS_EOF'
+ctlIfaceRecvWithRow	docs/interface.md	fq	| `LeanIn.Runtime.PinnedConn.recvWith?` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+ctlIfaceRecvRow	docs/interface.md	fq	| `LeanIn.Runtime.PinnedConn.recv?` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ctlAsyncPinnedBody	docs/async-guide.md	fq	**Pinned-body machines.**
+ctlAsyncControlledHeading	docs/async-guide.md	fq	**Controlled pinned receive through the op route.**
+ctlSpecOpRouteRow	docs/design/12-machine-spec.md	fq	| Op-route await |
+ctlSpecControlledRow	docs/design/12-machine-spec.md	fq	| Controlled pinned receive (`PinnedConn.recvWith?`) |
+ctlSpecPlainRow	docs/design/12-machine-spec.md	fq	| Plain pinned receive (`PinnedConn.recvAsync`) |
+ctlSpecChannelMatrixExclusion	docs/design/12-machine-spec.md	fq	| Raw IO step throws | **documented exclusion retained (not covered)**
+ctlPconnLimitsHeading	docs/pinned-conn.md	fxq	## Limits
+ctlPconnRecvWithHeading	docs/pinned-conn.md	fxq	## The controlled, machine-awaitable receive (PinnedConn.recvWith?)
+ctlPconnRecvAsyncHeading	docs/pinned-conn.md	fxq	## The plain, machine-awaitable receive (PinnedConn.recvAsync)
+ctlPerfP280Heading	docs/PERFORMANCE.md	fxq	## P280: shared-executor inject-cell hot/cold split (measured on `f6d09da` and `de2c552`)
+ctlPerfA255Heading	docs/PERFORMANCE.md	fxq	## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
+ctlPerfSection20	docs/PERFORMANCE.md	fxq	## 20. 64-connection and multi-worker saturation profile (measured on 3bd6967)
+ifaceLiftIORow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.liftIO` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRecvWithPinnedRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvWithPinned` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceSendAllOnDeliverRouteRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendAllOnDeliverRoute` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceSendOnDeliverRouteRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendOnDeliverRoute` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedRecvAsyncRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+ifaceRetainedSendRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.send` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedSendAllRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendAll` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedTimeoutRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvTimeout` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedAfterSubmitRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvTimeoutAfterSubmit` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedReceiveOps	docs/interface.md	fq	remain pinned monad APIs with their signatures unchanged.
+ifaceRetainedStreamNote	docs/interface.md	fq	**A pinned connection exposes a stream record that generic readers compose over.**
+ifaceLiftIOHeading	docs/interface.md	fq	**A pinned connection lifts synchronous `IO` on its owner lane.**
+ifaceLiftIONoReg	docs/interface.md	fq	It performs no stop registration, no `Task.Item`, no fresh mutex or condition variable, no commit and no await, and it neither cancels nor preempts a running action, so a blocking action stalls its owner carrier.
+ifaceLiftIOPrecedence	docs/interface.md	fq	the public precedence evidence pins route-stopped before explicit-connection-close
+ifaceRecvWithPinnedHeading	docs/interface.md	fq	**A pinned connection exposes a direct controlled receive.**
+ifaceRecvWithPinnedDefault	docs/interface.md	fq	With default controls (`deadline = none`, `stop = none`) the receive takes a lightweight owner-lane path: one close registration and one one-shot read/close/context-cancel winner with cleanup, no fresh mutex, condition variable, timer or stop observer and no timer arming
+ifaceRecvWithPinnedLate	docs/interface.md	fq	with late completions and late stop or cancel signals inert
+ifaceRecvWithPinnedLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration makes this operation's completion inert and retires any timer or stall slot, but a native libuv read already accepted by a loop cannot be recalled and a later native completion is consumed into a discarded outcome; there is no lossless-cancelable receive promise and no general weak-memory proof.
+ifaceDirectSendsHeading	docs/interface.md	fq	**A pinned connection exposes direct `Pinned` sends.**
+ifaceDirectSendsLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
+ifaceInliningHeading	docs/interface.md	fq	**Pinned combinators are not inlined.**
+ifaceInliningNoAttribute	docs/interface.md	fq	carry no `@[inline]` attribute
+ifaceInliningEvaluated	docs/interface.md	fq	inlining them was evaluated with the paired recursive
+ifaceInliningNotRetained	docs/interface.md	fq	and not retained because it increased instructions per step
+ifaceInliningResidual	docs/interface.md	fq	the residual per-bind closure and allocation cost remains a documented limit with no promise.
+ifaceInliningNoRepChange	docs/interface.md	fq	No compiled or CPS pinned-body representation change is taken
+pconnLiftIOSectionHeading	docs/pinned-conn.md	fxq	## The direct `Pinned` synchronous IO lift (`PinnedConn.liftIO`)
+pconnLiftIOLimit	docs/pinned-conn.md	fq	`PinnedConn.liftIO` is synchronous and inline on the owner lane: it performs no stop registration, `Task.Item`, fresh mutex or condition variable, commit or await, and a running action cannot be cancelled or preempted, so a blocking action stalls its owner carrier.
+pconnRecvWithPinnedHeading	docs/pinned-conn.md	fxq	## The direct, controlled pinned receive (`PinnedConn.recvWithPinned`)
+pconnRecvWithPinnedLimit	docs/pinned-conn.md	fq	**Limit:** withdrawing this operation's Lean registration makes its completion inert and retires any timer or stall slot, but a native libuv read request already accepted by a loop cannot be recalled; a later native completion is consumed into a discarded outcome. There is no lossless-cancelable receive promise and no general weak-memory proof.
+pconnDirectSendsHeading	docs/pinned-conn.md	fxq	## The direct pinned sends (`PinnedConn.sendOnDeliverRoute`, `PinnedConn.sendAllOnDeliverRoute`)
+pconnDirectSendsLimit	docs/pinned-conn.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write request already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
+pconnDirectSendsBullet	docs/pinned-conn.md	fq	Withdrawing the Lean write registration makes completion inert, but an accepted native libuv write cannot be recalled, the native shim copies the submitted bytes so caller buffers may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation.
+pconnRetainedRecvWithLimit	docs/pinned-conn.md	fq	`PinnedConn.recvWith?` makes one read per call with no hidden retry or accumulation; withdrawing its Lean registration retires its timer or stall slot and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
+pconnRetainedRecvAsyncLimit	docs/pinned-conn.md	fq	`PinnedConn.recvAsync` makes one read per call with no hidden retry or accumulation and arms no timer; withdrawing its Lean registration detaches its cancellation observer and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
+pconnRetainedSendAsyncHeading	docs/pinned-conn.md	fxq	## The machine-awaitable pinned sends (PinnedConn.sendAsync, PinnedConn.sendAllAsync)
+pconnRetainedSendAsyncLimit	docs/pinned-conn.md	fq	`PinnedConn.sendAsync` and `PinnedConn.sendAllAsync` write every byte or chunk in program order with no hidden coalescing, reordering, retry or resend; withdrawing the Lean write registration makes completion inert, but an accepted native libuv write cannot be recalled and a peer may still receive bytes submitted before close or cancellation.
+asyncDirectOpsHeading	docs/async-guide.md	fq	**Direct pinned owner-lane operations.**
+asyncDirectOpsLiftIO	docs/async-guide.md	fq	PinnedConn.liftIO {α : Type} (act : IO α) : Pinned α
+asyncDirectOpsNoReg	docs/async-guide.md	fq	performs no stop registration, `Task.Item`, mutex, commit or await, and cannot cancel or preempt a running action
+asyncDirectOpsRecv	docs/async-guide.md	fq	PinnedConn.recvWithPinned (pc : PinnedConn) (clock : Clock) (controls : PinnedRecvControls := {}) : Pinned (Except LeanIn.Net.Error (Option (Option ByteArray)))
+asyncDirectOpsRecvDefault	docs/async-guide.md	fq	default controls take the lightweight path with no fresh mutex, condition variable, timer or stop observer and no timer arming
+asyncDirectOpsSend	docs/async-guide.md	fq	PinnedConn.sendOnDeliverRoute (pc : PinnedConn) (data : ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
+asyncDirectOpsSendAll	docs/async-guide.md	fq	PinnedConn.sendAllOnDeliverRoute (pc : PinnedConn) (chunks : Array ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
+asyncDirectOpsLimit	docs/async-guide.md	fq	**Limits:** withdrawn Lean registrations make completion inert but cannot recall an accepted native libuv read or write; the shim copies write bytes so caller buffers may be dropped after submission while a peer may still receive submitted bytes; `recvWithPinned` makes no lossless-cancelable receive promise, the direct sends make no lossless-cancelable write promise, neither has native zero-copy or borrowed-writev malloc avoidance in this change, and none makes a general weak-memory proof.
+asyncInliningHeading	docs/async-guide.md	fq	**Pinned combinator inlining (evaluated, not retained).**
+asyncInliningNoAttribute	docs/async-guide.md	fq	The `Pinned` helpers carry no `@[inline]` attribute
+asyncInliningResidual	docs/async-guide.md	fq	The residual per-bind closure and allocation cost remains a documented limit with no promise
+asyncRetainedLowering	docs/async-guide.md	fq	its lowering is pinned-only
+asyncRetainedCloseText	docs/async-guide.md	fq	A refused registration settles the awaiting body once inline through its abort destination with the stable closed error
+specDirectOpsHeading	docs/design/12-machine-spec.md	fq	**Direct pinned owner-lane primitives add no compiler form.**
+specDirectOpsNoCompiler	docs/design/12-machine-spec.md	fq	they add no classifier-recognized name, `Awaitable` instance, generated declaration, compiler rewrite or `machine-direct` row, and the direct receive and send spellings use no `placeOn`, compiled machine or `awaitOp`
+specDirectOpsRows	docs/design/12-machine-spec.md	fq	Their awaitability rows are `pinned` (not machine-awaitable).
+specDirectOpsRecvLimit	docs/design/12-machine-spec.md	fq	the withdrawal/no-recall and no-lossless-cancelable-receive limits
+specDirectOpsSendLimit	docs/design/12-machine-spec.md	fq	the shim-copy/no-recall/no-lossless-cancelable-write/no-zero-copy limits
+specDirectOpsNoWeak	docs/design/12-machine-spec.md	fq	None adds a general weak-memory proof
+specInliningHeading	docs/design/12-machine-spec.md	fq	Pinned combinator inlining status
+specInliningEvaluated	docs/design/12-machine-spec.md	fq	evaluated and not retained
+specInliningNoAttribute	docs/design/12-machine-spec.md	fq	The `Pinned` helpers carry no `@[inline]` attribute
+specInliningResidual	docs/design/12-machine-spec.md	fq	The residual per-bind closure and allocation cost remains a documented limit with no promise
+specRetainedControlledStatus	docs/design/12-machine-spec.md	fq	**Controlled pinned receive machine-op status.**
+specRetainedPlainStatus	docs/design/12-machine-spec.md	fq	**Plain pinned receive machine-op status.**
+perfP292Heading	docs/PERFORMANCE.md	fxq	## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
+perfP280BeforeP292	docs/PERFORMANCE.md	p280p292	top-level heading "## P280:" precedes top-level heading "## P292:"
+perfP292BeforeA255	docs/PERFORMANCE.md	p292a255	top-level heading "## P292:" precedes top-level heading "## A255:"
+perfCommit	docs/PERFORMANCE.md	p292	The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
+perfBaseS1	docs/PERFORMANCE.md	p292	The S1/C2 base is `260dfda1988fcfa342b0ff178bab494389675663` (`260dfda`)
+perfBaseS2	docs/PERFORMANCE.md	p292	S2/C4 base is `d90ca0e3f1e9e9a5de3e66c8f8b666367389c473` (`d90ca0e`).
+perfDate	docs/PERFORMANCE.md	p292	measurements were taken on 2026-12-21 UTC
+perfHost	docs/PERFORMANCE.md	p292	on shared host x86_64 Linux, 32 CPUs, valgrind 3.27.1
+perfLoad	docs/PERFORMANCE.md	p292	Host load average ranges were S1
+perfCleanArchive	docs/PERFORMANCE.md	p292	Clean base and head archives were extracted with `git archive`
+perfCommandShape	docs/PERFORMANCE.md	p292	Command shape per pair
+perfCommandChunk	docs/PERFORMANCE.md	p292	Command chunk per pair
+perfCallgrind	docs/PERFORMANCE.md	p292	valgrind --tool=callgrind --quiet --callgrind-out-file=
+perfPaired	docs/PERFORMANCE.md	p292	the paired measurement observed an increase
+perfAlternating	docs/PERFORMANCE.md	p292	alternating base/head direct runs at N=10000 in one host chunk
+perfOrdered	docs/PERFORMANCE.md	p292	N=0/N=10000 runs in the ordered sequence below; the wall measurement was five
+perfReversed	docs/PERFORMANCE.md	p292	reversed order
+perfSlopes	docs/PERFORMANCE.md	p292	Raw callgrind totals and slopes
+perfPairedSlopes	docs/PERFORMANCE.md	p292	Default paired slopes:
+perfProgramTotalsSlopes	docs/PERFORMANCE.md	p292	Raw `PROGRAM TOTALS` Ir and slopes
+perfS1Decision	docs/PERFORMANCE.md	p292	**Decision (reject; removed):**
+perfS2Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** the no-controls fast path
+perfS3Decision	docs/PERFORMANCE.md	p292	**Decision (reject as an Ir improvement; inconclusive):**
+perfS4Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** keep the unpublished owner-lane cell
+perfSliceLimits	docs/PERFORMANCE.md	p292count	- **Limits:** shared-host load
+perfCommonLimitsHeading	docs/PERFORMANCE.md	p292	### P292.6 Common limits
+perfCommonSharedHost	docs/PERFORMANCE.md	p292	- **Shared host and load:** all measurements ran on a shared host
+perfCommonInstrument	docs/PERFORMANCE.md	p292	- **Instrument:** callgrind serializes execution and models no cache hierarchy;
+perfCommonPinnedNoWeak	docs/PERFORMANCE.md	p292	- **Pinned send and receive limits:** no general weak-memory proof is taken
+perfCommonPinnedNoLossless	docs/PERFORMANCE.md	p292	lossless-cancelable receive or write promise is made because a native request
+perfCommonPinnedNativeCopy	docs/PERFORMANCE.md	p292	already accepted by libuv cannot be recalled; the native shim owns a copy of
+perfCommonPinnedPeer	docs/PERFORMANCE.md	p292	bytes submitted before close or cancellation.
+perfCommonCellLimits	docs/PERFORMANCE.md	p292	- **Owner-lane cell limits:** `OwnerLaneCell` is owner-thread-only with no
+perfCommonPairedThreshold	docs/PERFORMANCE.md	p292	wall samples are paired in one host chunk only. No threshold, ratio or
+perfNoThresholdS1	docs/PERFORMANCE.md	p292	or ratio claim is asserted beyond the observed paired samples.
+perfNoThresholdS2	docs/PERFORMANCE.md	p292	No threshold asserted.
+perfNoThresholdS3	docs/PERFORMANCE.md	p292	threshold or ratio asserted.
+perfNoThresholdS4	docs/PERFORMANCE.md	p292	No threshold or
+perfNoThresholdCommon	docs/PERFORMANCE.md	p292	No threshold, ratio or
+agentsLaneEntry	AGENTS.md	fq	The pinned owner-lane primitive contract is `tests/pinned-owner-lane-contract.md` with `tests/pinned-owner-lane-contract.sh`
+agentsCellEntry	AGENTS.md	fq	The owner-lane mutable-cell contract is `tests/pinned-owner-cell-contract.md` with `tests/pinned-owner-cell-contract.sh`
+perfA255BeforeSec21	docs/PERFORMANCE.md	a255sec21	top-level heading "## A255:" precedes the exact top-level heading "## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)"
+perfSec22Last	docs/PERFORMANCE.md	sec22last	the exact top-level heading "## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)" is the last top-level "## " heading
+OWN8_FIELDS_EOF
+    rec="$rec|done=1"
+    printf '%s\n' "$rec" >"$own8_tmp/record"
+    own8_load_record "$own8_tmp/record" OWN8
+
+    i=0
+    while IFS=$'\t' read -r key file mode literal; do
+      [ -n "$key" ] || continue
+      val="${own8_values[$i]}"
+      if [ "$val" -ne 1 ]; then
+        own8_assertion_failed "$key=0: documentation claim does not hold" \
+          "claim: $literal" "file: $file" "mode: $mode"
+      fi
+      i=$((i + 1))
+    done <<'OWN8_FIELDS_EOF'
+ctlIfaceRecvWithRow	docs/interface.md	fq	| `LeanIn.Runtime.PinnedConn.recvWith?` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+ctlIfaceRecvRow	docs/interface.md	fq	| `LeanIn.Runtime.PinnedConn.recv?` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ctlAsyncPinnedBody	docs/async-guide.md	fq	**Pinned-body machines.**
+ctlAsyncControlledHeading	docs/async-guide.md	fq	**Controlled pinned receive through the op route.**
+ctlSpecOpRouteRow	docs/design/12-machine-spec.md	fq	| Op-route await |
+ctlSpecControlledRow	docs/design/12-machine-spec.md	fq	| Controlled pinned receive (`PinnedConn.recvWith?`) |
+ctlSpecPlainRow	docs/design/12-machine-spec.md	fq	| Plain pinned receive (`PinnedConn.recvAsync`) |
+ctlSpecChannelMatrixExclusion	docs/design/12-machine-spec.md	fq	| Raw IO step throws | **documented exclusion retained (not covered)**
+ctlPconnLimitsHeading	docs/pinned-conn.md	fxq	## Limits
+ctlPconnRecvWithHeading	docs/pinned-conn.md	fxq	## The controlled, machine-awaitable receive (PinnedConn.recvWith?)
+ctlPconnRecvAsyncHeading	docs/pinned-conn.md	fxq	## The plain, machine-awaitable receive (PinnedConn.recvAsync)
+ctlPerfP280Heading	docs/PERFORMANCE.md	fxq	## P280: shared-executor inject-cell hot/cold split (measured on `f6d09da` and `de2c552`)
+ctlPerfA255Heading	docs/PERFORMANCE.md	fxq	## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
+ctlPerfSection20	docs/PERFORMANCE.md	fxq	## 20. 64-connection and multi-worker saturation profile (measured on 3bd6967)
+ifaceLiftIORow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.liftIO` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRecvWithPinnedRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvWithPinned` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceSendAllOnDeliverRouteRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendAllOnDeliverRoute` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceSendOnDeliverRouteRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendOnDeliverRoute` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedRecvAsyncRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+ifaceRetainedSendRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.send` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedSendAllRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.sendAll` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedTimeoutRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvTimeout` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedAfterSubmitRow	docs/interface.md	fxq	| `LeanIn.Runtime.PinnedConn.recvTimeoutAfterSubmit` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
+ifaceRetainedReceiveOps	docs/interface.md	fq	remain pinned monad APIs with their signatures unchanged.
+ifaceRetainedStreamNote	docs/interface.md	fq	**A pinned connection exposes a stream record that generic readers compose over.**
+ifaceLiftIOHeading	docs/interface.md	fq	**A pinned connection lifts synchronous `IO` on its owner lane.**
+ifaceLiftIONoReg	docs/interface.md	fq	It performs no stop registration, no `Task.Item`, no fresh mutex or condition variable, no commit and no await, and it neither cancels nor preempts a running action, so a blocking action stalls its owner carrier.
+ifaceLiftIOPrecedence	docs/interface.md	fq	the public precedence evidence pins route-stopped before explicit-connection-close
+ifaceRecvWithPinnedHeading	docs/interface.md	fq	**A pinned connection exposes a direct controlled receive.**
+ifaceRecvWithPinnedDefault	docs/interface.md	fq	With default controls (`deadline = none`, `stop = none`) the receive takes a lightweight owner-lane path: one close registration and one one-shot read/close/context-cancel winner with cleanup, no fresh mutex, condition variable, timer or stop observer and no timer arming
+ifaceRecvWithPinnedLate	docs/interface.md	fq	with late completions and late stop or cancel signals inert
+ifaceRecvWithPinnedLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration makes this operation's completion inert and retires any timer or stall slot, but a native libuv read already accepted by a loop cannot be recalled and a later native completion is consumed into a discarded outcome; there is no lossless-cancelable receive promise and no general weak-memory proof.
+ifaceDirectSendsHeading	docs/interface.md	fq	**A pinned connection exposes direct `Pinned` sends.**
+ifaceDirectSendsLimit	docs/interface.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
+ifaceInliningHeading	docs/interface.md	fq	**Pinned combinators are not inlined.**
+ifaceInliningNoAttribute	docs/interface.md	fq	carry no `@[inline]` attribute
+ifaceInliningEvaluated	docs/interface.md	fq	inlining them was evaluated with the paired recursive
+ifaceInliningNotRetained	docs/interface.md	fq	and not retained because it increased instructions per step
+ifaceInliningResidual	docs/interface.md	fq	the residual per-bind closure and allocation cost remains a documented limit with no promise.
+ifaceInliningNoRepChange	docs/interface.md	fq	No compiled or CPS pinned-body representation change is taken
+pconnLiftIOSectionHeading	docs/pinned-conn.md	fxq	## The direct `Pinned` synchronous IO lift (`PinnedConn.liftIO`)
+pconnLiftIOLimit	docs/pinned-conn.md	fq	`PinnedConn.liftIO` is synchronous and inline on the owner lane: it performs no stop registration, `Task.Item`, fresh mutex or condition variable, commit or await, and a running action cannot be cancelled or preempted, so a blocking action stalls its owner carrier.
+pconnRecvWithPinnedHeading	docs/pinned-conn.md	fxq	## The direct, controlled pinned receive (`PinnedConn.recvWithPinned`)
+pconnRecvWithPinnedLimit	docs/pinned-conn.md	fq	**Limit:** withdrawing this operation's Lean registration makes its completion inert and retires any timer or stall slot, but a native libuv read request already accepted by a loop cannot be recalled; a later native completion is consumed into a discarded outcome. There is no lossless-cancelable receive promise and no general weak-memory proof.
+pconnDirectSendsHeading	docs/pinned-conn.md	fxq	## The direct pinned sends (`PinnedConn.sendOnDeliverRoute`, `PinnedConn.sendAllOnDeliverRoute`)
+pconnDirectSendsLimit	docs/pinned-conn.md	fq	**Limits:** withdrawing the Lean registration cannot recall a native libuv write request already accepted by a loop; the native shim owns a copy of the submitted bytes, so the caller's buffer may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation; there is no lossless-cancelable write promise, no native zero-copy or borrowed-writev malloc avoidance in this change, and no general weak-memory proof.
+pconnDirectSendsBullet	docs/pinned-conn.md	fq	Withdrawing the Lean write registration makes completion inert, but an accepted native libuv write cannot be recalled, the native shim copies the submitted bytes so caller buffers may be dropped after submission, and a peer may still receive bytes submitted before close or cancellation.
+pconnRetainedRecvWithLimit	docs/pinned-conn.md	fq	`PinnedConn.recvWith?` makes one read per call with no hidden retry or accumulation; withdrawing its Lean registration retires its timer or stall slot and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
+pconnRetainedRecvAsyncLimit	docs/pinned-conn.md	fq	`PinnedConn.recvAsync` makes one read per call with no hidden retry or accumulation and arms no timer; withdrawing its Lean registration detaches its cancellation observer and makes completion inert, but cannot recall an already accepted native read, whose later completion is consumed into a discarded outcome.
+pconnRetainedSendAsyncHeading	docs/pinned-conn.md	fxq	## The machine-awaitable pinned sends (PinnedConn.sendAsync, PinnedConn.sendAllAsync)
+pconnRetainedSendAsyncLimit	docs/pinned-conn.md	fq	`PinnedConn.sendAsync` and `PinnedConn.sendAllAsync` write every byte or chunk in program order with no hidden coalescing, reordering, retry or resend; withdrawing the Lean write registration makes completion inert, but an accepted native libuv write cannot be recalled and a peer may still receive bytes submitted before close or cancellation.
+asyncDirectOpsHeading	docs/async-guide.md	fq	**Direct pinned owner-lane operations.**
+asyncDirectOpsLiftIO	docs/async-guide.md	fq	PinnedConn.liftIO {α : Type} (act : IO α) : Pinned α
+asyncDirectOpsNoReg	docs/async-guide.md	fq	performs no stop registration, `Task.Item`, mutex, commit or await, and cannot cancel or preempt a running action
+asyncDirectOpsRecv	docs/async-guide.md	fq	PinnedConn.recvWithPinned (pc : PinnedConn) (clock : Clock) (controls : PinnedRecvControls := {}) : Pinned (Except LeanIn.Net.Error (Option (Option ByteArray)))
+asyncDirectOpsRecvDefault	docs/async-guide.md	fq	default controls take the lightweight path with no fresh mutex, condition variable, timer or stop observer and no timer arming
+asyncDirectOpsSend	docs/async-guide.md	fq	PinnedConn.sendOnDeliverRoute (pc : PinnedConn) (data : ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
+asyncDirectOpsSendAll	docs/async-guide.md	fq	PinnedConn.sendAllOnDeliverRoute (pc : PinnedConn) (chunks : Array ByteArray) : Pinned (Except LeanIn.Net.Error Unit)
+asyncDirectOpsLimit	docs/async-guide.md	fq	**Limits:** withdrawn Lean registrations make completion inert but cannot recall an accepted native libuv read or write; the shim copies write bytes so caller buffers may be dropped after submission while a peer may still receive submitted bytes; `recvWithPinned` makes no lossless-cancelable receive promise, the direct sends make no lossless-cancelable write promise, neither has native zero-copy or borrowed-writev malloc avoidance in this change, and none makes a general weak-memory proof.
+asyncInliningHeading	docs/async-guide.md	fq	**Pinned combinator inlining (evaluated, not retained).**
+asyncInliningNoAttribute	docs/async-guide.md	fq	The `Pinned` helpers carry no `@[inline]` attribute
+asyncInliningResidual	docs/async-guide.md	fq	The residual per-bind closure and allocation cost remains a documented limit with no promise
+asyncRetainedLowering	docs/async-guide.md	fq	its lowering is pinned-only
+asyncRetainedCloseText	docs/async-guide.md	fq	A refused registration settles the awaiting body once inline through its abort destination with the stable closed error
+specDirectOpsHeading	docs/design/12-machine-spec.md	fq	**Direct pinned owner-lane primitives add no compiler form.**
+specDirectOpsNoCompiler	docs/design/12-machine-spec.md	fq	they add no classifier-recognized name, `Awaitable` instance, generated declaration, compiler rewrite or `machine-direct` row, and the direct receive and send spellings use no `placeOn`, compiled machine or `awaitOp`
+specDirectOpsRows	docs/design/12-machine-spec.md	fq	Their awaitability rows are `pinned` (not machine-awaitable).
+specDirectOpsRecvLimit	docs/design/12-machine-spec.md	fq	the withdrawal/no-recall and no-lossless-cancelable-receive limits
+specDirectOpsSendLimit	docs/design/12-machine-spec.md	fq	the shim-copy/no-recall/no-lossless-cancelable-write/no-zero-copy limits
+specDirectOpsNoWeak	docs/design/12-machine-spec.md	fq	None adds a general weak-memory proof
+specInliningHeading	docs/design/12-machine-spec.md	fq	Pinned combinator inlining status
+specInliningEvaluated	docs/design/12-machine-spec.md	fq	evaluated and not retained
+specInliningNoAttribute	docs/design/12-machine-spec.md	fq	The `Pinned` helpers carry no `@[inline]` attribute
+specInliningResidual	docs/design/12-machine-spec.md	fq	The residual per-bind closure and allocation cost remains a documented limit with no promise
+specRetainedControlledStatus	docs/design/12-machine-spec.md	fq	**Controlled pinned receive machine-op status.**
+specRetainedPlainStatus	docs/design/12-machine-spec.md	fq	**Plain pinned receive machine-op status.**
+perfP292Heading	docs/PERFORMANCE.md	fxq	## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
+perfP280BeforeP292	docs/PERFORMANCE.md	p280p292	top-level heading "## P280:" precedes top-level heading "## P292:"
+perfP292BeforeA255	docs/PERFORMANCE.md	p292a255	top-level heading "## P292:" precedes top-level heading "## A255:"
+perfCommit	docs/PERFORMANCE.md	p292	The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
+perfBaseS1	docs/PERFORMANCE.md	p292	The S1/C2 base is `260dfda1988fcfa342b0ff178bab494389675663` (`260dfda`)
+perfBaseS2	docs/PERFORMANCE.md	p292	S2/C4 base is `d90ca0e3f1e9e9a5de3e66c8f8b666367389c473` (`d90ca0e`).
+perfDate	docs/PERFORMANCE.md	p292	measurements were taken on 2026-12-21 UTC
+perfHost	docs/PERFORMANCE.md	p292	on shared host x86_64 Linux, 32 CPUs, valgrind 3.27.1
+perfLoad	docs/PERFORMANCE.md	p292	Host load average ranges were S1
+perfCleanArchive	docs/PERFORMANCE.md	p292	Clean base and head archives were extracted with `git archive`
+perfCommandShape	docs/PERFORMANCE.md	p292	Command shape per pair
+perfCommandChunk	docs/PERFORMANCE.md	p292	Command chunk per pair
+perfCallgrind	docs/PERFORMANCE.md	p292	valgrind --tool=callgrind --quiet --callgrind-out-file=
+perfPaired	docs/PERFORMANCE.md	p292	the paired measurement observed an increase
+perfAlternating	docs/PERFORMANCE.md	p292	alternating base/head direct runs at N=10000 in one host chunk
+perfOrdered	docs/PERFORMANCE.md	p292	N=0/N=10000 runs in the ordered sequence below; the wall measurement was five
+perfReversed	docs/PERFORMANCE.md	p292	reversed order
+perfSlopes	docs/PERFORMANCE.md	p292	Raw callgrind totals and slopes
+perfPairedSlopes	docs/PERFORMANCE.md	p292	Default paired slopes:
+perfProgramTotalsSlopes	docs/PERFORMANCE.md	p292	Raw `PROGRAM TOTALS` Ir and slopes
+perfS1Decision	docs/PERFORMANCE.md	p292	**Decision (reject; removed):**
+perfS2Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** the no-controls fast path
+perfS3Decision	docs/PERFORMANCE.md	p292	**Decision (reject as an Ir improvement; inconclusive):**
+perfS4Decision	docs/PERFORMANCE.md	p292	**Decision (keep):** keep the unpublished owner-lane cell
+perfSliceLimits	docs/PERFORMANCE.md	p292count	- **Limits:** shared-host load
+perfCommonLimitsHeading	docs/PERFORMANCE.md	p292	### P292.6 Common limits
+perfCommonSharedHost	docs/PERFORMANCE.md	p292	- **Shared host and load:** all measurements ran on a shared host
+perfCommonInstrument	docs/PERFORMANCE.md	p292	- **Instrument:** callgrind serializes execution and models no cache hierarchy;
+perfCommonPinnedNoWeak	docs/PERFORMANCE.md	p292	- **Pinned send and receive limits:** no general weak-memory proof is taken
+perfCommonPinnedNoLossless	docs/PERFORMANCE.md	p292	lossless-cancelable receive or write promise is made because a native request
+perfCommonPinnedNativeCopy	docs/PERFORMANCE.md	p292	already accepted by libuv cannot be recalled; the native shim owns a copy of
+perfCommonPinnedPeer	docs/PERFORMANCE.md	p292	bytes submitted before close or cancellation.
+perfCommonCellLimits	docs/PERFORMANCE.md	p292	- **Owner-lane cell limits:** `OwnerLaneCell` is owner-thread-only with no
+perfCommonPairedThreshold	docs/PERFORMANCE.md	p292	wall samples are paired in one host chunk only. No threshold, ratio or
+perfNoThresholdS1	docs/PERFORMANCE.md	p292	or ratio claim is asserted beyond the observed paired samples.
+perfNoThresholdS2	docs/PERFORMANCE.md	p292	No threshold asserted.
+perfNoThresholdS3	docs/PERFORMANCE.md	p292	threshold or ratio asserted.
+perfNoThresholdS4	docs/PERFORMANCE.md	p292	No threshold or
+perfNoThresholdCommon	docs/PERFORMANCE.md	p292	No threshold, ratio or
+agentsLaneEntry	AGENTS.md	fq	The pinned owner-lane primitive contract is `tests/pinned-owner-lane-contract.md` with `tests/pinned-owner-lane-contract.sh`
+agentsCellEntry	AGENTS.md	fq	The owner-lane mutable-cell contract is `tests/pinned-owner-cell-contract.md` with `tests/pinned-owner-cell-contract.sh`
+perfA255BeforeSec21	docs/PERFORMANCE.md	a255sec21	top-level heading "## A255:" precedes the exact top-level heading "## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)"
+perfSec22Last	docs/PERFORMANCE.md	sec22last	the exact top-level heading "## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)" is the last top-level "## " heading
+OWN8_FIELDS_EOF
+
+    [ "${own8_record##*|}" = "done=1" ] ||
+      own8_assertion_failed "done=1 is not set" "record: [$own8_record]"
+    printf '%s\n' "$own8_record"
+    exit 0
+  }
+
+  own8_main "$@"
+  exit 0
+fi
+readonly watchdog="${LEANIN_PINNED_OWNER_LANE_WATCHDOG:-300}"
+readonly build_watchdog="${LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG:-1800}"
+
+case "$scenario" in
+  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7) ;;
+  *)
+    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
+setup_error() {
+  printf 'pinned-owner-lane-contract: SETUP ERROR: %s\n' "$1" >&2
+  shift
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 2
+}
+
+assertion_failed() {
+  printf 'pinned-owner-lane-contract: %s assertion failed: %s\n' "$scenario" "$1" >&2
+  shift
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 1
+}
+
+bounded_build() {
+  timeout "$build_watchdog" "$@"
+}
+
+# field <record> <key> — the `key=value` member of a `|`-separated record, or empty.
+field() {
+  printf '%s\n' "$1" | tr '|' '\n' | sed -n "s/^$2=//p" | head -1
+}
+
+is_nat() {
+  case "$1" in
+    '' | *[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+readonly -a OWN1A_KEYS=(
+  acceptedLoop metric0Tid ownerTid liftTid continuationTid value
+  cellBefore cellAfter continuationCell actRuns sentHex sentLen peerHex peerLen peerEof done
+)
+readonly -a OWN1B_KEYS=(
+  ownerTid metric0Tid actRuns caught caughtKind caughtText postLiftRuns
+  sentHex sentLen peerHex peerLen peerEof done
+)
+readonly -a OWN1C_KEYS=(
+  ownerTid metric0Tid preRuns preValue closed postResult postErrKind
+  postErrIsConnClosed postErrText postActRuns done
+)
+readonly -a OWN1D_KEYS=(
+  callerTid worker1Tid
+  startSettlement startLiftTid startContTid startValue startCell startActRuns startThrowRuns
+  startCaughtKind startCaughtText
+  startOnSettlement startOnLiftTid startOnContTid startOnValue startOnCell startOnActRuns startOnThrowRuns
+  startOnCaughtKind startOnCaughtText done
+)
+readonly -a OWN1E_KEYS=(
+  ownerTid metric0Tid preActRuns stopActRuns refusedActRuns routeKind routeText done
+)
+readonly -a OWN1F_KEYS=(
+  ownerTid metric0Tid closed preActRuns postActRuns routeKind routeText done
+)
+readonly -a OWN2A_KEYS=(
+  ownerTid callerTid resumeTid1 resumeTid2 dataClass dataHex dataLen dataSize dataCount lateClass
+  lateHex lateLen lateCount firstCountAfterLate exit done
+)
+readonly -a OWN2B_KEYS=(
+  callerTid eofOwnerTid eofResumeTid eofClass eofErrKind eofCount eofExit resetOwnerTid
+  resetResumeTid resetClass resetErrKind resetErrDetailLen resetCount resetExit done
+)
+readonly -a OWN2C_KEYS=(
+  ownerTid metric0Tid foreignCallerTid foreignBodyTid foreignSettlement foreignClass foreignErrKind
+  foreignErrDetailLen foreignCount peerSlotClosed ownerResumeTid ownerClass ownerHex ownerLen
+  ownerSize ownerCount done
+)
+readonly -a OWN3A_KEYS=(
+  swDataClass swDataHex swDataLen swDataCount swDataPendArmed swDataPendAfter swEofClass swEofCount
+  swEofPendArmed swEofPendAfter swStallClass swStallErrKind swStallCount swStallPendArmed
+  swStallPendAfter swStallAfterLate scDataClass scDataHex scDataLen scDataCount scDataPendArmed
+  scDataPendAfter scEofClass scEofCount scEofPendArmed scEofPendAfter scStallClass scStallErrKind
+  scStallCount scStallPendArmed scStallPendAfter scStallAfterLate ndDataClass ndDataHex ndDataLen
+  ndDataCount ndDataPendArmed ndDataPendAfter done
+)
+readonly -a OWN3B_KEYS=(
+  tokPendArmed tokWaiterArmed tokClass tokErrKind tokErrDetailLen tokCount tokWaiterAfterCancel
+  tokPendAfterCancel tokPendAfter tokWaiterAfter tokAfterLate cellPendArmed cellWaiterArmed
+  cellWaiterBefore cellClass cellErrKind cellErrDetailLen cellCount cellTokenUnset cellPendAfter
+  cellWaiterAfter cellAfterLate readyPendArmed readyWaiterArmed readyClass readyErrKind
+  readyErrDetailLen readyCount readyTokenSet readyWaiterDone readyPendDone rwPendArmed
+  rwWaiterArmed rwClass rwHex rwLen rwSize rwCount rwPendAfter rwWaiterAfterResult
+  rwWaiterAfterStop rwPendDone rwAfterStop done
+)
+readonly -a OWN3C_KEYS=(
+  readyClass readyErrKind readyErrDetailLen readyCount readyPendArmed readyWaiterArmed
+  readyPendAfter readyWaiterAfter readyAdvanceMoved stopPendArmed stopWaiterArmed stopClass
+  stopErrKind stopErrDetailLen stopCount stopPendAfterCancel stopWaiterAfterCancel stopAdvanceAfter
+  stopAfterLate deadlinePendArmed deadlineWaiterArmed deadlineClass deadlineErrKind
+  deadlineErrDetailLen deadlineCount deadlinePendAfter deadlineWaiterAfter deadlineAdvanceMoved
+  deadlineAfterLate deadlineAdvanceAfterLate deadlineWaiterAfterStop deadlineStopCount done
+)
+readonly -a OWN4A_KEYS=(
+  ownerTid callerTid fastResumeTid1 fastResumeTid2 fastParkedClass fastParkedErrKind
+  fastParkedErrDetailLen fastParkedCount fastReadyClass fastReadyErrKind fastReadyErrDetailLen
+  fastReadyCount fastReadyPend fastAfterLate fastExit genResumeTid1 genResumeTid2 genPendArmed
+  genWaiterArmed genPendAfterCancel genWaiterAfterCancel genStopTokenUnset genAdvanceAfterCancel
+  genParkedClass genParkedErrKind genParkedErrDetailLen genParkedCount genPendAfter genWaiterAfter
+  genAfterLate genReadyClass genReadyErrKind genReadyErrDetailLen genReadyCount genReadyPend
+  genExit rwResumeTid rwClass rwHex rwLen rwSize rwCount rwTokenSet rwCountAfterCancel rwExit done
+)
+readonly -a OWN4B_KEYS=(
+  ownerTid callerTid parkedResumeTid parkedClass parkedErrKind parkedErrDetailLen parkedCount
+  parkedPendAfter parkedLateWrite parkedExit readyResumeTid readyClass readyErrKind
+  readyErrDetailLen readyCount readyPendArmed readyWaiterArmed readyExit takePendArmed
+  takeWaiterArmed takeResumeTid takeClass takeErrKind takeErrDetailLen takeCount
+  takePendAfterCancel takeWaiterAfterCancel takeStopTokenSet takeCtxTokenSet takePendAfter
+  takeWaiterAfter takeAdvanceAfter takeLateWrite takeExit explResumeTid explClass explErrKind
+  explErrDetailLen explCount explPendAfter explExit rwResumeTid rwClass rwHex rwLen rwSize rwCount
+  rwAfterClose rwExit done
+)
+readonly -a OWN5_KEYS=(
+  emptyCallerTid emptyOwnerTid emptyByteResult emptyByteCount emptyByteContTid
+  emptyVecResult emptyVecCount emptyVecContTid emptyPeerHex emptyPeerLen
+  emptyPeerEof emptyExit ownerTid metric0Tid foreignSettlement
+  foreignCallerTid foreignBodyTid foreignContTid foreignCount foreignNonEmptyResult
+  foreignNonEmptyErrKind foreignNonEmptyDetailLen foreignEmptyByteResult
+  foreignEmptyByteErrKind foreignEmptyByteDetailLen foreignVectoredResult
+  foreignVectoredErrKind foreignVectoredDetailLen foreignEmptyChunksResult
+  foreignEmptyChunksErrKind foreignEmptyChunksDetailLen zeroChunkResult
+  zeroChunkCount zeroChunkContTid send1Result send1Count send1ContTid send1Hex
+  send1Len sendAllResult sendAllCount sendAllContTid sendAllHex sendAllLen
+  ownerByteEmptyResult ownerByteEmptyCount ownerByteEmptyContTid ownerVecEmptyResult
+  ownerVecEmptyCount ownerVecEmptyContTid send1CountAfterLater sendAllCountAfterLater
+  peerHex peerLen peerEof done
+)
+readonly -a OWN6_KEYS=(
+  closeCallerTid closeOwnerTid closeExit closeByteResult closeByteErrKind
+  closeByteDetailLen closeAllResult closeAllErrKind closeAllDetailLen
+  closeEmptyByteResult closeEmptyChunksResult closePeerHex closePeerLen closePeerEof
+  stopOwnerTid stopMetricTid stopSendStarted stopFence stopRouteKind stopRouteText
+  cancelOwnerTid cancelMetricTid cancelParkedResult cancelParkedErrKind
+  cancelParkedDetailLen cancelParkedCount cancelParkedContTid cancelReadyResult
+  cancelReadyErrKind cancelReadyDetailLen cancelReadyCount cancelReadyContTid
+  cancelParentResume cancelParentResumeTid cancelParkedCountAfterReady
+  cancelParkedCountFinal cancelReadyCountFinal cancelDone done
+)
+readonly -a OWN7_KEYS=(
+  vecCallerTid vecOwnerTid vecSentHex vecSentLen vecResult vecCount vecContTid
+  vecPeerHex vecPeerLen vecPeerEof vecExit dropOwnerTid dropMetricTid dropSentLen
+  dropSentHeadHex dropSentTailHex dropSentUniform dropResult dropCount dropContTid
+  dropAllocRuns dropPeerLen dropPeerHeadHex dropPeerTailHex dropPeerUniform
+  dropParentResume dropParentResumeTid dropCountFinal dropDone nativeOwnerTid
+  nativeMetricTid nativeSentLen nativeSentHeadHex nativeSentTailHex nativeSentUniform
+  nativeResult nativeErrKind nativeDetailLen nativeCount nativeContTid
+  nativeParentResume nativeParentResumeTid nativePeerLen nativePeerHeadHex
+  nativePeerTailHex nativePeerUniform nativeLateFence nativeCountFinal nativeDone done
+)
+
+case "$scenario" in
+  OWN1a) scenario_keys=("${OWN1A_KEYS[@]}") ;;
+  OWN1b) scenario_keys=("${OWN1B_KEYS[@]}") ;;
+  OWN1c) scenario_keys=("${OWN1C_KEYS[@]}") ;;
+  OWN1d) scenario_keys=("${OWN1D_KEYS[@]}") ;;
+  OWN1e) scenario_keys=("${OWN1E_KEYS[@]}") ;;
+  OWN1f) scenario_keys=("${OWN1F_KEYS[@]}") ;;
+  OWN2a) scenario_keys=("${OWN2A_KEYS[@]}") ;;
+  OWN2b) scenario_keys=("${OWN2B_KEYS[@]}") ;;
+  OWN2c) scenario_keys=("${OWN2C_KEYS[@]}") ;;
+  OWN3a) scenario_keys=("${OWN3A_KEYS[@]}") ;;
+  OWN3b) scenario_keys=("${OWN3B_KEYS[@]}") ;;
+  OWN3c) scenario_keys=("${OWN3C_KEYS[@]}") ;;
+  OWN4a) scenario_keys=("${OWN4A_KEYS[@]}") ;;
+  OWN4b) scenario_keys=("${OWN4B_KEYS[@]}") ;;
+  OWN5) scenario_keys=("${OWN5_KEYS[@]}") ;;
+  OWN6) scenario_keys=("${OWN6_KEYS[@]}") ;;
+  OWN7) scenario_keys=("${OWN7_KEYS[@]}") ;;
+esac
+
+check_nat() {
+  local key="$1" v
+  v="$(field "$record" "$key")"
+  is_nat "$v" || setup_error "record field '$key' is not decimal: [$v]" "record=[$record]"
+}
+
+check_nat_or_none() {
+  local key="$1" v
+  v="$(field "$record" "$key")"
+  if [ "$v" != "none" ]; then
+    is_nat "$v" || setup_error "record field '$key' is neither none nor decimal: [$v]" "record=[$record]"
+  fi
+}
+
+check_hex() {
+  local key="$1" v
+  v="$(field "$record" "$key")"
+  case "$v" in
+    *[!0-9a-f]*) setup_error "record field '$key' is not lower-case hexadecimal: [$v]" "record=[$record]" ;;
+  esac
+}
+
+check_text() {
+  local key="$1" v
+  v="$(field "$record" "$key")"
+  case "$v" in
+    *'|'* | *$'\n'*) setup_error "record field '$key' contains a pipe or newline" "record=[$record]" ;;
+  esac
+}
+
+check_kind() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    none | userError | other) ;;
+    *) setup_error "record field '$key' is not none|userError|other" "record=[$record]" ;;
+  esac
+}
+
+check_class() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    data | eof | none | error) ;;
+    *) setup_error "record field '$key' is not data|eof|none|error" "record=[$record]" ;;
+  esac
+}
+
+check_err_kind() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    none | connect | dns | deadline | cancelled | busy | closed | io) ;;
+    *) setup_error "record field '$key' is not a receive error kind" "record=[$record]" ;;
+  esac
+}
+
+check_exit() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    done | lost | refused) ;;
+    *) setup_error "record field '$key' is not done|lost|refused" "record=[$record]" ;;
+  esac
+}
+
+check_settlement() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    none | refused | completed | failed | cancelled | laneStopped) ;;
+    *) setup_error "record field '$key' is not a pinned-entry settlement" "record=[$record]" ;;
+  esac
+}
+
+check_post_result() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    value | error | none) ;;
+    *) setup_error "record field '$key' is not value|error|none" "record=[$record]" ;;
+  esac
+}
+
+check_result() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    ok | error | none) ;;
+    *) setup_error "record field '$key' is not ok|error|none" "record=[$record]" ;;
+  esac
+}
+
+check_bit() {
+  local key="$1"
+  case "$(field "$record" "$key")" in
+    0 | 1) ;;
+    *) setup_error "record field '$key' is not 0|1" "record=[$record]" ;;
+  esac
+}
+
+check_done() {
+  [ "$(field "$record" done)" = "1" ] ||
+    setup_error "record field 'done' is not 1" "record=[$record]"
+}
+
+validate_fields() {
+  local case_id="$1" key
+  case "$case_id" in
+    OWN1a)
+      for key in acceptedLoop metric0Tid ownerTid liftTid continuationTid value \
+          cellBefore cellAfter continuationCell; do
+        check_nat_or_none "$key"
+      done
+      for key in actRuns sentLen peerLen; do check_nat "$key"; done
+      for key in sentHex peerHex; do check_hex "$key"; done
+      check_bit peerEof
+      check_done
+      ;;
+    OWN1b)
+      for key in ownerTid metric0Tid; do check_nat_or_none "$key"; done
+      for key in actRuns postLiftRuns sentLen peerLen; do check_nat "$key"; done
+      check_bit caught
+      check_kind caughtKind
+      check_text caughtText
+      for key in sentHex peerHex; do check_hex "$key"; done
+      check_bit peerEof
+      check_done
+      ;;
+    OWN1c)
+      for key in ownerTid metric0Tid preValue; do check_nat_or_none "$key"; done
+      for key in preRuns postActRuns; do check_nat "$key"; done
+      check_bit closed
+      check_post_result postResult
+      check_kind postErrKind
+      check_bit postErrIsConnClosed
+      check_text postErrText
+      check_done
+      ;;
+    OWN1d)
+      for key in callerTid worker1Tid; do check_nat "$key"; done
+      for key in startSettlement startOnSettlement; do check_settlement "$key"; done
+      for key in startLiftTid startContTid startValue startCell \
+          startOnLiftTid startOnContTid startOnValue startOnCell; do
+        check_nat_or_none "$key"
+      done
+      for key in startActRuns startThrowRuns startOnActRuns startOnThrowRuns; do check_nat "$key"; done
+      for key in startCaughtKind startOnCaughtKind; do check_kind "$key"; done
+      for key in startCaughtText startOnCaughtText; do check_text "$key"; done
+      check_done
+      ;;
+    OWN1e)
+      for key in ownerTid metric0Tid; do check_nat_or_none "$key"; done
+      for key in preActRuns stopActRuns refusedActRuns; do check_nat "$key"; done
+      check_kind routeKind
+      check_text routeText
+      check_done
+      ;;
+    OWN1f)
+      for key in ownerTid metric0Tid; do check_nat_or_none "$key"; done
+      check_bit closed
+      for key in preActRuns postActRuns; do check_nat "$key"; done
+      check_kind routeKind
+      check_text routeText
+      check_done
+      ;;
+    OWN2a)
+      for key in ownerTid callerTid resumeTid1 resumeTid2; do check_nat_or_none "$key"; done
+      for key in dataClass lateClass; do check_class "$key"; done
+      for key in dataHex lateHex; do check_hex "$key"; done
+      for key in dataLen dataSize dataCount lateLen lateCount firstCountAfterLate; do
+        check_nat "$key"
+      done
+      check_exit exit
+      check_done
+      ;;
+    OWN2b)
+      for key in callerTid eofOwnerTid eofResumeTid resetOwnerTid resetResumeTid; do
+        check_nat_or_none "$key"
+      done
+      for key in eofClass resetClass; do check_class "$key"; done
+      for key in eofErrKind resetErrKind; do check_err_kind "$key"; done
+      for key in eofCount resetErrDetailLen resetCount; do check_nat "$key"; done
+      for key in eofExit resetExit; do check_exit "$key"; done
+      check_done
+      ;;
+    OWN2c)
+      for key in ownerTid metric0Tid foreignCallerTid foreignBodyTid ownerResumeTid; do
+        check_nat_or_none "$key"
+      done
+      check_settlement foreignSettlement
+      for key in foreignClass ownerClass; do check_class "$key"; done
+      check_err_kind foreignErrKind
+      for key in foreignErrDetailLen foreignCount ownerLen ownerSize ownerCount; do
+        check_nat "$key"
+      done
+      check_bit peerSlotClosed
+      check_hex ownerHex
+      check_done
+      ;;
+    OWN3a)
+      for key in swDataClass swEofClass swStallClass scDataClass scEofClass scStallClass \
+          ndDataClass; do
+        check_class "$key"
+      done
+      for key in swDataHex scDataHex ndDataHex; do check_hex "$key"; done
+      for key in swStallErrKind scStallErrKind; do check_err_kind "$key"; done
+      for key in swDataLen swDataCount swDataPendArmed swDataPendAfter \
+          swEofCount swEofPendArmed swEofPendAfter \
+          swStallCount swStallPendArmed swStallPendAfter swStallAfterLate \
+          scDataLen scDataCount scDataPendArmed scDataPendAfter \
+          scEofCount scEofPendArmed scEofPendAfter \
+          scStallCount scStallPendArmed scStallPendAfter scStallAfterLate \
+          ndDataLen ndDataCount ndDataPendArmed ndDataPendAfter; do
+        check_nat "$key"
+      done
+      check_done
+      ;;
+    OWN3b)
+      for key in tokClass cellClass readyClass rwClass; do check_class "$key"; done
+      for key in tokErrKind cellErrKind readyErrKind; do check_err_kind "$key"; done
+      check_hex rwHex
+      for key in cellTokenUnset readyTokenSet; do check_bit "$key"; done
+      for key in tokPendArmed tokWaiterArmed tokErrDetailLen tokCount \
+          tokWaiterAfterCancel tokPendAfterCancel tokPendAfter tokWaiterAfter tokAfterLate \
+          cellPendArmed cellWaiterArmed cellWaiterBefore cellErrDetailLen cellCount \
+          cellPendAfter cellWaiterAfter cellAfterLate \
+          readyPendArmed readyWaiterArmed readyErrDetailLen readyCount \
+          readyWaiterDone readyPendDone \
+          rwPendArmed rwWaiterArmed rwLen rwSize rwCount rwPendAfter \
+          rwWaiterAfterResult rwWaiterAfterStop rwPendDone rwAfterStop; do
+        check_nat "$key"
+      done
+      check_done
+      ;;
+    OWN3c)
+      for key in readyClass stopClass deadlineClass; do check_class "$key"; done
+      for key in readyErrKind stopErrKind deadlineErrKind; do check_err_kind "$key"; done
+      for key in readyAdvanceMoved stopAdvanceAfter deadlineAdvanceMoved \
+          deadlineAdvanceAfterLate; do
+        check_bit "$key"
+      done
+      for key in readyErrDetailLen readyCount readyPendArmed readyWaiterArmed \
+          readyPendAfter readyWaiterAfter \
+          stopPendArmed stopWaiterArmed stopErrDetailLen stopCount \
+          stopPendAfterCancel stopWaiterAfterCancel stopAfterLate \
+          deadlinePendArmed deadlineWaiterArmed deadlineErrDetailLen deadlineCount \
+          deadlinePendAfter deadlineWaiterAfter deadlineAfterLate \
+          deadlineWaiterAfterStop deadlineStopCount; do
+        check_nat "$key"
+      done
+      check_done
+      ;;
+    OWN4a)
+      for key in ownerTid callerTid fastResumeTid1 fastResumeTid2 genResumeTid1 genResumeTid2 \
+          rwResumeTid; do
+        check_nat_or_none "$key"
+      done
+      for key in fastParkedClass fastReadyClass genParkedClass genReadyClass rwClass; do
+        check_class "$key"
+      done
+      for key in fastParkedErrKind fastReadyErrKind genParkedErrKind genReadyErrKind; do
+        check_err_kind "$key"
+      done
+      check_hex rwHex
+      for key in fastExit genExit rwExit; do check_exit "$key"; done
+      for key in genStopTokenUnset genAdvanceAfterCancel rwTokenSet; do check_bit "$key"; done
+      for key in fastParkedErrDetailLen fastParkedCount fastReadyErrDetailLen fastReadyCount \
+          fastReadyPend fastAfterLate genPendArmed genWaiterArmed genPendAfterCancel \
+          genWaiterAfterCancel genParkedErrDetailLen genParkedCount genPendAfter genWaiterAfter \
+          genAfterLate genReadyErrDetailLen genReadyCount genReadyPend rwLen rwSize rwCount \
+          rwCountAfterCancel; do
+        check_nat "$key"
+      done
+      check_done
+      ;;
+    OWN4b)
+      for key in ownerTid callerTid parkedResumeTid readyResumeTid takeResumeTid explResumeTid \
+          rwResumeTid; do
+        check_nat_or_none "$key"
+      done
+      for key in parkedClass readyClass takeClass explClass rwClass; do check_class "$key"; done
+      for key in parkedErrKind readyErrKind takeErrKind explErrKind; do check_err_kind "$key"; done
+      check_hex rwHex
+      for key in parkedExit readyExit takeExit explExit rwExit; do check_exit "$key"; done
+      for key in parkedLateWrite takeStopTokenSet takeCtxTokenSet takeAdvanceAfter \
+          takeLateWrite; do
+        check_bit "$key"
+      done
+      for key in parkedErrDetailLen parkedCount parkedPendAfter readyErrDetailLen readyCount \
+          readyPendArmed readyWaiterArmed takePendArmed takeWaiterArmed takeErrDetailLen \
+          takeCount takePendAfterCancel takeWaiterAfterCancel takePendAfter takeWaiterAfter \
+          explErrDetailLen explCount explPendAfter rwLen rwSize rwCount rwAfterClose; do
+        check_nat "$key"
+      done
+      check_done
+      ;;
+    OWN5)
+      for key in emptyCallerTid emptyOwnerTid emptyByteContTid emptyVecContTid ownerTid \
+          metric0Tid foreignCallerTid foreignBodyTid foreignContTid zeroChunkContTid \
+          send1ContTid sendAllContTid ownerByteEmptyContTid ownerVecEmptyContTid; do
+        check_nat_or_none "$key"
+      done
+      for key in emptyByteResult emptyVecResult foreignNonEmptyResult foreignEmptyByteResult \
+          foreignVectoredResult foreignEmptyChunksResult zeroChunkResult send1Result \
+          sendAllResult ownerByteEmptyResult ownerVecEmptyResult; do
+        check_result "$key"
+      done
+      for key in foreignNonEmptyErrKind foreignEmptyByteErrKind foreignVectoredErrKind \
+          foreignEmptyChunksErrKind; do
+        check_err_kind "$key"
+      done
+      for key in emptyByteCount emptyVecCount foreignCount foreignNonEmptyDetailLen \
+          foreignEmptyByteDetailLen foreignVectoredDetailLen foreignEmptyChunksDetailLen \
+          zeroChunkCount send1Count sendAllCount ownerByteEmptyCount ownerVecEmptyCount \
+          send1CountAfterLater sendAllCountAfterLater emptyPeerLen send1Len sendAllLen \
+          peerLen; do
+        check_nat "$key"
+      done
+      for key in emptyPeerHex send1Hex sendAllHex peerHex; do check_hex "$key"; done
+      for key in emptyPeerEof peerEof; do check_bit "$key"; done
+      check_exit emptyExit
+      check_settlement foreignSettlement
+      check_done
+      ;;
+    OWN6)
+      for key in closeCallerTid closeOwnerTid stopOwnerTid stopMetricTid cancelOwnerTid \
+          cancelMetricTid cancelParkedContTid cancelReadyContTid cancelParentResumeTid; do
+        check_nat_or_none "$key"
+      done
+      for key in closeByteResult closeAllResult closeEmptyByteResult closeEmptyChunksResult \
+          cancelParkedResult cancelReadyResult; do
+        check_result "$key"
+      done
+      for key in closeByteErrKind closeAllErrKind cancelParkedErrKind cancelReadyErrKind; do
+        check_err_kind "$key"
+      done
+      for key in closeByteDetailLen closeAllDetailLen closePeerLen cancelParkedDetailLen \
+          cancelParkedCount cancelReadyDetailLen cancelReadyCount \
+          cancelParkedCountAfterReady cancelParkedCountFinal cancelReadyCountFinal; do
+        check_nat "$key"
+      done
+      for key in stopSendStarted stopFence cancelParentResume cancelDone closePeerEof; do
+        check_bit "$key"
+      done
+      check_kind stopRouteKind
+      check_text stopRouteText
+      check_exit closeExit
+      check_hex closePeerHex
+      check_done
+      ;;
+    OWN7)
+      for key in vecCallerTid vecOwnerTid vecContTid dropOwnerTid dropMetricTid \
+          dropContTid dropParentResumeTid nativeOwnerTid nativeMetricTid nativeContTid \
+          nativeParentResumeTid; do
+        check_nat_or_none "$key"
+      done
+      for key in vecResult dropResult nativeResult; do check_result "$key"; done
+      check_err_kind nativeErrKind
+      for key in vecCount vecSentLen vecPeerLen dropSentLen dropCount dropAllocRuns \
+          dropPeerLen dropCountFinal nativeSentLen nativeDetailLen nativeCount \
+          nativePeerLen nativeCountFinal; do
+        check_nat "$key"
+      done
+      for key in vecSentHex vecPeerHex dropSentHeadHex dropSentTailHex dropPeerHeadHex \
+          dropPeerTailHex nativeSentHeadHex nativeSentTailHex nativePeerHeadHex \
+          nativePeerTailHex; do
+        check_hex "$key"
+      done
+      for key in vecPeerEof dropSentUniform dropParentResume dropPeerUniform dropDone \
+          nativeSentUniform nativeParentResume nativePeerUniform nativeLateFence \
+          nativeDone; do
+        check_bit "$key"
+      done
+      check_exit vecExit
+      check_done
+      ;;
+    *)
+      setup_error "unknown scenario id: $case_id"
+      ;;
+  esac
+}
+
+# load_record_file <file> <case-id> <expected-key>...: exactly one stdout line carrying exactly one
+# record:pinnedOwnerLane record for the case with the exact expected keys in order, a final done=1, and
+# well-formed fields. A missing, repeated, extra or malformed record or field is a setup error.
+load_record_file() {
+  local file="$1" case_id="$2"
+  shift 2
+  local expected_keys=("$@")
+  local -a lines tokens
+  local i key tok
+  [ -f "$file" ] || setup_error "stdout capture is absent: $file"
+  mapfile -t lines <"$file"
+  [ "${#lines[@]}" -eq 1 ] ||
+    setup_error "expected exactly one stdout line, found ${#lines[@]}" "$(cat "$file")"
+  local line="${lines[0]}"
+  IFS='|' read -r -a tokens <<<"$line"
+  [ "${tokens[0]:-}" = "record:pinnedOwnerLane" ] ||
+    setup_error "record does not begin with record:pinnedOwnerLane" "record=[$line]"
+  [ "${tokens[1]:-}" = "case=$case_id" ] ||
+    setup_error "record does not carry case=$case_id" "record=[$line]"
+  [ "${#tokens[@]}" -eq "$((2 + ${#expected_keys[@]}))" ] ||
+    setup_error "record has ${#tokens[@]} members, expected $((2 + ${#expected_keys[@]}))" "record=[$line]"
+  [ "${tokens[${#tokens[@]}-1]:-}" = "done=1" ] ||
+    setup_error "record does not end with done=1" "record=[$line]"
+  for i in "${!expected_keys[@]}"; do
+    key="${expected_keys[$i]}"
+    tok="${tokens[$((i + 2))]}"
+    case "$tok" in
+      "$key="*) ;;
+      *) setup_error "record member $((i + 2)) is not a $key field" "record=[$line]" ;;
+    esac
+  done
+  record="$line"
+  validate_fields "$case_id"
+}
+
+record_loader_selftest() {
+  local dir="$tmp/selftest" valid rc
+  mkdir -p "$dir" || setup_error "cannot create the record-loader self-test directory"
+  valid='record:pinnedOwnerLane|case=OWN1a|acceptedLoop=1|metric0Tid=1|ownerTid=1|liftTid=1|continuationTid=1|value=7|cellBefore=0|cellAfter=1|continuationCell=1|actRuns=1|sentHex=4142|sentLen=2|peerHex=4142|peerLen=2|peerEof=1|done=1'
+
+  local expect
+  selftest_case() {
+    local file="$1" desc="$2" expect="$3" rc
+    ( load_record_file "$file" OWN1a "${OWN1A_KEYS[@]}" ) >/dev/null 2>&1
+    rc=$?
+    if [ "$expect" = "reject" ]; then
+      [ "$rc" -eq 2 ] ||
+        setup_error "record-loader self-test: $desc was not rejected with exit 2 (got $rc)"
+    else
+      [ "$rc" -eq 0 ] ||
+        setup_error "record-loader self-test: $desc was rejected with exit $rc"
+    fi
+  }
+
+  printf '%s\n' "$valid" >"$dir/valid"
+  selftest_case "$dir/valid" "a well-formed record" accept
+
+  : >"$dir/missing_record"
+  selftest_case "$dir/missing_record" "a missing record" reject
+
+  printf '%s\n%s\n' "$valid" "$valid" >"$dir/repeated_record"
+  selftest_case "$dir/repeated_record" "a repeated record" reject
+
+  printf '%s\nextra\n' "$valid" >"$dir/extra_line"
+  selftest_case "$dir/extra_line" "an extra stdout line" reject
+
+  printf '%s\n' "${valid/|value=7/}" >"$dir/missing_key"
+  selftest_case "$dir/missing_key" "a missing key" reject
+
+  printf '%s\n' "$valid|extra=1" >"$dir/extra_key"
+  selftest_case "$dir/extra_key" "an extra key" reject
+
+  printf '%s\n' "${valid/value=7/value=7|value=7}" >"$dir/repeated_key"
+  selftest_case "$dir/repeated_key" "a repeated key" reject
+
+  printf '%s\n' "${valid/acceptedLoop=1|metric0Tid=1/metric0Tid=1|acceptedLoop=1}" >"$dir/out_of_order"
+  selftest_case "$dir/out_of_order" "keys out of order" reject
+
+  printf '%s\n' "${valid/actRuns=1/actRuns=abc}" >"$dir/malformed_nat"
+  selftest_case "$dir/malformed_nat" "a non-decimal counter" reject
+
+  printf '%s\n' "${valid/actRuns=1/actRuns=none}" >"$dir/malformed_counter_none"
+  selftest_case "$dir/malformed_counter_none" "none for a required counter" reject
+
+  printf '%s\n' "${valid/sentHex=4142/sentHex=4A}" >"$dir/malformed_hex_upper"
+  selftest_case "$dir/malformed_hex_upper" "upper-case hex" reject
+
+  printf '%s\n' "${valid/sentHex=4142/sentHex=41zz}" >"$dir/malformed_hex_digits"
+  selftest_case "$dir/malformed_hex_digits" "non-hex digits" reject
+
+  printf '%s\n' "${valid/peerEof=1/peerEof=2}" >"$dir/malformed_bit"
+  selftest_case "$dir/malformed_bit" "a bit outside 0|1" reject
+
+  printf '%s\n' "${valid/done=1/done=0}" >"$dir/malformed_done"
+  selftest_case "$dir/malformed_done" "done other than 1" reject
+
+  printf '%s\n' "${valid/|done=1/}" >"$dir/missing_done"
+  selftest_case "$dir/missing_done" "a missing done member" reject
+
+  printf '%s\n' "${valid/case=OWN1a/case=OWN1b}" >"$dir/wrong_case"
+  selftest_case "$dir/wrong_case" "a wrong case id" reject
+
+  printf '%s\n' "${valid/record:pinnedOwnerLane/record:pinnedOwnerLaneX}" >"$dir/bad_prefix"
+  selftest_case "$dir/bad_prefix" "a wrong prefix" reject
+
+  printf '%s\n' "${valid/value=7/value=7$'\n'extra}" >"$dir/embedded_newline"
+  selftest_case "$dir/embedded_newline" "an embedded newline" reject
+
+  printf '%s\n' "${valid/|value=7/|value=7|}" >"$dir/empty_member"
+  selftest_case "$dir/empty_member" "an extra empty member" reject
+
+  own2_mk_record() {
+    local case_id="$1"
+    shift
+    local out="record:pinnedOwnerLane|case=$case_id" key val
+    for key in "$@"; do
+      case "$key" in
+        *Class) val=data ;;
+        *ErrKind) val=none ;;
+        exit | *Exit) val=done ;;
+        *Settlement) val=completed ;;
+        *Hex) val=4142 ;;
+        rwWaiterAfterResult) val=1 ;;
+        *Result) val=ok ;;
+        *Kind) val=userError ;;
+        peerSlotClosed | cellTokenUnset | readyTokenSet | genStopTokenUnset | \
+          genAdvanceAfterCancel | readyAdvanceMoved | stopAdvanceAfter | deadlineAdvanceMoved | \
+          deadlineAdvanceAfterLate | rwTokenSet | parkedLateWrite | takeStopTokenSet | \
+          takeCtxTokenSet | takeAdvanceAfter | takeLateWrite) val=1 ;;
+        *) val=1 ;;
+      esac
+      out="$out|$key=$val"
+    done
+    printf '%s\n' "$out"
+  }
+
+  selftest_new_case() {
+    local case_id="$1" file="$2" desc="$3" expect="$4" rc
+    local -a keys
+    case "$case_id" in
+      OWN2a) keys=("${OWN2A_KEYS[@]}") ;;
+      OWN2b) keys=("${OWN2B_KEYS[@]}") ;;
+      OWN2c) keys=("${OWN2C_KEYS[@]}") ;;
+      OWN3a) keys=("${OWN3A_KEYS[@]}") ;;
+      OWN3b) keys=("${OWN3B_KEYS[@]}") ;;
+      OWN3c) keys=("${OWN3C_KEYS[@]}") ;;
+      OWN4a) keys=("${OWN4A_KEYS[@]}") ;;
+      OWN4b) keys=("${OWN4B_KEYS[@]}") ;;
+      OWN5) keys=("${OWN5_KEYS[@]}") ;;
+      OWN6) keys=("${OWN6_KEYS[@]}") ;;
+      OWN7) keys=("${OWN7_KEYS[@]}") ;;
+    esac
+    ( load_record_file "$file" "$case_id" "${keys[@]}" ) >/dev/null 2>&1
+    rc=$?
+    if [ "$expect" = "reject" ]; then
+      [ "$rc" -eq 2 ] ||
+        setup_error "record-loader self-test: $desc was not rejected with exit 2 (got $rc)"
+    else
+      [ "$rc" -eq 0 ] ||
+        setup_error "record-loader self-test: $desc was rejected with exit $rc"
+    fi
+  }
+
+  local nid nkeys nvalid valid2 valid3 valid4
+  for nid in OWN2a OWN2b OWN2c OWN3a OWN3b OWN3c OWN4a OWN4b; do
+    case "$nid" in
+      OWN2a) nkeys=("${OWN2A_KEYS[@]}") ;;
+      OWN2b) nkeys=("${OWN2B_KEYS[@]}") ;;
+      OWN2c) nkeys=("${OWN2C_KEYS[@]}") ;;
+      OWN3a) nkeys=("${OWN3A_KEYS[@]}") ;;
+      OWN3b) nkeys=("${OWN3B_KEYS[@]}") ;;
+      OWN3c) nkeys=("${OWN3C_KEYS[@]}") ;;
+      OWN4a) nkeys=("${OWN4A_KEYS[@]}") ;;
+      OWN4b) nkeys=("${OWN4B_KEYS[@]}") ;;
+    esac
+    own2_mk_record "$nid" "${nkeys[@]}" >"$dir/valid_$nid"
+    selftest_new_case "$nid" "$dir/valid_$nid" "a well-formed $nid record" accept
+  done
+
+  valid2="$(cat "$dir/valid_OWN2a")"
+  valid3="$(cat "$dir/valid_OWN2b")"
+  valid4="$(cat "$dir/valid_OWN2c")"
+
+  printf '%s\n' "${valid2/dataClass=data/dataClass=bogus}" >"$dir/new_bad_class"
+  selftest_new_case OWN2a "$dir/new_bad_class" "a wrong Class on a new case" reject
+
+  printf '%s\n' "${valid3/eofErrKind=none/eofErrKind=bogus}" >"$dir/new_bad_err_kind"
+  selftest_new_case OWN2b "$dir/new_bad_err_kind" "a wrong ErrKind on a new case" reject
+
+  printf '%s\n' "${valid2/exit=done/exit=bogus}" >"$dir/new_bad_exit"
+  selftest_new_case OWN2a "$dir/new_bad_exit" "a wrong Exit on a new case" reject
+
+  printf '%s\n' "${valid3/case=OWN2b/case=OWN2a}" >"$dir/new_wrong_case"
+  selftest_new_case OWN2b "$dir/new_wrong_case" "a wrong case id on a new case" reject
+
+  printf '%s\n' "$valid2|extra=1" >"$dir/new_extra_key"
+  selftest_new_case OWN2a "$dir/new_extra_key" "an extra key on a new case" reject
+
+  printf '%s\n' "${valid2/|dataHex=4142/}" >"$dir/new_missing_key"
+  selftest_new_case OWN2a "$dir/new_missing_key" "a missing key on a new case" reject
+
+  printf '%s\n' "${valid2/|lateCount=1/|lateCount=1|lateCount=1}" >"$dir/new_repeated_key"
+  selftest_new_case OWN2a "$dir/new_repeated_key" "a repeated key on a new case" reject
+
+  printf '%s\n' "${valid4/peerSlotClosed=1/peerSlotClosed=2}" >"$dir/new_bad_bit"
+  selftest_new_case OWN2c "$dir/new_bad_bit" "an out-of-domain bit on a new case" reject
+
+  local nid newkeys valid5 valid6 valid7
+  local -a newkeys
+  for nid in OWN5 OWN6 OWN7; do
+    case "$nid" in
+      OWN5) newkeys=("${OWN5_KEYS[@]}") ;;
+      OWN6) newkeys=("${OWN6_KEYS[@]}") ;;
+      OWN7) newkeys=("${OWN7_KEYS[@]}") ;;
+    esac
+    own2_mk_record "$nid" "${newkeys[@]}" >"$dir/valid_$nid"
+    selftest_new_case "$nid" "$dir/valid_$nid" "a well-formed $nid record" accept
+  done
+  valid5="$(cat "$dir/valid_OWN5")"
+  valid6="$(cat "$dir/valid_OWN6")"
+  valid7="$(cat "$dir/valid_OWN7")"
+
+  printf '%s\n' "${valid5/emptyByteResult=ok/emptyByteResult=bogus}" >"$dir/own5_bad_result"
+  selftest_new_case OWN5 "$dir/own5_bad_result" "a wrong Result on OWN5" reject
+  printf '%s\n' "${valid5/foreignNonEmptyErrKind=none/foreignNonEmptyErrKind=bogus}" >"$dir/own5_bad_err_kind"
+  selftest_new_case OWN5 "$dir/own5_bad_err_kind" "a wrong ErrKind on OWN5" reject
+  printf '%s\n' "${valid5/emptyExit=done/emptyExit=bogus}" >"$dir/own5_bad_exit"
+  selftest_new_case OWN5 "$dir/own5_bad_exit" "a wrong Exit on OWN5" reject
+  printf '%s\n' "${valid5/case=OWN5/case=OWN6}" >"$dir/own5_wrong_case"
+  selftest_new_case OWN5 "$dir/own5_wrong_case" "a wrong case id on OWN5" reject
+  printf '%s\n' "$valid5|extra=1" >"$dir/own5_extra_key"
+  selftest_new_case OWN5 "$dir/own5_extra_key" "an extra key on OWN5" reject
+  printf '%s\n' "${valid5/|emptyVecCount=1/}" >"$dir/own5_missing_key"
+  selftest_new_case OWN5 "$dir/own5_missing_key" "a missing key on OWN5" reject
+  printf '%s\n' "${valid5/|send1Count=1/|send1Count=1|send1Count=1}" >"$dir/own5_repeated_key"
+  selftest_new_case OWN5 "$dir/own5_repeated_key" "a repeated key on OWN5" reject
+  printf '%s\n' "${valid5/emptyPeerEof=1/emptyPeerEof=2}" >"$dir/own5_bad_bit"
+  selftest_new_case OWN5 "$dir/own5_bad_bit" "an out-of-domain bit on OWN5" reject
+
+  printf '%s\n' "${valid6/closeByteResult=ok/closeByteResult=bogus}" >"$dir/own6_bad_result"
+  selftest_new_case OWN6 "$dir/own6_bad_result" "a wrong Result on OWN6" reject
+  printf '%s\n' "${valid6/closeByteErrKind=none/closeByteErrKind=bogus}" >"$dir/own6_bad_err_kind"
+  selftest_new_case OWN6 "$dir/own6_bad_err_kind" "a wrong ErrKind on OWN6" reject
+  printf '%s\n' "${valid6/closeExit=done/closeExit=bogus}" >"$dir/own6_bad_exit"
+  selftest_new_case OWN6 "$dir/own6_bad_exit" "a wrong Exit on OWN6" reject
+  printf '%s\n' "${valid6/case=OWN6/case=OWN5}" >"$dir/own6_wrong_case"
+  selftest_new_case OWN6 "$dir/own6_wrong_case" "a wrong case id on OWN6" reject
+  printf '%s\n' "$valid6|extra=1" >"$dir/own6_extra_key"
+  selftest_new_case OWN6 "$dir/own6_extra_key" "an extra key on OWN6" reject
+  printf '%s\n' "${valid6/|cancelParkedCount=1/}" >"$dir/own6_missing_key"
+  selftest_new_case OWN6 "$dir/own6_missing_key" "a missing key on OWN6" reject
+  printf '%s\n' "${valid6/|stopFence=1/|stopFence=1|stopFence=1}" >"$dir/own6_repeated_key"
+  selftest_new_case OWN6 "$dir/own6_repeated_key" "a repeated key on OWN6" reject
+  printf '%s\n' "${valid6/stopFence=1/stopFence=2}" >"$dir/own6_bad_bit"
+  selftest_new_case OWN6 "$dir/own6_bad_bit" "an out-of-domain bit on OWN6" reject
+
+  printf '%s\n' "${valid7/vecResult=ok/vecResult=bogus}" >"$dir/own7_bad_result"
+  selftest_new_case OWN7 "$dir/own7_bad_result" "a wrong Result on OWN7" reject
+  printf '%s\n' "${valid7/nativeErrKind=none/nativeErrKind=bogus}" >"$dir/own7_bad_err_kind"
+  selftest_new_case OWN7 "$dir/own7_bad_err_kind" "a wrong ErrKind on OWN7" reject
+  printf '%s\n' "${valid7/vecExit=done/vecExit=bogus}" >"$dir/own7_bad_exit"
+  selftest_new_case OWN7 "$dir/own7_bad_exit" "a wrong Exit on OWN7" reject
+  printf '%s\n' "${valid7/case=OWN7/case=OWN6}" >"$dir/own7_wrong_case"
+  selftest_new_case OWN7 "$dir/own7_wrong_case" "a wrong case id on OWN7" reject
+  printf '%s\n' "$valid7|extra=1" >"$dir/own7_extra_key"
+  selftest_new_case OWN7 "$dir/own7_extra_key" "an extra key on OWN7" reject
+  printf '%s\n' "${valid7/|dropCount=1/}" >"$dir/own7_missing_key"
+  selftest_new_case OWN7 "$dir/own7_missing_key" "a missing key on OWN7" reject
+  printf '%s\n' "${valid7/|dropAllocRuns=1/|dropAllocRuns=1|dropAllocRuns=1}" >"$dir/own7_repeated_key"
+  selftest_new_case OWN7 "$dir/own7_repeated_key" "a repeated key on OWN7" reject
+  printf '%s\n' "${valid7/vecPeerEof=1/vecPeerEof=2}" >"$dir/own7_bad_bit"
+  selftest_new_case OWN7 "$dir/own7_bad_bit" "an out-of-domain bit on OWN7" reject
+}
+
+assert_present() {
+  local key="$1" what="$2" got
+  got="$(field "$record" "$key")"
+  [ "$got" != "none" ] ||
+    assertion_failed "$what (field $key is none)" "record=[$record]"
+}
+
+assert_eq() {
+  local key="$1" want="$2" what="$3" got
+  got="$(field "$record" "$key")"
+  [ "$got" = "$want" ] ||
+    assertion_failed "$what (field $key=$got, want $want)" "record=[$record]"
+}
+
+assert_num_eq() {
+  local key="$1" want="$2" what="$3" got
+  got="$(field "$record" "$key")"
+  if [ "$got" = "none" ] || ! is_nat "$got"; then
+    assertion_failed "$what (field $key=$got is not a present decimal)" "record=[$record]"
+  fi
+  [ "$got" -eq "$want" ] ||
+    assertion_failed "$what (field $key=$got, want $want)" "record=[$record]"
+}
+
+assert_num_gt() {
+  local key="$1" bound="$2" what="$3" got
+  got="$(field "$record" "$key")"
+  if [ "$got" = "none" ] || ! is_nat "$got"; then
+    assertion_failed "$what (field $key=$got is not a present decimal)" "record=[$record]"
+  fi
+  [ "$got" -gt "$bound" ] ||
+    assertion_failed "$what (field $key=$got, want > $bound)" "record=[$record]"
+}
+
+assert_num_lt() {
+  local key="$1" bound="$2" what="$3" got
+  got="$(field "$record" "$key")"
+  if [ "$got" = "none" ] || ! is_nat "$got"; then
+    assertion_failed "$what (field $key=$got is not a present decimal)" "record=[$record]"
+  fi
+  [ "$got" -lt "$bound" ] ||
+    assertion_failed "$what (field $key=$got, want < $bound)" "record=[$record]"
+}
+
+assert_num_ne() {
+  local k1="$1" k2="$2" what="$3" a b
+  a="$(field "$record" "$k1")"
+  b="$(field "$record" "$k2")"
+  if [ "$a" = "none" ] || [ "$b" = "none" ] || ! is_nat "$a" || ! is_nat "$b"; then
+    assertion_failed "$what (fields $k1=$a and $k2=$b are not both present decimals)" "record=[$record]"
+  fi
+  [ "$a" -ne "$b" ] ||
+    assertion_failed "$what (field $k1=$a == $k2=$b)" "record=[$record]"
+}
+
+assert_same_num() {
+  local k1="$1" k2="$2" what="$3" a b
+  a="$(field "$record" "$k1")"
+  b="$(field "$record" "$k2")"
+  if [ "$a" = "none" ] || [ "$b" = "none" ] || ! is_nat "$a" || ! is_nat "$b"; then
+    assertion_failed "$what (fields $k1=$a and $k2=$b are not both present decimals)" "record=[$record]"
+  fi
+  [ "$a" -eq "$b" ] ||
+    assertion_failed "$what (field $k1=$a != $k2=$b)" "record=[$record]"
+}
+
+assert_field_eq() {
+  local k1="$1" k2="$2" what="$3" a b
+  a="$(field "$record" "$k1")"
+  b="$(field "$record" "$k2")"
+  [ "$a" = "$b" ] ||
+    assertion_failed "$what (field $k1=$a != $k2=$b)" "record=[$record]"
+}
+
+assert_hex_len() {
+  local hexkey="$1" lenkey="$2" what="$3" hex len
+  hex="$(field "$record" "$hexkey")"
+  len="$(field "$record" "$lenkey")"
+  [ "${#hex}" -eq "$((2 * len))" ] ||
+    assertion_failed "$what (${#hex} hex digits for $lenkey=$len)" "record=[$record]"
+}
+
+expected_hex_of() {
+  printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'
+}
+
+assert_own1a() {
+  local expected_payload expected_hex key
+  for key in acceptedLoop metric0Tid ownerTid liftTid continuationTid value \
+      cellBefore cellAfter continuationCell; do
+    assert_present "$key" "the $key observation is absent"
+  done
+  assert_num_gt sentLen 0 "the sent reply length is zero"
+  assert_same_num acceptedLoop metric0Tid "the accepted loop identity differs from worker 0's carrier identity"
+  assert_same_num acceptedLoop ownerTid "the handler owner identity differs from the accepted loop identity"
+  assert_same_num acceptedLoop liftTid "the lifted action's identity differs from the accepted loop identity"
+  assert_same_num acceptedLoop continuationTid "the continuation identity differs from the accepted loop identity"
+  assert_num_eq value 7 "the lifted action did not return its value"
+  assert_num_eq cellBefore 0 "the mutable cell did not start at 0"
+  assert_num_eq cellAfter 1 "the lifted action did not update the mutable cell"
+  assert_num_eq continuationCell 1 "the continuation did not observe the lifted action's cell update"
+  assert_num_eq actRuns 1 "the lifted action did not run exactly once"
+  expected_payload=$'OWN1a-v7-c1\n'
+  expected_hex="$(expected_hex_of "$expected_payload")"
+  assert_eq sentHex "$expected_hex" "the handler did not send the expected reply bytes"
+  assert_num_eq sentLen 12 "the sent reply length is not 12"
+  assert_hex_len sentHex sentLen "the sent hex length does not match sentLen"
+  assert_num_eq peerLen 12 "the peer did not receive 12 bytes"
+  assert_hex_len peerHex peerLen "the peer hex length does not match peerLen"
+  assert_same_num peerLen sentLen "the peer's byte count differs from the sent byte count"
+  assert_eq peerHex "$expected_hex" "the peer's received bytes differ from the sent reply bytes"
+  assert_eq peerEof 1 "the peer did not observe end of stream after the route closed the connection"
+}
+
+assert_own1b() {
+  local expected_payload expected_hex
+  assert_present ownerTid "the handler owner identity is absent"
+  assert_present metric0Tid "worker 0's carrier identity is absent"
+  assert_same_num ownerTid metric0Tid "the handler owner identity differs from worker 0's carrier identity"
+  assert_num_eq actRuns 1 "the thrown lifted action did not run exactly once"
+  assert_eq caught 1 "the lifted action's thrown error was not caught"
+  assert_eq caughtKind userError "the caught error is not a userError"
+  assert_eq caughtText ol-lift-boom "the caught userError message differs"
+  assert_num_eq postLiftRuns 1 "the handler did not continue on the owner lane after catching"
+  assert_num_gt sentLen 0 "the sent reply length is zero"
+  expected_payload=$'OWN1b-caught-userError\n'
+  expected_hex="$(expected_hex_of "$expected_payload")"
+  assert_eq sentHex "$expected_hex" "the handler did not send the expected reply bytes"
+  assert_num_eq sentLen 23 "the sent reply length is not 23"
+  assert_hex_len sentHex sentLen "the sent hex length does not match sentLen"
+  assert_num_eq peerLen 23 "the peer did not receive 23 bytes"
+  assert_hex_len peerHex peerLen "the peer hex length does not match peerLen"
+  assert_same_num peerLen sentLen "the peer's byte count differs from the sent byte count"
+  assert_eq peerHex "$expected_hex" "the peer's received bytes differ from the sent reply bytes"
+  assert_eq peerEof 1 "the peer did not observe end of stream after the route closed the connection"
+}
+
+assert_own1c() {
+  assert_present ownerTid "the handler owner identity is absent"
+  assert_present metric0Tid "worker 0's carrier identity is absent"
+  assert_same_num ownerTid metric0Tid "the handler owner identity differs from worker 0's carrier identity"
+  assert_num_eq preRuns 1 "the pre-close lifted action did not run exactly once"
+  assert_present preValue "the pre-close lifted value is absent"
+  assert_num_eq preValue 33 "the pre-close lifted action did not return 33"
+  assert_eq closed 1 "the post-close await-leaf registration did not record completion"
+  assert_eq postResult error "the post-close liftIO did not fail"
+  assert_eq postErrKind userError "the post-close liftIO error is not a userError"
+  assert_eq postErrIsConnClosed 1 "the post-close liftIO error is not Io.isConnClosed"
+  assert_num_eq postActRuns 0 "the post-close liftIO ran its action after the connection was closed"
+}
+
+assert_own1d() {
+  assert_num_gt callerTid 0 "the caller thread identity is absent"
+  assert_num_gt worker1Tid 0 "worker 1's carrier identity is absent"
+  assert_present startLiftTid "the start body's lifted identity is absent"
+  assert_present startContTid "the start body's continuation identity is absent"
+  assert_present startValue "the start body's lifted value is absent"
+  assert_present startCell "the start body's cell observation is absent"
+  assert_present startOnLiftTid "the startOn body's lifted identity is absent"
+  assert_present startOnContTid "the startOn body's continuation identity is absent"
+  assert_present startOnValue "the startOn body's lifted value is absent"
+  assert_present startOnCell "the startOn body's cell observation is absent"
+  assert_num_eq startActRuns 1 "the start body's lifted action did not run exactly once"
+  assert_num_eq startThrowRuns 1 "the start body's throwing action did not run exactly once"
+  assert_num_eq startOnActRuns 1 "the startOn body's lifted action did not run exactly once"
+  assert_num_eq startOnThrowRuns 1 "the startOn body's throwing action did not run exactly once"
+  assert_eq startSettlement completed "the start body did not settle completed"
+  assert_eq startOnSettlement completed "the startOn body did not settle completed"
+  assert_same_num startLiftTid startContTid "the start body's continuation ran on a different identity than its lift"
+  assert_same_num startLiftTid callerTid "the start body's lift did not run on the caller's worker 0 lane"
+  assert_same_num startContTid callerTid "the start body's continuation did not run on the caller's worker 0 lane"
+  assert_num_eq startValue 41 "the start body's lifted action did not return 41"
+  assert_num_eq startCell 1 "the start body's cell was not updated"
+  assert_eq startCaughtKind userError "the start body's caught error is not a userError"
+  assert_eq startCaughtText ol-start-boom "the start body's caught userError message differs"
+  assert_same_num startOnLiftTid startOnContTid "the startOn body's continuation ran on a different identity than its lift"
+  assert_same_num startOnLiftTid worker1Tid "the startOn body's lift did not run on worker 1's lane"
+  assert_same_num startOnContTid worker1Tid "the startOn body's continuation did not run on worker 1's lane"
+  assert_num_eq startOnValue 42 "the startOn body's lifted action did not return 42"
+  assert_num_eq startOnCell 1 "the startOn body's cell was not updated"
+  assert_eq startOnCaughtKind userError "the startOn body's caught error is not a userError"
+  assert_eq startOnCaughtText ol-start-on-boom "the startOn body's caught userError message differs"
+}
+
+assert_own1e() {
+  assert_present ownerTid "the handler owner identity is absent"
+  assert_present metric0Tid "worker 0's carrier identity is absent"
+  assert_same_num ownerTid metric0Tid "the handler owner identity differs from worker 0's carrier identity"
+  assert_num_eq preActRuns 1 "the pre-stop lifted action did not run exactly once"
+  assert_num_eq stopActRuns 1 "the stop calling lifted action did not run exactly once"
+  assert_num_eq refusedActRuns 0 "the refused lifted action ran after the route stopped"
+  assert_eq routeKind userError "the route outcome is not a userError"
+  assert_eq routeText "OL1E:err:userError:closed:0:matchesPinned:1" "the route outcome does not carry the pinned closed error classification"
+}
+
+assert_own1f() {
+  assert_present ownerTid "the handler owner identity is absent"
+  assert_present metric0Tid "worker 0's carrier identity is absent"
+  assert_same_num ownerTid metric0Tid "the handler owner identity differs from worker 0's carrier identity"
+  assert_eq closed 1 "the post-close await-leaf registration did not record completion"
+  assert_num_eq preActRuns 1 "the pre-close lifted action did not run exactly once"
+  assert_num_eq postActRuns 0 "the refused lifted action ran after the close and route stop"
+  assert_eq routeKind userError "the route outcome is not a userError"
+  assert_eq routeText "OL1F:err:userError:closed:0:matchesPinned:1" "the route-live refusal did not precede the connection-close refusal"
+}
+
+assert_own2a() {
+  local expected_hex
+  for key in ownerTid callerTid resumeTid1 resumeTid2 dataClass dataHex dataLen dataSize \
+      dataCount lateClass lateHex lateLen lateCount firstCountAfterLate exit; do
+    assert_present "$key" "the $key observation is absent"
+  done
+  assert_same_num ownerTid callerTid "the body owner identity differs from the caller identity"
+  assert_same_num resumeTid1 ownerTid "the first receive continuation ran on a different identity"
+  assert_same_num resumeTid2 ownerTid "the second receive continuation ran on a different identity"
+  assert_eq exit done "the connect episode did not exit done"
+  assert_num_eq dataSize 64 "the requested receive size is not 64"
+  assert_eq dataClass data "the first receive did not return data"
+  assert_num_eq dataLen 11 "the short read length is not 11"
+  assert_num_lt dataLen 64 "the short read length is not below the requested size"
+  expected_hex="$(expected_hex_of 'own2a-short')"
+  assert_eq dataHex "$expected_hex" "the first receive returned unexpected bytes"
+  assert_hex_len dataHex dataLen "the first data hex length does not match dataLen"
+  assert_num_eq dataCount 1 "the first receive did not settle exactly once"
+  assert_eq lateClass data "the fence receive did not return data"
+  assert_num_eq lateLen 10 "the fence read length is not 10"
+  expected_hex="$(expected_hex_of 'own2a-late')"
+  assert_eq lateHex "$expected_hex" "the fence receive returned unexpected bytes"
+  assert_hex_len lateHex lateLen "the fence hex length does not match lateLen"
+  assert_num_eq lateCount 1 "the fence receive did not settle exactly once"
+  assert_num_eq firstCountAfterLate 1 "the first receive settled again or accumulated late data"
+}
+
+assert_own2b() {
+  local key
+  for key in callerTid eofOwnerTid eofResumeTid resetOwnerTid resetResumeTid; do
+    assert_present "$key" "the $key observation is absent"
+    assert_same_num "$key" callerTid "the $key identity differs from the caller identity"
+  done
+  assert_eq eofExit done "the EOF episode did not exit done"
+  assert_eq resetExit done "the reset episode did not exit done"
+  assert_eq eofClass eof "the EOF receive did not report clean end of stream"
+  assert_eq eofErrKind none "the EOF receive carried an error kind"
+  assert_num_eq eofCount 1 "the EOF receive did not settle exactly once"
+  assert_eq resetClass error "the reset receive did not report an error"
+  assert_eq resetErrKind io "the reset receive error is not io"
+  assert_num_gt resetErrDetailLen 0 "the reset receive error detail is empty"
+  assert_num_eq resetCount 1 "the reset receive did not settle exactly once"
+}
+
+assert_own2c() {
+  local expected_hex
+  for key in ownerTid metric0Tid foreignCallerTid foreignBodyTid ownerResumeTid \
+      foreignSettlement foreignClass foreignErrKind foreignErrDetailLen foreignCount \
+      peerSlotClosed ownerClass ownerHex ownerLen ownerSize ownerCount; do
+    assert_present "$key" "the $key observation is absent"
+  done
+  assert_same_num ownerTid metric0Tid "the handler owner identity differs from worker 0's carrier identity"
+  assert_same_num ownerResumeTid ownerTid "the owner receive continuation ran on a different identity"
+  assert_same_num foreignBodyTid foreignCallerTid "the foreign body ran on a different identity than the foreign caller"
+  assert_num_ne ownerTid foreignBodyTid "the owner and foreign body identities are not distinct"
+  assert_eq foreignSettlement completed "the foreign pinned entry did not settle completed"
+  assert_num_eq foreignCount 1 "the foreign receive did not record one settlement"
+  assert_eq peerSlotClosed 1 "the peer slot did not close"
+  assert_eq ownerClass data "the owner receive did not return data"
+  assert_num_eq ownerLen 10 "the owner read length is not 10"
+  expected_hex="$(expected_hex_of 'own2c-keep')"
+  assert_eq ownerHex "$expected_hex" "the owner receive returned unexpected bytes"
+  assert_hex_len ownerHex ownerLen "the owner hex length does not match ownerLen"
+  assert_num_eq ownerSize 64 "the owner receive size is not 64"
+  assert_num_eq ownerCount 1 "the owner receive did not settle exactly once"
+  assert_eq foreignClass error "the foreign-lane receive did not report an error"
+  assert_eq foreignErrKind io "the foreign-lane refusal error is not io"
+  assert_num_gt foreignErrDetailLen 0 "the foreign-lane refusal detail is empty"
+}
+
+assert_own3a() {
+  local dhex key
+  dhex="$(expected_hex_of 'own3a-data')"
+  assert_eq swDataClass data "the swept data receive did not return data"
+  assert_eq scDataClass data "the scheduled data receive did not return data"
+  assert_eq ndDataClass data "the no-deadline data receive did not return data"
+  assert_eq swDataHex "$dhex" "the swept data receive returned unexpected bytes"
+  assert_eq scDataHex "$dhex" "the scheduled data receive returned unexpected bytes"
+  assert_eq ndDataHex "$dhex" "the no-deadline data receive returned unexpected bytes"
+  assert_num_eq swDataLen 10 "the swept data length is not 10"
+  assert_num_eq scDataLen 10 "the scheduled data length is not 10"
+  assert_num_eq ndDataLen 10 "the no-deadline data length is not 10"
+  assert_hex_len swDataHex swDataLen "the swept data hex length does not match swDataLen"
+  assert_hex_len scDataHex scDataLen "the scheduled data hex length does not match scDataLen"
+  assert_hex_len ndDataHex ndDataLen "the no-deadline data hex length does not match ndDataLen"
+  assert_same_num swDataLen scDataLen "the swept and scheduled data lengths differ"
+  assert_num_eq swDataCount 1 "the swept data receive did not settle exactly once"
+  assert_num_eq scDataCount 1 "the scheduled data receive did not settle exactly once"
+  assert_num_eq ndDataCount 1 "the no-deadline data receive did not settle exactly once"
+  assert_eq swEofClass eof "the swept EOF receive did not report clean end of stream"
+  assert_eq scEofClass eof "the scheduled EOF receive did not report clean end of stream"
+  assert_num_eq swEofCount 1 "the swept EOF receive did not settle exactly once"
+  assert_num_eq scEofCount 1 "the scheduled EOF receive did not settle exactly once"
+  assert_eq swStallClass none "the swept stall receive did not report outer none"
+  assert_eq scStallClass none "the scheduled stall receive did not report outer none"
+  assert_eq swStallErrKind none "the swept stall receive carried an error kind"
+  assert_eq scStallErrKind none "the scheduled stall receive carried an error kind"
+  assert_num_eq swStallCount 1 "the swept stall receive did not settle exactly once"
+  assert_num_eq scStallCount 1 "the scheduled stall receive did not settle exactly once"
+  assert_num_eq swStallAfterLate 1 "the swept stall receive settled again after late data"
+  assert_num_eq scStallAfterLate 1 "the scheduled stall receive settled again after late data"
+  assert_num_gt scDataPendArmed 0 "the scheduled data receive armed no pending deadline"
+  assert_num_gt scStallPendArmed 0 "the scheduled stall receive armed no pending deadline"
+  for key in swDataPendAfter swEofPendAfter swStallPendAfter \
+      scDataPendAfter scEofPendAfter scStallPendAfter; do
+    assert_num_eq "$key" 0 "the pending deadline was not retired ($key)"
+  done
+  assert_num_eq ndDataPendArmed 0 "the no-deadline receive armed a timer while parked"
+  assert_num_eq ndDataPendAfter 0 "the no-deadline receive left a timer after completion"
+}
+
+assert_own3b() {
+  local expected_hex
+  assert_num_gt tokPendArmed 0 "the parked token episode armed no pending deadline"
+  assert_num_gt tokWaiterArmed 0 "the parked token episode installed no stop cell waiter"
+  assert_eq tokClass error "the parked token receive did not report an error"
+  assert_eq tokErrKind cancelled "the parked token receive error is not cancelled"
+  assert_num_eq tokErrDetailLen 0 "the parked token cancellation carried an error detail"
+  assert_num_eq tokCount 1 "the parked token receive did not settle exactly once"
+  assert_num_eq tokWaiterAfterCancel 0 "the stop cell waiter remained after token cancel"
+  assert_num_eq tokPendAfterCancel 0 "the deadline timer remained after token cancel"
+  assert_num_eq tokPendAfter 0 "the token episode left a pending deadline"
+  assert_num_eq tokWaiterAfter 0 "the token episode left a stop cell waiter"
+  assert_num_eq tokAfterLate 1 "the token receive settled again after late events"
+  assert_num_gt cellPendArmed 0 "the parked cell episode armed no pending deadline"
+  assert_num_gt cellWaiterArmed 0 "the parked cell episode installed no stop cell waiter"
+  assert_num_gt cellWaiterBefore 0 "the parked cell episode had no waiter before resolution"
+  assert_eq cellClass error "the parked cell receive did not report an error"
+  assert_eq cellErrKind cancelled "the parked cell receive error is not cancelled"
+  assert_num_eq cellErrDetailLen 0 "the parked cell cancellation carried an error detail"
+  assert_num_eq cellCount 1 "the parked cell receive did not settle exactly once"
+  assert_eq cellTokenUnset 1 "the direct cell resolution also set the stop token"
+  assert_num_eq cellPendAfter 0 "the cell episode left a pending deadline"
+  assert_num_eq cellWaiterAfter 0 "the cell episode left a stop cell waiter"
+  assert_num_eq cellAfterLate 1 "the cell receive settled again after late events"
+  assert_eq readyClass error "the ready stop receive did not report an error"
+  assert_eq readyErrKind cancelled "the ready stop receive error is not cancelled"
+  assert_num_eq readyErrDetailLen 0 "the ready stop cancellation carried an error detail"
+  assert_num_eq readyCount 1 "the ready stop receive did not settle exactly once"
+  assert_eq readyTokenSet 1 "the ready stop token was not set"
+  assert_num_eq readyPendArmed 0 "the ready stop receive armed a timer"
+  assert_num_eq readyWaiterArmed 0 "the ready stop receive installed a stop cell waiter"
+  assert_num_eq readyWaiterDone 0 "the ready stop receive left a stop cell waiter"
+  assert_num_eq readyPendDone 0 "the ready stop receive left a pending deadline"
+  assert_num_gt rwPendArmed 0 "the read-win episode armed no pending deadline"
+  assert_num_gt rwWaiterArmed 0 "the read-win episode installed no stop cell waiter"
+  assert_eq rwClass data "the read-win receive did not return data"
+  assert_num_eq rwLen 9 "the read-win length is not 9"
+  assert_num_eq rwSize 64 "the read-win requested size is not 64"
+  expected_hex="$(expected_hex_of 'own3b-win')"
+  assert_eq rwHex "$expected_hex" "the read-win receive returned unexpected bytes"
+  assert_hex_len rwHex rwLen "the read-win hex length does not match rwLen"
+  assert_num_eq rwCount 1 "the read-win receive did not settle exactly once"
+  assert_num_eq rwPendAfter 0 "the read-win episode left a pending deadline"
+  assert_num_eq rwWaiterAfterResult 0 "the read-win episode left a stop cell waiter after the result"
+  assert_num_eq rwWaiterAfterStop 0 "the late stop left a stop cell waiter"
+  assert_num_eq rwPendDone 0 "the late stop left a pending deadline"
+  assert_num_eq rwAfterStop 1 "the late stop replaced or re-settled the read-win result"
+}
+
+assert_own3c() {
+  assert_eq readyClass error "the ready stop receive did not report an error"
+  assert_eq readyErrKind cancelled "the ready stop receive error is not cancelled"
+  assert_num_eq readyErrDetailLen 0 "the ready stop cancellation carried an error detail"
+  assert_num_eq readyCount 1 "the ready stop receive did not settle exactly once"
+  assert_num_eq readyPendArmed 0 "the ready stop receive armed a timer"
+  assert_num_eq readyWaiterArmed 0 "the ready stop receive installed a stop cell waiter"
+  assert_num_eq readyPendAfter 0 "the ready stop episode left a pending deadline"
+  assert_num_eq readyWaiterAfter 0 "the ready stop episode left a stop cell waiter"
+  assert_eq readyAdvanceMoved 0 "the ready stop episode had a harness deadline to advance to"
+  assert_num_gt stopPendArmed 0 "the stop-first episode armed no pending deadline"
+  assert_num_gt stopWaiterArmed 0 "the stop-first episode installed no stop cell waiter"
+  assert_eq stopClass error "the stop-first receive did not report an error"
+  assert_eq stopErrKind cancelled "the stop-first receive error is not cancelled"
+  assert_num_eq stopErrDetailLen 0 "the stop-first cancellation carried an error detail"
+  assert_num_eq stopCount 1 "the stop-first receive did not settle exactly once"
+  assert_num_eq stopPendAfterCancel 0 "the stop-first episode left a pending deadline after cancel"
+  assert_num_eq stopWaiterAfterCancel 0 "the stop-first episode left a stop cell waiter after cancel"
+  assert_eq stopAdvanceAfter 0 "the stop-first episode left a harness deadline to advance to"
+  assert_num_eq stopAfterLate 1 "the stop-first receive settled again after late events"
+  assert_num_gt deadlinePendArmed 0 "the deadline-first episode armed no pending deadline"
+  assert_num_gt deadlineWaiterArmed 0 "the deadline-first episode installed no stop cell waiter"
+  assert_eq deadlineAdvanceMoved 1 "the deadline-first harness clock did not advance to expiry"
+  assert_eq deadlineClass none "the deadline-first receive did not report outer none"
+  assert_eq deadlineErrKind none "the deadline-first receive carried an error kind"
+  assert_num_eq deadlineErrDetailLen 0 "the deadline-first expiry carried an error detail"
+  assert_num_eq deadlineCount 1 "the deadline-first receive did not settle exactly once"
+  assert_num_eq deadlineAfterLate 1 "the deadline-first receive settled again after late events"
+  assert_num_eq deadlineStopCount 1 "the late stop re-settled the deadline-first receive"
+  assert_num_eq deadlinePendAfter 0 "the deadline-first episode left a pending deadline"
+  assert_num_eq deadlineWaiterAfter 0 "the deadline-first episode left a stop cell waiter"
+  assert_eq deadlineAdvanceAfterLate 0 "the late advance moved a harness deadline after expiry"
+  assert_num_eq deadlineWaiterAfterStop 0 "the late stop left a stop cell waiter"
+}
+
+assert_own4a() {
+  local key expected_hex
+  for key in ownerTid callerTid fastResumeTid1 fastResumeTid2 genResumeTid1 genResumeTid2 \
+      rwResumeTid; do
+    assert_present "$key" "the $key observation is absent"
+    assert_same_num "$key" ownerTid "the $key identity differs from the owner identity"
+  done
+  assert_same_num callerTid ownerTid "the caller identity differs from the owner identity"
+  assert_eq fastParkedClass error "the fast parked receive did not report an error"
+  assert_eq fastParkedErrKind cancelled "the fast parked receive error is not cancelled"
+  assert_num_eq fastParkedErrDetailLen 0 "the fast parked cancellation carried an error detail"
+  assert_num_eq fastParkedCount 1 "the fast parked receive did not settle exactly once"
+  assert_eq fastReadyClass error "the fast ready receive did not report an error"
+  assert_eq fastReadyErrKind cancelled "the fast ready receive error is not cancelled"
+  assert_num_eq fastReadyErrDetailLen 0 "the fast ready cancellation carried an error detail"
+  assert_num_eq fastReadyCount 1 "the fast ready receive did not settle exactly once"
+  assert_eq fastExit done "the fast episode did not exit done"
+  assert_num_gt genPendArmed 0 "the general parked receive armed no pending deadline"
+  assert_num_gt genWaiterArmed 0 "the general parked receive installed no stop cell waiter"
+  assert_eq genParkedClass error "the general parked receive did not report an error"
+  assert_eq genParkedErrKind cancelled "the general parked receive error is not cancelled"
+  assert_num_eq genParkedErrDetailLen 0 "the general parked cancellation carried an error detail"
+  assert_num_eq genParkedCount 1 "the general parked receive did not settle exactly once"
+  assert_eq genReadyClass error "the general ready receive did not report an error"
+  assert_eq genReadyErrKind cancelled "the general ready receive error is not cancelled"
+  assert_num_eq genReadyErrDetailLen 0 "the general ready cancellation carried an error detail"
+  assert_num_eq genReadyCount 1 "the general ready receive did not settle exactly once"
+  assert_eq genStopTokenUnset 1 "the context cancel also set the stop token"
+  assert_eq genExit done "the general episode did not exit done"
+  assert_eq rwClass data "the read-win receive did not return data"
+  assert_num_eq rwLen 9 "the read-win length is not 9"
+  assert_num_eq rwSize 64 "the read-win requested size is not 64"
+  expected_hex="$(expected_hex_of 'own4a-win')"
+  assert_eq rwHex "$expected_hex" "the read-win receive returned unexpected bytes"
+  assert_hex_len rwHex rwLen "the read-win hex length does not match rwLen"
+  assert_num_eq rwCount 1 "the read-win receive did not settle exactly once"
+  assert_eq rwTokenSet 1 "the late context cancel did not set the token"
+  assert_eq rwExit done "the read-win episode did not exit done"
+  assert_num_eq fastReadyPend 0 "the fast ready call left a pending deadline"
+  assert_num_eq genReadyPend 0 "the general ready call left a pending deadline"
+  assert_num_eq genPendAfterCancel 0 "the general parked episode left a pending deadline after cancel"
+  assert_num_eq genWaiterAfterCancel 0 "the general parked episode left a stop cell waiter after cancel"
+  assert_eq genAdvanceAfterCancel 0 "the general parked episode left a harness deadline to advance to"
+  assert_num_eq genPendAfter 0 "the general episode left a pending deadline"
+  assert_num_eq genWaiterAfter 0 "the general episode left a stop cell waiter"
+  assert_num_eq fastAfterLate 1 "the fast parked receive settled again after late data"
+  assert_num_eq genAfterLate 1 "the general parked receive settled again after late data"
+  assert_num_eq rwCountAfterCancel 1 "the late context cancel re-settled the read-win receive"
+}
+
+assert_own4b() {
+  local key expected_hex
+  for key in ownerTid callerTid parkedResumeTid readyResumeTid takeResumeTid explResumeTid \
+      rwResumeTid; do
+    assert_present "$key" "the $key observation is absent"
+    assert_same_num "$key" ownerTid "the $key identity differs from the owner identity"
+  done
+  assert_same_num callerTid ownerTid "the caller identity differs from the owner identity"
+  for key in parkedExit readyExit takeExit explExit rwExit; do
+    assert_eq "$key" done "the $key episode did not exit done"
+  done
+  assert_eq parkedClass error "the parked close receive did not report an error"
+  assert_eq parkedErrKind closed "the parked close receive error is not closed"
+  assert_num_eq parkedErrDetailLen 0 "the parked close settlement carried an error detail"
+  assert_num_eq parkedCount 1 "the parked close receive did not settle exactly once"
+  assert_eq parkedLateWrite 1 "the parked episode late peer write failed"
+  assert_eq readyClass error "the ready close-and-stop receive did not report an error"
+  assert_eq readyErrKind cancelled "the ready close-and-stop receive error is not cancelled"
+  assert_num_eq readyErrDetailLen 0 "the ready close-and-stop cancellation carried an error detail"
+  assert_num_eq readyCount 1 "the ready close-and-stop receive did not settle exactly once"
+  assert_num_gt takePendArmed 0 "the take episode armed no pending deadline"
+  assert_num_gt takeWaiterArmed 0 "the take episode installed no stop cell waiter"
+  assert_eq takeClass error "the take receive did not report an error"
+  assert_eq takeErrKind closed "the take receive error is not closed"
+  assert_num_eq takeErrDetailLen 0 "the take close settlement carried an error detail"
+  assert_num_eq takeCount 1 "the take receive did not settle exactly once"
+  assert_eq takeStopTokenSet 1 "the take episode stop token was not set"
+  assert_eq takeCtxTokenSet 1 "the take episode context token was not set"
+  assert_eq takeLateWrite 1 "the take episode late peer write failed"
+  assert_eq explClass error "the explicit-close receive did not report an error"
+  assert_eq explErrKind io "the explicit-close receive error is not io"
+  assert_num_gt explErrDetailLen 0 "the explicit-close receive error detail is empty"
+  assert_num_eq explCount 1 "the explicit-close receive did not settle exactly once"
+  assert_eq rwClass data "the read-win receive did not return data"
+  assert_num_eq rwLen 8 "the read-win length is not 8"
+  assert_num_eq rwSize 64 "the read-win requested size is not 64"
+  expected_hex="$(expected_hex_of 'own4b-rw')"
+  assert_eq rwHex "$expected_hex" "the read-win receive returned unexpected bytes"
+  assert_hex_len rwHex rwLen "the read-win hex length does not match rwLen"
+  assert_num_eq rwCount 1 "the read-win receive did not settle exactly once"
+  assert_num_eq parkedPendAfter 0 "the parked episode left a pending deadline"
+  assert_num_eq readyPendArmed 0 "the ready close-and-stop receive armed a timer"
+  assert_num_eq readyWaiterArmed 0 "the ready close-and-stop receive installed a stop cell waiter"
+  assert_num_eq takePendAfterCancel 0 "the take episode left a pending deadline after cancel"
+  assert_num_eq takeWaiterAfterCancel 0 "the take episode left a stop cell waiter after cancel"
+  assert_num_eq takePendAfter 0 "the take episode left a pending deadline"
+  assert_num_eq takeWaiterAfter 0 "the take episode left a stop cell waiter"
+  assert_eq takeAdvanceAfter 0 "the take episode left a harness deadline to advance to"
+  assert_num_eq explPendAfter 0 "the explicit-close episode left a pending deadline"
+  assert_num_eq rwAfterClose 1 "the late owner close re-settled the read-win receive"
+}
+
+assert_own5() {
+  local key expected_hex
+  for key in emptyCallerTid emptyOwnerTid emptyByteContTid emptyVecContTid; do
+    assert_present "$key" "the $key observation is absent"
+    assert_same_num "$key" emptyCallerTid "the $key identity differs from the empty caller identity"
+  done
+  assert_eq emptyByteResult ok "the empty ByteArray send did not return ok"
+  assert_eq emptyVecResult ok "the empty chunks send did not return ok"
+  assert_num_eq emptyByteCount 1 "the empty ByteArray send did not settle exactly once"
+  assert_num_eq emptyVecCount 1 "the empty chunks send did not settle exactly once"
+  assert_eq emptyExit done "the empty-only connect episode did not exit done"
+  assert_hex_len emptyPeerHex emptyPeerLen "the empty episode peer hex length does not match emptyPeerLen"
+  assert_num_eq emptyPeerLen 0 "the empty-only episode sent bytes to the peer"
+  assert_eq emptyPeerHex "" "the empty-only episode delivered peer bytes"
+  assert_eq emptyPeerEof 1 "the peer did not observe end of stream after the empty-only episode"
+
+  for key in ownerTid metric0Tid foreignCallerTid foreignBodyTid foreignContTid; do
+    assert_present "$key" "the $key observation is absent"
+  done
+  assert_same_num ownerTid metric0Tid "the handler owner identity differs from worker 0's carrier identity"
+  assert_same_num foreignBodyTid foreignCallerTid "the foreign body ran on a different identity than the foreign caller"
+  assert_same_num foreignContTid foreignCallerTid "the foreign continuation ran on a different identity than the foreign caller"
+  assert_num_ne ownerTid foreignBodyTid "the owner and foreign body identities are not distinct"
+  assert_eq foreignSettlement completed "the foreign pinned entry did not settle completed"
+  assert_num_eq foreignCount 4 "the foreign body did not record four operation outcomes"
+
+  for key in foreignNonEmpty foreignEmptyByte foreignVectored foreignEmptyChunks; do
+    assert_eq "${key}Result" error "the foreign $key call did not fail"
+    assert_eq "${key}ErrKind" io "the foreign $key refusal error is not io"
+    assert_num_gt "${key}DetailLen" 0 "the foreign $key refusal detail is empty"
+  done
+
+  for key in zeroChunk send1 sendAll ownerByteEmpty ownerVecEmpty; do
+    assert_eq "${key}Result" ok "the owner-lane $key call did not return ok"
+    assert_num_eq "${key}Count" 1 "the owner-lane $key call did not settle exactly once"
+    assert_same_num "${key}ContTid" ownerTid "the owner-lane $key continuation ran on a different identity"
+  done
+
+  expected_hex="$(expected_hex_of 'own5-a-')"
+  assert_eq send1Hex "$expected_hex" "the single send recorded unexpected bytes"
+  assert_num_eq send1Len 7 "the single send length is not 7"
+  assert_hex_len send1Hex send1Len "the single send hex length does not match send1Len"
+  expected_hex="$(expected_hex_of 'own5-b-own5-c')"
+  assert_eq sendAllHex "$expected_hex" "the vectored send recorded unexpected bytes"
+  assert_num_eq sendAllLen 13 "the vectored send length is not 13"
+  assert_hex_len sendAllHex sendAllLen "the vectored send hex length does not match sendAllLen"
+  expected_hex="$(expected_hex_of 'own5-a-own5-b-own5-c')"
+  assert_eq peerHex "$expected_hex" "the peer received unexpected bytes"
+  assert_num_eq peerLen 20 "the peer did not receive 20 bytes"
+  assert_hex_len peerHex peerLen "the peer hex length does not match peerLen"
+  assert_eq peerEof 1 "the peer did not observe end of stream after the route closed the connection"
+  assert_num_eq send1CountAfterLater 1 "the single send settled again or resent after later calls"
+  assert_num_eq sendAllCountAfterLater 1 "the vectored send settled again or resent after later calls"
+}
+
+assert_own6() {
+  assert_present closeCallerTid "the close caller identity is absent"
+  assert_present closeOwnerTid "the close owner identity is absent"
+  assert_same_num closeCallerTid closeOwnerTid "the close body owner identity differs from the caller identity"
+  assert_eq closeExit done "the explicit-close connect episode did not exit done"
+  assert_eq closeByteResult error "the post-close single send did not fail"
+  assert_eq closeByteErrKind io "the post-close single send error is not io"
+  assert_num_gt closeByteDetailLen 0 "the post-close single send error detail is empty"
+  assert_eq closeAllResult error "the post-close vectored send did not fail"
+  assert_eq closeAllErrKind io "the post-close vectored send error is not io"
+  assert_num_gt closeAllDetailLen 0 "the post-close vectored send error detail is empty"
+  assert_eq closeEmptyByteResult ok "the post-close empty ByteArray send did not return ok"
+  assert_eq closeEmptyChunksResult ok "the post-close empty chunks send did not return ok"
+  assert_hex_len closePeerHex closePeerLen "the close episode peer hex length does not match closePeerLen"
+  assert_num_eq closePeerLen 0 "the explicit-close episode delivered bytes to the peer"
+  assert_eq closePeerHex "" "the explicit-close episode delivered peer bytes"
+  assert_eq closePeerEof 1 "the peer did not observe end of stream after explicit close"
+
+  assert_present stopOwnerTid "the stop owner identity is absent"
+  assert_present stopMetricTid "the stop worker 0 identity is absent"
+  assert_same_num stopOwnerTid stopMetricTid "the stop handler owner identity differs from worker 0's carrier identity"
+  assert_eq stopSendStarted 1 "the parked stop handler did not record that its send started"
+  assert_eq stopFence 1 "the parked stop owner-lane fence did not run"
+  assert_eq stopRouteKind userError "the owner-stop route outcome is not a userError"
+  assert_eq stopRouteText "OWN6-stop:err:closed" "the parked owner-stop send did not settle .error .closed"
+
+  assert_present cancelOwnerTid "the cancel owner identity is absent"
+  assert_present cancelMetricTid "the cancel worker 0 identity is absent"
+  assert_same_num cancelOwnerTid cancelMetricTid "the cancel handler owner identity differs from worker 0's carrier identity"
+  assert_eq cancelParkedResult error "the parked child send did not fail"
+  assert_eq cancelParkedErrKind cancelled "the parked child send error is not cancelled"
+  assert_num_eq cancelParkedDetailLen 0 "the parked child cancellation carried an error detail"
+  assert_num_eq cancelParkedCount 1 "the parked child send did not settle exactly once"
+  assert_same_num cancelParkedContTid cancelOwnerTid "the parked child send continuation ran on a different identity"
+  assert_eq cancelReadyResult error "the ready cancelled send did not fail"
+  assert_eq cancelReadyErrKind cancelled "the ready cancelled send error is not cancelled"
+  assert_num_eq cancelReadyDetailLen 0 "the ready cancellation carried an error detail"
+  assert_num_eq cancelReadyCount 1 "the ready cancelled send did not settle exactly once"
+  assert_same_num cancelReadyContTid cancelOwnerTid "the ready cancelled send continuation ran on a different identity"
+  assert_eq cancelParentResume 1 "the parent awaitLeaf was not resumed"
+  assert_same_num cancelParentResumeTid cancelOwnerTid "the parent resume ran on a different identity"
+  assert_num_eq cancelParkedCountAfterReady 1 "the parked child send settled again or resent after the ready call"
+  assert_num_eq cancelParkedCountFinal 1 "the parked child send settled again or resent"
+  assert_num_eq cancelReadyCountFinal 1 "the ready cancelled send settled again"
+  assert_eq cancelDone 1 "the cancellation episode did not complete"
+}
+
+assert_own7() {
+  local expected_hex
+  local expected_drop_head expected_drop_tail expected_native_head expected_native_tail
+  for key in vecCallerTid vecOwnerTid vecContTid; do
+    assert_present "$key" "the $key observation is absent"
+    assert_same_num "$key" vecCallerTid "the $key identity differs from the vectored caller identity"
+  done
+  assert_eq vecResult ok "the vectored send did not return ok"
+  assert_num_eq vecCount 1 "the vectored send did not settle exactly once"
+  expected_hex="$(expected_hex_of 'OWN7-a-OWN7-b-OWN7-c')"
+  assert_eq vecSentHex "$expected_hex" "the vectored send recorded unexpected bytes"
+  assert_num_eq vecSentLen 20 "the vectored send length is not 20"
+  assert_hex_len vecSentHex vecSentLen "the vectored send hex length does not match vecSentLen"
+  assert_eq vecPeerHex "$expected_hex" "the vectored peer received unexpected bytes"
+  assert_num_eq vecPeerLen 20 "the vectored peer did not receive 20 bytes"
+  assert_hex_len vecPeerHex vecPeerLen "the vectored peer hex length does not match vecPeerLen"
+  assert_same_num vecPeerLen vecSentLen "the vectored peer byte count differs from the sent byte count"
+  assert_field_eq vecPeerHex vecSentHex "the vectored peer bytes differ from the sent bytes"
+  assert_eq vecPeerEof 1 "the vectored peer did not observe end of stream"
+  assert_eq vecExit done "the vectored connect episode did not exit done"
+
+  expected_drop_head="$(expected_hex_of 'OWN7-drop-head-')"
+  expected_drop_tail="$(expected_hex_of '-OWN7-drop-tail')"
+  assert_present dropOwnerTid "the drop owner identity is absent"
+  assert_present dropMetricTid "the drop worker 0 identity is absent"
+  assert_same_num dropOwnerTid dropMetricTid "the drop handler owner identity differs from worker 0's carrier identity"
+  assert_num_eq dropSentLen 16777246 "the drop payload length is not 16777246"
+  assert_eq dropSentHeadHex "$expected_drop_head" "the drop payload head hex differs"
+  assert_eq dropSentTailHex "$expected_drop_tail" "the drop payload tail hex differs"
+  assert_eq dropSentUniform 1 "the drop payload middle region is not uniform"
+  assert_num_gt dropAllocRuns 0 "the owner-lane allocation fence ran no allocation round"
+  assert_eq dropResult ok "the drop vectored send did not return ok"
+  assert_num_eq dropCount 1 "the drop vectored send did not settle exactly once"
+  assert_same_num dropContTid dropOwnerTid "the drop send continuation ran on a different identity"
+  assert_same_num dropPeerLen dropSentLen "the drop peer byte count differs from the sent byte count"
+  assert_eq dropPeerHeadHex "$expected_drop_head" "the drop peer head hex differs"
+  assert_field_eq dropPeerHeadHex dropSentHeadHex "the drop peer head differs from the sent head"
+  assert_eq dropPeerTailHex "$expected_drop_tail" "the drop peer tail hex differs"
+  assert_field_eq dropPeerTailHex dropSentTailHex "the drop peer tail differs from the sent tail"
+  assert_eq dropPeerUniform 1 "the drop peer middle region is not uniform"
+  assert_eq dropParentResume 1 "the drop parent awaitLeaf was not resumed"
+  assert_same_num dropParentResumeTid dropOwnerTid "the drop parent resume ran on a different identity"
+  assert_num_eq dropCountFinal 1 "the drop send settled again after resuming"
+  assert_eq dropDone 1 "the drop episode did not complete"
+
+  expected_native_head="$(expected_hex_of 'OWN7-cancel-head-')"
+  expected_native_tail="$(expected_hex_of '-OWN7-cancel-tail')"
+  assert_present nativeOwnerTid "the native owner identity is absent"
+  assert_present nativeMetricTid "the native worker 0 identity is absent"
+  assert_same_num nativeOwnerTid nativeMetricTid "the native handler owner identity differs from worker 0's carrier identity"
+  assert_num_eq nativeSentLen 16777250 "the native payload length is not 16777250"
+  assert_eq nativeSentHeadHex "$expected_native_head" "the native payload head hex differs"
+  assert_eq nativeSentTailHex "$expected_native_tail" "the native payload tail hex differs"
+  assert_eq nativeSentUniform 1 "the native payload middle region is not uniform"
+  assert_eq nativeResult error "the cancelled native send did not fail"
+  assert_eq nativeErrKind cancelled "the cancelled native send error is not cancelled"
+  assert_num_eq nativeDetailLen 0 "the cancelled native send carried an error detail"
+  assert_num_eq nativeCount 1 "the cancelled native send did not settle exactly once"
+  assert_same_num nativeContTid nativeOwnerTid "the cancelled native send continuation ran on a different identity"
+  assert_same_num nativePeerLen nativeSentLen "the native peer byte count differs from the sent byte count"
+  assert_eq nativePeerHeadHex "$expected_native_head" "the native peer head hex differs"
+  assert_field_eq nativePeerHeadHex nativeSentHeadHex "the native peer head differs from the sent head"
+  assert_eq nativePeerTailHex "$expected_native_tail" "the native peer tail hex differs"
+  assert_field_eq nativePeerTailHex nativeSentTailHex "the native peer tail differs from the sent tail"
+  assert_eq nativePeerUniform 1 "the native peer middle region is not uniform"
+  assert_eq nativeParentResume 1 "the native parent awaitLeaf was not resumed"
+  assert_same_num nativeParentResumeTid nativeOwnerTid "the native parent resume ran on a different identity"
+  assert_eq nativeLateFence 1 "the native late owner-lane fence did not run"
+  assert_num_eq nativeCountFinal 1 "the cancelled native send settled again or resent"
+  assert_eq nativeDone 1 "the native episode did not complete"
+}
+
+[[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
+[[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
+[[ -f LeanIn/Runtime/Net.lean ]] || setup_error "LeanIn/Runtime/Net.lean is absent"
+if grep -Eq '"packages"[[:space:]]*:[[:space:]]*\[\]' lake-manifest.json; then
+  [[ -d .lake ]] ||
+    setup_error ".lake is absent; run 'nix develop -c lake build controls' in this checkout first" \
+      "a built checkout is required (no fetch, no lake update, no manifest mutation)"
+else
+  [[ -d .lake/packages ]] ||
+    setup_error ".lake/packages is absent; run 'nix develop -c lake build controls' in this checkout first" \
+      "resolved local dependencies are required (no fetch, no lake update, no manifest mutation)"
+fi
+
+tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
+trap 'rm -rf "$tmp"' EXIT
+
+record_loader_selftest
+
+readonly loader_so="$tmp/lp-atomic.so"
+readonly atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+readonly netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+
+build_driver() {
+  local rsp="$repo_root/.lake/build/bin/controls.rsp"
+  local link="$tmp/link.rsp" obj name
+  bounded_build lake build controls >"$tmp/build.log" 2>&1 ||
+    setup_error "the controls executable did not build" "$(tail -n 20 "$tmp/build.log")"
+  [ -f "$rsp" ] ||
+    setup_error "missing link response file: $rsp" "run: nix develop -c lake build controls"
+  [ -f "$atomic_obj" ] ||
+    setup_error "missing interpreter object: $atomic_obj" "run: nix develop -c lake build controls"
+  [ -f "$netuv_lib" ] ||
+    setup_error "missing socket shim archive: $netuv_lib" "run: nix develop -c lake build controls"
+  bounded_build cc -shared -fPIC -o "$loader_so" "$atomic_obj" "$netuv_lib" -luv \
+    >"$tmp/loader.log" 2>&1 ||
+    setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/loader.log")"
+
+  grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$rsp" >"$link" ||
+    setup_error "could not read the link response file: $rsp"
+  for name in Runtime/Basic Runtime/Io Runtime/Multi Runtime/VM Runtime/Leaf Runtime/Clock \
+    Runtime/Time Runtime/Net Task/Basic Task/Send Task/Error Sched/Basic Sched/Executor; do
+    if ! grep -q "LeanIn/$name\.c\.o\.export" "$link"; then
+      obj="$repo_root/.lake/build/ir/LeanIn/$name.c.o.export"
+      [ -f "$obj" ] ||
+        setup_error "the $name object is absent from the link response and the build tree" "$obj"
+      printf '"%s"\n' "$obj" >>"$link"
+    fi
+  done
+
+  bounded_build cc -c -O2 -I"$(lean --print-prefix)/include" -o "$tmp/OWN1-peer.o" \
+    tests/pinned-owner-lane/OWN1-peer.c >"$tmp/peer.log" 2>&1 ||
+    setup_error "the loopback peer fixture did not compile" "$(tail -n 30 "$tmp/peer.log")"
+
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN1-caller.c" \
+    <tests/pinned-owner-lane/OWN1-caller.lean >"$tmp/lean.log" 2>&1 ||
+    setup_error "the OWN1 caller did not compile" "$(tail -n 60 "$tmp/lean.log")"
+  [ -s "$tmp/OWN1-caller.c" ] || setup_error "the OWN1 caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/caller" "$tmp/OWN1-caller.c" "$tmp/OWN1-peer.o" "@$link" \
+    >"$tmp/link.log" 2>&1 ||
+    setup_error "the OWN1 caller did not link" "$(tail -n 40 "$tmp/link.log")"
+  [ -x "$tmp/caller" ] || setup_error "the OWN1 caller was not produced"
+}
+
+build_own2_driver() {
+  local rsp="$repo_root/.lake/build/bin/controls.rsp"
+  local link="$tmp/link2.rsp" obj name
+  bounded_build lake build controls >"$tmp/build2.log" 2>&1 ||
+    setup_error "the controls executable did not build" "$(tail -n 20 "$tmp/build2.log")"
+  [ -f "$rsp" ] ||
+    setup_error "missing link response file: $rsp" "run: nix develop -c lake build controls"
+  [ -f "$atomic_obj" ] ||
+    setup_error "missing interpreter object: $atomic_obj" "run: nix develop -c lake build controls"
+  [ -f "$netuv_lib" ] ||
+    setup_error "missing socket shim archive: $netuv_lib" "run: nix develop -c lake build controls"
+  bounded_build cc -shared -fPIC -o "$loader_so" "$atomic_obj" "$netuv_lib" -luv \
+    >"$tmp/loader2.log" 2>&1 ||
+    setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/loader2.log")"
+
+  grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$rsp" >"$link" ||
+    setup_error "could not read the link response file: $rsp"
+  for name in Runtime/Basic Runtime/Io Runtime/Multi Runtime/VM Runtime/Leaf Runtime/Clock \
+    Runtime/Time Runtime/Net Task/Basic Task/Send Task/Error Sched/Basic Sched/Executor; do
+    if ! grep -q "LeanIn/$name\.c\.o\.export" "$link"; then
+      obj="$repo_root/.lake/build/ir/LeanIn/$name.c.o.export"
+      [ -f "$obj" ] ||
+        setup_error "the $name object is absent from the link response and the build tree" "$obj"
+      printf '"%s"\n' "$obj" >>"$link"
+    fi
+  done
+
+  bounded_build cc -c -O2 -I"$(lean --print-prefix)/include" -o "$tmp/OWN2-peer.o" \
+    tests/pinned-owner-lane/OWN1-peer.c >"$tmp/peer2.log" 2>&1 ||
+    setup_error "the loopback peer fixture did not compile" "$(tail -n 30 "$tmp/peer2.log")"
+
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN2-caller.c" \
+    <tests/pinned-owner-lane/OWN2-caller.lean >"$tmp/lean2.log" 2>&1 ||
+    setup_error "the OWN2 caller did not compile" "$(tail -n 60 "$tmp/lean2.log")"
+  [ -s "$tmp/OWN2-caller.c" ] || setup_error "the OWN2 caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/caller" "$tmp/OWN2-caller.c" "$tmp/OWN2-peer.o" "@$link" \
+    >"$tmp/link2.log" 2>&1 ||
+    setup_error "the OWN2 caller did not link" "$(tail -n 40 "$tmp/link2.log")"
+  [ -x "$tmp/caller" ] || setup_error "the OWN2 caller was not produced"
+}
+
+build_own5_driver() {
+  local rsp="$repo_root/.lake/build/bin/controls.rsp"
+  local link="$tmp/link5.rsp" obj name
+  bounded_build lake build controls >"$tmp/build5.log" 2>&1 ||
+    setup_error "the controls executable did not build" "$(tail -n 20 "$tmp/build5.log")"
+  [ -f "$rsp" ] ||
+    setup_error "missing link response file: $rsp" "run: nix develop -c lake build controls"
+  [ -f "$atomic_obj" ] ||
+    setup_error "missing interpreter object: $atomic_obj" "run: nix develop -c lake build controls"
+  [ -f "$netuv_lib" ] ||
+    setup_error "missing socket shim archive: $netuv_lib" "run: nix develop -c lake build controls"
+  bounded_build cc -shared -fPIC -o "$loader_so" "$atomic_obj" "$netuv_lib" -luv \
+    >"$tmp/loader5.log" 2>&1 ||
+    setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/loader5.log")"
+
+  grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$rsp" >"$link" ||
+    setup_error "could not read the link response file: $rsp"
+  for name in Runtime/Basic Runtime/Io Runtime/Multi Runtime/VM Runtime/Leaf Runtime/Clock \
+    Runtime/Time Runtime/Net Task/Basic Task/Send Task/Error Sched/Basic Sched/Executor; do
+    if ! grep -q "LeanIn/$name\.c\.o\.export" "$link"; then
+      obj="$repo_root/.lake/build/ir/LeanIn/$name.c.o.export"
+      [ -f "$obj" ] ||
+        setup_error "the $name object is absent from the link response and the build tree" "$obj"
+      printf '"%s"\n' "$obj" >>"$link"
+    fi
+  done
+
+  bounded_build cc -c -O2 -I"$(lean --print-prefix)/include" -o "$tmp/OWN5-peer.o" \
+    tests/pinned-owner-lane/OWN1-peer.c >"$tmp/peer5.log" 2>&1 ||
+    setup_error "the loopback peer fixture did not compile" "$(tail -n 30 "$tmp/peer5.log")"
+
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN5-caller.c" \
+    <tests/pinned-owner-lane/OWN5-caller.lean >"$tmp/lean5.log" 2>&1 ||
+    setup_error "the OWN5 caller did not compile" "$(tail -n 60 "$tmp/lean5.log")"
+  [ -s "$tmp/OWN5-caller.c" ] || setup_error "the OWN5 caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/caller" "$tmp/OWN5-caller.c" "$tmp/OWN5-peer.o" "@$link" \
+    >"$tmp/link5.log" 2>&1 ||
+    setup_error "the OWN5 caller did not link" "$(tail -n 40 "$tmp/link5.log")"
+  [ -x "$tmp/caller" ] || setup_error "the OWN5 caller was not produced"
+}
+
+case "$scenario" in
+  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f) build_driver ;;
+  OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b) build_own2_driver ;;
+  OWN5 | OWN6 | OWN7) build_own5_driver ;;
+esac
+
+timeout "$watchdog" "$tmp/caller" "$scenario" >"$tmp/run.log" 2>"$tmp/run.err"
+rc=$?
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+  setup_error "the $scenario caller did not finish within ${watchdog}s" \
+    "$(tail -n 20 "$tmp/run.log")" "$(tail -n 20 "$tmp/run.err")"
+fi
+if [ "$rc" -ne 0 ]; then
+  setup_error "the $scenario caller exited $rc" \
+    "$(tail -n 30 "$tmp/run.log")" "$(tail -n 30 "$tmp/run.err")"
+fi
+
+load_record_file "$tmp/run.log" "$scenario" "${scenario_keys[@]}"
+
+case "$scenario" in
+  OWN1a) assert_own1a ;;
+  OWN1b) assert_own1b ;;
+  OWN1c) assert_own1c ;;
+  OWN1d) assert_own1d ;;
+  OWN1e) assert_own1e ;;
+  OWN1f) assert_own1f ;;
+  OWN2a) assert_own2a ;;
+  OWN2b) assert_own2b ;;
+  OWN2c) assert_own2c ;;
+  OWN3a) assert_own3a ;;
+  OWN3b) assert_own3b ;;
+  OWN3c) assert_own3c ;;
+  OWN4a) assert_own4a ;;
+  OWN4b) assert_own4b ;;
+  OWN5) assert_own5 ;;
+  OWN6) assert_own6 ;;
+  OWN7) assert_own7 ;;
+esac
+
+printf '%s\n' "$record"

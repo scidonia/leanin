@@ -3,7 +3,7 @@
 # Run: nix develop -c bash tests/async-diagnostics.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
-export LEAN_PATH=.lake/build/lib/lean
+export LEAN_PATH=.lake/build/lib/lean:leanin-core/.lake/build/lib/lean
 ok=1
 
 tmp="$(mktemp -d)" || {

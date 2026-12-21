@@ -50,7 +50,7 @@ with the build watchdog. The fixture compiles each temporary Lean caller with `l
 links it with
 
 ```text
-lake env leanc -o <exe> <caller.c> [probe.o] -L .lake/build/lib -lleanin_LeanIn -llane_handoff_mpsc -llane_handoff_common -lpinned_cell -lnetuv -luv
+lake env leanc -o <exe> <caller.c> [probe.o] -L .lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export .lake/build/lib/liblane_handoff_mpsc.a .lake/build/lib/liblane_handoff_common.a .lake/build/lib/libpinned_cell.a .lake/build/lib/libnetuv.a -luv
 ```
 
 `lane_handoff_mpsc` precedes `lane_handoff_common` on the link line; on a tree whose candidate Mpsc sources are

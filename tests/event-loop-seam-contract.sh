@@ -118,6 +118,8 @@ readonly -a merged_collector_paths=(
   docs/design/18-pinned-cell-refinement.md
   docs/design/19-runtime-boundary.md
   docs/releases/0.27.1.md
+  # Exists at base 9c87618 and absent at EL8 base_commit 56fa140 (pre-existing EL8 changed-path difference).
+  docs/releases/0.28.0.md
   docs/transport.md
   lakefile.lean
   tests/compiled-item-guard-contract.md
@@ -148,9 +150,155 @@ readonly -a merged_collector_paths=(
   tests/spsc-core-refinement-driver.c
   tests/stream-contract.md
   tests/sync-core-channel-trace-contract.md
+  tests/sync-core-channel-trace-contract.sh
+  tests/sync-core-channel-trace-driver.c
   tests/sync-core-semaphore-waiter-trace-contract.md
   tests/sync-core-semaphore-waiter-trace-contract.sh
   tests/sync-core-semaphore-waiter-trace-driver.c
+  lake-manifest.json
+  leanin-core/LeanInCore.lean
+  leanin-core/LeanInCore/Model/RuntimeContract.lean
+  leanin-core/lake-manifest.json
+  leanin-core/lakefile.lean
+  leanin-core/lean-toolchain
+  leanin-core-proofs/LeanInCoreProofs.lean
+  leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean
+  leanin-core-proofs/C/sync-core-channel-trace-driver.c
+  leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c
+  leanin-core-proofs/lake-manifest.json
+  leanin-core-proofs/lakefile.lean
+  leanin-core-proofs/lean-toolchain
+  # Exact package-boundary documentation and sync_core package paths added after the package documentation update.
+  LeanIn/Task/Sync.lean
+  bench/PROTOCOL.md
+  bench/dispatch.sh
+  docs/channels.md
+  docs/design/15-native-verification-spike.md
+  leanin-core/LeanInCore/Native/SyncCore.lean
+  leanin-core/LeanInCore/Sync/Ops.lean
+  leanin-core/c/sync_core.c
+  tests/channel-mailbox-contract.md
+  tests/channel-mailbox-contract.sh
+  tests/channel-owner-route-contract.md
+  tests/channel-owner-route-contract.sh
+  tests/core-package-contract.md
+  tests/core-package-contract.sh
+  tests/effect-naming-contract.sh
+  tests/lane-benchmark-contract.md
+  tests/lane-benchmark-contract.sh
+  tests/lane-integration-contract.md
+  tests/lane-integration-contract.sh
+  tests/machine-await-contract.md
+  tests/machine-await-contract.sh
+  tests/mpsc-handoff-contract.md
+  tests/mpsc-handoff-contract.sh
+  tests/mpsc-handoff/bench.sh
+  tests/native-sync-contract.md
+  tests/native-sync-contract.sh
+  tests/native-sync/fixture.lean
+  tests/vm-errors-contract.sh
+  c/netuv.c
+  docs/notes/LeanIn_RawRegistry_Theory.md
+  docs/releases/0.28.1.md
+  tests/native-registration-contract.md
+  tests/native-registration-contract.sh
+  tests/native-registration-driver.c
+  tests/raw-vm-multi-carrier-contract.md
+  tests/raw-vm-multi-carrier-contract.sh
+  tests/stop-drain-contract.md
+  tests/stop-drain-contract.sh
+  # P292 pinned owner-lane and owner-cell contract and measurement paths.
+  docs/pinned-conn.md
+  LeanIn.lean
+  LeanIn/Runtime/OwnerLaneCell.lean
+  tests/pinned-owner-cell-contract.md
+  tests/pinned-owner-cell-contract.sh
+  tests/pinned-owner-cell/OC-base-control.lean
+  tests/pinned-owner-cell/OC-base-module-probe.lean
+  tests/pinned-owner-cell/OC-base-probe.lean
+  tests/pinned-owner-cell/OC-caller.lean
+  tests/pinned-owner-cell/OC-driver.c
+  tests/pinned-owner-cell/OC-measure.lean
+  tests/pinned-owner-lane-contract.md
+  tests/pinned-owner-lane-contract.sh
+  tests/pinned-owner-lane/OWN1-base-control.lean
+  tests/pinned-owner-lane/OWN1-base-probe.lean
+  tests/pinned-owner-lane/OWN1-caller.lean
+  tests/pinned-owner-lane/OWN1-measure.lean
+  tests/pinned-owner-lane/OWN1-peer.c
+  tests/pinned-owner-lane/OWN2-base-control.lean
+  tests/pinned-owner-lane/OWN2-base-probe.lean
+  tests/pinned-owner-lane/OWN2-caller.lean
+  tests/pinned-owner-lane/OWN2-measure.lean
+  tests/pinned-owner-lane/OWN5-base-control.lean
+  tests/pinned-owner-lane/OWN5-base-probe.lean
+  tests/pinned-owner-lane/OWN5-caller.lean
+  tests/pinned-owner-lane/OWN5-measure.lean
+  tests/pinned-private-lane.sh
+  # W291 wake-handshake contract and formal-impact paths.
+  bench/results/w291-formal-impact.md
+  tests/wake-handshake-contract.md
+  tests/wake-handshake-contract.sh
+  tests/wake-handshake-driver.c
+  tests/wake-handshake-lean-contract.lean
+  tests/wake-handshake-lean-contract.md
+  tests/wake-handshake-lean-contract.sh
+  tests/wake-handshake-lean-observer.c
+  tests/wake-handshake-write-contract.md
+  tests/wake-handshake-write-contract.sh
+  tests/wake-handshake-write-driver.c
+  bench/wake-handshake.c
+  bench/wake-handshake.sh
+  bench/results/wake-handshake-02b4c9c.txt
+  bench/results/campaign-wake-handshake-02b4c9c.md
+  # L293 chosen-worker placement, rehomed serve and placement measurement paths.
+  LeanIn/Runtime/AwaitSlot.lean
+  LeanIn/Runtime/Basic.lean
+  LeanIn/Runtime/Blocking.lean
+  LeanIn/Runtime/Driver.lean
+  LeanIn/Runtime/InlineStart.lean
+  LeanIn/Runtime/Scope.lean
+  LeanIn/Runtime/StreamMailbox.lean
+  LeanIn/Sched/LaneProvenance.lean
+  LeanIn/Sched/PoolStep.lean
+  LeanIn/Task/Slot.lean
+  bench/async-primitives.sh
+  bench/async-primitives/ExistingBench.lean
+  bench/async-primitives/NewPrimitivesBench.lean
+  bench/placement.lean
+  bench/placement.sh
+  bench/results/async-primitives-0a295a9c66317cc1e21aa9dcf69091522dad7075.txt
+  bench/results/campaign-0a295a9c66317cc1e21aa9dcf69091522dad7075.md
+  bench/results/campaign-owner-origin-d86e73c.md
+  bench/results/campaign-placement-b8d9251.md
+  bench/results/owner-origin-paired-d86e73c.txt
+  bench/results/owner-origin-paired-harness.sh
+  bench/results/placement-b8d9251.txt
+  docs/design/21-async-executor-primitives.md
+  tests/async-primitives-doc-contract.md
+  tests/async-primitives-doc-contract.sh
+  tests/async-wait-contract.md
+  tests/async-wait-contract.sh
+  tests/await-slot-contract.lean
+  tests/await-slot-contract.md
+  tests/await-slot-contract.sh
+  tests/chosen-worker-placement-contract.md
+  tests/chosen-worker-placement-contract.sh
+  tests/direct-blocking-contract.lean
+  tests/direct-blocking-contract.md
+  tests/direct-blocking-contract.sh
+  tests/echo-allocation-contract.md
+  tests/echo-allocation-contract.sh
+  tests/inline-start-contract.lean
+  tests/inline-start-contract.md
+  tests/inline-start-contract.sh
+  tests/owner-origin-commit-contract.md
+  tests/owner-origin-commit-contract.sh
+  tests/rehomed-serve-contract.md
+  tests/rehomed-serve-contract.sh
+  tests/stream-mailbox-contract.lean
+  tests/stream-mailbox-contract.md
+  tests/stream-mailbox-contract.sh
 )
 
 scenario="${1:-}"
@@ -858,7 +1006,7 @@ run_el2() {
   cat >"$work/El2Checker.lean" <<'LEAN'
 import LeanIn.Model.EventLoopSeam
 
-open LeanIn.Model.RuntimeContract
+open LeanInCore.Model.RuntimeContract
 open LeanIn.Model.EventLoopSeam
 
 namespace El2Check
@@ -987,7 +1135,7 @@ run_el3() {
   cat >"$work/El3Checker.lean" <<'LEAN'
 import LeanIn.Model.EventLoopSeam
 
-open LeanIn.Model.RuntimeContract
+open LeanInCore.Model.RuntimeContract
 open LeanIn.Model.EventLoopSeam
 
 namespace El3Check
@@ -1659,7 +1807,7 @@ run_el4() {
   cat >"$work/El4Checker.lean" <<'LEAN'
 import LeanIn.Model.EventLoopSeam
 
-open LeanIn.Model.RuntimeContract
+open LeanInCore.Model.RuntimeContract
 open LeanIn.Model.EventLoopSeam
 
 namespace El4Check
@@ -2546,7 +2694,7 @@ PHRASES
     }
   done <<'LINKS'
 ../../LeanIn/Model/EventLoopSeam.lean
-../../LeanIn/Model/RuntimeContract.lean
+../../leanin-core/LeanInCore/Model/RuntimeContract.lean
 ../../tests/event-loop-seam-contract.md
 ../../c/netuv.c
 ../../LeanIn/Runtime/Io.lean
@@ -3037,17 +3185,18 @@ run_el8() {
     printf 'model module lacks namespace LeanIn.Model.EventLoopSeam\n' >>"$log"
     failed=1
   }
-  grep -Fxq -- 'public import LeanIn.Model.RuntimeContract' "$model_rel" || {
-    printf 'model module lacks public import LeanIn.Model.RuntimeContract\n' >>"$log"
+  grep -Fxq -- 'public import LeanInCore.Model.RuntimeContract' "$model_rel" || {
+    printf 'model module lacks public import LeanInCore.Model.RuntimeContract\n' >>"$log"
     failed=1
   }
 
   # Baseline hashes against the merged 0.28 collector baseline.
-  local rt_rel="LeanIn/Model/RuntimeContract.lean"
+  local rt_rel="leanin-core/LeanInCore/Model/RuntimeContract.lean"
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
-  rt_base="e8f676e43371a186f4bddc7dd5fadb8fd80f211ec1e383a83b9c0458d77c2ea0"
-  d13_base="83195729e9454ff9ec4364e9fb74e22d08d35127d5965eacac6c609bc7cd1a40"
+  rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
+  # docs/design/13-runtime-contract.md is re-pinned after the package-boundary documentation update; hash comparator controls are unchanged.
+  d13_base="b735b86238d29b9f39feb7de6bbd25119d43657e52dc19fdfaaf12d228d2a4ed"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2
@@ -3093,7 +3242,7 @@ run_el8() {
   foreign_paths_filter "$work/owned.paths" "$work/owned.filtered"
   [ ! -s "$work/owned.filtered" ] ||
     setup_error "EL8 foreign-path filter rejected an owned path"
-  local foreign_rel="LeanIn/Runtime/Driver.lean"
+  local foreign_rel="LeanIn/Runtime/ForeignPathControl.lean"
   printf '%s\n' "$foreign_rel" >>"$work/owned.paths"
   foreign_paths_filter "$work/owned.paths" "$work/owned.filtered"
   [ "$(cat "$work/owned.filtered" 2>/dev/null || true)" = "$foreign_rel" ] ||
