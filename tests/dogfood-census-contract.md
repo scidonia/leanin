@@ -29,12 +29,46 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 215 |
+| M1 | 216 |
 | M2 | 228 |
 | M3a | 731 |
-| M3b | 453 |
+| M3b | 479 |
 
-Sum of the four marker-line counts: 1627.
+Sum of the four marker-line counts: 1654.
+
+### Re-pin (2026-12-21) — L293 chosen-worker placement and rehomed serve fixtures
+
+The L293 chosen-worker placement and rehomed serve fixtures add two scope files
+(`tests/chosen-worker-placement-contract.sh` and `tests/rehomed-serve-contract.sh`) and re-pin
+the census on 2026-12-21, measured with the unchanged detector over
+`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C` (scope 207
+files; `bench/placement.lean`, the contract pages and documentation are outside the detector
+scope and add no marker lines). Measurement command, run from the repository root:
+
+```sh
+LC_ALL=C sh -c "for f in LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh; do \
+  printf '%s ' \"\$f\"; \
+  printf '%s ' \"\$(grep -c '⟨fun' -- \"\$f\" || true)\"; \
+  printf '%s ' \"\$(grep -cE '\\.step ' -- \"\$f\" || true)\"; \
+  printf '%s ' \"\$(grep -cE ': (LeanIn\\.)?Task\\.EAsync' -- \"\$f\" || true)\"; \
+  grep -cE ': (LeanIn\\.)?Task\\.Async' -- \"\$f\" || true; \
+done | awk '{n++; m1+=\$2; m2+=\$3; m3a+=\$4; m3b+=\$5} END {print n, m1, m2, m3a, m3b}'"
+```
+
+Measured final totals: `207 216 228 731 479`. Old → new pinned values: M1 `215 → 216`,
+M2 `228 → 228`, M3a `731 → 731`, M3b `453 → 479`, sum `1627 → 1654` (totals
+`215/228/731/453` -> `216/228/731/479`, sum `1627` -> `1654`); the old values remain recorded
+above and in the earlier re-pin history as withdrawn rather than erased. Scope files
+`205 → 207`. Per-file counts for the two new fixtures:
+`tests/chosen-worker-placement-contract.sh` contributes `1/0/0/25` (M1 +1 from one continuation
+lambda, M3b +25 from typed `Task.Async` declarations), and
+`tests/rehomed-serve-contract.sh` contributes `0/0/0/1` (M3b +1 from one typed `Task.Async`
+declaration). Those fixture lines are genuine authored declarations and lambdas, not aliases or
+spellings distorted to avoid the census. The other changed scope files add no marker lines and
+`tests/dogfood-census-contract.sh` stays `0/0/0/0` before and after this pin edit. The detector,
+affirmative needles, ported files and migrated-surface arms are unchanged and still hold.
+Current fixture totals: `M1 = 216`, `M2 = 228`, `M3a = 731`, `M3b = 479`.
+Measured on 2026-12-21; `DC1` exits 0 with `M1=216 M2=228 M3a=731 M3b=479`.
 
 ### Re-pin (2026-12-20) — merged v0.27.1 patch and 0.28 refinement slices
 
@@ -1069,7 +1103,7 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 215`, `M2 = 228`, `M3a = 731`, `M3b = 453`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 216`, `M2 = 228`, `M3a = 731`, `M3b = 479`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 

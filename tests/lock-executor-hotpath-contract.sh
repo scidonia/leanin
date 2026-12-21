@@ -27,11 +27,12 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 202-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 210-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths
 # already changed at base eece636, the 14 E276 evidence paths, the 14 P280 evidence paths, the
-# 2 machine-await documentation paths and the leanin-core/leanin-core-proofs package split); without `.git`
+# 2 machine-await documentation paths, the 8 L293 placement/rehome paths and the
+# leanin-core/leanin-core-proofs package split); without `.git`
 # metadata it runs the file
 # and symbol checks only.
 #
@@ -1099,7 +1100,7 @@ run_scope_pin() {
     "leanin-core/c/sync_core.c"
   )
   local -a protected_hashes=(
-    "3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede"
+    "27188bb3065371aec2764ce143dcf62c86d6d7867abd7658110fb4ccdf1af6dc"
     "3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db"
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
@@ -1533,6 +1534,15 @@ IODIRECTCALLERS
     # Machine-await documentation paths updated for the D40 last-entry pin.
     scope_allow[tests/machine-await-contract.sh]=1
     scope_allow[tests/machine-await-contract.md]=1
+    # L293 chosen-worker placement, rehomed serve and placement measurement paths.
+    scope_allow[tests/chosen-worker-placement-contract.md]=1
+    scope_allow[tests/chosen-worker-placement-contract.sh]=1
+    scope_allow[tests/rehomed-serve-contract.md]=1
+    scope_allow[tests/rehomed-serve-contract.sh]=1
+    scope_allow[bench/placement.sh]=1
+    scope_allow[bench/placement.lean]=1
+    scope_allow[bench/results/placement-b8d9251.txt]=1
+    scope_allow[bench/results/campaign-placement-b8d9251.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

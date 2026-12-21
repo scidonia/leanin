@@ -182,9 +182,12 @@ cw7_para_has_all() {
 
 cw7_text_has() {
   # cw7_text_has <file> <label> <extended-regex>
-  local file="$1" label="$2" pattern="$3"
-  if ! awk 'BEGIN { RS = ""; ORS = "\n" } { gsub(/\n/, " "); print }' "$file" |
-    grep -Eiq -- "$pattern"; then
+  local file="$1" label="$2" pattern="$3" text
+  if ! text="$(awk 'BEGIN { RS = ""; ORS = "\n" } { gsub(/\n/, " "); print }' "$file")"; then
+    cw7_append "$label: missing pattern $pattern"
+    return
+  fi
+  if ! grep -Eiq -- "$pattern" <<< "$text"; then
     cw7_append "$label: missing pattern $pattern"
   fi
 }

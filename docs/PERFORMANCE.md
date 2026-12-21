@@ -5877,6 +5877,54 @@ same-session echo sweep was run for P280.
   no Node/Tokio/ceiling same-session sweep was run here. The head w1 rows are lower by
   only 0.07% main / 0.02% repeat; that tiny delta is not treated as a speedup claim.
 
+## L293: chosen-worker placement and rehome measurements (measured on `b8d9251`)
+
+### L293.1 Provenance and method
+
+These rows were measured on commit `b8d925133c146e99dcd3a75805480034a4422155` (`b8d9251`), on shared host `guanyin`, kernel `6.18.68`, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs, pinning `0-31`. The raw records are `bench/results/placement-b8d9251.txt` (40 validated `placement|protocol=1` records at commit `b8d9251`; measured-commit timestamp 2026-12-21T00:48:28Z, raw file birth metadata 2026-12-21T00:48:37.851271620Z and modification metadata 2026-12-21T00:48:49.946654429Z) and the metadata sidecar is `bench/results/campaign-placement-b8d9251.md`. Every record in that file carried `commit=b8d9251`, `dirty=0`, `workers=3`, `targets=2`, `requests=1000`, `connections=8`, and one of 5 paired rounds. The per-record `loadBefore`/`loadAfter` 1/5/15-minute load averages on `b8d9251` ranged from `1.87/3.22/3.30` to `2.20/3.33/3.33`.
+
+The command was run once on the committed tree `b8d9251` under the single machine-wide host lock (the driver takes no lock of its own and runs its build, compile and client work serially under the held lock):
+
+    flock -x /tmp/maren-heavy-build.lock -c 'nix develop -c bash bench/placement.sh --build --workload all --rounds 5 --workers 3 --targets 2 --connections 8 --requests 1000 --out bench/results/placement-b8d9251.txt'
+
+`--build` runs `nix develop -c lake build controls` under the same lock and compiles the committed `bench/placement.lean` caller into temporary scratch. Levels and load shapes on `b8d9251`: `--workers 3 --targets 2 --connections 8 --requests 1000 --rounds 5`, workloads `queued-placement` and `rehomed-serve`. The paired arms on `b8d9251` are: `queued-placement` pairs `queued-spawn-shared` (baseline `Runtime.Spawn.spawn`) against `queued-spawn-home-single` (`Runtime.Spawn.spawnOn e 1`, pair `queued-single`) and `queued-spawn-home-multi` (`Runtime.Spawn.spawnOn e (targetFor j)`, pair `queued-multi`); `rehomed-serve` pairs `serve-general` (baseline `Runtime.serveSingleOwner`) against `serve-rehomed-single` (`Runtime.serveRehomed` with target worker `1`, pair `serve-single`) and `serve-rehomed-multi` (targets `1` and `2`, pair `serve-multi`). Each pair runs 5 rounds in the one invocation, interleaving arm order AB on odd rounds and BA on even rounds with a fresh process per arm and round. Records are printed, never asserted for timing; no timing threshold or ratio is compared anywhere.
+
+### L293.2 Placement correctness on `b8d9251`
+
+All rows below are from commit `b8d9251` and held in every one of the 5 rounds; `bodyTargetTidMatch=1` in every record on `b8d9251`, with `bodyTargetTids` naming the started target owner TID or TID pair in each record. For queued arms `directHits`, `fallbacks`, `bytesIn` and `bytesOut` are recorded as `0` and are not applicable to that workload.
+
+| Workload / pair | Arm | `placedByWorker` | `bodyTargetWorkerMatches` | `accepted`/`settled` | `directHits`/`fallbacks` | `bytesIn`/`bytesOut` | Commit |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `queued-placement` / `queued-single` | `queued-spawn-shared` | `w0:1000` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `queued-placement` / `queued-single` | `queued-spawn-home-single` | `w1:1000` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `queued-placement` / `queued-multi` | `queued-spawn-shared` | `w0:1000` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `queued-placement` / `queued-multi` | `queued-spawn-home-multi` | `w1:500,w2:500` | `1000/1000` | `1000`/`1000` | `0`/`0` | `0`/`0` | `b8d9251` |
+| `rehomed-serve` / `serve-single` | `serve-general` | `w0:8` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+| `rehomed-serve` / `serve-single` | `serve-rehomed-single` | `w1:8` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+| `rehomed-serve` / `serve-multi` | `serve-general` | `w0:8` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+| `rehomed-serve` / `serve-multi` | `serve-rehomed-multi` | `w1:4,w2:4` | `8/8` | `8`/`8` | `16000`/`0` | `144000`/`128000` | `b8d9251` |
+
+### L293.3 Printed timing ranges on `b8d9251`
+
+Ranges are minimum to maximum over the listed records on `b8d9251`; `nsPerOp` is printed as `floor(elapsedNs / requests)` for queued arms and `floor(elapsedNs / (requests * connections))` for serve arms (serve arm total exchanges = `requests * connections = 8000` per record on `b8d9251`). These rows are printed records, not asserted values, and no cross-arm ratio is computed from them.
+
+| Arm | Workload / pair | Records on `b8d9251` | `elapsedNs` range | `nsPerOp` range | Commit |
+| --- | --- | --- | --- | --- | --- |
+| `queued-spawn-shared` | `queued-placement` / `queued-single` | `5` | `5739554`–`6927527` | `5739`–`6927` | `b8d9251` |
+| `queued-spawn-home-single` | `queued-placement` / `queued-single` | `5` | `5363026`–`8553323` | `5363`–`8553` | `b8d9251` |
+| `queued-spawn-shared` | `queued-placement` / `queued-multi` | `5` | `4708670`–`7584408` | `4708`–`7584` | `b8d9251` |
+| `queued-spawn-home-multi` | `queued-placement` / `queued-multi` | `5` | `3252235`–`5993487` | `3252`–`5993` | `b8d9251` |
+| `serve-general` | `rehomed-serve` / `serve-single` | `5` | `161926077`–`166895222` | `20240`–`20861` | `b8d9251` |
+| `serve-rehomed-single` | `rehomed-serve` / `serve-single` | `5` | `771145713`–`1053360320` | `96393`–`131670` | `b8d9251` |
+| `serve-general` | `rehomed-serve` / `serve-multi` | `5` | `155497652`–`168744045` | `19437`–`21093` | `b8d9251` |
+| `serve-rehomed-multi` | `rehomed-serve` / `serve-multi` | `5` | `568943744`–`576914467` | `71117`–`72114` | `b8d9251` |
+
+### L293.4 Decision and limits
+
+**Decision on `b8d9251`:** keep the chosen-worker placement and rehomed serve routes. Placement correctness held in every recorded arm on `b8d9251` (`queued-spawn-shared` on `w0:1000`, `queued-spawn-home-single` on `w1:1000`, `queued-spawn-home-multi` on `w1:500,w2:500`, `serve-general` on `w0:8`, `serve-rehomed-single` on `w1:8`, `serve-rehomed-multi` on `w1:4,w2:4`, each with `bodyTargetWorkerMatches` equal to its total and `bodyTargetTidMatch=1`), and every serve raw exchange on `b8d9251` was recorded as a direct hit (`directHits=16000`, `fallbacks=0` per record, `bytesIn=144000`, `bytesOut=128000`). The printed timing ranges on `b8d9251` are not used to accept or reject the change: no throughput ratio, speedup or threshold claim is made from them, and placement correctness does not imply throughput.
+
+**Limits on `b8d9251`:** local loopback (`127.0.0.1`) same-host traffic only; no cloud worker, no second host, no HTTP codec and no `sc-http-lean` ceiling claim. The timing spans are the driver's declared spans on `b8d9251` (gate release through root settlement for queued arms; `announce` through serving return after draining all bodies for serve arms) and are printed, never asserted; no timing magnitude, cross-arm ratio or threshold is claimed. The documented drift guidance (about ±30%) applies to any comparison, so only paired interleaved arms within one invocation are comparable; records from a different commit are never substituted. `directHits`/`fallbacks` describe this suite's fixed framed request/reply shapes, not universal direct-view qualification. Multi-target counts `w1:500,w2:500` and `w1:4,w2:4` are round-robin accepted-ordinal placement counts, not a fairness claim beyond that rule. The `Carriers.homeWakeCounts` wake observation on the routing surface is a per-worker callback/dispatch count, not a scheduler fairness proof. Re-measurement trigger: if `LeanIn/Runtime/Basic.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Sched/Executor.lean`, the home-lane or owner-poll paths, or `bench/placement.sh`/`bench/placement.lean` change, measure a fresh clean commit and write new `bench/results/placement-<sha>.txt` and `bench/results/campaign-placement-<sha>.md` files; the `b8d9251` files remain as historical records.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method

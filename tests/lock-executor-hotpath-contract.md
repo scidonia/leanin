@@ -790,7 +790,7 @@ working tree/index and untracked nonignored files.
   helper declarations (including the direct teardown-gate helpers) and their caller/dispatch/completion blocks.
   `A255` codegen/allocation: the protected
   hashes of `LeanIn/Async.lean` (the merged release/0.28.0 W283 value; the other eight protected files are at
-  their `c4373a6` base hashes, and `LeanIn/Runtime/Basic.lean` is at the E276 digest),
+  their `c4373a6` base hashes, and `LeanIn/Runtime/Basic.lean` is at the current L293 digest),
   `LeanIn/Task/Basic.lean`, `LeanIn/Exe/DefuncEcho.lean` (and the remaining protected library/core files). Submission wakes: `uv_async_send` line set in `c/netuv.c`, zero occurrences in
   `LeanIn/Runtime/Io.lean`, and complete function-block hashes for `push_submit` and `np_uv_ctx_writev_t` in
   `c/netuv.c` so a conditional wrap inside either wake site cannot pass on a count alone.
@@ -869,9 +869,9 @@ working tree/index and untracked nonignored files.
   `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`; `LeanIn/Async.lean` is pinned at the
   merged `release/0.28.0` W283 digest
   `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`, and L256 does not modify it;
-  `LeanIn/Runtime/Basic.lean` is pinned at the E276 digest
-  `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`):
-  `LeanIn/Runtime/Basic.lean` `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`;
+  `LeanIn/Runtime/Basic.lean` is pinned at the current L293 digest
+  `27188bb3065371aec2764ce143dcf62c86d6d7867abd7658110fb4ccdf1af6dc`):
+  `LeanIn/Runtime/Basic.lean` `27188bb3065371aec2764ce143dcf62c86d6d7867abd7658110fb4ccdf1af6dc`;
   `LeanIn/Task/Sync.lean` `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`;
   `LeanIn/Sched/OwnerCell.lean` `cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5`;
   `LeanIn/Sched/Pool.lean` `739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804`;
@@ -891,7 +891,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 202-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the `raw-vm-multi-carrier` release paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 210-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the `raw-vm-multi-carrier` release paths, the 8 L293 chosen-worker placement, rehomed-serve and placement-measurement paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git

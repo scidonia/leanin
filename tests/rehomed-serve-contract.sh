@@ -486,10 +486,13 @@ rr8_para_has_all() {
 }
 
 rr8_text_has() {
-  local file="$1" label="$2" pattern="$3"
+  local file="$1" label="$2" pattern="$3" text
   checks=$((checks + 1))
-  if ! awk 'BEGIN { RS = ""; ORS = "\n" } { gsub(/\n/, " "); print }' "$file" |
-    grep -Eiq -- "$pattern"; then
+  if ! text="$(awk 'BEGIN { RS = ""; ORS = "\n" } { gsub(/\n/, " "); print }' "$file")"; then
+    rr8_fail "$label: missing pattern $pattern"
+    return
+  fi
+  if ! grep -Eiq -- "$pattern" <<< "$text"; then
     rr8_fail "$label: missing pattern $pattern"
   fi
 }

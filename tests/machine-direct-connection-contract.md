@@ -536,10 +536,13 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (598 table rows after the four
+- `docs/interface.md` keeps its awaitability table region pinned (602 table rows after the four
   owner-lane arms rows `LeanIn.Runtime.Submitted.start`/`LeanIn.Runtime.selectOwner` `task-op` and
-  `LeanIn.Runtime.Submitted.take?`/`waiterCount` `io`; 10 class headings, sha256
-  `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9`, the 21 machine-direct rows
+  `LeanIn.Runtime.Submitted.take?`/`waiterCount` `io` and after L293's four rows
+  `LeanIn.Runtime.Spawn.spawnOn` `task-op`, `LeanIn.Runtime.serveRehomed` `io`,
+  `LeanIn.Runtime.Carriers.homeWakeCounts` `io` and `LeanIn.Runtime.wakeCarrierLoopIfRegistered`
+  `plumbing`; 10 class headings, sha256
+  `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8`, the 21 machine-direct rows
   unchanged) and its 82-row MT refusal table unchanged (sha256
   `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), and has the two F246 `io`
   rows `LeanIn.Runtime.serveSingleOwner` and `LeanIn.Runtime.Io.CarrierLoop.directOpCounts`. The

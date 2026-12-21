@@ -542,7 +542,7 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
     existing cell+`RawCell.await` path under the immediate-only collapse rule, and
     `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
-  - `docs/interface.md` §4 awaitability table has 10 class headings and 598 table rows, including
+  - `docs/interface.md` §4 awaitability table has 10 class headings and 602 table rows, including
     the owner-lane arms rows `LeanIn.Runtime.Submitted.start` and `LeanIn.Runtime.selectOwner`
     (`task-op`) and `LeanIn.Runtime.Submitted.take?` and `LeanIn.Runtime.Submitted.waiterCount`
     (`io`), the worker and owner-lane observation `task-op` rows `LeanIn.Task.Async.currentOwnerLane?` and
@@ -564,12 +564,19 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     580-row / `51ffd998c7221c760bcf5ebc04aca8963e5b3fd512e68fef59a2b4dc1e7702f4` and
     580-row / `a655a3cd4f5abbbf92310af316b7f8968a4c202d227bb7e1affee3da871d9aaa` pins, the earlier
     576-row / `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d` pin and the withdrawn
-    590-row / `ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f` pin, now hashing to
-    `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9`), the
+    590-row / `ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f` pin, to the
+    then-current 598-row / `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9` value),
+    the L293 chosen-worker placement and rehomed serve addition adds the four rows
+    `LeanIn.Runtime.Spawn.spawnOn` (`task-op`), `LeanIn.Runtime.serveRehomed` (`io`),
+    `LeanIn.Runtime.Carriers.homeWakeCounts` (`io`) and
+    `LeanIn.Runtime.wakeCarrierLoopIfRegistered` (`plumbing`) plus the §4 narrative prose, re-pinned
+    on 2026-12-21 with the same extraction from the withdrawn 598-row /
+    `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9` value to the 602-row /
+    `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8` value, the
     machine-awaitable pinned send `machine-op` rows `LeanIn.Runtime.PinnedConn.sendAsync` and
     `LeanIn.Runtime.PinnedConn.sendAllAsync` beside C224's `LeanIn.Runtime.PinnedConn.recvAsync` row
     and the retained classes and rows, including `machine-op`, `machine-direct`, `cps-only` and `io`;
-    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (598 rows, 10 headings, the same
+    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (602 rows, 10 headings, the same
     21 machine-direct rows and the 82-row refusal table/hash unchanged); the machine-direct rows are
     exactly the same 21 existing
     rows (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
@@ -602,9 +609,14 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D40.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 215`, `M2 = 228`, `M3a = 731`, `M3b = 453`, the page's pinned table and sum carry the
-    same four values and sum `1627` (205 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for the 2026-12-20 owner-lane
+    `M1 = 216`, `M2 = 228`, `M3a = 731`, `M3b = 479`, the page's pinned table and sum carry the
+    same four values and sum `1654` (207 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-21 L293
+    chosen-worker placement and rehomed serve fixture re-pin (new
+    `tests/chosen-worker-placement-contract.sh` contributes `1/0/0/25` adding M1 +1 and M3b +25;
+    new `tests/rehomed-serve-contract.sh` contributes `0/0/0/1` adding M3b +1; the two new scope
+    files move the scope from 205 to 207 files; totals `215/228/731/453` -> `216/228/731/479`,
+    sum `1627` -> `1654`), the 2026-12-20 owner-lane
     wait-any-of arms fixture re-pin (`tests/owner-lane-arms-contract.lean` contributes `4/4/20/20`
     adding M1 +4, M2 +4, M3a +20 and M3b +20; new `tests/owner-lane-arms-contract.sh` `0/0/0/0`
     adds the 201st scope file; other changed scope fixtures add no marker lines; totals
