@@ -5956,7 +5956,7 @@ targeted-wake and TLS provenance change for the `pinned-serve` rows: head
 than base `260dfda1988fcfa342b0ff178bab494389675663` in all four paired cycles
 at n=1 (`39,784–45,014` vs `45,143–48,219` ns/op) and n=8 (`42,128–44,833` vs
 `86,090–105,463` ns/op). The `wake-owner-lane` rows are **inconclusive**: at n=1
-head was lower in cycles 3–4 and higher in cycles 1–2; at n=8 head was lower in
+head was lower in cycles 2–4 and higher in cycle 1; at n=8 head was lower in
 cycles 1, 2 and 4 and higher in cycle 3, and the ranges overlap at both levels.
 No timing threshold, throughput ratio or cross-run comparison is asserted.
 
