@@ -5877,6 +5877,108 @@ same-session echo sweep was run for P280.
   no Node/Tokio/ceiling same-session sweep was run here. The head w1 rows are lower by
   only 0.07% main / 0.02% repeat; that tiny delta is not treated as a speedup claim.
 
+## O290: owner-origin settlement, owner-lane fast paths, targeted wake and TLS lane provenance (paired base `260dfda`, head `d86e73c`)
+
+These paired measurements were taken on 2026-12-21 UTC (window
+00:04:10Z–00:04:19Z) on shared host `guanyin` (NixOS 27.05 Axolotl, kernel
+`6.18.68`, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs,
+124.9 GiB RAM, loopback connections, no CPU pinning: `pinning=0-31` in every
+record). The measured base is commit
+`260dfda1988fcfa342b0ff178bab494389675663` (`260dfda`); the measured head is
+commit `d86e73c83fd9153522dad633547e1491fe1edb1c` (`d86e73c`). Both trees were
+built fresh with `nix develop -c lake build perfBench perfWorkloads` (Lean
+4.35.0; 132 jobs each) under `flock /tmp/maren-heavy-build.lock`: the base from
+a clean `git archive 260dfda1988fcfa342b0ff178bab494389675663` tree with no
+`.git` or `.lake`, the head from the worktree. The base extraction was removed
+after capture. Observed 1/5/15-minute load averages were
+`3.49–3.53 / 4.52–4.55 / 4.96–4.97`.
+
+**Method and exact commands.** The parameterized harness is
+`bench/results/owner-origin-paired-harness.sh`; it writes no repository files
+and prints each exact driver command, arm binary, commit, host load before/after,
+the raw `bench|...` line, and derived `paircycle` `nsPerOp` lines. For each
+`(scenario, n)` it runs 4 alternating cycles (cycles 1/3 `base-head`, cycles 2/4
+`head-base`), one invocation per arm per cycle, a 120-second watchdog and a
+recorded retry budget of 1 (none used): 32 bounded invocations total. The driver
+arguments were `perfBench --scenario wake-owner-lane --mode cps --carriers
+<1|8> --waiters 1 --stage full --iterations 1000 --repeat 1 --commit <arm sha>`
+and `perfWorkloads --scenario pinned-serve --mode cps --serve-workers <1|8>
+--serve-connections 2 --serve-refused 1 --iterations 1000 --repeat 1 --commit
+<arm sha>`, invoked directly with the arm tree's `.lake/build/lib` prepended to
+`LD_LIBRARY_PATH`. With `base` a fresh temporary directory outside the
+repository, the build and harness invocations were:
+
+```bash
+base=$(mktemp -d "${TMPDIR:-/tmp}/o290-base-XXXXXX")
+git archive 260dfda1988fcfa342b0ff178bab494389675663 | tar -x -C "$base"
+(cd "$base" && nix develop -c lake build perfBench perfWorkloads)
+(cd "$PWD" && nix develop -c lake build perfBench perfWorkloads)
+bash bench/results/owner-origin-paired-harness.sh perfbench wake-owner-lane cps 1 1000 1 4 \
+  "$base/.lake/build/bin/perfBench" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfBench" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+bash bench/results/owner-origin-paired-harness.sh perfbench wake-owner-lane cps 8 1000 1 4 \
+  "$base/.lake/build/bin/perfBench" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfBench" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+bash bench/results/owner-origin-paired-harness.sh workload pinned-serve cps 1 1000 1 4 \
+  "$base/.lake/build/bin/perfWorkloads" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfWorkloads" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+bash bench/results/owner-origin-paired-harness.sh workload pinned-serve cps 8 1000 1 4 \
+  "$base/.lake/build/bin/perfWorkloads" 260dfda1988fcfa342b0ff178bab494389675663 \
+  "$PWD/.lake/build/bin/perfWorkloads" d86e73c83fd9153522dad633547e1491fe1edb1c 120 1
+```
+
+The build lines and the four harness invocations ran each inside
+`flock /tmp/maren-heavy-build.lock` (one lock shell for the build series, one
+for the measurement series). The exact per-invocation driver command lines with
+absolute paths and the raw records are in
+`bench/results/owner-origin-paired-d86e73c.txt`; provenance, binary hashes and
+the full command record are in
+`bench/results/campaign-owner-origin-d86e73c.md`.
+
+**Observed paired results (ns/op, measured on head
+`d86e73c83fd9153522dad633547e1491fe1edb1c` against base
+`260dfda1988fcfa342b0ff178bab494389675663`, 2026-12-21 UTC):**
+
+| scenario | n | arm | cycle 1 | cycle 2 | cycle 3 | cycle 4 | range (ns/op) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| `wake-owner-lane` | 1 | base `260dfda` | 21,064 | 39,980 | 40,597 | 26,941 | 21,064–40,597 |
+| `wake-owner-lane` | 1 | head `d86e73c` | 29,873 | 36,483 | 22,015 | 22,502 | 22,015–36,483 |
+| `wake-owner-lane` | 8 | base `260dfda` | 46,942 | 56,833 | 37,706 | 64,071 | 37,706–64,071 |
+| `wake-owner-lane` | 8 | head `d86e73c` | 42,698 | 44,503 | 43,217 | 57,166 | 42,698–57,166 |
+| `pinned-serve` | 1 | base `260dfda` | 47,205 | 45,215 | 48,219 | 45,143 | 45,143–48,219 |
+| `pinned-serve` | 1 | head `d86e73c` | 39,813 | 39,784 | 43,017 | 45,014 | 39,784–45,014 |
+| `pinned-serve` | 8 | base `260dfda` | 86,090 | 86,909 | 91,631 | 105,463 | 86,090–105,463 |
+| `pinned-serve` | 8 | head `d86e73c` | 42,218 | 42,434 | 42,128 | 44,833 | 42,128–44,833 |
+
+**Decision.** Keep the owner-origin settlement, owner-lane fast-path,
+targeted-wake and TLS provenance change for the `pinned-serve` rows: head
+`nsPerOp` (measured on `d86e73c83fd9153522dad633547e1491fe1edb1c`) was lower
+than base `260dfda1988fcfa342b0ff178bab494389675663` in all four paired cycles
+at n=1 (`39,784–45,014` vs `45,143–48,219` ns/op) and n=8 (`42,128–44,833` vs
+`86,090–105,463` ns/op). The `wake-owner-lane` rows are **inconclusive**: at n=1
+head was lower in cycles 3–4 and higher in cycles 1–2; at n=8 head was lower in
+cycles 1, 2 and 4 and higher in cycle 3, and the ranges overlap at both levels.
+No timing threshold, throughput ratio or cross-run comparison is asserted.
+
+**Limits.** These are paired same-session observations only (32 invocations in
+one 00:04:10Z–00:04:19Z window under one host lock); no cross-run ratio is
+computed and no throughput or speedup claim is made. Host `guanyin` was shared
+with other jobs active, no CPU pinning was applied, and the pre-existing
+intermittent ~100 ms poll-timeout outliers can occur in paired scenarios on this
+host (see §19.5). `pinned-serve` has a known intermittent setup failure
+(`Io.Listener.abortAccept: the listener's accept side was not stopped (native
+status 0)`, exit 2) recorded in `bench/results/campaign-88d4b13.md`; it did not
+occur here, no retry was used, and a bounded retry budget of 1 is recorded in
+the raw file headers. Both scenarios are end-to-end (`wake-owner-lane` is a
+Channel owner-lane wake path; `pinned-serve` is loopback serving with two
+connections and one refused probe) and do not isolate per-instruction
+attribution of TLS lane provenance versus owner settlement commits versus
+targeted lane wakes. Four cycles per pair are a short sample.
+
+Exact raw record names: `bench/results/owner-origin-paired-d86e73c.txt`,
+`bench/results/campaign-owner-origin-d86e73c.md`,
+`bench/results/owner-origin-paired-harness.sh`.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method

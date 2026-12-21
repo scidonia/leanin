@@ -27,12 +27,12 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 206-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 209-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths
 # already changed at base eece636, the 14 E276 evidence paths, the 14 P280 evidence paths, the
-# 2 machine-await documentation paths, the 4 owner-origin commit and targeted-wake path entries and the
-# leanin-core/leanin-core-proofs package split); without `.git`
+# 2 machine-await documentation paths, the 4 owner-origin commit and targeted-wake path entries, the
+# 3 owner-origin paired evidence paths and the leanin-core/leanin-core-proofs package split); without `.git`
 # metadata it runs the file
 # and symbol checks only.
 #
@@ -1534,11 +1534,14 @@ IODIRECTCALLERS
     # Machine-await documentation paths updated for the D40 last-entry pin.
     scope_allow[tests/machine-await-contract.sh]=1
     scope_allow[tests/machine-await-contract.md]=1
-    # Owner-origin commit contract, owner fast-path and targeted-wake paths.
+    # Owner-origin commit contract, owner fast-path, targeted-wake and paired evidence paths.
     scope_allow[LeanIn/Runtime/Driver.lean]=1
     scope_allow[LeanIn/Sched/LaneProvenance.lean]=1
     scope_allow[tests/owner-origin-commit-contract.md]=1
     scope_allow[tests/owner-origin-commit-contract.sh]=1
+    scope_allow[bench/results/owner-origin-paired-harness.sh]=1
+    scope_allow[bench/results/owner-origin-paired-d86e73c.txt]=1
+    scope_allow[bench/results/campaign-owner-origin-d86e73c.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
