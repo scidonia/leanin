@@ -133,6 +133,8 @@ nix develop -c bash tests/pinned-recv-contract.sh PR-a      # pinned receives (P
 nix develop -c bash tests/teardown-order-contract.sh TO1    # pinned-group teardown order (TO1)
 nix develop -c bash tests/pinned-conn-contract.sh SC1       # accepted connection contract (SC1–SC6)
 nix develop -c bash tests/pinned-placement-entry-contract.sh PE1  # public pinned-lane placement entry from unpinned steps (PE1–PE13)
+nix develop -c bash tests/pinned-owner-lane-contract.sh OWN1a  # pinned owner-lane IO lift, direct receive/send and documentation checks (OWN1a–OWN1f, OWN2a–OWN2c, OWN3a–OWN3c, OWN4a–OWN4b, OWN5–OWN7, OWN8)
+nix develop -c bash tests/pinned-owner-cell-contract.sh OC1  # owner-lane non-multi-threaded mutable cell (OC1–OC3, base, OC4)
 nix develop -c bash tests/lane-integration-contract.sh LI1  # wake adapters and controls --lane-handoff (LI1–LI5, LI8, base)
 nix develop -c bash tests/lane-benchmark-contract.sh LB1  # handoff/native-sync benchmark grammar and campaign records (LB1–LB8)
 nix develop -c bash tests/handoff-hang-contract.sh HH1    # handoff-matrix SPSC hang contract (HH1–HH3)
@@ -277,6 +279,8 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`tests/connected-stream-finish-contract.md`](tests/connected-stream-finish-contract.md) | Connected-stream directional finish (write-side half-close) contract and limits (CF1–CF13; CF13 released-loop failed finish/retained shutdown) |
 | [`tests/worker-observation-contract.md`](tests/worker-observation-contract.md) | Public `Task.Async` worker and owner-lane observations: live carrier identity, unbound/synthetic `none`, rebound continuation, pinned monadic/compiled parity and the non-pinned compiled limit (WO1–WO6) |
 | [`tests/pinned-placement-entry-contract.md`](tests/pinned-placement-entry-contract.md) | Public pinned-lane placement entry from unpinned `Task.EAsync` and `Shared` steps: current/explicit start, typed refusals, owner-lane body invariants, settlement and cancel/drop/stop semantics, and no connection (PE1–PE13) |
+| [`tests/pinned-owner-lane-contract.md`](tests/pinned-owner-lane-contract.md) | Pinned owner-lane synchronous `IO` lift, direct pinned receive (deadlines, stop, cancellation, close), direct pinned send/sendAll, and the reader-facing documentation detector (OWN1a–OWN1f, OWN2a–OWN2c, OWN3a–OWN3c, OWN4a–OWN4b, OWN5–OWN7, OWN8) |
+| [`tests/pinned-owner-cell-contract.md`](tests/pinned-owner-cell-contract.md) | Owner-lane non-multi-threaded mutable cell `LeanIn.Runtime.OwnerLaneCell`: roundtrip ownership and idempotent destroy, unpublished marking rule and mark-on-publish, symbol boundary and the reader-facing documentation detector (OC1–OC3, base, OC4) |
 | [`docs/interface.md`](docs/interface.md)                           | The fixed interface: one spec, two implementations                                                                                   |
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md)                 | The eighteen deliverables of the current milestone, with the evidence each requires                                                  |
 | [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md)       | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next                                         |
