@@ -36,6 +36,18 @@ The four totals over the scope are:
 
 Sum of the four marker-line counts: 1627.
 
+### Re-pin (2026-12-21) — P292 pinned owner-lane and owner-cell contract fixtures
+
+The P292 pinned owner-lane and owner-cell contract fixtures add the two scope shell files
+`tests/pinned-owner-lane-contract.sh` and `tests/pinned-owner-cell-contract.sh` to the unchanged detector
+scope `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C`, taking the scope from
+205 to 207 files; the modified `tests/pinned-private-lane.sh` stays at its prior per-file count `0/0/0/1`.
+Both new shell fixtures contribute `0/0/0/0` (M1 +0, M2 +0, M3a +0, M3b +0), so the measured totals are
+unchanged: `215/228/731/453` (sum `1627`), old → new values M1 `215 → 215`, M2 `228 → 228`,
+M3a `731 → 731`, M3b `453 → 453`. The prior pinned totals remain recorded above unchanged rather than erased.
+The detector, affirmative needles, ported files and migrated-surface arms are unchanged and still hold.
+Measured on 2026-12-21; `DC1` exits 0 with `M1=215 M2=228 M3a=731 M3b=453`.
+
 ### Re-pin (2026-12-20) — merged v0.27.1 patch and 0.28 refinement slices
 
 The merged collector combines the A271/P270/L268/V272 0.28 census, the P280 LH6 focused

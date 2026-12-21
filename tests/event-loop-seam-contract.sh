@@ -207,6 +207,34 @@ readonly -a merged_collector_paths=(
   tests/raw-vm-multi-carrier-contract.sh
   tests/stop-drain-contract.md
   tests/stop-drain-contract.sh
+  # P292 pinned owner-lane and owner-cell contract and measurement paths.
+  docs/pinned-conn.md
+  LeanIn.lean
+  LeanIn/Runtime/OwnerLaneCell.lean
+  tests/pinned-owner-cell-contract.md
+  tests/pinned-owner-cell-contract.sh
+  tests/pinned-owner-cell/OC-base-control.lean
+  tests/pinned-owner-cell/OC-base-module-probe.lean
+  tests/pinned-owner-cell/OC-base-probe.lean
+  tests/pinned-owner-cell/OC-caller.lean
+  tests/pinned-owner-cell/OC-driver.c
+  tests/pinned-owner-cell/OC-measure.lean
+  tests/pinned-owner-lane-contract.md
+  tests/pinned-owner-lane-contract.sh
+  tests/pinned-owner-lane/OWN1-base-control.lean
+  tests/pinned-owner-lane/OWN1-base-probe.lean
+  tests/pinned-owner-lane/OWN1-caller.lean
+  tests/pinned-owner-lane/OWN1-measure.lean
+  tests/pinned-owner-lane/OWN1-peer.c
+  tests/pinned-owner-lane/OWN2-base-control.lean
+  tests/pinned-owner-lane/OWN2-base-probe.lean
+  tests/pinned-owner-lane/OWN2-caller.lean
+  tests/pinned-owner-lane/OWN2-measure.lean
+  tests/pinned-owner-lane/OWN5-base-control.lean
+  tests/pinned-owner-lane/OWN5-base-probe.lean
+  tests/pinned-owner-lane/OWN5-caller.lean
+  tests/pinned-owner-lane/OWN5-measure.lean
+  tests/pinned-private-lane.sh
 )
 
 scenario="${1:-}"

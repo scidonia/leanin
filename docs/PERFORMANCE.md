@@ -5877,6 +5877,441 @@ same-session echo sweep was run for P280.
   no Node/Tokio/ceiling same-session sweep was run here. The head w1 rows are lower by
   only 0.07% main / 0.02% repeat; that tiny delta is not treated as a speedup claim.
 
+## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
+
+### P292.1 Provenance, sources, instruments and build shape
+
+The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
+The S1/C2 base is `260dfda1988fcfa342b0ff178bab494389675663` (`260dfda`); the
+S2/C4 base is `d90ca0e3f1e9e9a5de3e66c8f8b666367389c473` (`d90ca0e`). The
+measurements were taken on 2026-12-21 UTC (campaign 02:54Z–03:22Z; clean builds
+02:24Z–02:50Z) on shared host x86_64 Linux, 32 CPUs, valgrind 3.27.1
+(`callgrind_annotate` 3.27.1) and Lean 4.35.0. Host load average ranges were S1
+1.63–2.06, S2 1.52–2.02, S3 2.02–7.39 and S4 1.97–2.93.
+
+Clean base and head archives were extracted with `git archive` under external
+scratch with no warm `.lake`; measurement sources were copied into each archive
+before a clean build. All builds, compiles and measurement chunks ran under the
+single lock `flock -x /tmp/maren-heavy-build.lock` with one `nix develop` shell
+per series and the lock released between chunks. The measurement sources
+committed alongside this record are
+`tests/pinned-owner-lane/OWN1-measure.lean`,
+`tests/pinned-owner-lane/OWN2-measure.lean`,
+`tests/pinned-owner-lane/OWN5-measure.lean` and
+`tests/pinned-owner-cell/OC-measure.lean`. Raw `.cg` and `.annot` files were
+external scratch and are not committed; temporary archives, scratch binaries and
+objects under the external scratch directory were removed after the runs. Every
+reported measurement run exited 0 and printed its expected single record line.
+
+Build and compile shape (base archives built `controls`; head built
+`controls LeanIn:static pinned_cell` and compiled all four measurement sources):
+
+```bash
+git -C <worktree> archive <commit> | tar -x -C <archive>
+flock -x /tmp/maren-heavy-build.lock bash -c 'cd <archive> && nix develop -c lake build controls'
+flock -x /tmp/maren-heavy-build.lock bash -c 'cd <archive> && nix develop -c bash -c "set -e; lake build controls LeanIn:static pinned_cell
+  bash <compile-send.sh> <archive> <source> <tag> <tag>-own <peer>
+  bash <compile-oc.sh> <archive> <source> <tag>-oc"'
+```
+
+`compile-send.sh` builds `lp-atomic.so` from `AtomicUInt64.c.o.export`,
+`libnetuv.a` and `-luv`, prepares a link response from `controls.rsp`
+(excluding `LeanIn/Exe/Controls.c.o.export`, appending the standard 13
+runtime/sched exported objects when absent), compiles the source with
+`lake env lean --load-dynlib=<lp-atomic.so> --stdin -c`, and links with
+`lake env leanc` plus `OWN1-peer.o` where used; `base260` OWN1 links without a
+peer object because that pre-S1 archive has no `OWN1-peer.c`. `compile-oc.sh`
+compiles `OC-driver.c` with `cc -c -O2 -fPIC -pthread`, compiles the Lean source
+with `lake env lean --stdin -c`, and links with `lake env leanc -L .lake/build/lib
+-lleanin_LeanIn -lpinned_cell -lnetuv...` following the
+`pinned-owner-cell-contract.sh` recipe.
+
+Instruction runs used whole-process callgrind in the exact shape
+`valgrind --tool=callgrind --quiet --callgrind-out-file=<out> <binary> measure ...`,
+followed by `callgrind_annotate --auto=no --threshold=100 <file.cg> > <file.annot`;
+S4 additionally ran `callgrind_annotate --auto=no --threshold=100 --inclusive=yes`
+to produce `.incl.annot`. Ir totals are the first `PROGRAM TOTALS` row of the
+annotated file; call-arc counts are the `calls=` records of the `.cg` file;
+function self/inclusive rows are read from the annotated files. Symbol matching
+in tables is labelled (`Std_Mutex*`, `Std_Condvar*`) because mangled/helper
+symbols with those substrings include runtime helpers; exact primary API symbols
+are named where quoted.
+
+### P292.2 S1/C2 — Pinned combinator inlining (base `260dfda` vs head `2119db6`)
+
+Head `2119db6` then carried `@[inline]` on the `Pinned` helpers. This is the
+evaluated-only historical record: the paired measurement observed an increase,
+the attributes were rejected, and this change removes them, so final
+`LeanIn/Runtime/Net.lean` carries no `@[inline]` on `ofRun`, `run`, `ret`,
+`bind`, `fail` or `handle` and matches base `260dfda` attributes. No threshold
+or ratio claim is asserted beyond the observed paired samples.
+
+Command shape per pair (three callgrind pairs, each under one lock hold; all
+N=0/N=10000 runs in the ordered sequence below; the wall measurement was five
+alternating base/head direct runs at N=10000 in one host chunk):
+
+```bash
+for pair in 1 2 3; do
+  for n in 0 10000; do
+    for side in base head; do
+      valgrind --tool=callgrind --quiet --callgrind-out-file=<out>/s1/${side}-${n}-${pair}.cg \
+        <scratch>/${side}-own1 measure $n
+    done
+  done
+  for n in 0 10000; do for side in base head; do
+    callgrind_annotate --auto=no --threshold=100 <out>/s1/${side}-${n}-${pair}.cg \
+      > <out>/s1/${side}-${n}-${pair}.annot
+  done; done
+done
+```
+
+Raw callgrind totals and slopes (all three pairs):
+
+| pair | side | Ir(0) | Ir(10000) | slope Ir/step | `Pinned_bind` calls/step | `Pinned_ret` calls/step | `alloc_closure`/step | `alloc_small`/step |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | base | 3,728,934 | 26,003,813 | 2227.49 | 1.000 | 1.000 | 1.000 | 1.0004 |
+| 1 | head | 3,730,132 | 47,949,232 | 4421.91 | 0.000 | 0.000 | 3.000 | 1.0045 |
+| 2 | base | 3,728,934 | 26,006,568 | 2227.76 | 1.000 | 1.000 | 1.000 | 1.0005 |
+| 2 | head | 3,733,244 | 47,933,839 | 4420.06 | 0.000 | 0.000 | 3.000 | 1.0004 |
+| 3 | base | 3,728,934 | 26,003,385 | 2227.45 | 1.000 | 1.000 | 1.000 | 1.0004 |
+| 3 | head | 3,730,132 | 47,930,727 | 4420.06 | 0.000 | 0.000 | 3.000 | 1.0004 |
+
+- Base `Pinned_bind`/`Pinned_ret` call arcs are primary
+  `...Pinned_bind___redArg` 1/step and `...Pinned_ret___redArg` 1/step; at head
+  both symbols are absent/folded (0 arcs; inlined into the workload's recursive
+  chain). `lean_alloc_closure` rises from 1/step base to 3/step head;
+  `lean_alloc_small_object_core` is about 1.00/step both sides (base
+  10,004–10,005 per 10,000, head 10,004–10,045 per 10,000).
+- Head slope is about 4420–4422 Ir/step (`4420.06–4421.91`) versus base about
+  2227–2228 Ir/step (`2227.45–2227.76`), about 1.98× in this instrument. The
+  head instrument records also carry larger `ns` inside callgrind (base N=10000
+  about 136–138 ms versus head about 222–234 ms), consistent with more
+  instructions, but callgrind is not a wall-time instrument.
+
+Wall measurement (five alternating base/head pairs, N=10000, same host chunk):
+
+| pair | base ns | head ns | head−base ns |
+|---:|---:|---:|---:|
+| 1 | 4,386,373 | 11,407,274 | +7,020,901 |
+| 2 | 4,520,279 | 9,778,984 | +5,258,705 |
+| 3 | 5,384,775 | 10,201,438 | +4,816,663 |
+| 4 | 3,969,329 | 10,877,786 | +6,908,457 |
+| 5 | 5,236,713 | 9,674,815 | +4,438,102 |
+
+- **Decision (reject; removed):** the observed head codegen increased
+  whole-process Ir/step (about 1.98×) and wall time (about 2.2×;
+  base 3.97–5.38 ms versus head 9.67–11.41 ms at N=10000) on the defined
+  recursive `Pinned.bind`/`Pinned.ret` chain workload, and the `@[inline]`
+  attribute folded `Pinned_bind`/`Pinned_ret` symbols but raised
+  `lean_alloc_closure` from 1 to 3 per step in this binary. The attributes are
+  rejected and removed in this change; the final code has none. This is
+  evaluated-only and inconclusive for other `Pinned` shapes, with no threshold,
+  ratio or cross-invocation claim asserted.
+- **Limits:** shared-host load 1.63–2.06; whole-process Ir includes process
+  startup and loop/executor scaffolding; callgrind serialization and no cache
+  model; wall samples are paired in one host chunk only.
+
+### P292.3 S2/C4 — no-controls receive fast path (base `d90ca0e` vs head `2119db6`)
+
+Command chunk per pair (exact order per pair: default N=0 base/head, default
+N=1000 base/head, armed N=1000 head/base):
+
+```bash
+for pair in 1 2 3; do
+  for n in 0 1000; do for side in base head; do
+    valgrind --tool=callgrind --quiet --callgrind-out-file=<out>/s2/${side}-default-${n}-${pair}.cg \
+      <scratch>/${side}-own2 measure $n default
+  done; done
+  for side in head base; do
+    valgrind --tool=callgrind --quiet --callgrind-out-file=<out>/s2/${side}-armed-1000-${pair}.cg \
+      <scratch>/${side}-own2 measure 1000 armed
+  done
+  for f in <out>/s2/*-${pair}.cg; do
+    callgrind_annotate --auto=no --threshold=100 "$f" > "${f%.cg}.annot"
+  done
+done
+```
+
+Raw `PROGRAM TOTALS` Ir:
+
+| pair | base default 0 | base default 1000 | head default 0 | head default 1000 | head armed 1000 | base armed 1000 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 169,710,387 | 244,964,964 | 169,711,952 | 229,406,876 | 261,288,089 | 261,916,441 |
+| 2 | 169,771,686 | 244,967,393 | 169,777,507 | 229,403,983 | 261,354,553 | 261,913,819 |
+| 3 | 169,706,123 | 245,030,302 | 169,715,062 | 229,337,049 | 261,362,901 | 261,913,448 |
+
+Default paired slopes: pair 1 base 75,254.58 versus head 59,694.92 Ir/request
+(delta −15,559.66); pair 2 base 75,195.71 versus head 59,626.48
+(delta −15,569.23); pair 3 base 75,324.18 versus head 59,621.99
+(delta −15,702.19).
+
+Default symbol slopes per request (call-arc delta /1000; the self Ir column is
+the total self Ir change of annotated rows naming `PinnedConn_recvWith_x3f`
+helpers):
+
+| pair | side | `Std_Mutex_new` | `Std_Condvar*` rows | `lean_io_condvar_new` | `lean_io_basemutex_new` | `pthread_mutex_lock` | `alloc_closure` | `alloc_small` | `recvWith?` helper self Ir |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | base | 3.000 | 2.000 | 1.000 | 3.000 | 49.001 | 2.000 | 168.005 | 4305.99 |
+| 1 | head | 2.000 | 0.000 | 0.000 | 2.000 | 36.001 | 2.000 | 140.006 | 56.00 |
+| 2 | base | 3.000 | 2.000 | 1.000 | 3.000 | 49.004 | 2.000 | 168.027 | 4305.99 |
+| 2 | head | 2.000 | 0.000 | 0.000 | 2.000 | 36.001 | 2.000 | 140.005 | 56.00 |
+| 3 | base | 3.000 | 2.000 | 1.000 | 3.000 | 49.001 | 2.000 | 168.006 | 4305.99 |
+| 3 | head | 2.000 | 0.000 | 0.000 | 2.000 | 36.001 | 2.000 | 140.004 | 56.00 |
+
+- Attribution from `.cg` call arcs (pair 1): base has
+  `PinnedConn_recvWith_x3f___lam__31 -> l_Std_Mutex_new___redArg` 1,000 calls
+  and 1 fresh New/request with general arbitration rows; head has 0
+  `Std_Mutex_new`/`Std_Condvar` calls from `recvWith?`, and 1,000 calls to
+  `PinnedConn_fastControlledRecv` and its helper rows. The remaining 2.000
+  `Std_Mutex_new` and 2.000 `lean_io_basemutex_new` per request in head (and 2
+  of 3 in base) are `Task.Cancel.mint -> l_Std_Mutex_new___redArg` 2,000 calls
+  from the compiled machine `route.awaitOp` scaffold, present on both sides.
+  Base `Std_Condvar*` rows (2,000 arcs/1000 = 1 wait pair/request) and
+  `lean_io_condvar_new` 1,000/1000 are absent in head.
+
+Armed raw counts at N=1000 (no armed N=0 run in the defined instrument;
+per-request raw is approximately count/1000; subtract the same-side default N=0
+floor for an approximate per-request slope):
+
+| pair | side | Ir | `Std_Mutex_new` | `Std_Condvar*` rows | `lean_io_condvar_new` | `lean_io_basemutex_new` | `pthread_mutex_lock` | `alloc_closure` | `alloc_small` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | head | 261,288,089 | 5056 | 2000 | 1005 | 5058 | 57246 | 2008 | 540880 |
+| 1 | base | 261,916,441 | 5056 | 2000 | 1005 | 5058 | 57249 | 2008 | 540903 |
+| 2 | head | 261,354,553 | 5056 | 2000 | 1005 | 5058 | 57246 | 2008 | 540880 |
+| 2 | base | 261,913,819 | 5056 | 2000 | 1005 | 5058 | 57246 | 2008 | 540881 |
+| 3 | head | 261,362,901 | 5056 | 2000 | 1005 | 5058 | 57249 | 2008 | 540903 |
+| 3 | base | 261,913,448 | 5056 | 2000 | 1005 | 5058 | 57249 | 2008 | 540902 |
+
+- Default N=0 floor: 53 `Std_Mutex_new`, 55 `lean_io_basemutex_new`, 245
+  `pthread_mutex_lock`, 8 `alloc_closure`, about 330,855 `alloc_small`. Armed
+  N=1000 has about 5.056 `Std_Mutex_new` raw per request (about 5.00 after
+  floor), 2.000 `Std_Condvar*` wait rows/request and 1.000
+  `lean_io_condvar_new`/request on both sides, confirming the armed control
+  exercises the general mutex/condvar path non-vacuously and that head rows for
+  that control differ negligibly.
+- **Decision (keep):** the no-controls fast path is beneficial on this
+  workload: head default reduces Ir/request by about 15.56k (about 20.7% of the
+  base default slope) and removes the per-request `recvWith?` fresh
+  mutex/condvar (1 `Std_Mutex_new`, 1 `lean_io_condvar_new`, 2 `Std_Condvar*`
+  wait rows, 1 `lean_io_basemutex_new`, about 13 `pthread_mutex_lock` and about
+  28 `lean_alloc_small_object_core` per request). Outcomes were identical
+  `.ok (some (some [byte]))` ×N and `received=N` for every run; armed remains
+  non-vacuous with fresh lock/condvar work both sides. No threshold asserted.
+- **Limits:** shared-host load 1.52–2.02; no armed N=0 run was taken (armed
+  N=1000 raw counts are reported against the default N=0 floor); compiled
+  `route.awaitOp` adds 2 `Task.Cancel.mint` mutex creations and 2
+  `alloc_closure` per request on both sides (the remaining 2 `Std_Mutex_new`
+  per request are harness scaffold, present both sides), so table slopes are
+  whole-process rather than pure receive-engine cost; callgrind serialization;
+  the instrument is instruction counts, not time.
+
+### P292.4 S3/C5 — direct owner-lane send vs awaited send (head `2119db6`)
+
+Command chunk per pair (mode order per `(pair,n)` group: `direct-byte
+pinned-byte machine-byte direct-vector pinned-vector machine-vector`):
+
+```bash
+for pair in 1 2 3; do
+  for n in 0 1000; do
+    for mode in direct-byte pinned-byte machine-byte direct-vector pinned-vector machine-vector; do
+      valgrind --tool=callgrind --quiet --callgrind-out-file=<out>/s3/${mode}-${n}-${pair}.cg \
+        <scratch>/head-own5 measure $n $mode
+    done
+  done
+  for f in <out>/s3/*-${pair}.cg; do
+    callgrind_annotate --auto=no --threshold=100 "$f" > "${f%.cg}.annot"
+  done
+done
+```
+
+Raw `PROGRAM TOTALS` Ir and slopes (all N=1000-send runs completed
+`sent=1000|done=1`; N=0 runs `sent=0|done=1`):
+
+| pair | mode | Ir(0) | Ir(1000) | slope Ir/send |
+|---|---|---:|---:|---:|
+| 1 | direct-byte | 170,084,549 | 234,140,855 | 64,056.31 |
+| 1 | pinned-byte | 170,015,947 | 222,896,184 | 52,880.24 |
+| 1 | machine-byte | 170,052,845 | 247,005,703 | 76,952.86 |
+| 1 | direct-vector | 170,014,267 | 233,696,543 | 63,682.28 |
+| 1 | pinned-vector | 170,084,445 | 222,929,755 | 52,845.31 |
+| 1 | machine-vector | 170,119,437 | 246,506,173 | 76,386.74 |
+| 2 | direct-byte | 170,017,596 | 234,185,254 | 64,167.66 |
+| 2 | pinned-byte | 170,084,948 | 222,891,580 | 52,806.63 |
+| 2 | machine-byte | 170,049,881 | 247,068,065 | 77,018.18 |
+| 2 | direct-vector | 170,079,860 | 233,661,457 | 63,581.60 |
+| 2 | pinned-vector | 170,019,141 | 222,988,148 | 52,969.01 |
+| 2 | machine-vector | 170,057,626 | 246,562,666 | 76,505.04 |
+| 3 | direct-byte | 170,073,107 | 234,221,171 | 64,148.06 |
+| 3 | pinned-byte | 170,083,175 | 222,959,463 | 52,876.29 |
+| 3 | machine-byte | 170,046,832 | 247,010,112 | 76,963.28 |
+| 3 | direct-vector | 170,013,244 | 233,630,385 | 63,617.14 |
+| 3 | pinned-vector | 170,081,886 | 222,926,997 | 52,845.11 |
+| 3 | machine-vector | 170,052,253 | 246,497,483 | 76,445.23 |
+
+Per-message symbol slopes at pair 1 (call counts/request; primary API call
+counts are 1,000 per 1,000 sends = 1.000/request for every mode in every pair;
+pairs 2–3 symbol slopes are identical within ±0.1/request except where noted):
+
+| mode | `Std_Mutex*` calls | `Std_Condvar*` calls | `lean_io_basemutex_new` | `pthread_mutex_lock` | `alloc_closure` | `alloc_small` | primary API calls (N=1000) | I/O send call (N=1000) | other attributed |
+|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| direct-byte | 27.293 | 2.000 | 1.000 | 36.586 | 5.000 | 126.591 | `sendOnDeliverRoute`=1000 | `Io_sendWithdrawable`=1000 | `PinnedConn.sendAsync` absent as wrapper; `sendAsyncCore` shared; no Join rows |
+| pinned-byte | 15.253 | 0.000 | 1.000 | 21.506 | 5.000 | 113.511 | `PinnedConn.send`=1000 | 0 | `Io_send`=1/req; `Join_new`/`resolveFirst`/`onReady`/`deliver` rows ≈1/req |
+| machine-byte | 31.330 | 2.000 | 3.000 | 44.660 | 2.000 | 164.664 | `PinnedConn.sendAsync`=1000 | `Io_sendWithdrawable`=1000 | `PinnedConn.route`=1/req; wait-withdrawable rows; no Join cells |
+| direct-vector | 27.299 | 2.000 | 1.000 | 34.598 | 5.000 | 126.602 | `sendAllOnDeliverRoute`=1000 | `Io_sendAllWithdrawable`=1000 | `np_uv_ctx_writev_t`=1/req; no Join rows |
+| pinned-vector | 16.256 | 0.000 | 1.000 | 20.512 | 5.000 | 115.516 | `PinnedConn.sendAll`=1000 | 0 | `Io_sendAll`=1/req; `Io_sendAllWithRefusal`=1/req; `np_uv_ctx_writev_t`=1/req; Join rows ≈1/req |
+| machine-vector | 31.334 | 2.000 | 3.000 | 42.668 | 2.000 | 164.673 | `PinnedConn.sendAllAsync`=1000 | `Io_sendAllWithdrawable`=1000 | `PinnedConn.route`=1/req; `np_uv_ctx_writev_t`=1/req |
+
+- Pair-1 `Std_Mutex*` / `pthread_mutex_lock` / `alloc_small` slopes over pairs
+  1–3: direct-byte 27.271–27.319 / 36.542–36.638 / 126.546–126.642;
+  pinned-byte 15.250–15.253 / 21.500–21.506 / 113.503–113.511; machine-byte
+  31.328–31.337 / 44.656–44.673 / 164.660–164.677; direct-vector 27.257–27.299 /
+  34.513–34.598 / 126.517–126.602; pinned-vector 16.252–16.256 / 20.504–20.512 /
+  115.507–115.516; machine-vector 31.325–31.334 / 42.650–42.668 /
+  164.654–164.673.
+- Direct modes avoid the awaited `Join` cell/await rows as observed and use
+  `sendOnDeliverRoute`/`sendAllOnDeliverRoute` with
+  `Io.sendWithdrawable`/`Io.sendAllWithdrawable` (pair 1 calls:
+  `sendOnDeliverRoute`=1000 with `Io_sendWithdrawable`=1000, and
+  `sendAllOnDeliverRoute`=1000 with `Io_sendAllWithdrawable`=1000), while
+  pinned modes use `Io.send`/`Io.sendAll`/`Io.sendAllWithRefusal` with `Join`
+  rows. Direct modes nevertheless show more per-send mutex/Condvar/pthread-lock
+  and `alloc_small` rows than pinned modes (machine modes highest).
+- **Decision (reject as an Ir improvement; inconclusive):** all modes produced
+  identical outcomes (`sent=N`) and exact fixed 64-byte payload/chunk bytes at
+  the peer (64-byte payload / chunks 32, empty, 32). On this loopback workload
+  total Ir/send is higher for direct byte/vector (about 63.6–64.2k versus pinned
+  about 52.8–53.0k; machine about 76.4–77.0k), so the measurement does not
+  support a direct-path Ir/send reduction on this workload; it is a
+  reject-as-Ir-improvement/inconclusive result for other workloads, with no
+  threshold or ratio asserted. The direct surfaces
+  (`sendOnDeliverRoute`, `sendAllOnDeliverRoute`) are kept for their typed
+  contract/API value with explicit limits.
+- **Limits:** shared-host load 2.02–7.39 (pair 1 high load 6.62→7.39, pairs 2–3
+  lower at 3.27→2.57 and 2.44→2.02; callgrind Ir is deterministic instruction
+  counting but host load affects wall only); whole-process Ir includes the
+  `head-own5` peer reader thread/startup; the route handler/machine scaffolding
+  and loopback kernel copy are shared; callgrind serialization; no wall-time or
+  threshold claim.
+
+### P292.5 S4/C6 — owner-lane non-MT cell (head `2119db6`)
+
+Command chunk per pair; pairs 1 and 3 use mode order `owner-swap io-ref-set
+owner-published-swap owner-mark-on-publish owner-new-destroy`; pair 2 uses the
+reversed order `owner-new-destroy owner-mark-on-publish owner-published-swap
+io-ref-set owner-swap` to spread host drift:
+
+```bash
+for pair in 1 2 3; do
+  for n in 0 1000; do
+    for mode in <forward or reversed order above>; do
+      valgrind --tool=callgrind --quiet --callgrind-out-file=<out>/s4/${mode}-${n}-${pair}.cg \
+        <scratch>/head-oc measure $n $mode
+    done
+  done
+  for f in <out>/s4/*-${pair}.cg; do
+    callgrind_annotate --auto=no --threshold=100 "$f" > "${f%.cg}.annot"
+    callgrind_annotate --auto=no --threshold=100 --inclusive=yes "$f" > "${f%.cg}.incl.annot"
+  done
+done
+```
+
+Raw `PROGRAM TOTALS` Ir and slopes:
+
+| pair | mode | Ir(0) | Ir(1000) | slope Ir/op |
+|---|---|---:|---:|---:|
+| 1 | owner-swap | 168,730,704 | 170,440,599 | 1,709.89 |
+| 1 | io-ref-set | 168,794,586 | 170,656,606 | 1,862.02 |
+| 1 | owner-published-swap | 168,793,790 | 170,624,772 | 1,830.98 |
+| 1 | owner-mark-on-publish | 168,727,051 | 171,621,559 | 2,894.51 |
+| 1 | owner-new-destroy | 168,724,007 | 171,451,955 | 2,727.95 |
+| 2 | owner-swap | 168,727,594 | 170,509,266 | 1,781.67 |
+| 2 | io-ref-set | 168,729,031 | 170,656,606 | 1,927.58 |
+| 2 | owner-published-swap | 168,793,788 | 170,624,780 | 1,830.99 |
+| 2 | owner-mark-on-publish | 168,789,494 | 171,621,559 | 2,832.07 |
+| 2 | owner-new-destroy | 168,727,117 | 171,455,067 | 2,727.95 |
+| 3 | owner-swap | 168,730,706 | 170,506,154 | 1,775.45 |
+| 3 | io-ref-set | 168,725,919 | 170,725,273 | 1,999.35 |
+| 3 | owner-published-swap | 168,731,347 | 170,624,780 | 1,893.43 |
+| 3 | owner-mark-on-publish | 168,789,494 | 171,624,679 | 2,835.18 |
+| 3 | owner-new-destroy | 168,727,119 | 171,520,622 | 2,793.50 |
+
+Deterministic `lean_mark_mt` call counts and self/inclusive Ir per op (identical
+across all three pairs; N=0 includes about 6,692 runtime-startup mark calls,
+removed by the slope; N=0 raw counts are 6693 owner-swap, 6693 io-ref-set, 6694
+owner-published-swap, 6692 owner-mark-on-publish and 6692 owner-new-destroy):
+
+| mode | `lean_mark_mt` calls/op | self Ir/op | inclusive Ir/op |
+|---|---:|---:|---:|
+| owner-swap | 0.000 | 0.00 | 0.00 |
+| io-ref-set | 1.000 | 85.00 | 176.32 |
+| owner-published-swap | 1.000 | 85.00 | 168.00 |
+| owner-mark-on-publish | 2.000 | 170.00 | 336.00 |
+| owner-new-destroy | 1.000 | 85.00 | 180.45 |
+
+`owner-mark-on-publish` minus `owner-new-destroy` is exactly 1 `lean_mark_mt`
+call per `markOnPublish` call (2/op versus 1/op; the shared shell/payload
+creation mark accounts for the baseline 1/op), 85.00 self Ir/op and 155.55
+inclusive Ir/op (336.00 − 180.45).
+
+Other symbol call deltas (N=1000 minus N=0; per pair identical for direct
+symbols):
+
+| mode | `np_owner_lane_cell_new` | `cell_get` | `cell_swap` | `cell_set` | `cell_mark_on_publish` | `cell_destroy` | `lean_st_ref_swap` | `Std_Mutex*`/op | `basemutex_new`/op | `pthread_lock`/op | `alloc_closure`/op | `alloc_small`/op |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| owner-swap | 0 | 0 | 1000 | 0 | 0 | 0 | 0 | 0.000 | 0.000 | 0.000 | 0.000 | 3.003–3.005 |
+| io-ref-set | 0 | 0 | 0 | 0 | 0 | 0 | 1000 | 0.000 | 0.000 | 0.000 | 0.000 | 3.003 |
+| owner-published-swap | 0 | 0 | 1000 | 0 | 0 | 0 | 0 | 0.000 | 0.000 | 0.000 | 0.000 | 3.003–3.004 |
+| owner-mark-on-publish | 1000 | 1000 | 0 | 0 | 1000 | 1000 | 0 | 0.000 | 0.000 | 0.002 | 0.000 | 5.003–5.005 |
+| owner-new-destroy | 1000 | 1000 | 0 | 0 | 0 | 1000 | 0 | 0.000 | 0.000 | 0.002 | 0.000 | 5.004 |
+
+- Qualitatively: `owner-swap` has 0 `lean_mark_mt` calls/swap; `io-ref-set` 1/set;
+  `owner-published-swap` 1/swap (plus one fixed pre-loop `markOnPublish`
+  reflected in N=0 calls 6694 versus 6693); populated
+  `np_owner_lane_cell_swap` is 1.000/swap in `owner-swap` and
+  `owner-published-swap`; `np_owner_lane_cell_mark_on_publish` is 1.000/op in
+  `owner-mark-on-publish`; `lean_st_ref_swap` is 1.000/op in `io-ref-set` and
+  absent in the owner-cell swap modes. No fresh lock/condvar/basemutex/lock
+  symbols per op except 0.002 `pthread_mutex_lock`/op in the create/destroy pair
+  (startup floor variation). All runtime checks passed in every mode
+  (`ops=1000|done=1` and N=0 for all runs).
+- **Decision (keep):** keep the unpublished owner-lane cell and explicit
+  mark-on-publish behavior as meeting the expected qualitative mark counts
+  (`owner-swap` 0, `io-ref-set` 1, `owner-published-swap` 1 per swap,
+  `mark-on-publish` +1 over `new-destroy`), with observed lower total Ir/op for
+  unpublished `owner-swap` (about 1.71–1.78k) versus `io-ref-set` (about
+  1.86–2.00k) and `owner-published-swap` (about 1.83–1.89k). No threshold or
+  ratio claim.
+- **Limits:** shared-host load 1.97–2.93; pair 2 reversed mode order; whole-process
+  Ir includes about 168.7M fixed startup floor and pair-to-pair total Ir
+  variation of a few hundred k (e.g. `owner-mark-on-publish` N=0 varied 62k
+  across pairs while `lean_mark_mt` call counts and self/inclusive Ir deltas
+  were deterministic); callgrind serialization; no wall-time measurement for
+  S4; `IO.Ref` shell/ref retention and GC/finalizer timing are outside the
+  slope; the `io-ref-set` N=0 stored MT is 1 under the marked shell (observed),
+  so its runtime check always requires stored MT 1.
+
+### P292.6 Common limits
+
+- **Shared host and load:** all measurements ran on a shared host with other
+  jobs active and no CPU pinning; load-average ranges were S1 1.63–2.06, S2
+  1.52–2.02, S3 2.02–7.39 and S4 1.97–2.93. Exact per-chunk start/end and load
+  values stayed in external scratch logs, not committed.
+- **Instrument:** callgrind serializes execution and models no cache hierarchy;
+  whole-process Ir includes runtime startup, executor/loop scaffolding and the
+  measurement harness on both sides; instruction counts are not wall time. S1
+  wall samples are paired in one host chunk only. No threshold, ratio or
+  cross-invocation guarantee is asserted; the numbers are observed paired
+  samples for the named commits and workloads.
+- **Pinned send and receive limits:** no general weak-memory proof is taken; no
+  lossless-cancelable receive or write promise is made because a native request
+  already accepted by libuv cannot be recalled; the native shim owns a copy of
+  submitted bytes so there is no zero-copy promise, and a peer may still receive
+  bytes submitted before close or cancellation.
+- **Owner-lane cell limits:** `OwnerLaneCell` is owner-thread-only with no
+  runtime foreign-thread guard; an unpublished cell must be dropped or destroyed
+  on its owner thread, and cross-thread release of an unpublished value is
+  outside its contract.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method

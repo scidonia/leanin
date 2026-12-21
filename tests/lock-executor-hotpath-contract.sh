@@ -27,11 +27,12 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 202-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 229-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths
 # already changed at base eece636, the 14 E276 evidence paths, the 14 P280 evidence paths, the
-# 2 machine-await documentation paths and the leanin-core/leanin-core-proofs package split); without `.git`
+# 2 machine-await documentation paths, the leanin-core/leanin-core-proofs package split and the
+# 26 P292 pinned owner-lane/owner-cell contract and measurement paths); without `.git`
 # metadata it runs the file
 # and symbol checks only.
 #
@@ -1107,7 +1108,7 @@ run_scope_pin() {
     "83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660"
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
-    "3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60"
+    "98d288e4078c983f2a0fc723fec13325d86eb317c608194fbd7128f34a1490b6"
     "1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a"
   )
   local -a scope_forbidden=(
@@ -1533,6 +1534,33 @@ IODIRECTCALLERS
     # Machine-await documentation paths updated for the D40 last-entry pin.
     scope_allow[tests/machine-await-contract.sh]=1
     scope_allow[tests/machine-await-contract.md]=1
+    # P292 pinned owner-lane and owner-cell contract and measurement paths.
+    scope_allow[LeanIn.lean]=1
+    scope_allow[LeanIn/Runtime/OwnerLaneCell.lean]=1
+    scope_allow[tests/pinned-owner-cell-contract.md]=1
+    scope_allow[tests/pinned-owner-cell-contract.sh]=1
+    scope_allow[tests/pinned-owner-cell/OC-base-control.lean]=1
+    scope_allow[tests/pinned-owner-cell/OC-base-module-probe.lean]=1
+    scope_allow[tests/pinned-owner-cell/OC-base-probe.lean]=1
+    scope_allow[tests/pinned-owner-cell/OC-caller.lean]=1
+    scope_allow[tests/pinned-owner-cell/OC-driver.c]=1
+    scope_allow[tests/pinned-owner-cell/OC-measure.lean]=1
+    scope_allow[tests/pinned-owner-lane-contract.md]=1
+    scope_allow[tests/pinned-owner-lane-contract.sh]=1
+    scope_allow[tests/pinned-owner-lane/OWN1-base-control.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN1-base-probe.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN1-caller.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN1-measure.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN1-peer.c]=1
+    scope_allow[tests/pinned-owner-lane/OWN2-base-control.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN2-base-probe.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN2-caller.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN2-measure.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN5-base-control.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN5-base-probe.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN5-caller.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN5-measure.lean]=1
+    scope_allow[tests/pinned-private-lane.sh]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

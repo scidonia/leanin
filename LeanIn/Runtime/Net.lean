@@ -515,38 +515,38 @@ structure Pinned (α : Type) where
 namespace Pinned
 
 /-- Wrap a runtime step as a pinned computation. Private: the only way to make one. -/
-@[inline] private def ofRun {α : Type} (run : PinnedEnv → Task.EAsync IO.Error α) : Pinned α :=
+private def ofRun {α : Type} (run : PinnedEnv → Task.EAsync IO.Error α) : Pinned α :=
   ⟨(Pinned.spec α).ofImpl ⟨run⟩⟩
 
 /-- The runtime step a pinned computation denotes, given its environment. Private: this is `Pinned.run`, and it
 is what a route in this file uses to start a handler. No public operation returns the effect it produces. -/
-@[inline] private def run {α : Type} (a : Pinned α) : PinnedEnv → Task.EAsync IO.Error α :=
+private def run {α : Type} (a : Pinned α) : PinnedEnv → Task.EAsync IO.Error α :=
   ((Pinned.spec α).toImpl a.repr).run
 
 /-- The `pure` of pinned computations. A named definition rather than only an instance field because Lean
 elaborates an instance body in the exported view, where this file's private helpers are not visible; the
 instances below forward to it.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
-@[inline] def ret {α : Type} (v : α) : Pinned α :=
+def ret {α : Type} (v : α) : Pinned α :=
   Pinned.ofRun fun _ => pure v
 
 /-- The `bind` of pinned computations. The environment is threaded unchanged, so both halves run with the
 connection their runner was given.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
-@[inline] def bind {α β : Type} (a : Pinned α) (f : α → Pinned β) : Pinned β :=
+def bind {α β : Type} (a : Pinned α) (f : α → Pinned β) : Pinned β :=
   Pinned.ofRun fun env => do
     let v ← Pinned.run a env
     Pinned.run (f v) env
 
 /-- The `throw` of pinned computations: a failure is the value the runtime effect carries, not a panic.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
-@[inline] def fail {α : Type} (e : IO.Error) : Pinned α :=
+def fail {α : Type} (e : IO.Error) : Pinned α :=
   Pinned.ofRun fun _ => Task.EAsync.fail e
 
 /-- The `tryCatch` of pinned computations: the handler runs in the same environment as the computation it
 recovers.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
-@[inline] def handle {α : Type} (a : Pinned α) (h : IO.Error → Pinned α) : Pinned α :=
+def handle {α : Type} (a : Pinned α) (h : IO.Error → Pinned α) : Pinned α :=
   Pinned.ofRun fun env =>
     try
       Pinned.run a env

@@ -783,6 +783,7 @@ sub strip_lean {
 my @fixed_lean_files = qw(
   LeanIn/Runtime/Io.lean
   LeanIn/Runtime/PinnedCell.lean
+  LeanIn/Runtime/OwnerLaneCell.lean
   LeanIn/Runtime/AtomicUInt64.lean
   LeanIn/Runtime/VM.lean
   LeanIn/Runtime/LaneHandoff/Core.lean
