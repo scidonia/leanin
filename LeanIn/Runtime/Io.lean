@@ -362,6 +362,21 @@ refused. -/
 @[extern "np_uv_ctx_writev_t"] private opaque npUvCtxWritevT (ctx : UInt64) (id : UInt32)
   (chunks : @& Array ByteArray) (ticket : UInt64) : IO UInt32
 
+/-- Borrowed owner-thread eager single-buffer write on connection `id` of `ctx`. One synchronous `uv_try_write`
+with no request allocation, copy, submission or wake. The status word is `0xffffffffffffffff` for no attempt
+(declined), the written byte count in the low 32 bits for a full or partial prefix, or `1 <<< 32` tagged with
+the signed libuv status in the low 32 bits for a failure. The native export admits only a nonzero context
+owned by the calling thread. -/
+@[extern "np_ctx_owner_try_write"] private opaque npCtxOwnerTryWrite (ctx : UInt64) (id : UInt32)
+  (bytes : @& ByteArray) : IO UInt64
+
+/-- Borrowed owner-thread eager vectored write on connection `id` of `ctx`. Builds a bounded stack array of
+the nonzero chunks in order and issues one synchronous `uv_try_write` with that array; zero-length chunks are
+skipped and a non-empty all-zero-length vector succeeds coherently with zero bytes. The status word uses the
+same encoding as `npCtxOwnerTryWrite`. -/
+@[extern "np_ctx_owner_try_writev"] private opaque npCtxOwnerTryWritev (ctx : UInt64) (id : UInt32)
+  (chunks : @& Array ByteArray) : IO UInt64
+
 /-- Shut down connection `idx` of `ctx`'s write side. 1 submitted, 0 refused. -/
 @[extern "np_uv_ctx_shutdown"] opaque npUvCtxShutdown (ctx : UInt64) (idx : UInt32) : IO UInt32
 
@@ -9212,6 +9227,59 @@ private def directWriteAttempt (ci : ConnImpl)
     | _ =>
         closeOnRefusal ci "a refused write registration"
         pure (.refused refused)
+
+/-- The unambiguous outcome of one owner-lane eager write attempt. A decline means nothing was written and the
+caller runs the existing queued path with the full input; a written count may be a full write or a partial
+prefix; a failure carries the libuv failure voice after the existing write-failure close-and-mark cleanup. -/
+inductive OwnerWriteOutcome where
+  /-- The native guard declined the eager attempt without writing any byte. -/
+  | declined
+  /-- The eager write accepted this many bytes (a full write or a partial prefix). -/
+  | written (bytes : Nat)
+  /-- The eager write failed; the connection was closed and marked as a failed write. -/
+  | failed (error : IO.Error)
+
+/-- Internal runtime bridge for the pinned owner-lane eager send attempt. Its two operations borrow the Lean
+payload for one synchronous native try-write on the owner thread and answer `OwnerWriteOutcome`; it carries no
+native handle, token or mutable capability, and is not a consumer effect verb. -/
+structure OwnerWritePlan where
+  /-- Attempt one eager write of the whole buffer. -/
+  runBytes : ByteArray → IO OwnerWriteOutcome
+  /-- Attempt one eager write of every chunk in array order. -/
+  runChunks : Array ByteArray → IO OwnerWriteOutcome
+
+/-- Decode one native eager-write status word, performing the existing write-failure cleanup for a libuv error:
+the failure voice is `"a socket write failed"`, the native close is submitted, and the connection is marked
+closed when it was accepted. An unknown tag is a contract defect and is raised loudly. -/
+private def ownerWriteOutcomeOf (ci : ConnImpl) (word : UInt64) : IO OwnerWriteOutcome := do
+  if word == 0xffffffffffffffff then
+    pure .declined
+  else
+    let tag := word >>> 32
+    if tag == 0 then
+      pure (.written (word &&& 0xffffffff).toNat)
+    else if tag == 1 then
+      let low := (word &&& 0xffffffff).toNat
+      let status : Int := if low >= 2 ^ 31 then (low : Int) - 2 ^ 32 else (low : Int)
+      let e ← libuvError "a socket write failed" status
+      if (← npUvCtxCloseT ci.ctx ci.id 0) == 1 then
+        markConnClosedById ci.loop ci.id
+        pure (.failed e)
+      else
+        pure (.failed (.userError "Io: the shim refused to close a write-broken connection"))
+    else
+      throw (IO.userError s!"Io: the owner-lane eager write returned an unknown status word {word}")
+
+/-- Build the owner-lane eager write bridge for connection `c`. Internal plumbing only: the returned plan
+exposes the two borrowed eager attempts and nothing about the connection's representation or identity. -/
+def ownerWritePlan (c : Conn) : OwnerWritePlan :=
+  let ci := c.toImpl
+  ⟨fun bytes => do
+      let word ← npCtxOwnerTryWrite ci.ctx ci.id bytes
+      ownerWriteOutcomeOf ci word,
+    fun chunks => do
+      let word ← npCtxOwnerTryWritev ci.ctx ci.id chunks
+      ownerWriteOutcomeOf ci word⟩
 
 /-- **Receive, raw**: like `recv`, but no `Join` cell. The connection's recorded shared route, when it has one,
 enqueues the resume for a carrier; a connection without one resumes inline on the loop thread (the legacy and

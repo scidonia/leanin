@@ -811,14 +811,16 @@ working tree/index and untracked nonignored files.
 * **Token line-set invariants.** Sorted (`LC_ALL=C sort`) matching-line SHA-256 and exact line counts:
   - `c/netuv.c` `uv_async_send`: 3 lines, `f8087620f352933ba7e62cd343418b15e3e4e4a56212bd6d7e6d12cfa662b748`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
-  - `c/netuv.c` `direct`: 297 lines, `0a80633fd51f9111cff5ec5984a9446d4acc34bb30ae59d20501f86316ce63f0`;
+  - `c/netuv.c` `direct`: 302 lines, `e15d2f7f686704439e0113a1597fffda69ee065a670b44418c8b29e8baa5f6da`;
     `LeanIn/Runtime/Io.lean` `direct`: 217 lines, `cbb705c589fcd2167e18725157bf5b616de5ee470d23aeddbaef405b9d7fe5bb`
     (includes the merged D254 doc-comment lines plus the #287 direct teardown-gate comments and helpers,
     including the direct drain-done publication in `c/netuv.c`, the #286 teardown-aggregation lines in
-    `LeanIn/Runtime/Io.lean` and the A294 loop-decision `DirectDue`/`NextDue` lines and updated
-    `CarrierLoop.driveOnce` combined-poll call; the #287 gate edits and
-    #286 `drainDirectOn` edit changed those direct-route bodies, and their final bytes are pinned below while
-    the untouched bodies stay byte-identical).
+    `LeanIn/Runtime/Io.lean`, the A294 loop-decision `DirectDue`/`NextDue` lines and updated
+    `CarrierLoop.driveOnce` combined-poll call, and the P295 owner-lane eager-write admission comments and
+    helpers referencing `direct_admit_ctx`/`direct_admit_release` in `c/netuv.c`; `LeanIn/Runtime/Io.lean`
+    stays at 217 lines and its previous hash because the P295 Lean seam touches no line containing `direct`;
+    the #287 gate edits, #286 `drainDirectOn` edit and P295 `write_guard` edits changed those direct-route
+    bodies, and their final bytes are pinned below while the untouched bodies stay byte-identical).
   - `LeanIn/Runtime/Io.lean` `setDelivery`: 15 lines,
     `bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed`; `c/netuv.c` `setDelivery`: 0 lines.
   - `c/netuv.c` `direct_entry_t`: 12 lines,
@@ -828,8 +830,10 @@ working tree/index and untracked nonignored files.
     (includes the A294 `CarrierLoop.driveOnce` combined-poll call).
 * **Submission-wake function blocks.** Extracted by brace-depth `awk` from the `push_submit` definition
   (discarding its forward declaration) and the `LEAN_EXPORT ... np_uv_ctx_writev_t` definition in `c/netuv.c`;
-  raw block SHA-256: `push_submit` `caeebb53ab51aa776fe1e962078bb6a859a89d0c976f7e778922d677fedae29e`,
-  `np_uv_ctx_writev_t` `feaba41ec32da46a3bcf6bb649be2585bc85f09934fee220f28498f3a913d9ce`. The
+  raw block SHA-256: `push_submit` `e9e1506b1c2ef1dae0ab57d7dde7a005ba576b7540946cb6e04bd6d702c89ff1`,
+  `np_uv_ctx_writev_t` `816873dc63ca94f07e85fabb3afc6be9b8ff2c79932645e91a7e35de7857882f` (P295 added
+  the per-connection atomic `write_guard` pending-count increment to `push_submit` and
+  `np_uv_ctx_writev_t`, keeping the `uv_async_send` line set at 3 lines and its hash unchanged). The
   zero-count absence checks (`uv_async_send` in `LeanIn/Runtime/Io.lean`, `setDelivery` in `c/netuv.c`) first
   find a known-present token through the same fixed-grep detector (`withDefaultLease`, `uv_async_send`).
 * **D254 direct-route full-function block pins.** Every direct-route function body is pinned by raw-block
@@ -857,9 +861,13 @@ working tree/index and untracked nonignored files.
     `np_ctx_direct_read`, `np_ctx_direct_write`, `np_ctx_direct_writev` and `np_ctx_direct_poll`, and added
     the `direct_gate_enter`/`direct_gate_leave`/`direct_gate_reset` helpers and `direct_admit_release`, with
     `np_ctx_direct_take_all`, `np_ctx_direct_live` and `direct_gate_reset` carrying the drain-done publication
-    and wait; those blocks are pinned to their final bytes. Every other C block in this list is byte-identical at base
-    `c4373a6` and final and pinned to its exact raw SHA-256, and the Lean `drainDirectOn` block is pinned to
-    its #286 teardown-aggregation final bytes while the remaining Lean blocks stay byte-identical. Token-
+    and wait; those blocks are pinned to their final bytes. The P295 owner-lane eager-write work changed
+    `direct_push_writev` to increment the per-connection atomic `write_guard` pending count before publishing
+    its queued record (`09d2825d...` re-pinned to `bfdb85a0...`) and added the `write_guard` guard/claim
+    helpers and owner eager-write exports; `direct_push_writev` is pinned to its P295 final bytes. Every other
+    C block in this list stays at its previously pinned bytes (`c4373a6` or #287 final) and pinned to its exact
+    raw SHA-256, and the Lean `drainDirectOn` block is pinned to its #286 teardown-aggregation final bytes
+    while the remaining Lean blocks stay byte-identical. Token-
     preserving body mutation (for example `directReadAttempt` `.taken` → `.fallback`) fails. These checks run
     before and without git metadata, so the isolated-archive fallback includes them.
   - Additional D254 caller/dispatch/completion blocks in `LeanIn/Runtime/Io.lean` are pinned the same way:
@@ -914,7 +922,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 262-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the 32 A294 async/executor-primitives paths, the `raw-vm-multi-carrier` release paths, the 8 L293 chosen-worker placement, rehomed-serve and placement-measurement paths, the owner-origin commit, targeted-wake and paired evidence paths, the 11 wake-handshake contract and formal-impact paths, the 4 wake-handshake benchmark, harness and campaign-record paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 298-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the 32 A294 async/executor-primitives paths, the `raw-vm-multi-carrier` release paths, the 8 L293 chosen-worker placement, rehomed-serve and placement-measurement paths, the owner-origin commit, targeted-wake and paired evidence paths, the 11 wake-handshake contract and formal-impact paths, the 4 wake-handshake benchmark, harness and campaign-record paths, the `leanin-core`/`sync_core` migration paths, the 25 P292 pinned owner-lane/owner-cell contract and measurement paths, the 8 v0.29.0 base-diff paths already changed between SCOPE's `c4373a6` base and the item base `494592a` (`docs/releases/0.29.0.md`, `examples/handler-package/lake-manifest.json`, `examples/handler-package/lakefile.lean`, `tests/async-diagnostics.sh`, `tests/handler-package.sh`, `tests/native-abort-contract.sh`, `tests/pinned-api-contract.sh`, `tests/visibility-modifier-contract.sh`; unrelated to P295) and the 3 P295 owner-lane eager-send caller and measurement fixture paths `tests/pinned-owner-lane/OWN9-caller.lean`, `tests/pinned-owner-lane/OWN9-measure.lean` and `tests/pinned-owner-lane/OWN10-caller.lean`). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-3 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git

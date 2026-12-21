@@ -6462,6 +6462,207 @@ Exact raw record names: `bench/results/owner-origin-paired-d86e73c.txt`,
 `bench/results/campaign-owner-origin-d86e73c.md`,
 `bench/results/owner-origin-paired-harness.sh`.
 
+## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
+
+### P295.1 Provenance, sources, instruments and build shape
+
+The measured runtime code commit is `02a6d90b0e4389238d728316c33d6890be3d507b` (`02a6d90`), with base
+`494592a7937e45527a676d200f78b5e298e671c5` (`494592a`, v0.29.0). Measurements were taken on 2026-12-21 UTC
+in the window 15:07:00Z–15:18:36Z (clean builds 15:07:00Z–15:10:31Z, smoke 15:10:36Z–15:12:37Z, cgtest
+15:12:44Z–15:13:37Z, callgrind chunks 15:14:08Z–15:18:10Z, wall chunk 15:18:12Z–15:18:36Z) on shared host
+`guanyin`, Linux `6.18.68` x86_64, 32 CPUs, valgrind 3.27.1 and Lean 4.35.0.
+
+Clean base and head archives were extracted with `git archive` under external scratch
+`/tmp/p295-measure-20261221T150700Z` with no warm `.lake`; the same `tests/pinned-owner-lane/OWN9-measure.lean`
+(SHA-256 `ab5af03797c278e3aee8b429a844836961290233354a6dc1d1fc991b8086f5ea`) and
+`tests/pinned-owner-lane/OWN1-peer.c` (SHA-256 `c05b60b1b95084c449450599d8f5d5d6dba98696d76a16facddd630a85621aa5`)
+were copied into both archives. Both clean `nix develop -c lake build controls` builds exited 0 with 163 jobs
+(`Build completed successfully (163 jobs).`). The scratch build script built each side's `OWN9-measure` against
+`controls.rsp` (excluding the controls export and adding the standard runtime/sched exported objects),
+`libnetuv.a`, `-luv`, the `AtomicUInt64` loader shared object and `OWN1-peer.o`; all 52 `.cg` runs, the 80 wall
+samples and the 4 fallback-control wall samples exited 0 with empty stderr and the expected single record line
+(`pinnedSendMeasure|n=<N>|mode=<mode>|sent=<N>|done=1` for fast modes; `sent=0|done=1` for `fallback-control`).
+
+Host load averages recorded in the scratch logs (1/5/15-minute) were: build 0.86/1.25/1.51 → 1.95/1.75/1.66;
+smoke 1.72/1.71/1.65 → 1.42/1.50/1.58; cgtest 1.39/1.50/1.57 → 1.15/1.42/1.54; `logs/chunk-env.log` callgrind
+direct-byte 0.99/1.36/1.52 → 1.50/1.41/1.52, direct-vector 1.50/1.41/1.52 → 1.26/1.36/1.50, pinned-byte
+1.26/1.36/1.50 → 1.57/1.47/1.53, pinned-vector 1.57/1.47/1.53 → 1.73/1.53/1.55, fallback-control
+1.73/1.53/1.55 → 1.57/1.50/1.54, and wall chunk 1.52/1.49/1.54 → 1.68/1.53/1.55. The recorded load values span
+0.86–1.95; all measurement chunks ran under `flock -x /tmp/maren-heavy-build.lock` with the lock released
+between chunks.
+
+Measurement sources are committed at `tests/pinned-owner-lane/OWN9-measure.lean` and the existing peer fixture
+`tests/pinned-owner-lane/OWN1-peer.c`; the public-API-only `OWN9` and `OWN10` selectors in
+`tests/pinned-owner-lane-contract.sh` carry the deterministic callgrind/lock/allocation assertions and the
+same-run eager probe. Raw `.cg`, parsed TSVs, wall samples and logs are external scratch only and are not
+committed.
+
+### P295.2 Callgrind campaign — command shape, raw Ir and slopes
+
+Callgrind ran 3 alternating pairs per mode at N=0 and N=1000 (pair 1 base→head, pair 2 head→base, pair 3
+base→head; per pair N=0 then N=1000, each side in that order), in mode order `direct-byte`, `direct-vector`,
+`pinned-byte`, `pinned-vector`, followed by one base/head pair of `fallback-control` at N=0 and N=1. Each
+process used:
+
+```bash
+timeout 900 valgrind --tool=callgrind --quiet \
+  --callgrind-out-file=/tmp/p295-measure-20261221T150700Z/<side>-<mode>-<n>-<pair>.cg \
+  /tmp/p295-measure-20261221T150700Z/<side>-OWN9-measure measure <n> <mode>
+```
+
+Modes: `direct-byte` (`N` × `sendOnDeliverRoute` 64-byte payload), `direct-vector` (`N` ×
+`sendAllOnDeliverRoute` chunks `[32 bytes 0x61, ByteArray.empty, 32 bytes 0x61]`), `pinned-byte` (`N` ×
+`PinnedConn.send` 64-byte payload), `pinned-vector` (`N` × `PinnedConn.sendAll` same chunks);
+`fallback-control` closes the connection and sends a payload on the closed connection, expecting `sent=0` and
+0 peer bytes. Raw callgrind totals and slopes (Ir/send = `(Ir(1000) − Ir(0)) / 1000`):
+
+| pair | mode | side | Ir(0) | Ir(1000) | slope Ir/send |
+|---|---|---:|---:|---:|---:|
+| 1 | direct-byte | base | 169,734,920 | 229,408,506 | 59,673.586 |
+| 1 | direct-byte | head | 169,670,592 | 180,892,323 | 11,221.731 |
+| 2 | direct-byte | base | 169,669,363 | 229,405,392 | 59,736.029 |
+| 2 | direct-byte | head | 169,670,590 | 180,889,601 | 11,219.011 |
+| 3 | direct-byte | base | 169,672,475 | 229,408,506 | 59,736.031 |
+| 3 | direct-byte | head | 169,670,590 | 180,889,741 | 11,219.151 |
+| 1 | direct-vector | base | 169,669,686 | 228,759,410 | 59,089.724 |
+| 1 | direct-vector | head | 169,674,025 | 181,040,289 | 11,366.264 |
+| 2 | direct-vector | base | 169,669,686 | 228,762,520 | 59,092.834 |
+| 2 | direct-vector | head | 169,671,270 | 181,103,262 | 11,431.992 |
+| 3 | direct-vector | base | 169,672,798 | 228,762,520 | 59,089.722 |
+| 3 | direct-vector | head | 169,670,913 | 181,043,401 | 11,372.488 |
+| 1 | pinned-byte | base | 169,670,008 | 217,961,966 | 48,291.958 |
+| 1 | pinned-byte | head | 169,674,349 | 180,025,215 | 10,350.866 |
+| 2 | pinned-byte | base | 169,735,565 | 217,961,966 | 48,226.401 |
+| 2 | pinned-byte | head | 169,671,237 | 180,019,463 | 10,348.226 |
+| 3 | pinned-byte | base | 169,670,010 | 217,965,076 | 48,295.066 |
+| 3 | pinned-byte | head | 169,671,237 | 180,022,575 | 10,351.338 |
+| 1 | pinned-vector | base | 169,672,250 | 217,855,082 | 48,182.832 |
+| 1 | pinned-vector | head | 169,671,557 | 180,170,540 | 10,498.983 |
+| 2 | pinned-vector | base | 169,738,997 | 217,858,194 | 48,119.197 |
+| 2 | pinned-vector | head | 169,674,667 | 180,173,512 | 10,498.845 |
+| 3 | pinned-vector | base | 169,670,330 | 217,858,192 | 48,187.862 |
+| 3 | pinned-vector | head | 169,671,555 | 180,173,652 | 10,502.097 |
+
+### P295.3 Symbol increments, fast-export arcs and deterministic assertions
+
+Symbol increments are `count(N=1000) − count(N=0)` per pair from the 52 parsed `.cg` files; symbols absent
+from a `.cg` are parsed as `0`. Fast modes head increments are identical across all three pairs:
+`np_ctx_owner_try_write` (byte modes) or `np_ctx_owner_try_writev` (vector modes) is `+1000`, `uv_try_write`
+is `+1000` and `uv_try_write2` is `+1000`. The forbidden incremental symbols are
+`l_Std_Mutex_new___redArg`, `lean_io_basemutex_new`, `lean_io_basemutex_lock`, `lean_io_basemutex_unlock`,
+`lean_io_condvar_new`, `pthread_mutex_lock@@GLIBC_2.2.5`, `pthread_mutex_unlock@@GLIBC_2.2.5`, `np_ctx_raw_register_t`, `np_ctx_raw_register`,
+`np_raw_take_t`, `np_uv_ctx_write_t`, `np_uv_ctx_writev_t`, `np_ctx_direct_take_all`, `np_ctx_direct_write`,
+`np_ctx_direct_writev`, `np_ctx_direct_register`, `OwnerStop` register/commit (`___redArg` and `___boxed`),
+and `Task_Join_new`/`Task_Join_resolveFirst_x3f` (`___redArg` and `___boxed`).
+In the 52-file measurement campaign every forbidden incremental symbol is 0 in all fast-mode pairs except the paired raw pthread setup-floor variance for `pthread_mutex_lock@@GLIBC_2.2.5` and `pthread_mutex_unlock@@GLIBC_2.2.5` (`N=0` 222, `N=1000` 221, raw increment -1, versus 221 at `N=0` in every other sample; repeated vector-mode OWN9 reruns observed the same single-count `-1` setup-floor fluctuation on either paired symbol); the deterministic `OWN9` assertion on its fresh controlled `N=0`/`N=1000` probes observes the exact zero increment for every pinned forbidden symbol except the paired raw pthread setup-floor symbols `pthread_mutex_lock@@GLIBC_2.2.5` and `pthread_mutex_unlock@@GLIBC_2.2.5`, each asserted within the bounded setup-floor band `-1 <= increment <= 1` (no per-send lock growth; a per-send regression is rejected).
+
+Base non-eager increments (all three pairs) are:
+
+| mode | `Std_Mutex_new` | `basemutex_new` | `condvar_new` | `pthread_mutex_lock` | raw/direct/write registration | `OwnerStop` register/commit | `Join_new`/`resolveFirst` |
+|---|---:|---:|---:|---:|---|---|---|
+| direct-byte | +1000 | +1000 | +1000 | +33000 | `np_ctx_raw_register_t` +1000; `np_uv_ctx_write_t` +1000 | boxed +1000/+1000 | 0/0 (constant 2) |
+| direct-vector | +1000 | +1000 | +1000 | +31000 | `np_ctx_raw_register_t` +1000; `np_uv_ctx_writev_t` +1000 | boxed +1000/+1000 | 0/0 (constant 2) |
+| pinned-byte | +1000 | +1000 | 0 | +22000 | `np_uv_ctx_write_t` +1000 | redArg +1000/+1000 | redArg +1000/+1000 |
+| pinned-vector | +1000 | +1000 | 0 | +21000 | `np_uv_ctx_writev_t` +1000 | redArg +1000/+1000 | redArg +1000/+1000 |
+
+Call-arc counts from `np_ctx_owner_try_write` and `np_ctx_owner_try_writev` to each of `malloc`, `calloc`,
+`realloc`, `memcpy`, `__memcpy_chk`, `uv_mutex_lock` and `uv_async_send` are `0` in all 52 `.cg` files (all
+discovered arc rows zero). The discovered-symbol map is recorded in external `logs/symbol-discovery.txt`;
+`OWN9` asserts these relations in a fresh process and `OWN10` uses the same public probe
+`OWN9-measure measure 1 direct-byte`.
+
+### P295.4 Fallback-control affirmative control
+
+`fallback-control` (closed connection, one base/head pair at N=0 and N=1; no fast export called) has Ir
+N=0→N=1: base `169,680,566`→`169,746,757`, head `169,683,786`→`169,751,643`. Symbol increments N=1−N=0 on
+both sides: `Std_Mutex_new` +1 (`55`→`56`), `lean_io_basemutex_new` +1 (`57`→`58`), `lean_io_condvar_new` +1
+(`7`→`8`), `pthread_mutex_lock` +35 (`225`→`260`), `np_ctx_raw_register_t` +1 (`0`→`1`), `np_uv_ctx_write_t`
++1 (`0`→`1`), `OwnerStop_register___boxed` +1 (`0`→`1`), `OwnerStop_commitOwner___boxed` +1 (`0`→`1`);
+`np_ctx_owner_try_write`, `np_ctx_owner_try_writev`, `uv_try_write` and `Task_Join_new___redArg` are `0` before
+and after (increment 0). This affirmative control shows the detector symbols are observable on the non-fast
+path in the same executable.
+
+### P295.5 Wall-time campaign (inconclusive)
+
+Wall samples used 5 alternating base/head pairs per mode at N=0 and N=1000 (pairs 1/3/5 base→head, pairs 2/4
+head→base) around `timeout 120 /tmp/p295-measure-20261221T150700Z/<side>-OWN9-measure measure <n> <mode>` with
+`date +%s%N` before/after the native binary; all exited 0 with expected records. Exact raw nanosecond samples
+(min/max/mean):
+
+| mode | n | side | raw samples ns | min | max | mean |
+|---|---:|---|---|---:|---:|---:|
+| direct-byte | 0 | base | 153547878,157499500,167611589,169186588,171136299 | 153547878 | 171136299 | 163796370.8 |
+| direct-byte | 0 | head | 153791502,155199772,158621205,163632485,163641532 | 153791502 | 163641532 | 158977299.2 |
+| direct-byte | 1000 | base | 161222638,170572947,171743927,172704245,183759640 | 161222638 | 183759640 | 172000679.4 |
+| direct-byte | 1000 | head | 150502211,159140535,160978594,161966674,171171176 | 150502211 | 171171176 | 160751838.0 |
+| direct-vector | 0 | base | 157357721,162591684,172189465,173837292,176051848 | 157357721 | 176051848 | 168405602.0 |
+| direct-vector | 0 | head | 155094613,155750081,156091370,163593442,167233281 | 155094613 | 167233281 | 159552557.4 |
+| direct-vector | 1000 | base | 154982761,163358195,164264139,169030622,184522754 | 154982761 | 184522754 | 167231694.2 |
+| direct-vector | 1000 | head | 153441897,155238387,156425597,163282560,173554184 | 153441897 | 173554184 | 160388525.0 |
+| pinned-byte | 0 | base | 151288398,159122642,160198060,168221152,172178566 | 151288398 | 172178566 | 162201763.6 |
+| pinned-byte | 0 | head | 157679445,164533984,164894099,167969193,169879980 | 157679445 | 169879980 | 164991340.2 |
+| pinned-byte | 1000 | base | 162656880,165828919,179688553,179692361,181257139 | 162656880 | 181257139 | 173824770.4 |
+| pinned-byte | 1000 | head | 154070355,155777405,167326109,167402795,174330753 | 154070355 | 174330753 | 163781483.4 |
+| pinned-vector | 0 | base | 160626476,160750963,161167947,161223312,173954478 | 160626476 | 173954478 | 163544635.2 |
+| pinned-vector | 0 | head | 154732337,154864788,159549987,162253734,169249441 | 154732337 | 169249441 | 160130057.4 |
+| pinned-vector | 1000 | base | 145325179,164490413,170874836,183775374,188456697 | 145325179 | 188456697 | 170584499.8 |
+| pinned-vector | 1000 | head | 161903438,162242123,167324036,169583388,170824621 | 161903438 | 170824621 | 166375521.2 |
+
+Derived same-side `mean(N=1000) − mean(N=0)` differences (per-send = difference / 1000):
+
+| mode | side | mean(N=0) ns | mean(N=1000) ns | difference ns | per-send ns |
+|---|---|---:|---:|---:|---:|
+| direct-byte | base | 163,796,370.8 | 172,000,679.4 | +8,204,309 | +8,204.3 |
+| direct-byte | head | 158,977,299.2 | 160,751,838.0 | +1,774,539 | +1,774.5 |
+| direct-vector | base | 168,405,602.0 | 167,231,694.2 | −1,173,908 | −1,173.9 |
+| direct-vector | head | 159,552,557.4 | 160,388,525.0 | +835,968 | +836.0 |
+| pinned-byte | base | 162,201,763.6 | 173,824,770.4 | +11,623,007 | +11,623.0 |
+| pinned-byte | head | 164,991,340.2 | 163,781,483.4 | −1,209,857 | −1,209.9 |
+| pinned-vector | base | 163,544,635.2 | 170,584,499.8 | +7,039,865 | +7,039.9 |
+| pinned-vector | head | 160,130,057.4 | 166,375,521.2 | +6,245,464 | +6,245.5 |
+
+The `fallback-control` wall samples (one per side/N) were base N=0 `161,302,424`, head N=0 `153,250,697`, base
+N=1 `172,879,443`, head N=1 `171,638,110` ns.
+
+Wall time is dominated by process startup and loopback setup (about 150–180 ms; spreads across the five
+samples are about 9–43 ms, and pair differences cross zero), so the wall differences are noisy and
+inconclusive; no threshold, ratio or cross-invocation speedup claim is made.
+
+### P295.6 Decision, limits, P292 supersession and comment-only provenance
+
+**Decision:** keep the owner-lane eager send fast path on the deterministic callgrind/lock/allocation evidence
+and the `OWN9`/`OWN10` contracts; wall time is inconclusive and no throughput ratio or threshold is asserted.
+
+**P292 supersession (historical record retained):** P292 remains historical and its tables and decisions are
+not rewritten. For the owner-lane eager path measured here, this P295 record supersedes P292.4's `2119db6`
+direct-send Ir/symbol baseline for the `02a6d90` eager path, and narrows P292.6's pinned-send copy statement
+for the eager full-success path: on an admitted full eager success the payload is borrowed for one synchronous
+owner-thread `uv_try_write`/`uv_try_writev` and copied by the kernel, with no shim-owned payload copy; a decline
+or partial-prefix remainder still falls back to the existing shim-owned copy path, and the WH7 queued-copy
+decision is unchanged for asynchronous queued writes. No general zero-copy promise is made.
+
+**Comment-only doc correction and measured commit:** the measured runtime commit remains
+`02a6d90b0e4389238d728316c33d6890be3d507b`. The final docs commit adds only documentation and two doc-comment
+`**Limit:**` blocks in `LeanIn/Runtime/Net.lean` (lines 3099–3103 and 3160–3164; line count 8510 on both
+revisions); `git diff 02a6d90 -- LeanIn/Runtime/Net.lean` changes only those two 5-line doc-comment hunks,
+stripping `/- ... -/` and `--` comments yields byte-identical files, and no code token, signature, type,
+identifier or control flow changes. No re-measure of changed runtime code was taken and the final docs commit
+is not claimed as a new measured runtime commit.
+
+**Limits:** shared host `guanyin` with no CPU pinning and load values recorded above; callgrind serializes
+execution and models no cache hierarchy; whole-process Ir includes about 169.7M fixed
+startup/executor/loopback scaffolding; workload is loopback `127.0.0.1` with a fixed 64-byte payload or chunks
+`[32, 0, 32]` and one synchronized peer; the eager result covers only the eager-owner-lane success path and
+the fallback residual is sampled only at N=0/N=1 in `fallback-control` (no Join positive rows there); wall
+startup dominates (about 150–180 ms) with 9–43 ms spreads; one raw `-1` variance in head direct-vector pair 2
+`pthread_mutex_lock` is recorded; no threshold, ratio or cross-invocation guarantee is asserted; no general
+weak-memory proof is taken; accepted native bytes or an eager prefix cannot be recalled, there is no
+lossless-cancelable write promise and no general zero-copy/async-borrow promise. Raw scratch path
+`/tmp/p295-measure-20261221T150700Z` and its files (`results-cg.tsv`, `results-wall.tsv`, `parsed-cg.tsv`,
+`logs/ir-slopes.tsv`, `logs/symbol-increment-summary.tsv`, `logs/symbol-increments.txt`,
+`logs/symbol-discovery.txt`, `logs/wall-samples.tsv`, `logs/wall-derived.txt`, `logs/chunk-env.log`,
+`logs/build-env.txt`, `logs/smoke-env.txt`, `logs/cgtest-env.txt`) are external and not committed.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method
