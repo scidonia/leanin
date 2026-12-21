@@ -47,7 +47,8 @@
 #
 # MA17 is a pure-text documentation and awaitability-surface detector over the owned reader pages. It runs no
 # Lean build, caller, loopback peer, network or clock; it checks the same-run affirmative control anchors before
-# the required machine-awaitable pinned send rows, notes, claims and the S2 deferral, then the retained anchors.
+# the required machine-awaitable pinned send rows, notes, claims and the implemented owner-origin commit state
+# with its retained registration and limits, then the retained anchors.
 #
 # Exit: 0 when the selected scenario's record and same-run controls hold; 1 when the scenario's own Then fails;
 # 2 on a setup error (build, compile, link, run, watchdog, connection, missing/repeated/malformed record, or a
@@ -166,36 +167,94 @@ ma17_spec_row_bit() {
   fi
 }
 
+ma17_text_bit() {
+  if grep -Fq -- "$2" <<< "$1"; then printf 1; else printf 0; fi
+}
+
+ma17_text_both_bit() {
+  if grep -Fq -- "$2" <<< "$1" && grep -Fq -- "$3" <<< "$1"; then printf 1; else printf 0; fi
+}
+
+ma17_status_bit() {
+  if "$@"; then printf 1; else printf 0; fi
+}
+
+ma17_in_note_both_bit() {
+  local first second
+  first="$(ma17_in_note_bit "$1" "$2" "$3")"
+  second="$(ma17_in_note_bit "$1" "$2" "$4")"
+  if [ "$first" = 1 ] && [ "$second" = 1 ]; then printf 1; else printf 0; fi
+}
+
+ma17_old_deferral_phrases=(
+  'The owner-origin commit fast path (S2) is deferred:'
+  '**S2 deferral:** the owner-origin commit fast path is not implemented;'
+  '**S2 deferral.**'
+  'The owner-origin commit fast path is deferred:'
+  '**Owner-origin commit fast-path deferral (S2).**'
+  'the owner-origin commit fast path (S2) is deferred'
+)
+
+ma17_old_deferral_in_text() {
+  local phrase
+  for phrase in "${ma17_old_deferral_phrases[@]}"; do
+    if grep -Fq -- "$phrase" <<< "$1"; then return 0; fi
+  done
+  return 1
+}
+
+ma17_old_deferral_in_file() {
+  local phrase
+  for phrase in "${ma17_old_deferral_phrases[@]}"; do
+    if grep -Fq -- "$phrase" "$1"; then return 0; fi
+  done
+  return 1
+}
+
+ma17_old_deferral_in_docs() {
+  local file
+  for file in "$@"; do
+    if ma17_old_deferral_in_file "$file"; then return 0; fi
+  done
+  return 1
+}
+
 ma17_keys=(
   ctlIfaceRecvAsyncRow ctlIfaceRecvWithRow ctlIfaceSendRow ctlIfaceSendAllRow
   ctlAsyncControlledHeading ctlAsyncPlainHeading ctlAsyncPinnedBody ctlSpecOpRouteRow
   ctlSpecControlledRow ctlSpecPlainRow ctlSpecChannelMatrixExclusion ctlPinnedIntro
   ctlDesign04StreamNote ctlDesign06ControlledReceive ctlDecisionsD39 ctlDecisionsLastEntry
+  ctlOwnerCommitSample ctlRetainedRegistrationSample ctlPostR228Sample ctlScopeSample
+  ctlMeasurementSample ctlOldDeferralSample oldDeferralPresent
   ifaceSendAsyncRow ifaceSendAllAsyncRow ifaceSendNoteHeading ifaceSendAsyncSig
   ifaceSendAllAsyncSig ifaceNoClock ifaceFullWrite ifaceEmptyNoop ifaceTypedIo
   ifaceTypedClosedOwnerStop ifaceExplicitCloseIo ifaceTypedCancelled ifaceNoDeadlineBusy
   ifaceOwnerLane ifaceRouteLoweringAbort ifaceOrderNoCoalesce ifaceExistingUnchanged
-  ifaceWithdrawalLimit ifaceS2Deferral ifaceS2Constraints ifaceS2Measurement ifaceContractCitation
+  ifaceWithdrawalLimit ifaceOwnerCommit ifacePerAwaitRetained ifacePostR228 ifaceScope
+  ifaceMeasurement ifaceContractCitation
   asyncSendHeading asyncSendAsyncSig asyncSendAllAsyncSig asyncRouteLowering asyncNoClock
   asyncFullWriteEmpty asyncTypedIo asyncTypedClosedOwnerStop asyncExplicitCloseIo
   asyncTypedCancelled asyncNoDeadlineBusy asyncOwnerLane asyncRouteAbort asyncOrderNoCoalesce
-  asyncExistingUnchanged asyncWithdrawalLimit asyncS2Deferral asyncS2Constraints asyncS2Measurement
+  asyncExistingUnchanged asyncWithdrawalLimit asyncOwnerCommit asyncPerAwaitRetained
+  asyncPostR228 asyncScope asyncMeasurement
   connSendSectionHeading connSendAsyncSig connSendAllAsyncSig connNoClock connFullWrite connEmptyNoop
   connTypedClosedOwnerStop connExplicitCloseIo connNoDeadlineBusy connOwnerLane connWithdrawalLimit
-  connOrderNoCoalesce connExistingUnchanged connS2Heading connS2Deferred connS2Constraints
-  connS2Measurement connLimitsBullet connLimitsOwnerStopClosed connIntroSend
+  connOrderNoCoalesce connExistingUnchanged connOwnerCommitHeading connOwnerCommit
+  connPerAwaitRetained connPostR228 connScope connMeasurement connLimitsBullet
+  connLimitsOwnerStopClosed connLimitsOwnerCommit connIntroSend
   pinningSendHeading pinningRouteLowering pinningOwnerStopClosed pinningExplicitCloseIo
-  pinningOwnerLane pinningOrderNoCoalesce pinningWithdrawal pinningS2 pinningS2Constraints
-  pinningS2Measurement
+  pinningOwnerLane pinningOrderNoCoalesce pinningWithdrawal pinningOwnerCommit
+  pinningPerAwaitRetained pinningPostR228 pinningScope pinningMeasurement
   ioTimersSendHeading ioTimersRouteLowering ioTimersEmptyNoop ioTimersOwnerLane ioTimersWithdrawal
-  ioTimersS2 ioTimersS2Constraints ioTimersS2Measurement
+  ioTimersOwnerCommit ioTimersPerAwaitRetained ioTimersPostR228 ioTimersScope ioTimersMeasurement
   specSendAsyncRow specSendAsyncRowStructure specSendAllAsyncRow specSendAllAsyncRowStructure
   specSendAsyncRowRoute specSendAsyncRowOwnerLane specSendAsyncRowExplicitCloseIo
   specSendAsyncRowLimit specSendAllAsyncRowOrder specSendAllAsyncRowLimit specSendStatusHeading
   specStatusNoNewForm specStatusLoweringUnchanged specStatusNoClock specStatusFullEmpty
   specStatusExplicitCloseIo specStatusOwnerStop specStatusCancelled specStatusOrderNoCoalesce
   specStatusOwnerLane specStatusWithdrawal specStatusRouteAbort specStatusExistingUnchanged
-  specS2Heading specS2Constraints specS2Scope specS2Measurement
+  specOwnerCommitHeading specOwnerCommit specPerAwaitRetained specPostR228 specScope
+  specMeasurement
   readmeContractRange readmeContractSend readmeDocIndexSend agentsRange agentsSend agentsMa17
   agentsDocsDetector
   retainedIfaceStreamNote retainedIfaceControlledNote retainedIfacePlainNote
@@ -224,9 +283,14 @@ ma17_value() {
   local pinningNote='**The machine-awaitable pinned sends are `PinnedConn.sendAsync` and `PinnedConn.sendAllAsync`.**'
   local ioTimersNote="$pinningNote"
   local specStatus='**Machine-awaitable pinned send status.**'
-  local specS2='**Owner-origin commit fast-path deferral (S2).**'
-  local s2Constraints='post-R228 stop-versus-commit, owner-affinity, accepted-prefix/remaining-suffix, in-flight buffer lifetime, no-resend and readiness-versus-completion conditions left to the #185/#188 scope'
-  local s2Measurement='downstream writer-bridge and h2-serve-4 paired measurement belongs to sc-http-lean #123/#232, and this repository makes no local timing claim'
+  local specOwnerCommitHeading='**Owner-origin commit fast path status.**'
+  local connOwnerCommitHeading='**Owner-origin commit fast path and limits.**'
+  local ownerCommitState='The owner-origin commit fast path is implemented: a commit from a registered owner lane takes the lane-only owner append with no readiness store, broadcast or wake, and a foreign or off-lane commit takes the foreign commit with readiness, broadcast and the installed wake of the target lane.'
+  local retainedRegistration='The per-await stop registration is retained, and no no-controls fast path is implemented or claimed.'
+  local postR228Conditions='The post-R228 stop-versus-commit arbitration, owner-affinity, accepted-prefix/remaining-suffix across short writes, in-flight buffer lifetime after a losing select arm, no-resend from a refused resume and readiness-versus-completion conditions remain preserved and contract-tested rather than newly proved.'
+  local scopeStatement='D39 supplies no socket refinement proof, and these conditions remain with the #185/#188 scope decision.'
+  local measurementClaim='A bounded paired measurement record with its stated limits is kept in'
+  local measurementLimit='no throughput ratio or threshold is claimed outside that record, and downstream writer-bridge and h2-serve-4 paired measurement remains owned by sc-http-lean #123/#232.'
   local sendAsyncSig='PinnedConn.sendAsync (pc : PinnedConn) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit'
   local sendAllAsyncSig='PinnedConn.sendAllAsync (pc : PinnedConn) (chunks : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit'
   case "$1" in
@@ -246,6 +310,13 @@ ma17_value() {
     ctlDesign06ControlledReceive) ma17_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' ;;
     ctlDecisionsD39) ma17_bit "$decisions" '### D39 —' ;;
     ctlDecisionsLastEntry) ma17_bit "$decisions" "and D40 is this register's last entry" ;;
+    ctlOwnerCommitSample) ma17_text_bit "sample implemented wording: $ownerCommitState" "$ownerCommitState" ;;
+    ctlRetainedRegistrationSample) ma17_text_bit "sample retained registration: $retainedRegistration" "$retainedRegistration" ;;
+    ctlPostR228Sample) ma17_text_bit "sample post-R228 limits: $postR228Conditions" "$postR228Conditions" ;;
+    ctlScopeSample) ma17_text_bit "sample scope limit: $scopeStatement" "$scopeStatement" ;;
+    ctlMeasurementSample) ma17_text_both_bit "sample measurement wording: $measurementClaim [docs/PERFORMANCE.md](PERFORMANCE.md); $measurementLimit" "$measurementClaim" "$measurementLimit" ;;
+    ctlOldDeferralSample) ma17_status_bit ma17_old_deferral_in_text 'sample text: **S2 deferral.** The owner-origin commit fast path is deferred:' ;;
+    oldDeferralPresent) ma17_status_bit ma17_old_deferral_in_docs "$iface" "$async" "$conn" "$pinning" "$iotimers" "$spec" ;;
     ifaceSendAsyncRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.sendAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
     ifaceSendAllAsyncRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.sendAllAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
     ifaceSendNoteHeading) ma17_bit "$iface" "$ifaceNote" ;;
@@ -264,9 +335,11 @@ ma17_value() {
     ifaceOrderNoCoalesce) ma17_in_note_bit "$iface" "$ifaceNote" 'Each call is one write submission in program order: no hidden coalescing, reordering, retry or resend; callers coalesce explicitly with `sendAllAsync`.' ;;
     ifaceExistingUnchanged) ma17_in_note_bit "$iface" "$ifaceNote" 'Existing pinned `PinnedConn.send`/`sendAll` keep their `Pinned Unit` signatures, `IO.Error` channel and behavior unchanged.' ;;
     ifaceWithdrawalLimit) ma17_in_note_bit "$iface" "$ifaceNote" '**Withdrawal limit:** an accepted native libuv write request cannot be recalled; withdrawal removes this operation' ;;
-    ifaceS2Deferral) ma17_in_note_bit "$iface" "$ifaceNote" 'The owner-origin commit fast path (S2) is deferred:' ;;
-    ifaceS2Constraints) ma17_in_note_bit "$iface" "$ifaceNote" "$s2Constraints" ;;
-    ifaceS2Measurement) ma17_in_note_bit "$iface" "$ifaceNote" "$s2Measurement" ;;
+    ifaceOwnerCommit) ma17_in_note_bit "$iface" "$ifaceNote" "$ownerCommitState" ;;
+    ifacePerAwaitRetained) ma17_in_note_bit "$iface" "$ifaceNote" "$retainedRegistration" ;;
+    ifacePostR228) ma17_in_note_bit "$iface" "$ifaceNote" "$postR228Conditions" ;;
+    ifaceScope) ma17_in_note_bit "$iface" "$ifaceNote" "$scopeStatement" ;;
+    ifaceMeasurement) ma17_in_note_both_bit "$iface" "$ifaceNote" "$measurementClaim" "$measurementLimit" ;;
     ifaceContractCitation) ma17_in_note_bit "$iface" "$ifaceNote" '(MA14–MA17)' ;;
     asyncSendHeading) ma17_bit "$async" "$asyncNote" ;;
     asyncSendAsyncSig) ma17_in_note_bit "$async" "$asyncNote" "$sendAsyncSig" ;;
@@ -284,9 +357,11 @@ ma17_value() {
     asyncOrderNoCoalesce) ma17_in_note_bit "$async" "$asyncNote" 'Each call is one write submission in program order with no hidden coalescing, reordering, retry or resend; callers coalesce explicitly with `sendAllAsync`.' ;;
     asyncExistingUnchanged) ma17_in_note_bit "$async" "$asyncNote" 'Existing pinned `PinnedConn.send`/`sendAll` keep their signatures and behavior unchanged.' ;;
     asyncWithdrawalLimit) ma17_in_note_bit "$async" "$asyncNote" '**Withdrawal limit:** a native libuv write request already accepted by a loop cannot be recalled; withdrawal removes this operation' ;;
-    asyncS2Deferral) ma17_in_note_bit "$async" "$asyncNote" '**S2 deferral:** the owner-origin commit fast path is not implemented;' ;;
-    asyncS2Constraints) ma17_in_note_bit "$async" "$asyncNote" "$s2Constraints" ;;
-    asyncS2Measurement) ma17_in_note_bit "$async" "$asyncNote" 'downstream writer-bridge and h2-serve-4 paired measurement is owned by sc-http-lean #123/#232 and this repository makes no local timing claim' ;;
+    asyncOwnerCommit) ma17_in_note_bit "$async" "$asyncNote" "$ownerCommitState" ;;
+    asyncPerAwaitRetained) ma17_in_note_bit "$async" "$asyncNote" "$retainedRegistration" ;;
+    asyncPostR228) ma17_in_note_bit "$async" "$asyncNote" "$postR228Conditions" ;;
+    asyncScope) ma17_in_note_bit "$async" "$asyncNote" "$scopeStatement" ;;
+    asyncMeasurement) ma17_in_note_both_bit "$async" "$asyncNote" "$measurementClaim" "$measurementLimit" ;;
     connSendSectionHeading) ma17_bit "$conn" '## The machine-awaitable pinned sends (PinnedConn.sendAsync, PinnedConn.sendAllAsync)' ;;
     connSendAsyncSig) ma17_bit "$conn" "$sendAsyncSig" ;;
     connSendAllAsyncSig) ma17_bit "$conn" "$sendAllAsyncSig" ;;
@@ -300,12 +375,15 @@ ma17_value() {
     connWithdrawalLimit) ma17_in_note_bit "$conn" "$connSettle" '**Limit:** withdrawing this operation' ;;
     connOrderNoCoalesce) ma17_in_note_bit "$conn" "$connSettle" 'Each call is one write submission in program order with no hidden coalescing, reordering, retry or resend; callers coalesce explicitly with `sendAllAsync`.' ;;
     connExistingUnchanged) ma17_in_note_bit "$conn" "$connSettle" 'Existing pinned `PinnedConn.send`/`sendAll` keep their `Pinned Unit` signatures, `IO.Error` channel and behavior unchanged.' ;;
-    connS2Heading) ma17_bit "$conn" '**S2 deferral.**' ;;
-    connS2Deferred) ma17_in_note_bit "$conn" '**S2 deferral.**' 'The owner-origin commit fast path is deferred:' ;;
-    connS2Constraints) ma17_in_note_bit "$conn" '**S2 deferral.**' "$s2Constraints" ;;
-    connS2Measurement) ma17_in_note_bit "$conn" '**S2 deferral.**' "$s2Measurement" ;;
+    connOwnerCommitHeading) ma17_bit "$conn" "$connOwnerCommitHeading" ;;
+    connOwnerCommit) ma17_in_note_bit "$conn" "$connOwnerCommitHeading" "$ownerCommitState" ;;
+    connPerAwaitRetained) ma17_in_note_bit "$conn" "$connOwnerCommitHeading" "$retainedRegistration" ;;
+    connPostR228) ma17_in_note_bit "$conn" "$connOwnerCommitHeading" "$postR228Conditions" ;;
+    connScope) ma17_in_note_bit "$conn" "$connOwnerCommitHeading" "$scopeStatement" ;;
+    connMeasurement) ma17_in_note_both_bit "$conn" "$connOwnerCommitHeading" "$measurementClaim" "$measurementLimit" ;;
     connLimitsBullet) ma17_in_note_bit "$conn" '- `PinnedConn.sendAsync`' 'write every byte or chunk in program order with no hidden coalescing, reordering, retry or resend' ;;
     connLimitsOwnerStopClosed) ma17_in_note_bit "$conn" '- `PinnedConn.sendAsync`' 'Their owner-stop settlement is `.error .closed`, while an explicit `PinnedConn.close` on a live owner executor reports `.error (.io detail)`' ;;
+    connLimitsOwnerCommit) ma17_in_note_bit "$conn" '- `PinnedConn.sendAsync`' "$ownerCommitState" ;;
     connIntroSend) ma17_bit "$conn" 'that a machine-awaitable send writes every byte or chunk in order and settles an empty payload as an explicit no-op' ;;
     pinningSendHeading) ma17_bit "$pinning" "$pinningNote" ;;
     pinningRouteLowering) ma17_in_note_bit "$pinning" "$pinningNote" 'lowered through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
@@ -314,17 +392,21 @@ ma17_value() {
     pinningOwnerLane) ma17_in_note_bit "$pinning" "$pinningNote" 'commits the single first-wins settlement on the connection owner lane' ;;
     pinningOrderNoCoalesce) ma17_in_note_bit "$pinning" "$pinningNote" 'one write submission in program order with no hidden coalescing, reordering, retry or resend' ;;
     pinningWithdrawal) ma17_in_note_bit "$pinning" "$pinningNote" 'Withdrawing the Lean registration makes completion inert, but an accepted native libuv write request cannot be recalled' ;;
-    pinningS2) ma17_in_note_bit "$pinning" "$pinningNote" 'The owner-origin commit fast path (S2) is deferred:' ;;
-    pinningS2Constraints) ma17_in_note_bit "$pinning" "$pinningNote" "$s2Constraints" ;;
-    pinningS2Measurement) ma17_in_note_bit "$pinning" "$pinningNote" "$s2Measurement" ;;
+    pinningOwnerCommit) ma17_in_note_bit "$pinning" "$pinningNote" "$ownerCommitState" ;;
+    pinningPerAwaitRetained) ma17_in_note_bit "$pinning" "$pinningNote" "$retainedRegistration" ;;
+    pinningPostR228) ma17_in_note_bit "$pinning" "$pinningNote" "$postR228Conditions" ;;
+    pinningScope) ma17_in_note_bit "$pinning" "$pinningNote" "$scopeStatement" ;;
+    pinningMeasurement) ma17_in_note_both_bit "$pinning" "$pinningNote" "$measurementClaim" "$measurementLimit" ;;
     ioTimersSendHeading) ma17_bit "$iotimers" "$ioTimersNote" ;;
     ioTimersRouteLowering) ma17_in_note_bit "$iotimers" "$ioTimersNote" 'lowered in a `PinnedConn`-carried compiled machine through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
     ioTimersEmptyNoop) ma17_in_note_bit "$iotimers" "$ioTimersNote" 'an empty `ByteArray` or empty chunks array settles `.ok ()` once on the calling owner-lane step as an explicit no-op after the connection owner-lane check without a socket submission' ;;
     ioTimersOwnerLane) ma17_in_note_bit "$iotimers" "$ioTimersNote" 'Settlement is single and committed on the connection owner lane through the connection owner-stop registration' ;;
     ioTimersWithdrawal) ma17_in_note_bit "$iotimers" "$ioTimersNote" '**Withdrawal limit:** a native libuv write request already accepted by a loop cannot be recalled' ;;
-    ioTimersS2) ma17_in_note_bit "$iotimers" "$ioTimersNote" 'The owner-origin commit fast path (S2) is deferred:' ;;
-    ioTimersS2Constraints) ma17_in_note_bit "$iotimers" "$ioTimersNote" "$s2Constraints" ;;
-    ioTimersS2Measurement) ma17_in_note_bit "$iotimers" "$ioTimersNote" "$s2Measurement" ;;
+    ioTimersOwnerCommit) ma17_in_note_bit "$iotimers" "$ioTimersNote" "$ownerCommitState" ;;
+    ioTimersPerAwaitRetained) ma17_in_note_bit "$iotimers" "$ioTimersNote" "$retainedRegistration" ;;
+    ioTimersPostR228) ma17_in_note_bit "$iotimers" "$ioTimersNote" "$postR228Conditions" ;;
+    ioTimersScope) ma17_in_note_bit "$iotimers" "$ioTimersNote" "$scopeStatement" ;;
+    ioTimersMeasurement) ma17_in_note_both_bit "$iotimers" "$ioTimersNote" "$measurementClaim" "$measurementLimit" ;;
     specSendAsyncRow) ma17_bit "$spec" '| Plain pinned send (`PinnedConn.sendAsync`) |' ;;
     specSendAsyncRowStructure) ma17_spec_row_bit "$spec" '| Plain pinned send (`PinnedConn.sendAsync`) |' ;;
     specSendAllAsyncRow) ma17_bit "$spec" '| Vectored pinned send (`PinnedConn.sendAllAsync`) |' ;;
@@ -348,10 +430,12 @@ ma17_value() {
     specStatusWithdrawal) ma17_in_note_bit "$spec" "$specStatus" 'Limit: an accepted native libuv write request cannot be recalled' ;;
     specStatusRouteAbort) ma17_in_note_bit "$spec" "$specStatus" 'a compiled pinned-body `route.awaitOp` closed abort (MA8, MA10, MA11) is preserved' ;;
     specStatusExistingUnchanged) ma17_in_note_bit "$spec" "$specStatus" 'Existing pinned `PinnedConn.send`/`sendAll` keep their `Pinned Unit` signatures, `IO.Error` channel and behavior unchanged.' ;;
-    specS2Heading) ma17_bit "$spec" "$specS2" ;;
-    specS2Constraints) ma17_in_note_bit "$spec" "$specS2" 'post-R228 stop-versus-commit arbitration, owner-affinity, accepted-prefix/remaining-suffix across short writes, in-flight buffer lifetime after a losing select arm, no-resend from a refused resume and readiness-versus-completion in machine effects' ;;
-    specS2Scope) ma17_in_note_bit "$spec" "$specS2" 'D39 supplies no socket refinement proof, and these conditions remain with the #185/#188 scope decision' ;;
-    specS2Measurement) ma17_in_note_bit "$spec" "$specS2" 'Downstream writer-bridge and h2-serve-4 paired measurement is owned by sc-http-lean #123/#232, while this repository provides the API, local behavior contracts and regression evidence and makes no local timing claim.' ;;
+    specOwnerCommitHeading) ma17_bit "$spec" "$specOwnerCommitHeading" ;;
+    specOwnerCommit) ma17_in_note_bit "$spec" "$specOwnerCommitHeading" "$ownerCommitState" ;;
+    specPerAwaitRetained) ma17_in_note_bit "$spec" "$specOwnerCommitHeading" "$retainedRegistration" ;;
+    specPostR228) ma17_in_note_bit "$spec" "$specOwnerCommitHeading" "$postR228Conditions" ;;
+    specScope) ma17_in_note_bit "$spec" "$specOwnerCommitHeading" "$scopeStatement" ;;
+    specMeasurement) ma17_in_note_both_bit "$spec" "$specOwnerCommitHeading" "$measurementClaim" "$measurementLimit" ;;
     readmeContractRange) ma17_bit "$readme" '(MA1–MA17)' ;;
     readmeContractSend) ma17_bit "$readme" 'machine-awaitable pinned sends' ;;
     readmeDocIndexSend) ma17_bit "$readme" 'the controlled and plain machine-awaitable receives and the machine-awaitable pinned sends' ;;
@@ -447,8 +531,14 @@ run_ma17() {
   ma17_assert ctlDesign06ControlledReceive 1 "docs/design/06-io-and-timers.md does not contain the existing controlled pinned receive note"
   ma17_assert ctlDecisionsD39 1 "docs/decisions.md does not contain the retained D39 heading"
   ma17_assert ctlDecisionsLastEntry 1 "docs/decisions.md does not retain the D40 last-entry sentence"
+  ma17_assert ctlOwnerCommitSample 1 "the owner-origin commit literal detector did not find its present sample"
+  ma17_assert ctlRetainedRegistrationSample 1 "the retained-registration literal detector did not find its present sample"
+  ma17_assert ctlPostR228Sample 1 "the post-R228 literal detector did not find its present sample"
+  ma17_assert ctlScopeSample 1 "the scope literal detector did not find its present sample"
+  ma17_assert ctlMeasurementSample 1 "the measurement literal detector did not find its present sample"
+  ma17_assert ctlOldDeferralSample 1 "the old-deferral detector did not find its present sample"
 
-  # Pass 2: required new rows, notes, claims and the S2 deferral.
+  # Pass 2: required new rows, notes, claims and the implemented owner-origin commit state.
   ma17_assert ifaceSendAsyncRow 1 "docs/interface.md is missing the exact PinnedConn.sendAsync machine-op row"
   ma17_assert ifaceSendAllAsyncRow 1 "docs/interface.md is missing the exact PinnedConn.sendAllAsync machine-op row"
   ma17_assert ifaceSendNoteHeading 1 "docs/interface.md is missing the machine-awaitable pinned sends note heading"
@@ -467,9 +557,11 @@ run_ma17() {
   ma17_assert ifaceOrderNoCoalesce 1 "docs/interface.md note does not record program order and no hidden coalescing or retry"
   ma17_assert ifaceExistingUnchanged 1 "docs/interface.md note does not record unchanged existing send/sendAll"
   ma17_assert ifaceWithdrawalLimit 1 "docs/interface.md note does not record the withdrawal and native-write limit"
-  ma17_assert ifaceS2Deferral 1 "docs/interface.md note does not record the S2 fast-path deferral"
-  ma17_assert ifaceS2Constraints 1 "docs/interface.md note does not record the post-R228 constraints and #185/#188 scope"
-  ma17_assert ifaceS2Measurement 1 "docs/interface.md note does not record downstream measurement ownership and no local timing claim"
+  ma17_assert ifaceOwnerCommit 1 "docs/interface.md note does not record the implemented owner-origin commit state"
+  ma17_assert ifacePerAwaitRetained 1 "docs/interface.md note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert ifacePostR228 1 "docs/interface.md note does not record the preserved post-R228 conditions"
+  ma17_assert ifaceScope 1 "docs/interface.md note does not record the D39 socket-refinement limit and #185/#188 scope"
+  ma17_assert ifaceMeasurement 1 "docs/interface.md note does not record the bounded measurement record, its limits and downstream ownership"
   ma17_assert ifaceContractCitation 1 "docs/interface.md note does not cite MA14–MA17"
   ma17_assert asyncSendHeading 1 "docs/async-guide.md is missing the Pinned send through the op route. note"
   ma17_assert asyncSendAsyncSig 1 "docs/async-guide.md note does not record the sendAsync signature"
@@ -487,9 +579,11 @@ run_ma17() {
   ma17_assert asyncOrderNoCoalesce 1 "docs/async-guide.md note does not record order and no hidden coalescing or retry"
   ma17_assert asyncExistingUnchanged 1 "docs/async-guide.md note does not record unchanged existing send/sendAll"
   ma17_assert asyncWithdrawalLimit 1 "docs/async-guide.md note does not record the withdrawal and native-write limit"
-  ma17_assert asyncS2Deferral 1 "docs/async-guide.md note does not record the S2 deferral"
-  ma17_assert asyncS2Constraints 1 "docs/async-guide.md note does not record the post-R228 constraints and #185/#188 scope"
-  ma17_assert asyncS2Measurement 1 "docs/async-guide.md note does not record downstream measurement ownership and no local timing claim"
+  ma17_assert asyncOwnerCommit 1 "docs/async-guide.md note does not record the implemented owner-origin commit state"
+  ma17_assert asyncPerAwaitRetained 1 "docs/async-guide.md note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert asyncPostR228 1 "docs/async-guide.md note does not record the preserved post-R228 conditions"
+  ma17_assert asyncScope 1 "docs/async-guide.md note does not record the D39 socket-refinement limit and #185/#188 scope"
+  ma17_assert asyncMeasurement 1 "docs/async-guide.md note does not record the bounded measurement record, its limits and downstream ownership"
   ma17_assert connSendSectionHeading 1 "docs/pinned-conn.md is missing the machine-awaitable pinned sends section"
   ma17_assert connSendAsyncSig 1 "docs/pinned-conn.md section does not record the sendAsync signature"
   ma17_assert connSendAllAsyncSig 1 "docs/pinned-conn.md section does not record the sendAllAsync signature"
@@ -503,12 +597,15 @@ run_ma17() {
   ma17_assert connWithdrawalLimit 1 "docs/pinned-conn.md section does not record the withdrawal and native-write limit"
   ma17_assert connOrderNoCoalesce 1 "docs/pinned-conn.md section does not record order and no hidden coalescing or retry"
   ma17_assert connExistingUnchanged 1 "docs/pinned-conn.md section does not record unchanged existing send/sendAll"
-  ma17_assert connS2Heading 1 "docs/pinned-conn.md is missing the S2 deferral note"
-  ma17_assert connS2Deferred 1 "docs/pinned-conn.md does not record the S2 deferral"
-  ma17_assert connS2Constraints 1 "docs/pinned-conn.md does not record the post-R228 constraints and #185/#188 scope"
-  ma17_assert connS2Measurement 1 "docs/pinned-conn.md does not record downstream measurement ownership and no local timing claim"
+  ma17_assert connOwnerCommitHeading 1 "docs/pinned-conn.md is missing the owner-origin commit fast-path note"
+  ma17_assert connOwnerCommit 1 "docs/pinned-conn.md note does not record the implemented owner-origin commit state"
+  ma17_assert connPerAwaitRetained 1 "docs/pinned-conn.md note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert connPostR228 1 "docs/pinned-conn.md note does not record the preserved post-R228 conditions"
+  ma17_assert connScope 1 "docs/pinned-conn.md note does not record the D39 socket-refinement limit and #185/#188 scope"
+  ma17_assert connMeasurement 1 "docs/pinned-conn.md note does not record the bounded measurement record, its limits and downstream ownership"
   ma17_assert connLimitsBullet 1 "docs/pinned-conn.md limits does not record the pinned send no-coalescing/order contract"
   ma17_assert connLimitsOwnerStopClosed 1 "docs/pinned-conn.md limits does not record owner-stop .closed versus explicit close .io"
+  ma17_assert connLimitsOwnerCommit 1 "docs/pinned-conn.md limits bullet does not record the implemented owner-origin commit state"
   ma17_assert connIntroSend 1 "docs/pinned-conn.md intro does not record the machine-awaitable pinned send contract"
   ma17_assert pinningSendHeading 1 "docs/design/04-pinning.md is missing the machine-awaitable pinned sends note"
   ma17_assert pinningRouteLowering 1 "docs/design/04-pinning.md note does not record route.awaitOp lowering"
@@ -517,17 +614,21 @@ run_ma17() {
   ma17_assert pinningOwnerLane 1 "docs/design/04-pinning.md note does not record owner-lane settlement"
   ma17_assert pinningOrderNoCoalesce 1 "docs/design/04-pinning.md note does not record order and no coalescing or retry"
   ma17_assert pinningWithdrawal 1 "docs/design/04-pinning.md note does not record the native-write withdrawal limit"
-  ma17_assert pinningS2 1 "docs/design/04-pinning.md note does not record the S2 deferral"
-  ma17_assert pinningS2Constraints 1 "docs/design/04-pinning.md note does not record the post-R228 constraints and #185/#188 scope"
-  ma17_assert pinningS2Measurement 1 "docs/design/04-pinning.md note does not record downstream measurement ownership and no local timing claim"
+  ma17_assert pinningOwnerCommit 1 "docs/design/04-pinning.md note does not record the implemented owner-origin commit state"
+  ma17_assert pinningPerAwaitRetained 1 "docs/design/04-pinning.md note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert pinningPostR228 1 "docs/design/04-pinning.md note does not record the preserved post-R228 conditions"
+  ma17_assert pinningScope 1 "docs/design/04-pinning.md note does not record the D39 socket-refinement limit and #185/#188 scope"
+  ma17_assert pinningMeasurement 1 "docs/design/04-pinning.md note does not record the bounded measurement record, its limits and downstream ownership"
   ma17_assert ioTimersSendHeading 1 "docs/design/06-io-and-timers.md is missing the machine-awaitable pinned sends note"
   ma17_assert ioTimersRouteLowering 1 "docs/design/06-io-and-timers.md note does not record route.awaitOp lowering"
   ma17_assert ioTimersEmptyNoop 1 "docs/design/06-io-and-timers.md note does not record the empty payload explicit no-op"
   ma17_assert ioTimersOwnerLane 1 "docs/design/06-io-and-timers.md note does not record owner-lane settlement"
   ma17_assert ioTimersWithdrawal 1 "docs/design/06-io-and-timers.md note does not record the withdrawal and native-write limit"
-  ma17_assert ioTimersS2 1 "docs/design/06-io-and-timers.md note does not record the S2 deferral"
-  ma17_assert ioTimersS2Constraints 1 "docs/design/06-io-and-timers.md note does not record the post-R228 constraints and #185/#188 scope"
-  ma17_assert ioTimersS2Measurement 1 "docs/design/06-io-and-timers.md note does not record downstream measurement ownership and no local timing claim"
+  ma17_assert ioTimersOwnerCommit 1 "docs/design/06-io-and-timers.md note does not record the implemented owner-origin commit state"
+  ma17_assert ioTimersPerAwaitRetained 1 "docs/design/06-io-and-timers.md note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert ioTimersPostR228 1 "docs/design/06-io-and-timers.md note does not record the preserved post-R228 conditions"
+  ma17_assert ioTimersScope 1 "docs/design/06-io-and-timers.md note does not record the D39 socket-refinement limit and #185/#188 scope"
+  ma17_assert ioTimersMeasurement 1 "docs/design/06-io-and-timers.md note does not record the bounded measurement record, its limits and downstream ownership"
   ma17_assert specSendAsyncRow 1 "docs/design/12-machine-spec.md is missing the Plain pinned send (PinnedConn.sendAsync) row"
   ma17_assert specSendAsyncRowStructure 1 "docs/design/12-machine-spec.md sendAsync row is not a structured six-column table row"
   ma17_assert specSendAllAsyncRow 1 "docs/design/12-machine-spec.md is missing the Vectored pinned send (PinnedConn.sendAllAsync) row"
@@ -551,10 +652,13 @@ run_ma17() {
   ma17_assert specStatusWithdrawal 1 "docs/design/12-machine-spec.md status does not record the withdrawal and native-write limit"
   ma17_assert specStatusRouteAbort 1 "docs/design/12-machine-spec.md status does not record the preserved compiled route closed abort"
   ma17_assert specStatusExistingUnchanged 1 "docs/design/12-machine-spec.md status does not record unchanged existing send/sendAll"
-  ma17_assert specS2Heading 1 "docs/design/12-machine-spec.md is missing the S2 deferral note"
-  ma17_assert specS2Constraints 1 "docs/design/12-machine-spec.md S2 note does not record the post-R228 constraints"
-  ma17_assert specS2Scope 1 "docs/design/12-machine-spec.md S2 note does not record the #185/#188 scope and D39 limit"
-  ma17_assert specS2Measurement 1 "docs/design/12-machine-spec.md S2 note does not record downstream measurement ownership and no local timing claim"
+  ma17_assert specOwnerCommitHeading 1 "docs/design/12-machine-spec.md is missing the owner-origin commit fast-path status note"
+  ma17_assert specOwnerCommit 1 "docs/design/12-machine-spec.md status note does not record the implemented owner-origin commit state"
+  ma17_assert specPerAwaitRetained 1 "docs/design/12-machine-spec.md status note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert specPostR228 1 "docs/design/12-machine-spec.md status note does not record the preserved post-R228 conditions"
+  ma17_assert specScope 1 "docs/design/12-machine-spec.md status note does not record the #185/#188 scope and D39 limit"
+  ma17_assert specMeasurement 1 "docs/design/12-machine-spec.md status note does not record the bounded measurement record, its limits and downstream ownership"
+  ma17_assert oldDeferralPresent 0 "an old owner-origin commit deferral statement remains in a reader page"
   ma17_assert readmeContractRange 1 "README.md contract command does not name MA1–MA17"
   ma17_assert readmeContractSend 1 "README.md contract command does not name machine-awaitable pinned sends"
   ma17_assert readmeDocIndexSend 1 "README.md pinned-conn index row does not name machine-awaitable pinned sends"

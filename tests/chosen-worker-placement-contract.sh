@@ -245,12 +245,12 @@ run_cw7() {
       if (name ~ /^LeanIn\./) print name "\t" cls
     }' "$tmp/iface.table" >"$tmp/iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/iface.rows.tsv" | tr -d ' ')"
-  [ "$region_rows" -eq 602 ] ||
-    cw7_append "awaitability table region row count is $region_rows, expected 602 (sha256=$region_sha)"
+  [ "$region_rows" -eq 627 ] ||
+    cw7_append "awaitability table region row count is $region_rows, expected 627 (sha256=$region_sha)"
   [ "$headings" -eq 10 ] ||
     cw7_append "awaitability table class heading count is $headings, expected 10"
-  [ "$leanin_rows" -eq 582 ] ||
-    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 582"
+  [ "$leanin_rows" -eq 607 ] ||
+    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 607"
 
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -318,11 +318,16 @@ run_cw7() {
   cw7_para_has_all "$design" "design limits narrative" \
     '(serveRehomed|spawnOn)' '(limit|limits)'
 
-  # docs/PERFORMANCE.md: 20 numbered headings and one unnumbered L293 section with commit and limits.
-  local perf="docs/PERFORMANCE.md" numbered
+  # docs/PERFORMANCE.md: 21 numbered headings 1..21, unique A255, one unnumbered L293 section with commit and limits.
+  local perf="docs/PERFORMANCE.md" numbered perf_numbers want_numbers a255_count
   numbered="$(grep -c '^## [0-9][0-9]*\. ' "$perf" || true)"
-  [ "$numbered" -eq 20 ] ||
-    cw7_append "PERFORMANCE numbered section headings are $numbered, expected 20"
+  perf_numbers="$(grep -E '^## [0-9]+\. ' "$perf" | sed -E 's/^## ([0-9]+)\..*/\1/' | tr '\n' ' ' | sed 's/ $//')"
+  want_numbers="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21"
+  [ "$numbered" -eq 21 ] && [ "$perf_numbers" = "$want_numbers" ] ||
+    cw7_append "PERFORMANCE numbered section headings are [$perf_numbers] (count $numbered), expected 1..21 in order"
+  a255_count="$(grep -c '^## A255:' "$perf" || true)"
+  [ "$a255_count" -eq 1 ] ||
+    cw7_append "PERFORMANCE ## A255: heading occurs $a255_count time(s), expected 1"
   if ! grep -q '^## .*L293' "$perf"; then
     cw7_append "PERFORMANCE lacks an unnumbered L293 section heading"
   else

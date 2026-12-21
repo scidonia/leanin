@@ -297,9 +297,9 @@ single-waiter `notifyAll` caveat, targeted per-worker wake with registry-guarded
 behavior, and `serveRehomed` multi-target round-robin by accepted ordinal with worker-0 acceptor reservation,
 inline `Conn → CompletionOf IO.Error Unit → IO Unit` body shape and async-handler limit, direct/fallback
 eligibility and MD limits, worker-0 owner-poll session reuse, and no throughput guarantee; the table region has
-10 class headings, 602 table lines and 582 parsed `LeanIn.*` rows, and its region hash is reported;
+10 class headings, 627 table lines and 607 parsed `LeanIn.*` rows, and its region hash is reported;
 `docs/design/04-pinning.md` carries the placement, wake, rehome and limit narrative; `docs/PERFORMANCE.md`
-keeps 20 numbered headings and adds one unnumbered L293 heading with a measured commit and limits;
+keeps 21 numbered headings 1..21 with a unique `## A255:` heading and one unnumbered L293 heading with a measured commit and limits;
 `README.md` stays free of `L293`, `Spawn.spawnOn`, `serveRehomed` and `chosen-worker`; `AGENTS.md` names
 `chosen-worker-placement-contract`, `bench/placement.sh` and selector `CW1`; the fixture exposes `CW1`–`CW7`
 in its usage and exits 2 on an unknown selector; no timing or throughput assertion appears in the fixture as a

@@ -35,8 +35,8 @@
 # non-asserting MEASURE text only.
 #
 # EA1 is a pure file-text record-identity scenario over tracked `docs/PERFORMANCE.md`: it checks the
-# A255 record heading/placement, §1-§20 structure (17 base numbered sections plus D254 §18, L256 §19
-# and C275 §20 before A255), metadata block and source SHA-256 relations,
+# A255 record heading/placement, §1-§21 structure (17 base numbered sections plus D254 §18, L256 §19
+# and C275 §20 before A255, then A294 §21 after A255), metadata block and source SHA-256 relations,
 # required subsections, async/awaitOp/paired tables and values, decision/residual/limits/no-threshold
 # passages, and exact MEASURE invocations/raw file names; it builds and executes nothing.
 #
@@ -2181,6 +2181,7 @@ SEC19_SUBS = [
     "### 19.7 Exact invocations and raw records",
 ]
 SEC20 = "## 20. 64-connection and multi-worker saturation profile (measured on 3bd6967)"
+SEC21 = "## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)"
 A255_SUBS = [
     "### A255.1 Provenance and method",
     "### A255.2 Callgrind: compiled defuncEcho async allocation and callgraph",
@@ -2713,6 +2714,7 @@ def structure_report(lines):
     sec18 = [i for i, line in enumerate(lines) if line == SEC18]
     sec19 = [i for i, line in enumerate(lines) if line == SEC19]
     sec20 = [i for i, line in enumerate(lines) if line == SEC20]
+    sec21 = [i for i, line in enumerate(lines) if line == SEC21]
     sec17_actual = [line for line in lines if re.match(r"^### 17\.[0-9]+ ", line)]
     sec17_expected_idx = []
     for heading in SEC17_SUBS:
@@ -2791,6 +2793,9 @@ def structure_report(lines):
     section_order_20_ok = (
         section_order_19_ok and len(sec20) == 1 and sec19[0] < sec20[0]
     )
+    section_order_21_ok = (
+        section_order_20_ok and len(sec21) == 1 and sec20[0] < sec21[0]
+    )
     numbered_order_ok = bool(numbered) and numbers == list(range(1, len(numbers) + 1))
     return {
         "numbered_count": len(numbered),
@@ -2802,6 +2807,7 @@ def structure_report(lines):
         "sec18_idx": sec18[0] if sec18 else None,
         "sec19_idx": sec19[0] if sec19 else None,
         "sec20_idx": sec20[0] if sec20 else None,
+        "sec21_idx": sec21[0] if sec21 else None,
         "sec15_present": bool(sec15),
         "sec16_present": bool(sec16),
         "sec17_present": bool(sec17),
@@ -2811,10 +2817,13 @@ def structure_report(lines):
         "sec19_count": len(sec19),
         "sec20_present": bool(sec20),
         "sec20_count": len(sec20),
+        "sec21_present": bool(sec21),
+        "sec21_count": len(sec21),
         "section_order_ok": section_order_ok,
         "section_order_18_ok": section_order_18_ok,
         "section_order_19_ok": section_order_19_ok,
         "section_order_20_ok": section_order_20_ok,
+        "section_order_21_ok": section_order_21_ok,
         "sec17_actual": sec17_actual,
         "sec17_expected_idx": sec17_expected_idx,
         "sec17_subsection_count": len(sec17_actual),
@@ -2897,6 +2906,7 @@ def observe(lines, doc_path):
         and report["sec18_count"] == 0
         and report["sec19_count"] == 0
         and report["sec20_count"] == 0
+        and report["sec21_count"] == 0
     )
     print(f"ea1|observe|doc={doc_path}")
     print(
@@ -2925,6 +2935,7 @@ def observe(lines, doc_path):
         f"|section19HeadingCount={report['sec19_count']}"
         f"|section19SubsectionCount={report['sec19_subsection_count']}"
         f"|section20HeadingCount={report['sec20_count']}"
+        f"|section21HeadingCount={report['sec21_count']}"
     )
     if not validity_ok:
         return setup_error(
@@ -2934,7 +2945,7 @@ def observe(lines, doc_path):
             f"sec17={report['sec17_present']}/order={report['section_order_ok']}/"
             f"sec17Subs={report['sec17_subsection_count']}/{report['sec17_subsections_ok']}"
             f"/sec18H={report['sec18_count']}/sec19H={report['sec19_count']}"
-            f"/sec20H={report['sec20_count']}"
+            f"/sec20H={report['sec20_count']}/sec21H={report['sec21_count']}"
         )
     return 0
 
@@ -2961,9 +2972,9 @@ def record_detector(doc_path, repo_root):
         failures.append((message, detail))
 
     report = structure_report(lines)
-    if report["numbered_count"] != 20 or not report["numbered_order_ok"]:
+    if report["numbered_count"] != 21 or not report["numbered_order_ok"]:
         fail(
-            "A255.0 top-level numbered headings must be exactly 20 in numeric order 1..20 on the merged tree (including D254 §18, L256 §19 and C275 §20 before A255)",
+            "A255.0 top-level numbered headings must be exactly 21 in numeric order 1..21 on the merged tree (including D254 §18, L256 §19 and C275 §20 before A255, then A294 §21 after A255)",
             f"count={report['numbered_count']} order_ok={report['numbered_order_ok']}",
         )
     if not (
@@ -3036,24 +3047,29 @@ def record_detector(doc_path, repo_root):
             "A255.0 exact C275 §20 top-level heading must appear exactly once",
             f"count={report['sec20_count']} expected=[{SEC20}]",
         )
-    if not report["section_order_20_ok"]:
+    if report["sec21_count"] != 1:
         fail(
-            "A255.0 exact §15/§16/§17/§18/§19/§20 headings must be present in that order",
-            f"line15={report['sec15_idx']} line16={report['sec16_idx']} line17={report['sec17_idx']} line18={report['sec18_idx']} line19={report['sec19_idx']} line20={report['sec20_idx']} sec20_count={report['sec20_count']}",
+            "A255.0 exact A294 §21 top-level heading must appear exactly once",
+            f"count={report['sec21_count']} expected=[{SEC21}]",
+        )
+    if not report["section_order_21_ok"]:
+        fail(
+            "A255.0 exact §15/§16/§17/§18/§19/§20/§21 headings must be present in that order",
+            f"line15={report['sec15_idx']} line16={report['sec16_idx']} line17={report['sec17_idx']} line18={report['sec18_idx']} line19={report['sec19_idx']} line20={report['sec20_idx']} line21={report['sec21_idx']} sec21_count={report['sec21_count']}",
         )
     for idx, num, line in report["numbered_positions"]:
-        if report["sec20_idx"] is not None and idx > report["sec20_idx"]:
+        if report["sec21_idx"] is not None and idx > report["sec21_idx"]:
             fail(
-                "A255.0 no numbered top-level heading may appear after §20",
+                "A255.0 no numbered top-level heading may appear after §21",
                 f"line={idx + 1} heading={line}",
             )
     if (
         not report["numbered_positions"]
-        or report["numbered_positions"][-1][1] != 20
-        or report["numbered_positions"][-1][2] != SEC20
+        or report["numbered_positions"][-1][1] != 21
+        or report["numbered_positions"][-1][2] != SEC21
     ):
         fail(
-            "A255.0 §20 must be the last numbered top-level heading 20",
+            "A255.0 §21 must be the last numbered top-level heading 21",
             f"last_numbered={report['numbered_positions'][-1] if report['numbered_positions'] else None}",
         )
 
@@ -3068,10 +3084,16 @@ def record_detector(doc_path, repo_root):
     a255_idx = a255_indices[0]
     top_headings = [(i, line) for i, line in enumerate(lines) if line.startswith("## ")]
     last_top = top_headings[-1] if top_headings else (None, None)
-    if last_top[0] != a255_idx:
+    sec21_idx = report["sec21_idx"]
+    if sec21_idx is None or sec21_idx <= a255_idx:
         fail(
-            "A255.0 the exact A255 heading must be the last top-level `## ` heading",
-            f"a255_line={a255_idx + 1} last_top_line={last_top[0] + 1 if last_top[0] is not None else 'none'} last_top={last_top[1]}",
+            "A255.0 the exact A294 §21 heading must appear after the A255 heading",
+            f"a255_line={a255_idx + 1} sec21_line={sec21_idx + 1 if sec21_idx is not None else 'none'}",
+        )
+    if last_top[0] != sec21_idx or last_top[1] != SEC21:
+        fail(
+            "A255.0 the exact A294 §21 heading must be the last top-level `## ` heading",
+            f"a255_line={a255_idx + 1} sec21_line={sec21_idx + 1 if sec21_idx is not None else 'none'} last_top_line={last_top[0] + 1 if last_top[0] is not None else 'none'} last_top={last_top[1]}",
         )
     if (
         report["sec17_idx"] is None
@@ -4121,7 +4143,7 @@ def record_detector(doc_path, repo_root):
         return report_failures(failures)
 
     print(
-        "echo-allocation-contract: EA1 ok: numberedSections=20/20 heading=A255 metadata=12/12 "
+        "echo-allocation-contract: EA1 ok: numberedSections=21/21 heading=A255 metadata=12/12 "
         "subsections=6/6 asyncRows=12/12 asyncSymbolTables=3/3 "
         "awaitMetrics=6/6 awaitSymbols=10/10 perAwait=12/12 "
         "pairedCycles=6/6 pairedLoads=6/6 residualRows=12/12 "

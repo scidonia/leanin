@@ -523,13 +523,18 @@ rr8_row_class() {
   fi
 }
 
-rr8_a255_last_detector() {
-  local last
-  last="$(grep '^## ' "$1" | tail -n 1)"
-  case "$last" in
-    '## A255:'*) return 0 ;;
-    *) return 1 ;;
-  esac
+rr8_combined_perf_detector() {
+  local file="$1" a255 sec21 last a255_line sec21_line
+  local sec21_heading='## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)'
+  a255="$(grep -c '^## A255:' "$file" || true)"
+  sec21="$(grep -Fxc -- "$sec21_heading" "$file" || true)"
+  [ "$a255" -eq 1 ] && [ "$sec21" -eq 1 ] || return 1
+  a255_line="$(grep -n '^## A255:' "$file" | head -n1 | cut -d: -f1)"
+  sec21_line="$(grep -Fn -- "$sec21_heading" "$file" | head -n1 | cut -d: -f1)"
+  [ -n "$a255_line" ] && [ -n "$sec21_line" ] && [ "$a255_line" -lt "$sec21_line" ] || return 1
+  last="$(grep '^## ' "$file" | tail -n 1)"
+  [ "$last" = "$sec21_heading" ] || return 1
+  return 0
 }
 
 run_rr8() {
@@ -553,17 +558,23 @@ run_rr8() {
   rr8_control_has docs/PERFORMANCE.md "existing heading '## 20.'" '^## 20\. '
   rr8_control_has docs/PERFORMANCE.md "existing heading '## P280:'" '^## P280:'
   rr8_control_has docs/PERFORMANCE.md "existing heading '## A255:'" '^## A255:'
+  rr8_control_has docs/PERFORMANCE.md "existing heading '## 21.'" '^## 21\. '
 
-  # A255-last detector control: a fixture-owned document with A255 as its last top-level heading is matched,
-  # and one with a later top-level heading is rejected.
-  printf '## 20. control\n\nbody\n\n## A255: control heading\n' >"$tmp/rr8.a255.control"
+  # Combined A255/§21 detector control: a fixture-owned document with A255 once before the exact §21
+  # heading and §21 as the last top-level heading is matched, and later-heading/order near-misses are rejected.
+  printf '## 20. control\n\nbody\n\n## P280: control\n\nbody\n\n## L293: control measured on feeder\n\nlimits\n\n## A255: control heading\n\n## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)\n\nbody\n' >"$tmp/rr8.combined.control"
   controls=$((controls + 1))
-  rr8_a255_last_detector "$tmp/rr8.a255.control" ||
-    rr8_fail "control: A255-last detector did not match a fixture-owned A255-last document"
-  printf '## A255: control heading\n\n## Later: heading\n' >"$tmp/rr8.a255.negative"
+  rr8_combined_perf_detector "$tmp/rr8.combined.control" ||
+    rr8_fail "control: combined A255/§21 detector did not match a fixture-owned properly placed document"
+  printf '## A255: control heading\n\n## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)\n\n## Later: heading\n' >"$tmp/rr8.combined.negative"
   controls=$((controls + 1))
-  if rr8_a255_last_detector "$tmp/rr8.a255.negative"; then
-    rr8_fail "control: A255-last detector accepted a document with a later top-level heading"
+  if rr8_combined_perf_detector "$tmp/rr8.combined.negative"; then
+    rr8_fail "control: combined A255/§21 detector accepted a document with a later top-level heading"
+  fi
+  printf '## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)\n\n## A255: control heading\n' >"$tmp/rr8.combined.order.negative"
+  controls=$((controls + 1))
+  if rr8_combined_perf_detector "$tmp/rr8.combined.order.negative"; then
+    rr8_fail "control: combined A255/§21 detector accepted A255 after §21"
   fi
 
   # Interface awaitability table region and rows.
@@ -581,14 +592,14 @@ run_rr8() {
     }' "$tmp/rr8.iface.table" >"$tmp/rr8.iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/rr8.iface.rows.tsv" | tr -d ' ')"
   checks=$((checks + 1))
-  [ "$region_rows" -eq 602 ] ||
-    rr8_fail "awaitability table region row count is $region_rows, expected 602"
+  [ "$region_rows" -eq 627 ] ||
+    rr8_fail "awaitability table region row count is $region_rows, expected 627"
   checks=$((checks + 1))
   [ "$headings" -eq 10 ] ||
     rr8_fail "awaitability table class heading count is $headings, expected 10"
   checks=$((checks + 1))
-  [ "$leanin_rows" -eq 582 ] ||
-    rr8_fail "awaitability table LeanIn data rows are $leanin_rows, expected 582"
+  [ "$leanin_rows" -eq 607 ] ||
+    rr8_fail "awaitability table LeanIn data rows are $leanin_rows, expected 607"
 
   rr8_row_class "$tmp/rr8.iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   rr8_row_class "$tmp/rr8.iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -711,25 +722,31 @@ run_rr8() {
   controls=$((controls + 1))
   [ "$mt_rows" -gt 0 ] || rr8_fail "control: refusal row detector found no rows"
 
-  # docs/PERFORMANCE.md placement: 20 numbered sections 1..20, one L293 section before A255, A255 last.
+  # docs/PERFORMANCE.md placement: 21 numbered sections 1..21, one L293 section before A255,
+  # A255 once before the exact §21 heading, and §21 last top-level.
   local perf="docs/PERFORMANCE.md" perf_numbers perf_numbered perf_ok=1
   perf_numbers="$(grep -E '^## [0-9]+\. ' "$perf" | sed -E 's/^## ([0-9]+)\..*/\1/' | tr '\n' ' ' | sed 's/ $//')"
   perf_numbered="$(grep -cE '^## [0-9]+\. ' "$perf" || true)"
   local want_numbers
-  want_numbers="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20"
+  want_numbers="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21"
   checks=$((checks + 1))
-  if [ "$perf_numbered" -ne 20 ] || [ "$perf_numbers" != "$want_numbers" ]; then
+  if [ "$perf_numbered" -ne 21 ] || [ "$perf_numbers" != "$want_numbers" ]; then
     perf_ok=0
-    rr8_fail "PERFORMANCE numbered headings are [$perf_numbers] (count $perf_numbered), expected 1..20 in order"
+    rr8_fail "PERFORMANCE numbered headings are [$perf_numbers] (count $perf_numbered), expected 1..21 in order"
   fi
-  local a255_count a255_last=1
+  local sec21_heading='## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)'
+  local a255_count sec21_count a255_before_sec21=1 sec21_last=1
   a255_count="$(grep -c '^## A255:' "$perf" || true)"
   checks=$((checks + 1))
-  [ "$a255_count" -eq 1 ] || { a255_last=0; rr8_fail "PERFORMANCE ## A255: heading occurs $a255_count time(s), expected 1"; }
+  [ "$a255_count" -eq 1 ] || { a255_before_sec21=0; rr8_fail "PERFORMANCE ## A255: heading occurs $a255_count time(s), expected 1"; }
+  sec21_count="$(grep -Fxc -- "$sec21_heading" "$perf" || true)"
   checks=$((checks + 1))
-  if ! rr8_a255_last_detector "$perf"; then
-    a255_last=0
-    rr8_fail "PERFORMANCE ## A255: heading is not the last top-level ## heading"
+  [ "$sec21_count" -eq 1 ] || { sec21_last=0; rr8_fail "PERFORMANCE exact §21 heading occurs $sec21_count time(s), expected 1"; }
+  checks=$((checks + 1))
+  if ! rr8_combined_perf_detector "$perf"; then
+    a255_before_sec21=0
+    sec21_last=0
+    rr8_fail "PERFORMANCE ## A255: is not once before exact ## 21. as the last top-level ## heading"
   fi
 
   local l20 lp280 ll293 la255 l293_count l293_head
@@ -763,8 +780,8 @@ run_rr8() {
   fi
 
   # Position detector control: a fixture-owned document with the same placement is accepted.
-  printf '## 20. control\n\nbody\n\n## P280: control\n\nbody\n\n## L293: control measured on feeder\n\nlimits\n\n## A255: control\n' \
-    >"$tmp/rr8.l293.control"
+  printf '## 20. control\n\nbody\n\n## P280: control\n\nbody\n\n## L293: control measured on feeder\n\nlimits\n\n## A255: control\n\n%s\n\nbody\n' \
+    "$sec21_heading" >"$tmp/rr8.l293.control"
   local c20 cp280 cl293 ca255
   c20="$(grep -nE '^## 20\. ' "$tmp/rr8.l293.control" | head -n1 | cut -d: -f1)"
   cp280="$(grep -n '^## P280:' "$tmp/rr8.l293.control" | head -n1 | cut -d: -f1)"
@@ -773,7 +790,7 @@ run_rr8() {
   controls=$((controls + 1))
   if [ -z "$c20" ] || [ -z "$cp280" ] || [ -z "$cl293" ] || [ -z "$ca255" ] ||
     [ "$c20" -ge "$cl293" ] || [ "$cp280" -ge "$cl293" ] || [ "$cl293" -ge "$ca255" ] ||
-    ! rr8_a255_last_detector "$tmp/rr8.l293.control"; then
+    ! rr8_combined_perf_detector "$tmp/rr8.l293.control"; then
     rr8_fail "control: L293 placement detector rejected a fixture-owned properly placed document"
   fi
 
@@ -808,9 +825,9 @@ run_rr8() {
     done
     exit 1
   fi
-  printf 'rr8|status=ok|checks=%s|controls=%s|awaitabilityRows=%s|awaitabilityLeanInRows=%s|awaitabilityClasses=%s|perfNumbered=%s|a255Last=%s|l293BeforeA255=%s|refusalRows=%s|refusalSha=%s\n' \
+  printf 'rr8|status=ok|checks=%s|controls=%s|awaitabilityRows=%s|awaitabilityLeanInRows=%s|awaitabilityClasses=%s|perfNumbered=%s|a255BeforeSec21=%s|sec21Last=%s|l293BeforeA255=%s|refusalRows=%s|refusalSha=%s\n' \
     "$checks" "$controls" "$region_rows" "$leanin_rows" "$headings" "$perf_numbered" \
-    "$a255_last" "$l293_ok" "$mt_rows" "$mt_sha"
+    "$a255_before_sec21" "$sec21_last" "$l293_ok" "$mt_rows" "$mt_sha"
 }
 
 if [ "$scenario" = "RR8" ]; then

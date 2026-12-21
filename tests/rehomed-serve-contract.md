@@ -87,7 +87,7 @@ rr7|phase=completion-fail|serve=<ok|failed|wrong:text>|cause=<text|none>|bodyBod
 rr7|phase=done-then-throw|serve=<ok|failed|wrong:text>|cause=<text|none>|bodyBodies=<n>|doneCount=<n>|failCount=<n>|peer=<eof|...>|anyFinished=<0|1>
 rr7|phase=followup-clean|serve=<ok|failed:text|refused:reason>|bodyBodies=<n>|bodyTid=<tid|none>|targetOwnerTid=<tid>|requestHex=<hex|none>|responseHex=<hex|none>|peer=<eof|...>
 rr7|phase=double-completion|serve=<ok|failed:text|refused:reason>|bodyBodies=<n>|doneCount=<n>|failCount=<n>|peer=<eof|...>
-rr8|status=ok|checks=<n>|controls=<n>|awaitabilityRows=<n>|awaitabilityLeanInRows=<n>|awaitabilityClasses=<n>|perfNumbered=<n>|a255Last=<0|1>|l293BeforeA255=<0|1>|refusalRows=<n>|refusalSha=<hex>
+rr8|status=ok|checks=<n>|controls=<n>|awaitabilityRows=<n>|awaitabilityLeanInRows=<n>|awaitabilityClasses=<n>|perfNumbered=<n>|a255BeforeSec21=<0|1>|sec21Last=<0|1>|l293BeforeA255=<0|1>|refusalRows=<n>|refusalSha=<hex>
 rr9|phase=multi|serve=<ok|failed:text|refused:reason>|accepted=<n>|bodyBodies=<n>|w1Tid=<tid>|w2Tid=<tid>|acceptorOwnerTid=<tid>|tag0Tid=<tid|none>|tag0Accepted=<tid|none>|tag0ReqHex=<hex|none>|tag0RespHex=<hex|none>|tag1Tid=<tid|none>|tag1Accepted=<tid|none>|tag1ReqHex=<hex|none>|tag1RespHex=<hex|none>|tag2Tid=<tid|none>|tag2Accepted=<tid|none>|tag2ReqHex=<hex|none>|tag2RespHex=<hex|none>|tag3Tid=<tid|none>|tag3Accepted=<tid|none>|tag3ReqHex=<hex|none>|tag3RespHex=<hex|none>
 rr9|phase=single|serve=<ok|failed:text|refused:reason>|accepted=<n>|bodyBodies=<n>|w1Tid=<tid>|w2Tid=<tid>|acceptorOwnerTid=<tid>|tag0Tid=<tid|none>|tag0Accepted=<tid|none>|tag0ReqHex=<hex|none>|tag0RespHex=<hex|none>|tag1Tid=<tid|none>|tag1Accepted=<tid|none>|tag1ReqHex=<hex|none>|tag1RespHex=<hex|none>
 ```
@@ -429,25 +429,29 @@ its own refusal of an unknown selector, and checks the existing controls in the 
 - `AGENTS.md` names `rehomed-serve-contract`, the RR selectors and the no-clock/loopback test decision.
 - `README.md` is unchanged: no `L293`, `serveRehomed`, `RehomedServeFailure`, `Spawn.spawnOn` or
   `chosen-worker` headline.
-- `docs/PERFORMANCE.md` has exactly 20 `^## [0-9]+\. ` numbered headings in numeric order 1..20 with no
-  numbered heading after §20; the exact `## A255:` heading occurs once and is the last top-level `## ` heading;
-  one unnumbered heading matching `^## .*L293` appears after the §20/P280 content and before `## A255:`; its
+- `docs/PERFORMANCE.md` has exactly 21 `^## [0-9]+\. ` numbered headings in numeric order 1..21 with no
+  numbered heading after §21; the exact `## A255:` heading occurs once before the exact
+  `## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)`
+  heading, which occurs once and is the last top-level `## ` heading; one unnumbered heading matching
+  `^## .*L293` appears after the §20/P280 content and before `## A255:`; its
   section (extracted from the L293 heading line through the line before `## A255:`, so a measured commit or
   limits statement in the heading line itself counts) names a measured commit (hex ≥ 7 chars adjacent to
   `measured on`/`measured against` or equivalent) and limits. Existing §15–§20/P280/A255 presence and order
   are detected here; their prefix content pins remain with EA1/EVIDENCE/INJECT-EVIDENCE.
-- `docs/interface.md`'s awaitability table has exactly 10 class headings, 602 table lines and 582 parsed
+- `docs/interface.md`'s awaitability table has exactly 10 class headings, 627 table lines and 607 parsed
   `LeanIn.*` rows, with exactly one row each for `LeanIn.Runtime.Spawn.spawnOn` = `task-op`,
   `LeanIn.Runtime.serveRehomed` = `io`, `LeanIn.Runtime.Carriers.homeWakeCounts` = `io` and
   `LeanIn.Runtime.wakeCarrierLoopIfRegistered` = `plumbing`; no row exists for `Carriers.loopFor?` or the
   internal `LeanIn.Sched.Executor` helpers. The refusal table stays 82 rows with sha256
   `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`.
 - Same-run affirmative controls: the same detectors find `LeanIn.Runtime.serveSingleOwner`,
-  `### Awaitability table`, `## 9. Refusal messages`, `## 20.`, `## P280:`, `## A255:`, the existing MD limits
-  phrase, selectors `PE1`/`MD1` and the refusal hash; every absence regex is first matched against a
-  fixture-owned positive line/document before asserting absence; selector mode exposes `RR1`–`RR9` and an
-  unknown selector exits 2; no timing or throughput assertion is a pass condition.
-- Output: `rr8|status=ok|checks=<n>|controls=<n>|awaitabilityRows=<n>|awaitabilityLeanInRows=<n>|awaitabilityClasses=<n>|perfNumbered=<n>|a255Last=<0|1>|l293BeforeA255=<0|1>|refusalRows=<n>|refusalSha=<hex>`,
+  `### Awaitability table`, `## 9. Refusal messages`, `## 20.`, `## P280:`, `## A255:`, `## 21.` (exact), the
+  existing MD limits phrase, selectors `PE1`/`MD1` and the refusal hash; every absence regex is first matched
+  against a fixture-owned positive line/document before asserting absence; the combined A255/§21 detector
+  accepts a fixture-owned properly placed document and rejects later-heading and A255-after-§21 near-misses;
+  selector mode exposes `RR1`–`RR9` and an unknown selector exits 2; no timing or throughput assertion is a
+  pass condition.
+- Output: `rr8|status=ok|checks=<n>|controls=<n>|awaitabilityRows=<n>|awaitabilityLeanInRows=<n>|awaitabilityClasses=<n>|perfNumbered=<n>|a255BeforeSec21=<0|1>|sec21Last=<0|1>|l293BeforeA255=<0|1>|refusalRows=<n>|refusalSha=<hex>`,
   or exit 1 with failure lines.
 
 **Reachability at base `260dfda1988fcfa342b0ff178bab494389675663`:** `focused alternative` — no behavior
