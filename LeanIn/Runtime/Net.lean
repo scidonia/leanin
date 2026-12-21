@@ -457,11 +457,13 @@ private structure PinnedEnv where
   transition (`Executor.commitStopItem`). Refused once the close has published: the stop section has taken the
   registration and places the closed settlement itself, so the caller queues nothing. -/
   commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
-  /-- The owner-origin spelling of `commitStop`: retire the same registration and place the item on the owner's
-  lane with no readiness word, broadcast or wake. A delivery the owner's own carrier-loop callback made takes
-  this; the settlement target is the same capability/id. A deferred join delivery does not: its origin is the
-  resolver's, and the context it is dispatched under names the waiter's lane at the firing index rather than the
-  executor that fired it, so it takes `commitStop` and its central wake instead. -/
+  /-- The lane-rechecked owner-origin spelling of `commitStop`: retire the same registration and, when the
+  calling thread is the runtime's registered lane for this connection's owner, place the item with the owner's
+  lane-only push with no readiness word, broadcast or wake. Any other caller — an unregistered thread, another
+  worker, or another executor's same-numbered lane — falls back to `commitStop`'s foreign transition with
+  readiness, broadcast and installed wake. The settlement target capability/id and one-shot arbitration are the
+  same in both spellings. Each awaited operation still registers and retires its own stop hook; no no-controls
+  fast path is taken. -/
   commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
   /-- Retire one registration whose settlement will never be delivered — a sleep cancelled before its timer
   armed never parks, so its pre-registered closed item must not wait for the close. -/
@@ -1421,11 +1423,12 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
 /-- **Sleep on the caller's clock.** The timer is armed on the caller's clock and the step parks on its own
 cell, so no other carrier is occupied while it waits; a fire that wins resumes the parked step with `.ok ()`. The
 fire runs on whichever thread drives the clock's timer, not as a step of this computation, so its settlement is
-committed through the environment's owner-keyed close registration (`env.commitStop`): the commit retires the
-registration and places the sole result item on the connection owner's pinned lane, while a refusal means the
-stop section already placed the closed item. Nothing is published on the timer's thread, so the cell is written
-only by the item that won that arbitration. An accepted settlement's wake is the executor's own: the foreign
-commit releases the installed owner wake after it publishes the item, so this route adds none.
+committed through the environment's owner-keyed close registration (`env.commitStopOwner`): the commit retires
+the registration and places the sole result item on the connection owner's pinned lane, while a refusal means
+the stop section already placed the closed item. Nothing is published on the timer's thread, so the cell is
+written only by the item that won that arbitration. The calling thread's registered lane decides the wake: a
+timer fire on the registered owner lane takes the lane-only no-wake push, and any other thread falls back to
+the foreign commit with readiness, broadcast and the installed owner wake; this route adds no wake of its own.
 
 A cancelled sleep retires its timer. The step registers the timer's retirement as a cancellation observer of its
 own token before it arms, so a cancellation that wins while the deadline is still queued or wheeled takes the
@@ -1458,9 +1461,10 @@ def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
         Task.Item.ofIndexed none (fun i => do
           let _ ← Task.Join.resolveFirst? cell (ctx.routeAt i) o
           pure ())
-      -- The accepted commit's own publication runs the executor's installed carrier-loop wake; a refusal
-      -- means the stop section already owns the settlement. Neither origin wakes from here.
-      let _ ← env.commitStop stopId item
+      -- An accepted commit uses the lane-only no-wake push when its calling thread is registered on the owner
+      -- lane and the foreign path with readiness, broadcast and the installed carrier-loop wake otherwise; a
+      -- refusal means the stop section already owns the settlement. This route issues no wake of its own.
+      let _ ← env.commitStopOwner stopId item
       pure ()
     let fire : IO Unit := settle (.ok ())
     let onCancel : IO Unit := settle (.error cancelledError)
@@ -1525,13 +1529,13 @@ A same-number caller from another executor is not ownership, an absent identity 
 `worker`/`workerKnown` pair is never consulted. Only an admitted, same-owner step reaches the raw await. A pending child's result commits through
 the connection owner's close registration, so it reaches that owner's carrier exactly once and the stop's
 closed settlement competes with it in one transition rather than racing it. That commit carries a *deferred*
-join delivery, and its origin is the resolver's rather than this step's: whichever computation drains the
-cell pushes the item, and the context a deferred item is rebound to names the waiter's own lane at the firing
-index, not the executor that fired it. A foreign requester's shared inject rebinds this owner context at the
-same worker index, so the callback's context cannot establish an owner origin and the deferred delivery takes
-the foreign-safe commit — readiness, broadcast and the central wake. The lane-only spelling belongs to a
-continuation the owner's own carrier runs directly, never to a join callback. Both spellings retire the same
-registration and place the same item; the capability/id stays the settlement target.
+join delivery and uses the lane-rechecked owner-origin spelling (`env.commitStopOwner`): whichever computation
+drains the cell runs the join callback on its own thread, and the commit re-checks the calling thread's
+runtime lane registration. A callback on the registered owner lane takes the lane-only no-wake push; a
+resolver on another thread — including a foreign requester whose shared inject rebinds this owner context at
+the same worker index — is not the registered lane and falls back to the foreign commit with readiness,
+broadcast and the installed wake. The rebound context's owner fields never decide origin. Both spellings
+retire the same registration and place the same item; the capability/id stays the settlement target.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def await {α : Type} (t : PinnedTask α) : Pinned α :=
   Pinned.ofRun fun env => do
@@ -1545,8 +1549,9 @@ def await {α : Type} (t : PinnedTask α) : Pinned α :=
             | none =>
                 -- The child's cell is not resolved. Two settlements exist: the child's own result and the
                 -- closed error the close path holds. The registration and the child's commit are one
-                -- shared-cell transition (`commitStop`): the child retires the registration and queues its
-                -- result only while the close is unpublished; once the close has published, it queues nothing
+                -- shared-cell transition (`commitStopOwner`, lane-rechecked with a foreign fallback): the child
+                -- retires the registration and queues its result only while the close is unpublished; once the
+                -- close has published it queues nothing
                 -- and the stop section queues the closed settlement itself. Exactly one item reaches the
                 -- owner's carrier, and the loser queues no duplicate.
                 let resultItem (r : Except IO.Error α) : Task.Item :=
@@ -1557,14 +1562,13 @@ def await {α : Type} (t : PinnedTask α) : Pinned α :=
                 | some id =>
                     Task.Join.onReady impl.handle.cell ctx fun r _ => do
                       -- A join delivery is made by whichever resolver drains the cell, on whatever thread fires
-                      -- the rebound item: its origin is the resolver's, not this step's. The rebound context
-                      -- names the waiter's own lane at the firing index, never the executor that fired it, so a
-                      -- foreign requester's shared inject rebinds this owner context at the same worker index
-                      -- and can read as the owner lane. The deferred delivery therefore takes the foreign-safe
-                      -- commit: readiness, broadcast and the central wake. The lane-only spelling belongs to a
-                      -- continuation the owner's own carrier runs directly, which a join callback is not. The
-                      -- registration/id remains the settlement target either way.
-                      let admission ← env.commitStop id (resultItem r)
+                      -- the rebound item. The commit re-checks the calling thread's runtime lane registration:
+                      -- a callback running on the registered owner lane takes the lane-only no-wake push, while
+                      -- a resolver on any other thread — including a foreign requester's shared inject, whose
+                      -- rebound context names the waiter's lane at the firing index — falls back to the foreign
+                      -- commit with readiness, broadcast and the installed wake. The rebound context's owner
+                      -- fields never decide origin. The registration/id remains the settlement target either way.
+                      let admission ← env.commitStopOwner id (resultItem r)
                       match admission with
                       | .accepted => pure ()
                       | .refused  => pure ()
@@ -1659,10 +1663,11 @@ way the executor resolves its own lanes (modulo the carrier count). The body run
 later steps follow the route table at the worker that fires them, as every runtime step's do. When the body
 settles with `r : Except IO.Error α`, the calling step resumes exactly once on the connection owner's lane with
 `r`. That resumption follows `Pinned.awaitShared`'s owner-lane contract and uses the ordinary admitted-lane close
-registration (`onStopItem`/`commitStop`) rather than the strict post-close registration of
+registration (`onStopItem`/`commitStopOwner`) rather than the strict post-close registration of
 `Pinned.await`/`Pinned.sleep`: once the close is published, an admitted-lane registration is retained, so a close
 that wins settles the caller once with the typed closed error on the returned `Except`, and the losing completion
-enqueues nothing.
+enqueues nothing. The outcome and refusal commits re-check the calling thread's lane registration, taking the
+lane-only no-wake push on the registered owner lane and the foreign fallback elsewhere.
 
 Under the default `strict` policy a refused lane placement raises a typed `IO.Error.userError` naming
 `Pinned.placeOn` through the pinned error channel (catchable with `Pinned.handle`), the body's step is never
@@ -1702,10 +1707,12 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
           let bodyItem : Task.Item :=
             Task.Item.ofIndexed (some bodyCancel) (fun i =>
               body.step (fun r _ => do
-                -- The body's outcome publishes through the one-shot stop registration: accepted retires the
-                -- registration and queues the result on the owner's lane; refused means the close took the
-                -- registration and already queued the closed settlement.
-                let _ ← env.commitStop stopId (resultItem r)
+                -- The body's outcome publishes through the lane-rechecked owner-origin commit on the one-shot
+                -- stop registration: accepted retires the registration and queues the result on the owner's
+                -- lane (lane-only and no-wake on the registered owner lane, foreign fallback with wake
+                -- elsewhere); refused means the close took the registration and already queued the closed
+                -- settlement.
+                let _ ← env.commitStopOwner stopId (resultItem r)
                 pure ())
                 ({ ctx.rebind i with cancel := bodyCancel }))
           match ← env.pinnedPush worker bodyItem with
@@ -1719,10 +1726,11 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
                     Task.Item.ofDeferred ctx fun ctx'' => do
                       if ← claim then k (.error refusalError) ctx'' else pure ()
                   -- The commit transition is the one-shot retirement: accepted retires the registration and
-                  -- queues the refusal item; refused means the stop took the registration, so this arm
-                  -- publishes nothing and the stop's closed item settles the step. The refusal itself is thrown
-                  -- inline on this carrier, and the shared cell keeps the queued item from settling twice.
-                  match ← env.commitStop stopId refusalItem with
+                  -- queues the refusal item with the lane recheck choosing the no-wake owner push or the
+                  -- foreign fallback; refused means the stop took the registration, so this arm publishes
+                  -- nothing and the stop's closed item settles the step. The refusal itself is thrown inline on
+                  -- this carrier, and the shared cell keeps the queued item from settling twice.
+                  match ← env.commitStopOwner stopId refusalItem with
                   | .accepted =>
                       if ← claim then k (.error refusalError) ctx else pure ()
                   | .refused => pure ()
@@ -1879,7 +1887,7 @@ def recv (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) 
     Io.recv (PinnedConn.raw pc) size
 
 /-- **The stop-raced receive, pinned.** One read submitted through `Io.recvRaw`, raced against the owner
-executor's close on the ordinary admitted-lane `PinnedEnv.onStopItem`/`commitStop` registration this operation
+executor's close on the ordinary admitted-lane `PinnedEnv.onStopItem`/`commitStopOwner` registration this operation
 shares with `PinnedConn.awaitLeaf` and `Pinned.placeOn` (retaining an admitted-lane post-stop registration),
 rather than the strict post-close registration (`onStopItemStrict`/`registerStrict`) that `Pinned.sleep` and
 `Pinned.await` use to answer closed inline once the close is published. The outcome contract matches unpinned
@@ -1926,16 +1934,17 @@ def recv? (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option (Option By
           pure ())
       let some stopId ← env.onStopItem closedItem | k (.ok none) ctx
       -- The read completion may arrive on whichever thread the connection's delivery route runs it on. A
-      -- settlement commits its result item through the close registration: the commit retires the registration
-      -- and queues the item on the owner's lane, while a refusal means the stop section already placed the
-      -- closed item. Nothing is published here, so the cell is written only by the item that won the
-      -- arbitration.
+      -- settlement commits its result item through the lane-rechecked owner-origin commit on the close
+      -- registration: the commit retires the registration and queues the item on the owner's lane (lane-only
+      -- and no-wake on the registered owner lane, foreign fallback with wake elsewhere), while a refusal means
+      -- the stop section already placed the closed item. Nothing is published here, so the cell is written only
+      -- by the item that won the arbitration.
       let settle (outcome : Except IO.Error (Option (Option ByteArray))) : IO Unit := do
         let item : Task.Item :=
           Task.Item.ofIndexed none (fun i => do
             let _ ← Task.Join.resolveFirst? cell (ctx.routeAt i) outcome
             pure ())
-        let _ ← env.commitStop stopId item
+        let _ ← env.commitStopOwner stopId item
         pure ()
       let _ ← Io.recvRaw (PinnedConn.raw pc) size (fun r => settle (match r with
         | .ok data => .ok (some data)
@@ -1997,8 +2006,9 @@ The caller stop arm, when supplied, observes both `stop.token` through `Task.Can
 through `Join.onReady` under a private arm token; any winner withdraws the accepted read, retires its timer or
 stall slot, detaches both stop observers (leaving `Join.waiterCount stop.cell = 0`), and commits the single
 settlement on the connection owner lane. The owner-close registration is the arbitration with a concurrent
-owner close: a locally claimed read, deadline or stop winner always cleans up and attempts `commitStop`, and a
-refused commit means the stop section already queued the closed settlement, which runs the same idempotent
+owner close: a locally claimed read, deadline or stop winner always cleans up and attempts `commitStopOwner`
+(lane-rechecked, falling back to the foreign commit off-owner), and a refused commit means the stop section
+already queued the closed settlement, which runs the same idempotent
 cleanup and publishes `.error .closed` on the owner lane.
 
 **Limit:** withdrawing this operation's Lean registration makes its completion inert and retires its timer or
@@ -2100,7 +2110,7 @@ def recvWith? (pc : PinnedConn) (clock : Clock)
                       cleanupAll
                       let item : Task.Item :=
                         Task.Item.ofIndexed none (fun i => publish outcome (ctx.rebind i))
-                      let _ ← env.commitStop stopId item
+                      let _ ← env.commitStopOwner stopId item
                       pure ()
                     finally
                       state.atomically do
@@ -2273,10 +2283,10 @@ The closed settlement item is registered before the read is submitted, so no clo
 the registration; a refused registration settles `.error .closed` inline without submitting a read. Read
 completion, owner close and context cancellation are arbitrated first-wins under one private mutex/condvar
 state. The single winner withdraws the Lean read registration exactly once, detaches the cancellation observer
-registered through `Leaf.watchCancel`, retires the stop registration on an accepted `env.commitStop`, and
-publishes once on the connection owner lane. A refused commit means the owner stop section already owns
-settlement, so the registered closed item cleans up and publishes `.error .closed` on the owner lane; late
-read completions, late close candidates and late cancellation are inert.
+registered through `Leaf.watchCancel`, retires the stop registration on an accepted lane-rechecked
+`env.commitStopOwner`, and publishes once on the connection owner lane. A refused commit means the owner stop
+section already owns settlement, so the registered closed item cleans up and publishes `.error .closed` on the
+owner lane; late read completions, late close candidates and late cancellation are inert.
 
 **Limit:** withdrawing this operation's Lean registration makes its completion inert, but a native libuv read
 request already accepted by a loop cannot be recalled; a later native completion is consumed into a discarded
@@ -2372,7 +2382,7 @@ def recvAsync (pc : PinnedConn) (size : UInt64 := 65536) :
                       cleanupAll
                       let item : Task.Item :=
                         Task.Item.ofIndexed none (fun i => publish outcome (ctx.rebind i))
-                      let _ ← env.commitStop stopId item
+                      let _ ← env.commitStopOwner stopId item
                       pure ()
                     finally
                       state.atomically do
@@ -2583,7 +2593,7 @@ private def sendAsyncCore (pc : PinnedConn) (what : String) (empty : Bool)
                       cleanupAll
                       let item : Task.Item :=
                         Task.Item.ofIndexed none (fun i => publish outcome (ctx.rebind i))
-                      let _ ← env.commitStop stopId item
+                      let _ ← env.commitStopOwner stopId item
                       pure ()
                     finally
                       state.atomically do
@@ -2682,7 +2692,7 @@ the registration; a refused registration settles `.error .closed` inline without
 completion, owner-stop settlement and context cancellation are arbitrated first-wins under one private
 mutex/condvar state. The single winner withdraws the Lean write registration exactly once, detaches the
 cancellation observer registered through `Leaf.watchCancel`, retires the stop registration on an accepted
-`env.commitStop`, and publishes once on the connection owner lane. A refused commit means the owner stop section
+`env.commitStopOwner`, and publishes once on the connection owner lane. A refused commit means the owner stop section
 already owns settlement, so the registered closed item cleans up and publishes `.error .closed` on the owner
 lane; late write completions, late close candidates and late cancellation are inert and never cause a second
 settlement or a resend.
@@ -2717,7 +2727,7 @@ the registration; a refused registration settles `.error .closed` inline without
 completion, owner-stop settlement and context cancellation are arbitrated first-wins under one private
 mutex/condvar state. The single winner withdraws the Lean write registration exactly once, detaches the
 cancellation observer registered through `Leaf.watchCancel`, retires the stop registration on an accepted
-`env.commitStop`, and publishes once on the connection owner lane. A refused commit means the owner stop section
+`env.commitStopOwner`, and publishes once on the connection owner lane. A refused commit means the owner stop section
 already owns settlement, so the registered closed item cleans up and publishes `.error .closed` on the owner
 lane; late write completions, late close candidates and late cancellation are inert and never cause a second
 settlement or a resend.
@@ -2881,8 +2891,10 @@ inductive LeafResult (α : Type) where
 /-- **Run one callback-registered effect on the connection it belongs to.** `register` is invoked once, in this
 step, with the completion callback. The step registers its closed settlement with the connection owner's
 close capability before `register` runs, and every completion it reports commits its result item through the
-same capability: the registration is retired and the item placed on the owner's pinned lane in one transition
-while the close is open, and a refused commit means the stop section has already placed the closed item. A
+same capability with the lane-rechecked owner-origin spelling: the registration is retired and the item placed
+on the owner's pinned lane in one transition while the close is open (lane-only with no wake on the registered
+owner lane, foreign fallback with wake on any other thread), and a refused commit means the stop section has
+already placed the closed item. A
 completion that wins the registration publishes its outcome before it commits, so a stop that takes the
 registration in that race still settles the step with the effect's own outcome rather than the closed error.
 Either way exactly one item settles the step, on the carrier that owns the connection, so an effect a timer or
@@ -2918,9 +2930,11 @@ def awaitLeaf {α : Type} (pc : PinnedConn)
             firstOnly do
               produced.atomically do set (some outcome)
               let item : Task.Item := Task.Item.ofDeferred ctx fun ctx' => k (.ok outcome) ctx'
-              -- The accepted commit publishes the item and then runs the executor's installed carrier-loop
-              -- wake; a refusal means the stop section owns the settlement. This route adds no wake.
-              let _ ← env.commitStop stopId item
+              -- The accepted commit takes the lane-only no-wake push when its calling thread is registered on
+              -- the owner lane and the foreign path with readiness, broadcast and the installed carrier-loop
+              -- wake otherwise; a refusal means the stop section owns the settlement. This route issues no wake
+              -- of its own.
+              let _ ← env.commitStopOwner stopId item
               pure ()
           -- A registration that throws before it produces an outcome leaves the stop hook behind otherwise;
           -- retire it so the stop places no settlement for a step that has already failed.
@@ -2961,8 +2975,10 @@ structure PinnedConnRoute where
   /-- Retire a stop registration and place a settlement item on the owner's lane in one committed transition,
   refusing once the close owns the settlement. -/
   commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
-  /-- The owner-origin spelling of `commitStop`, placing the item on the owner's lane with no readiness word,
-  broadcast or wake. -/
+  /-- The lane-rechecked owner-origin spelling of `commitStop`: it re-checks the calling thread's runtime lane
+  registration and, only on the registered owner lane, places the item with the owner's no-readiness,
+  no-broadcast push; any other caller falls back to `commitStop`'s foreign transition with its wake. Each
+  awaited operation still registers and retires its own stop hook; no no-controls fast path is taken. -/
   commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
   /-- Retire a stop registration whose settlement will be delivered another way. -/
   cancelStop : Nat → IO Unit
@@ -3044,11 +3060,13 @@ closed error through the awaiting body's abort destination. -/
 private def closedStopItem (abort : IO.Error → IO Unit) : Task.Item :=
   Task.Item.ofAction (abort closedError)
 
-/-- Commit one caller-lane action through the stop registration: an accepted transition retires the
-registration and queues the action as an item on the owner's lane; a refused transition means the stop already
-owns settlement, so the action is dropped. -/
+/-- Commit one caller-lane action through the stop registration with the lane-rechecked owner-origin spelling:
+an accepted transition retires the registration and queues the action as an item on the owner's lane (lane-only
+with no wake when the calling thread is registered on the owner lane, the foreign path with readiness, broadcast
+and installed wake otherwise); a refused transition means the stop already owns settlement, so the action is
+dropped. -/
 private def commitCallerItem (pc : PinnedConn) (stopId : Nat) (act : IO Unit) : IO Unit := do
-  let _ ← (PinnedConn.envOf pc).commitStop stopId (Task.Item.ofAction act)
+  let _ ← (PinnedConn.envOf pc).commitStopOwner stopId (Task.Item.ofAction act)
   pure ()
 
 /-- Implementation of `PinnedConnRoute.awaitOp`: register the closed settlement before starting the operation,
@@ -4253,7 +4271,9 @@ private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Optio
         (fun r _ => Task.settleCompleted bodyHandle (sharedPush e) (.body r))
         bodyCtx)
   -- Exactly one settlement watcher observes the body task cell. Whichever body outcome wins, the watcher maps
-  -- it onto the public settlement and commits it through the one stop registration; a refused commit means
+  -- it onto the public settlement and commits it through the lane-rechecked owner-origin spelling on the one
+  -- stop registration: a callback on the registered owner lane takes the no-wake owner push and any other
+  -- thread falls back to the foreign commit's readiness, broadcast and installed wake; a refused commit means
   -- the target executor's stop section already owns the settlement and queued the closed item.
   let watcherCtx : Task.Ctx := Task.Ctx.unbound watcherToken (sharedPush e)
   pinnedEntryIO
@@ -4267,7 +4287,7 @@ private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Optio
         Task.Item.ofAction (do
           let _ ← Task.Join.resolveFirst? entryCell (sharedPush e) settlement
           pure ())
-      match ← env.commitStop stopId resultItem with
+      match ← env.commitStopOwner stopId resultItem with
       | .accepted => pure ()
       | .refused => pure ())
   match ← pinnedEntryBase (e.tryPushPinnedRaw target (Task.Item.sendable bodyItem).val) with
@@ -5627,8 +5647,9 @@ route; Windows is unsupported (`scidonia/leanin#60`).
 A connection belongs to the loop that accepted it. The accept loop's own continuation and every body's first
 step are enqueued on that loop's owner-only pinned lane, named by the bootstrap's explicit worker index, and the
 connection's delivery route is that same lane, installed before its body starts; so the accept chain, the first
-step and every later completion stay on the accepting carrier, and `Conn.deliver` wakes that loop natively
-after enqueueing. The bootstrap tasks are placed in each worker's own LIFO slot before the carriers start, so
+step and every later completion stay on the accepting carrier, and a foreign delivery wakes that loop natively
+after enqueueing, while an owner-made raw delivery runs on the loop thread and takes the lane alone without a
+native wake. The bootstrap tasks are placed in each worker's own LIFO slot before the carriers start, so
 the owner that binds a loop is fixed by placement rather than by a wake that cannot target it.
 
 The handler is the route's `Pinned Unit` body over a `PinnedConn`. A typed handler failure travels through the
@@ -6593,93 +6614,107 @@ The finish path applies the loop's queue twice as before. -/
 private def blockOnPinnedCarrierLoop (e : Executor cap) (lp : Io.CarrierLoop) (now : IO Nat)
     (finished : IO Bool) : IO Unit :=
   LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
-    e.setCarrierWake wakeOwnerLoops
-    let fire : Task.Item → IO Unit := fun it => do
-      if e.isMetered then
-        let t0 ← now
-        it.fire
-        let t1 ← now
-        e.accrueAt 0 (t1 - t0)
-      else it.fire
-    let mut go := true
-    while go do
-      if ← finished then
-        let _ ← npUvCtxRunNowait lp.nativeHandle
-        let _ ← npUvCtxRunNowait lp.nativeHandle
-        go := false
-      else
-        match ← e.takeFor 0 with
-        | some it => fire it
-        | none =>
-          let drove ← lp.driveOnce true
-          if !drove then
-            if ← e.isStopping then
-              let _ ← npUvCtxRunNowait lp.nativeHandle
-              IO.sleep 1
-            else
-              e.waitForWork
+    -- Worker `0`'s targeted wake is this loop's raw native wheel wake: a close or an accepted foreign commit
+    -- for this lane ends that poll without touching any other lane or layer. The previous slot is restored on
+    -- exit, so a nested or sequential driver restores its outer wake.
+    let wakePrev ← e.setWorkerWake 0 (some (npUvCtxWheelWake lp.nativeHandle))
+    try
+      let fire : Task.Item → IO Unit := fun it => do
+        if e.isMetered then
+          let t0 ← now
+          it.fire
+          let t1 ← now
+          e.accrueAt 0 (t1 - t0)
+        else it.fire
+      let mut go := true
+      while go do
+        if ← finished then
+          let _ ← npUvCtxRunNowait lp.nativeHandle
+          let _ ← npUvCtxRunNowait lp.nativeHandle
+          go := false
+        else
+          match ← e.takeFor 0 with
+          | some it => fire it
+          | none =>
+            let drove ← lp.driveOnce true
+            if !drove then
+              if ← e.isStopping then
+                let _ ← npUvCtxRunNowait lp.nativeHandle
+                IO.sleep 1
+              else
+                e.waitForWork
+    finally
+      let _ ← e.setWorkerWake 0 wakePrev
+      pure ()
 
 /-- **Drive the pinned serving program on the calling loop's worker-0 owner lane.** Installs the caller-loop
-owner wake and the runtime's complete owner wake, opens the owner-poll session the program and its root's shared
+owner wake and worker `0`'s targeted native wake, opens the owner-poll session the program and its root's shared
 route share, spawns the wrapper on worker `0`'s pinned lane with `Spawn.spawnCallerLaneOn`, and drives the loop
 until the wrapper records the program's result in a locked cell. A refused root push is the stopped-lane race
 path: the program never ran, and the caller retires the bound listener once. -/
 private def runOnPinned (lp : Io.CarrierLoop) (e : Executor cap)
     (program : Nat → Task.EAsync IO.Error ServeOutcome) :
     IO (Except PinnedServeFailure Unit) := do
-  e.setCarrierWake wakeOwnerLoops
-  lp.installOwnerWake (do
-    let item := Task.Item.ofAction (pure ())
-    let _ ← Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable item).val
-    pure ())
-  let session ← (Sched.Executor.beginOwnerPoll e : BaseIO Nat)
+  -- Worker `0`'s targeted wake is the caller loop's raw native wheel wake; the loop driver saves and restores
+  -- the same slot around its own drive, and this outer save/restore leaves no stale callback after the launch
+  -- or its failures return.
+  let wakePrev ← e.setWorkerWake 0 (some (npUvCtxWheelWake lp.nativeHandle))
   try
-    let done ← Std.Mutex.new (none : Option (Except PinnedServeFailure Unit))
-    let wrapper : Task.Async Unit := ⟨fun k ctx => do
-      let callbackStarted ← IO.mkRef false
-      try
-        (program session).step (fun r ctx' => do
-          callbackStarted.set true
-          let result : Except PinnedServeFailure Unit :=
-            match r with
-            | .ok .served => .ok ()
-            | .ok .closedAdmission => .error (.refused .stoppedLane)
-            | .error err => .error (.failed err)
-          done.atomically do
-            if (← get).isNone then set (some result)
-          k () ctx') ctx
-      catch err =>
-        if ← callbackStarted.get then
-          -- The program already recorded its terminal; a failure in the launch continuation belongs to the
-          -- settlement path, so it is rethrown unchanged and the recorded result is not replaced.
-          throw err
-        else
-          let result : Except PinnedServeFailure Unit := .error (.failed err)
-          done.atomically do
-            if (← get).isNone then set (some result)
-          k () ctx⟩
-    let launched ←
-      try
-        let _ ← Spawn.spawnCallerLaneOn e (some session) wrapper
-        pure true
-      catch err =>
-        match err with
-        | .userError message =>
-            if message == Spawn.spawnCallerLaneClosedMessage then pure false else throw err
-        | _ => throw err
-    if !launched then
-      pure (.error (.refused .stoppedLane))
-    else
-      let finished : IO Bool := do
-        return (← done.atomically do pure (← get)).isSome
-      blockOnPinnedCarrierLoop e lp IO.monoNanosNow finished
-      match ← done.atomically do pure (← get) with
-      | some result => pure result
-      | none =>
-          throw (.userError
-            "Runtime.servePinned: the pinned serving program stopped before recording a result")
+    lp.installOwnerWake (do
+      let item := Task.Item.ofAction (pure ())
+      let _ ← Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable item).val
+      pure ())
+    let session ← (Sched.Executor.beginOwnerPoll e : BaseIO Nat)
+    try
+      let done ← Std.Mutex.new (none : Option (Except PinnedServeFailure Unit))
+      let wrapper : Task.Async Unit := ⟨fun k ctx => do
+        let callbackStarted ← IO.mkRef false
+        try
+          (program session).step (fun r ctx' => do
+            callbackStarted.set true
+            let result : Except PinnedServeFailure Unit :=
+              match r with
+              | .ok .served => .ok ()
+              | .ok .closedAdmission => .error (.refused .stoppedLane)
+              | .error err => .error (.failed err)
+            done.atomically do
+              if (← get).isNone then set (some result)
+            k () ctx') ctx
+        catch err =>
+          if ← callbackStarted.get then
+            -- The program already recorded its terminal; a failure in the launch continuation belongs to the
+            -- settlement path, so it is rethrown unchanged and the recorded result is not replaced.
+            throw err
+          else
+            let result : Except PinnedServeFailure Unit := .error (.failed err)
+            done.atomically do
+              if (← get).isNone then set (some result)
+            k () ctx⟩
+      let launched ←
+        try
+          let _ ← Spawn.spawnCallerLaneOn e (some session) wrapper
+          pure true
+        catch err =>
+          match err with
+          | .userError message =>
+              if message == Spawn.spawnCallerLaneClosedMessage then pure false else throw err
+          | _ => throw err
+      if !launched then
+        pure (.error (.refused .stoppedLane))
+      else
+        let finished : IO Bool := do
+          return (← done.atomically do pure (← get)).isSome
+        blockOnPinnedCarrierLoop e lp IO.monoNanosNow finished
+        match ← done.atomically do pure (← get) with
+        | some result => pure result
+        | none =>
+            throw (.userError
+              "Runtime.servePinned: the pinned serving program stopped before recording a result")
+    finally
+      finishOwnerPollIO e session
   finally
-    finishOwnerPollIO e session
+    let _ ← e.setWorkerWake 0 wakePrev
+    pure ()
 
 /-- **Serve one listener on the caller's own carrier loop with pinned per-connection bodies.** The caller creates
 and registers `lp` through `Runtime.withCarrierLoop`; this route binds `addr` on that same loop, announces the

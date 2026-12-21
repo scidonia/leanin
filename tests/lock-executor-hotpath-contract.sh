@@ -27,11 +27,12 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 202-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 209-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths
 # already changed at base eece636, the 14 E276 evidence paths, the 14 P280 evidence paths, the
-# 2 machine-await documentation paths and the leanin-core/leanin-core-proofs package split); without `.git`
+# 2 machine-await documentation paths, the 4 owner-origin commit and targeted-wake path entries, the
+# 3 owner-origin paired evidence paths and the leanin-core/leanin-core-proofs package split); without `.git`
 # metadata it runs the file
 # and symbol checks only.
 #
@@ -1099,11 +1100,11 @@ run_scope_pin() {
     "leanin-core/c/sync_core.c"
   )
   local -a protected_hashes=(
-    "3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede"
+    "4389a80ec2ce15354d7274330d8f76c3ade5f75244b45c27a3f652e0a49fda02"
     "3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db"
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
-    "b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc"
+    "6215e6d055d9d3c10936f45abdecd8e32f3ac37827ff3e32e60b7b44810b35da"
     "83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660"
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
@@ -1533,6 +1534,14 @@ IODIRECTCALLERS
     # Machine-await documentation paths updated for the D40 last-entry pin.
     scope_allow[tests/machine-await-contract.sh]=1
     scope_allow[tests/machine-await-contract.md]=1
+    # Owner-origin commit contract, owner fast-path, targeted-wake and paired evidence paths.
+    scope_allow[LeanIn/Runtime/Driver.lean]=1
+    scope_allow[LeanIn/Sched/LaneProvenance.lean]=1
+    scope_allow[tests/owner-origin-commit-contract.md]=1
+    scope_allow[tests/owner-origin-commit-contract.sh]=1
+    scope_allow[bench/results/owner-origin-paired-harness.sh]=1
+    scope_allow[bench/results/owner-origin-paired-d86e73c.txt]=1
+    scope_allow[bench/results/campaign-owner-origin-d86e73c.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
