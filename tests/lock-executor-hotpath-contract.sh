@@ -27,12 +27,13 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 213-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 217-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths
 # already changed at base eece636, the 14 E276 evidence paths, the 14 P280 evidence paths, the
-# 2 machine-await documentation paths, the 11 wake-handshake contract and formal-impact paths and
-# the leanin-core/leanin-core-proofs package split); without `.git`
+# 2 machine-await documentation paths, the 11 wake-handshake contract and formal-impact paths, the
+# 4 wake-handshake benchmark, harness and campaign-record paths and the leanin-core/leanin-core-proofs
+# package split); without `.git`
 # metadata it runs the file
 # and symbol checks only.
 #
@@ -77,6 +78,7 @@ readonly inject_head_full="de2c552881bf11df27de983cfa6626356fb74a2c"
 readonly inject_head_short="de2c552"
 readonly inject_e276_heading='## E276: shared-executor and multi-carrier wake optimization (measured on `eece6363` and `425a9b5`)'
 readonly inject_a255_heading='## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)'
+readonly inject_s21_heading='## 21. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)'
 readonly scope_base_full="c4373a601aeeeda8db413209c01520cfdc202e79"
 readonly scope_netuv="c/netuv.c"
 readonly scope_io="LeanIn/Runtime/Io.lean"
@@ -1546,6 +1548,10 @@ IODIRECTCALLERS
     scope_allow[tests/wake-handshake-write-contract.sh]=1
     scope_allow[tests/wake-handshake-write-driver.c]=1
     scope_allow[bench/results/w291-formal-impact.md]=1
+    scope_allow[bench/wake-handshake.c]=1
+    scope_allow[bench/wake-handshake.sh]=1
+    scope_allow[bench/results/wake-handshake-02b4c9c.txt]=1
+    scope_allow[bench/results/campaign-wake-handshake-02b4c9c.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
@@ -2308,6 +2314,24 @@ inject_p280_between_e276_a255() {
   [ "$n276" -lt "$nP" ] && [ "$nP" -lt "$nA" ]
 }
 
+inject_s21_follows_a255_and_is_last() {
+  local text="$1" a255="$2" s21="$3"
+  local nA nS a_count s_count last_h2 prev_h2
+  [ -n "$a255" ] && [ -n "$s21" ] || return 1
+  a_count="$(grep -Fxc -- "$a255" <<< "$text" || true)"
+  s_count="$(grep -Fxc -- "$s21" <<< "$text" || true)"
+  [ "$a_count" -eq 1 ] && [ "$s_count" -eq 1 ] || return 1
+  nA="$(grep -n -Fx -- "$a255" <<< "$text" | head -n1 | cut -d: -f1)"
+  nS="$(grep -n -Fx -- "$s21" <<< "$text" | head -n1 | cut -d: -f1)"
+  [ -n "$nA" ] && [ -n "$nS" ] && [ "$nA" -lt "$nS" ] || return 1
+  last_h2="$(grep -n '^## ' <<< "$text" | tail -n1)"
+  [ -n "$last_h2" ] || return 1
+  [ "${last_h2%%:*}" = "$nS" ] && [ "${last_h2#*:}" = "$s21" ] || return 1
+  prev_h2="$(grep -n '^## ' <<< "$text" | awk -F: -v n="$nS" '$1 < n { prev=$0 } END { print prev }')"
+  [ -n "$prev_h2" ] || return 1
+  [ "${prev_h2%%:*}" = "$nA" ] && [ "${prev_h2#*:}" = "$a255" ]
+}
+
 inject_forbidden_claim_pattern='(throughput|rps)[[:space:]]+(speedup|gain|improvement)[[:space:]]+of[[:space:]]+[0-9]|[0-9.]+%[[:space:]]+(faster|higher[[:space:]]+throughput)|(wall-clock)[[:space:]]+(speedup|improvement)[[:space:]]+of[[:space:]]+[0-9]|timing[[:space:]]+threshold[[:space:]]+(of|at)[[:space:]]+[0-9]'
 
 inject_has_forbidden_claim() {
@@ -2326,6 +2350,21 @@ inject_self_test() {
   fi
   if ! inject_p280_between_e276_a255 $'## E276: x\n## P280: z\n## A255: y'; then
     setup_error "INJECT-EVIDENCE: detector self-test failed: heading-order check rejected canonical order"
+  fi
+  if ! inject_s21_follows_a255_and_is_last $'## E276: x\n## P280: z\n## A255: y\n## 21. z' "## A255: y" "## 21. z"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21 placement check rejected canonical order"
+  fi
+  if inject_s21_follows_a255_and_is_last $'## 21. z\n## A255: y' "## A255: y" "## 21. z"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21 placement check accepted section 21 before A255"
+  fi
+  if inject_s21_follows_a255_and_is_last $'## A255: y\n## other\n## 21. z' "## A255: y" "## 21. z"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21 placement check accepted a heading between A255 and section 21"
+  fi
+  if inject_s21_follows_a255_and_is_last $'## A255: y\n## 21. z\n## 22. w' "## A255: y" "## 21. z"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21 placement check accepted a later top-level heading"
+  fi
+  if inject_s21_follows_a255_and_is_last $'## A255: y\n## 21. z\n## 21. z' "## A255: y" "## 21. z"; then
+    setup_error "INJECT-EVIDENCE: detector self-test failed: section-21 placement check accepted a duplicate section 21 heading"
   fi
   if ! inject_contains "| 21,916,799 | 10,701.6 |" "| 21,916,799 | 10,701.6 |"; then
     setup_error "INJECT-EVIDENCE: detector self-test failed: cell-literal control missed present text"
@@ -2357,7 +2396,7 @@ run_inject_evidence_pin() {
   local docs_text callgrind_text cpu_text echo_text campaign_text campaign_flat formal_text
   local section_p280 section_p280_1 section_p280_2 section_p280_3 section_p280_4 section_p280_5 section_p280_6
   local flat_p280 flat_p280_1 flat_p280_2 flat_p280_3 flat_p280_4 flat_p280_5 flat_p280_6
-  local n276 nA nP e276_count a255_count p_count last_h2 last_line_no last_line_text
+  local n276 nA nP s21_count n21 e276_count a255_count p_count last_h2 last_line_no last_line_text
   local cg_base_full cg_head_full
   local profile_path ptext first_line label c_full c_short cap_lines samples report_print samples_cell
   local bucket bline bcount pct perf_symbol
@@ -2429,19 +2468,31 @@ run_inject_evidence_pin() {
   if [ "$n276" -ge "$nP" ] || [ "$nP" -ge "$nA" ]; then
     assertion_failed "docs P280 heading is not placed after E276 and before A255" "e276=$n276 p280=$nP a255=$nA"
   fi
+  s21_count="$(grep -Fxc -- "$inject_s21_heading" "$inject_docs" || true)"
+  n21="$(grep -n -Fx -- "$inject_s21_heading" "$inject_docs" | head -n1 | cut -d: -f1)"
   last_h2="$(grep -n '^## ' "$inject_docs" | tail -n1)"
   last_line_no="${last_h2%%:*}"
   last_line_text="${last_h2#*:}"
-  if [ "$last_line_no" != "$nA" ] || [ "$last_line_text" != "$inject_a255_heading" ]; then
-    assertion_failed "docs A255 heading is not the last top-level ## heading" "last=[$last_h2]"
+  if [ "$s21_count" -ne 1 ]; then
+    assertion_failed "docs/PERFORMANCE.md has $s21_count exact section 21 heading, expected exactly 1" "expected=[$inject_s21_heading]"
+  fi
+  if [ "$nA" -ge "$n21" ]; then
+    assertion_failed "docs A255 heading is not placed before section 21" "a255=$nA s21=$n21"
+  fi
+  if [ "$last_line_no" != "$n21" ] || [ "$last_line_text" != "$inject_s21_heading" ]; then
+    assertion_failed "docs section 21 heading is not the last top-level ## heading" "last=[$last_h2] s21=$n21"
+  fi
+  if ! inject_s21_follows_a255_and_is_last "$docs_text" "$inject_a255_heading" "$inject_s21_heading"; then
+    assertion_failed "docs section 21 heading is not exactly once immediately after A255 and the last top-level ## heading" \
+      "a255=$nA s21=$n21 last=[$last_h2]"
   fi
   mapfile -t num_heads < <(grep -E '^## [0-9]+\. ' "$inject_docs" | sed -E 's/^## ([0-9]+)\..*/\1/')
-  if [ "${#num_heads[@]}" -ne 20 ]; then
-    assertion_failed "docs numbered section count is ${#num_heads[@]}, expected 20"
+  if [ "${#num_heads[@]}" -ne 21 ]; then
+    assertion_failed "docs numbered section count is ${#num_heads[@]}, expected 21"
   fi
-  for i in {1..20}; do
+  for i in {1..21}; do
     if [ "${num_heads[$((i - 1))]}" != "$i" ]; then
-      assertion_failed "docs numbered sections are not 1..20 in order at position $i" "got=${num_heads[$((i - 1))]}"
+      assertion_failed "docs numbered sections are not 1..21 in order at position $i" "got=${num_heads[$((i - 1))]}"
     fi
   done
 

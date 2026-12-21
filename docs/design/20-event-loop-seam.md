@@ -235,7 +235,9 @@ Anchored facts:
   runs Lean code from a thread Lean did not create.
 - `c/netuv.c:92-94` — submissions append a record to the owning context's queue under `ctx->sub_lock`
   and wake the loop with `uv_async_send`; the loop thread applies the queue at the top of
-  `np_uv_run_once`, before `uv_run`.
+  `np_uv_run_once`, before `uv_run`. The header comment at those lines predates the current
+  parked-only wake handshake; the current behavior is in `sub_wake_locked` and described in
+  [06 — I/O and timers](06-io-and-timers.md).
 - `c/netuv.c:108-112` — a connection slot is marked free only in `on_close` after its handle is
   closed; libuv delivers a pending read callback (`UV_ECANCELED`) before the close callback of the
   same handle in one loop iteration, so every event naming a slot is drained by Lean before that

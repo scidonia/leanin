@@ -218,6 +218,10 @@ readonly -a merged_collector_paths=(
   tests/wake-handshake-write-contract.md
   tests/wake-handshake-write-contract.sh
   tests/wake-handshake-write-driver.c
+  bench/wake-handshake.c
+  bench/wake-handshake.sh
+  bench/results/wake-handshake-02b4c9c.txt
+  bench/results/campaign-wake-handshake-02b4c9c.md
 )
 
 scenario="${1:-}"

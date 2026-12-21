@@ -639,23 +639,24 @@ running the pure file-text `INJECT-EVIDENCE` selector (no build, controls execut
 `bench/results/p280-clean-verify.txt` clean-tree verification receipt (produced on the final reviewed bytes)
 is a separate verification record from this measurement capture and is not required by this pin.
 
-**Given.** `docs/PERFORMANCE.md` carries numbered sections `§1`–`§20`, the intact `## E276:` and `## A255:`
-headings, and one `## P280:` section between E276 and A255; the committed P280 raw, profile, CPU, paired,
+**Given.** `docs/PERFORMANCE.md` carries numbered sections `§1`–`§21`, the intact `## E276:` and `## A255:`
+headings, one `## P280:` section between E276 and A255, and the exact `## 21.` heading after A255 as
+the final top-level section; the committed P280 raw, profile, CPU, paired,
 sidecar and formal-impact files are present and nonempty.
 
 **When.** The `INJECT-EVIDENCE` selector parses the raw P280 records, derives formatted totals, Ir/request,
 deltas, shares, server µs/request and paired statistics from those raw rows, and checks the P280 record and
 sidecar/formal-impact content against the derived values. It also runs pure file-text affirmative/near-miss
-detector self-tests (heading order, exact-cell relation, forbidden affirmative-claim regex and its negated
+detector self-tests (P280 between E276 and A255, the exact section 21 heading immediately after A255 and
+last among top-level headings, exact-cell relation, forbidden affirmative-claim regex and its negated
 control, derived lane helper-sum relation and its near-miss control) before the file checks; no
 record-detector/PARSER self-test or controls executable is needed.
 
 **Then.** Every assertion below holds.
 
 * **Placement and old-section preservation.** `## P280:` appears exactly once after `## E276:` and before
-  `## A255:`; the existing E276 and A255 heading lines are unchanged (count one each); `## A255:` is the last
-  top-level `## ` heading in `docs/PERFORMANCE.md`; and the top-level numbered `## 1.`–`## 20.` headings are
-  exactly 20 in order 1..20.
+  `## A255:`; the existing E276 and A255 heading lines are unchanged (count one each); the exact heading
+  `## 21. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)` appears exactly once, immediately after A255 as the next top-level `## ` heading, and is the last top-level `## ` heading in `docs/PERFORMANCE.md`; and the top-level numbered `## 1.`–`## 21.` headings are exactly 21 in order 1..21.
 * **Provenance and raw headers.** Raw callgrind, CPU and paired records bind base `f6d09da`
   (`f6d09dae536d347972850f9231f586212bb702a4`) and head `de2c552`
   (`de2c552881bf11df27de983cfa6626356fb74a2c`); `docs/PERFORMANCE.md` P280.1 names both full and short commit
@@ -762,7 +763,8 @@ clean-tree verification receipt (produced on the final reviewed bytes), which is
 
 **Why.** The P280 record must remain visibly positioned before A255, consistent with its committed raw evidence
 and formal-impact disposition, citing prior evidence with the correct scope and limits, and free of unsupported
-speedup or timing-threshold claims.
+speedup or timing-threshold claims. The appended section 21 follows A255 as the final top-level section without changing the
+E276/P280/A255 records or any P280 raw-derived assertion.
 
 ## SCOPE — changed-path and protected-surface pin (C12)
 
@@ -891,7 +893,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 213-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the `raw-vm-multi-carrier` release paths, the wake-handshake contract and formal-impact paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 217-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the `raw-vm-multi-carrier` release paths, the 11 wake-handshake contract and formal-impact paths, the 4 wake-handshake benchmark, harness and campaign-record paths and the `leanin-core`/`sync_core` migration paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-3 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git
