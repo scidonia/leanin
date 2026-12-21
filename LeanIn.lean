@@ -18,6 +18,7 @@ public import LeanIn.Runtime.InlineStart
 public import LeanIn.Runtime.Io
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.Net
+public import LeanIn.Runtime.StreamMailbox
 public import LeanIn.Runtime.Multi
 public import LeanIn.Runtime.Time
 public import LeanIn.Runtime.VM
