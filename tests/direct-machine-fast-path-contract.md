@@ -542,7 +542,7 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
     existing cell+`RawCell.await` path under the immediate-only collapse rule, and
     `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
-  - `docs/interface.md` §4 awaitability table has 10 class headings and 684 table rows, including
+  - `docs/interface.md` §4 awaitability table has 10 class headings and 686 table rows, including
     the ten bounded stream-job queue rows `LeanIn.Runtime.StreamJob.push`/`awaitOwner` (`machine-op`)
     and `new`/`attachOwner`/`tryPush`/`takeBatch`/`settle`/`close`/`cancel`/`destroy` (`io`),
     the seven owner-lane arms rows `LeanIn.Runtime.Submitted.start`/`cancel`/`drain`/`cancelAndDrain`/
@@ -607,8 +607,9 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `readWithdrawable`, `waitReadyWithdrawable`, `writeWithdrawable`; two `io`: `isClosed`, `rawFd?`), moving the
     extraction from the withdrawn 670-row / `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559` value to the 681-row /
     `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` value, and the Submitted cancel/drain lifecycle adds the
-    three `LeanIn.Runtime.Submitted.cancel`/`.drain`/`.cancelAndDrain` `task-op` rows, moving the extraction to the 684-row /
-    `bd9f3e283634d86989a45014a4a4ce632f49353e2fbdabff979a759278ac16e0` value (10 class headings, 21 machine-direct rows and 82-row refusal
+    three `LeanIn.Runtime.Submitted.cancel`/`.drain`/`.cancelAndDrain` `task-op` rows and the two Runtime plumbing rows
+    `LeanIn.Runtime.inCarrierTeardown` and `LeanIn.Runtime.ownerLanePush`, moving the extraction to the 686-row /
+    `9b2d26408da8423f65d14146822ffdd7528a8450d574701469f52aa61f780f28` value (10 class headings, 21 machine-direct rows and 82-row refusal
     table/hash unchanged); earlier re-pins remain
     recorded from the withdrawn 591-row /
     `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1` value, the prior 582-row /
@@ -621,7 +622,7 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     the machine-awaitable pinned send `machine-op` rows `LeanIn.Runtime.PinnedConn.sendAsync` and
     `LeanIn.Runtime.PinnedConn.sendAllAsync` beside C224's `LeanIn.Runtime.PinnedConn.recvAsync` row
     and the retained classes and rows, including `machine-op`, `machine-direct`, `cps-only` and `io`;
-    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (684 rows, 10 headings, the same
+    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (686 rows, 10 headings, the same
     21 machine-direct rows and the 82-row refusal table/hash unchanged); the machine-direct rows are
     exactly the same 21 existing
     rows (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,

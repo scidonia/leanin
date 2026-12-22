@@ -536,7 +536,7 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (684 table rows after the sixteen
+- `docs/interface.md` keeps its awaitability table region pinned (686 table rows after the sixteen
   P305 per-worker ownership binding and chosen-worker stream-job rows:
   `LeanIn.Runtime.WorkerBinding.forWorker`, `.current`, `.ownsCurrent`, `.requireCurrent`, `.run`,
   `LeanIn.Runtime.OwnerSession.new`, `.step`, `.stepOnOwner`, `.close`, `.isClosed?`, and
@@ -553,8 +553,9 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   `LeanIn.Runtime.Spawn.spawnOn` `task-op`, `LeanIn.Runtime.serveRehomed` `io`,
   `LeanIn.Runtime.Carriers.homeWakeCounts` `io` and `LeanIn.Runtime.wakeCarrierLoopIfRegistered`
   `plumbing`; and the 25 A294 async/executor primitive rows); 10 class headings, sha256
-  `bd9f3e283634d86989a45014a4a4ce632f49353e2fbdabff979a759278ac16e0` after the Submitted cancel/drain lifecycle
-  adds the three `LeanIn.Runtime.Submitted.cancel`/`.drain`/`.cancelAndDrain` `task-op` rows and the P308 pollable descriptor source slice adds the eleven
+  `9b2d26408da8423f65d14146822ffdd7528a8450d574701469f52aa61f780f28` after the Submitted cancel/drain lifecycle
+  adds the three `LeanIn.Runtime.Submitted.cancel`/`.drain`/`.cancelAndDrain` `task-op` rows and the two Runtime plumbing rows
+  `LeanIn.Runtime.inCarrierTeardown` and `LeanIn.Runtime.ownerLanePush`, and the P308 pollable descriptor source slice adds the eleven
   `LeanIn.Runtime.Io.IoSource` awaitability rows (six `machine-op`: `adopt`, `close`, `read`, `register`,
   `waitReady`, `write`; three cps-only: `readWithdrawable`, `waitReadyWithdrawable`, `writeWithdrawable`;
   two `io`: `isClosed`, `rawFd?`) and moves from the withdrawn 670-row / `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559` value, the 21 machine-direct rows

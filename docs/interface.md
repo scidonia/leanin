@@ -843,9 +843,11 @@ classifier and has no declaration.
 | `LeanIn.Runtime.WakeRegistration.routeKind` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.deadlineCell` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.fired` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
+| `LeanIn.Runtime.inCarrierTeardown` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.npUvConnect` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.npUvCtxFree` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.npUvRunNowait` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
+| `LeanIn.Runtime.ownerLanePush` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.sharedPush` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.wakeCarrierLoopIfRegistered` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.wakeOwnerLoops` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |

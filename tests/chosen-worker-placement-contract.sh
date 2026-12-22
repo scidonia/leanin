@@ -245,12 +245,12 @@ run_cw7() {
       if (name ~ /^LeanIn\./) print name "\t" cls
     }' "$tmp/iface.table" >"$tmp/iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/iface.rows.tsv" | tr -d ' ')"
-  [ "$region_rows" -eq 684 ] ||
-    cw7_append "awaitability table region row count is $region_rows, expected 684 (sha256=$region_sha)"
+  [ "$region_rows" -eq 686 ] ||
+    cw7_append "awaitability table region row count is $region_rows, expected 686 (sha256=$region_sha)"
   [ "$headings" -eq 10 ] ||
     cw7_append "awaitability table class heading count is $headings, expected 10"
-  [ "$leanin_rows" -eq 664 ] ||
-    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 664"
+  [ "$leanin_rows" -eq 666 ] ||
+    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 666"
 
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
