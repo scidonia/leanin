@@ -195,6 +195,7 @@ readonly -a merged_collector_paths=(
   tests/machine-await-contract.sh
   tests/mpsc-handoff-contract.md
   tests/mpsc-handoff-contract.sh
+  tests/mpsc-control-contract.sh
   tests/mpsc-handoff/bench.sh
   tests/native-sync-contract.md
   tests/native-sync-contract.sh
@@ -306,6 +307,7 @@ readonly -a merged_collector_paths=(
   tests/stream-mailbox-contract.sh
   # Combined release/0.30.0 (P300/P303/P304) and bounded stream-job queue paths over base_commit.
   LeanIn/Runtime/StreamJob.lean
+  LeanIn/Runtime/LaneHandoff/Mpsc.lean
   c/stream_job.c
   docs/releases/0.29.0.md
   docs/releases/0.29.1.md
