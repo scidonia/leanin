@@ -66,6 +66,31 @@ private initialize carrierTeardownDepthCell : IO.Ref (Option LeanIn.Runtime.Atom
 private def carrierTeardownDepth? : BaseIO (Option LeanIn.Runtime.AtomicUInt64) :=
   carrierTeardownDepthCell.get
 
+/-- **Whether any carrier-loop teardown is in progress.** Reads the process-wide teardown-depth cell: `true`
+while any thread is inside a `CarrierLoop.shutdownAndFree` reached through `launchCarrier`, `runFresh` or
+`withCarrierLoop`, and `false` only when every such teardown has returned. The depth is shared across threads,
+so a carrier thread can observe `true` while another thread is inside teardown. A delivery drained by that
+teardown uses this to avoid an owner-only lane push onto a lane whose drain has already ended; routing
+conservatively while any teardown is active matches `sharedPush`, and an uninitialised depth cell answers
+`true` for the same reason.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def inCarrierTeardown : BaseIO Bool := do
+  match ← carrierTeardownDepth? with
+  | some depth => pure ((← LeanIn.Runtime.AtomicUInt64.loadAcquire depth) != 0)
+  | none => pure true
+
+/-- Run one loop teardown under the process-wide teardown-depth counter: every delivery observes
+`inCarrierTeardown` as `true` until this teardown returns, and any other thread concurrently inside a loop
+teardown also keeps it `true`. -/
+private def withCarrierTeardown (what : String) (act : IO α) : IO α := do
+  let some depth ← carrierTeardownDepth?
+    | throw (IO.userError s!"{what}: the carrier teardown-depth cell was not initialised")
+  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth 1
+  try
+    act
+  finally
+    let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth (UInt64.ofNat 18446744073709551615)
+
 /-- The runtime's executor: it holds task steps. -/
 abbrev Executor (cap : Nat) := Sched.Executor Task.Item cap
 
@@ -127,6 +152,22 @@ def sharedPush (e : Executor cap) : Task.Item → BaseIO Unit :=
         -- list and the wakes have nothing to release.
         pure ()
 
+/-- **Owner-origin-aware pinned-lane push for runtime owner-wake tables.** On the calling thread that is
+already the registered driver for `worker` of `e` (the runtime's lane registration), the item takes the owner
+append (`Executor.pushPinnedOwnerRaw`), which is admitted even after `Executor.stop` publishes `stopping` so
+the owner lane's own stop-drain chain is served before its drain ends. Any other caller uses the
+admission-reporting foreign push (`Executor.tryPushPinnedRaw`), which sets the lane's readiness, wakes a parked
+carrier and reports refusal instead of terminating the process as a foreign maker. Returns the admission.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def ownerLanePush (e : Executor cap) (worker : Nat) (it : Task.Item) :
+    BaseIO Sched.Executor.PinnedAdmission := do
+  let cap := Sched.Executor.ownerStop e (Sched.Executor.workerId e worker)
+  match ← Sched.Executor.OwnerStop.firesOnRegisteredLane? cap with
+  | some true =>
+      Sched.Executor.pushPinnedOwnerRaw e worker (Task.Item.sendable it).val
+      pure .accepted
+  | _ => Sched.Executor.tryPushPinnedRaw e worker (Task.Item.sendable it).val
+
 /-- **The current-firing identity lookup for one executor**, supplied to `Task.Ctx.at` and used by manual
 fixtures: index `i` resolves to the stable worker identity `Executor.workerId` mints, so a firing context names
 its lane without reading a writable `worker` field. It is identity data, not a capability: no register/commit
@@ -143,7 +184,7 @@ private def firedWithShared (cancel : Task.Cancel) (e : Executor cap) (a : Task.
     (sharedAdmission : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none)
     (i : Nat) : IO Unit :=
   a.step done (Task.Ctx.at cancel (fun n it => (e.route n).enqueue it) shared
-    (fun n it => Sched.Executor.tryPushPinnedRaw e n (Task.Item.sendable it).val)
+    (fun n it => ownerLanePush e n it)
     (Sched.Executor.ownerToken e) {} i sharedAdmission
     -- The owner's lane, named by this step's own identity. While the close is still open the completion is
     -- registered with the owner-keyed close hook and answers `accepted`; the stop section places it on that lane,
@@ -164,10 +205,12 @@ worker's own route and the runtime's route *table* on the `Ctx`.
 The local route is the *firing* worker's (`Executor.route e i`), so a child a step spawns follows the worker
 that ran the parent — `docs/interface.md` §3's rule at P carriers — and the table is that same route for every
 worker, which is what lets a continuation another worker delivers read *its* route at the index it is fired with
-(`Task.Item.ofDeferred`). The owner-wake table beside it is the executor's **foreign-safe** pinned-lane push for
-each worker: a waiter that records its owner (`Ctx.ownerWake?`, e.g. a `Channel` waiter) takes that lane, so a
-step on another carrier can wake it before its retry dequeues. The shared route is the inject, for the
-deliveries made from a thread that is not the owning carrier; it is a parameter at the private seam
+(`Task.Item.ofDeferred`). The owner-wake table beside it is the runtime's **owner-origin-aware** pinned-lane
+push (`ownerLanePush`) for each worker: the registered driver takes the owner append, admitted even after
+`Executor.stop` publishes `stopping` so its own stop drain serves the chain, while any other caller takes the
+admission-reporting foreign push; a waiter that records its owner (`Ctx.ownerWake?`, e.g. a `Channel` waiter)
+takes that lane, so a step on another carrier can wake it before its retry dequeues. The shared route is the
+inject, for the deliveries made from a thread that is not the owning carrier; it is a parameter at the private seam
 (`firedWithShared`), and `fired` passes the inject while `runFresh` passes worker `0`'s lane push. The context
 also names this executor's minted identity, so an owner check can tell this executor's worker `i` from the same
 index of another executor. `done` is the computation's finish, and it takes the context of the step that
@@ -1019,7 +1062,7 @@ def runFresh (e : Executor cap) (a : Task.Async α) : IO α := do
       (fun finished => Driver.blockOnCarrierLoop e lp IO.monoNanosNow finished)
   finally
     try
-      lp.shutdownAndFree
+      withCarrierTeardown "Runtime.runFresh" lp.shutdownAndFree
     finally
       Sched.Executor.clearHomeWake e 0 lp.nativeHandle
 
@@ -1111,7 +1154,7 @@ def withCarrierLoop (k : Io.CarrierLoop → IO α) : IO α := do
     Io.registerCarrierLoop lp
     k lp
   finally
-    lp.shutdownAndFree
+    withCarrierTeardown "Runtime.withCarrierLoop" lp.shutdownAndFree
 
 /-- **The parallel entry**: run a computation on `p` dedicated carriers, stop and join them, then return them
 with the program's value.

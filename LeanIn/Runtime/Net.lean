@@ -4919,11 +4919,31 @@ def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carri
   let v ← waitCarriers e c a
   return (c, v)
 
-/-- The owner-only pinned verb for a worker: the lane alone, no readiness bit and no wake, because the owner
-is the caller — or the group-teardown route cleanup resuming a parked accept, whose late push onto an
-already-destroyed cell is refused by drop at the C tombstone boundary. -/
+/-- **The owner-origin-aware pinned delivery verb for a worker's connection route.**
+
+Outside a carrier-loop teardown, a delivery from the worker's registered driver keeps the owner-only lane
+append (`pushPinnedOwnerRaw`: no readiness bit and no wake, admitted even after `Executor.stop` publishes
+`stopping` so the owner lane's own drain serves it). Any other calling thread uses `ownerLanePush`'s
+admission-reporting foreign push instead of the fatal foreign-maker verb, so an off-lane owner-path call is
+refused by admission and leaves nothing behind rather than terminating the process.
+
+During any carrier-loop teardown (`inCarrierTeardown`, process-wide), outstanding native raw/direct callbacks
+are drained on the teardown thread after its lane's take loop has ended, so an owner-only push would either be
+refused as foreign or append behind a drain that has already passed. That path performs no owner-only push and
+no inline firing: it tries the admission-reporting foreign push (`tryPushPinnedRaw`), and an accepted item
+lands on the lane with its readiness and wake for a live executor's later drain. When admission is refused (the
+executor stopped or the lane's admission closed), this is a sound refused-teardown drop: the stop section
+already owns the pending operation's settlement, and the late drained completion is inert under the
+operation's first-wins guard. It appends nothing behind a passed drain and raises nothing. -/
 private def pinnedOwnerPush (e : Executor cap) (worker : Nat) : Task.Item → BaseIO Unit :=
-  fun it => Sched.Executor.pushPinnedOwnerRaw e worker (Task.Item.sendable it).val
+  fun it => do
+    if ← LeanIn.Runtime.inCarrierTeardown then
+      match ← Sched.Executor.tryPushPinnedRaw e worker (Task.Item.sendable it).val with
+      | .accepted => pure ()
+      | .refused => pure ()
+    else
+      let _ ← LeanIn.Runtime.ownerLanePush e worker it
+      pure ()
 
 /-- The foreign pinned verb for a worker in its reporting form: the lane, the readiness bit and the broadcast,
 or the executor's reported refusal once `stop` has closed admission. The producer whose public answer must match
@@ -8997,7 +9017,7 @@ private def workerBindingImplFor {cap : Nat} (e : Executor cap) (worker : Nat) :
   homeAdmission := fun it =>
     Sched.Executor.tryPushHomeRaw e worker (Task.Item.sendable it).val
   ownerWakeAt := fun n it =>
-    Sched.Executor.tryPushPinnedRaw e n (Task.Item.sendable it).val
+    LeanIn.Runtime.ownerLanePush e n it
   ownerStopAt := fun i => Sched.Executor.ownerStop e (Sched.Executor.workerId e i)
   stopCap := Sched.Executor.ownerStop e (Sched.Executor.workerId e worker)
   ownerIdentities := LeanIn.Runtime.ownerIdentities e
