@@ -129,6 +129,8 @@
 #include <stdint.h>
 #include <errno.h>
 #include <signal.h>
+#include <pthread.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -211,6 +213,27 @@
 #define SUB_UDP_SEND 20
 #define SUB_UDP_RECV 21
 #define SUB_UDP_CLOSE 22
+/* Pollable descriptor source family. Event kinds 30..36 and submission kinds 23..28 are disjoint from every
+   kind above and from EV_OWNER_READ = 29. Each source owns one `uv_poll_t`, sets its descriptor nonblocking,
+   and carries at most one outstanding wait, read or write. */
+#define MAX_IO_SOURCE 256
+#define MAX_SRC_READ (4u * 1024u * 1024u)
+/* A local status in the EV_SRC_FAIL channel for an operation settled by a close before it executed. Distinct
+   from every libuv status so it cannot be mistaken for a kernel failure. */
+#define SRC_STATUS_CLOSED (-4096)
+#define EV_SRC_OPEN 30
+#define EV_SRC_OPEN_FAIL 31
+#define EV_SRC_READY 32
+#define EV_SRC_READ 33
+#define EV_SRC_WRITE 34
+#define EV_SRC_FAIL 35
+#define EV_SRC_CLOSE 36
+#define SUB_SRC_OPEN 23
+#define SUB_SRC_WAIT 24
+#define SUB_SRC_READ 25
+#define SUB_SRC_WRITE 26
+#define SUB_SRC_CANCEL 27
+#define SUB_SRC_CLOSE 28
 
 /* Why a rehome was refused. These are the argument of `EV_REHOME_FAIL`, so the Lean side can report a distinct
    failure instead of a generic one. The export's own return values are separate admission codes: 1 queued,
@@ -370,6 +393,46 @@ typedef struct {
   uint64_t close_ticket;
   loop_ctx *owner;
 } udp_t;
+
+/* **A pollable descriptor source the loop owns.** Kept beside the connection and datagram tables so a generic
+   descriptor is never a stream connection or a datagram socket: its own slot table, generation-bearing
+   identity, poll watcher and close callback. One outstanding wait, read or write is recorded in
+   `pending_kind`; close is separate and may be requested by several callers, each queued on
+   `close_waiters`. A delivered read record lives in the context until the loop-thread take consumes it. */
+typedef struct src_close_waiter src_close_waiter_t;
+typedef struct src_result src_result_t;
+typedef struct {
+  int used;
+  int closing;
+  uint32_t id;
+  int fd;
+  int owned;
+  int is_socket;
+  uv_poll_t poll;
+  int poll_active;
+  /* 0 none, 1 wait, 2 read, 3 write. */
+  int pending_kind;
+  uint64_t pending_ticket;
+  unsigned int pending_mask;
+  char *read_buf;
+  size_t read_cap;
+  size_t read_size;
+  char *write_buf;
+  size_t write_len;
+  src_close_waiter_t *close_waiters;
+  loop_ctx *owner;
+} src_t;
+struct src_close_waiter {
+  src_close_waiter_t *next;
+  uint64_t ticket;
+};
+struct src_result {
+  src_result_t *next;
+  uint32_t id;
+  uint64_t ticket;
+  char *bytes;
+  size_t len;
+};
 
 /* **One child process the loop owns.** A `uv_process_t` is not a stream, so it is not a `conn_t`: it has its
    own slot table, its own generation-bearing identity and its own close callback. The slot is allocated and its
@@ -1091,6 +1154,10 @@ struct loop_ctx {
   conn_t conns[MAX_CONN];
   /* UDP datagram handles, kept apart from the stream connection table. */
   udp_t udps[MAX_UDP];
+  /* Pollable descriptor sources, kept apart from the stream connection and datagram tables. */
+  src_t srcs[MAX_IO_SOURCE];
+  /* Completed source read results awaiting the loop-thread take during dispatch. */
+  src_result_t *src_results;
   /* Per-slot peer snapshot, indexed like `conns`. Its publish, clear and copy all take `sub_lock`, so a
      foreign reader copies a coherent record without touching connection state. */
   peer_snap_t peers[MAX_CONN];
@@ -3300,6 +3367,9 @@ static void discard_server(loop_ctx *ctx);
 static int destroy_loop(loop_ctx *ctx);
 static void apply_udp_submit(loop_ctx *ctx, submit_t *s);
 static void close_udp_all(loop_ctx *ctx);
+static void apply_source_submit(loop_ctx *ctx, submit_t *s);
+static void close_sources_all(loop_ctx *ctx);
+static void src_results_free_all(loop_ctx *ctx);
 
 static conn_t *slot_alloc(loop_ctx *ctx) {
   for (int i = 0; i < MAX_CONN; i++)
@@ -5108,6 +5178,10 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     apply_udp_submit(ctx, s);
     return;
   }
+  if (s->kind >= SUB_SRC_OPEN && s->kind <= SUB_SRC_CLOSE) {
+    apply_source_submit(ctx, s);
+    return;
+  }
   if (s->kind == SUB_REHOME_COMMIT) {
     /* The target adopted the descriptor; close the source handle here, on its own loop, and only after the
        target already owns the duplicated socket. A slot that no longer holds this identity has already been
@@ -5913,6 +5987,10 @@ static void drain_submissions(loop_ctx *ctx) {
       int cr = close_owned_fd(ctx->sub[i].fd);
       if (cr != 0)
         push_ev(ctx, EV_PIPE_OPEN_FAIL, (uint64_t)(int64_t)cr, ctx->sub[i].token, ctx->sub[i].ticket);
+    } else if (ctx->sub[i].kind == SUB_SRC_OPEN && ctx->sub[i].fd >= 0 && ctx->sub[i].family != 0) {
+      int cr = close_owned_fd(ctx->sub[i].fd);
+      if (cr != 0)
+        push_ev(ctx, EV_SRC_OPEN_FAIL, (uint64_t)(int64_t)cr, ctx->sub[i].token, ctx->sub[i].ticket);
     } else if ((ctx->sub[i].kind == SUB_ACCEPT_FD || ctx->sub[i].kind == SUB_REHOME_FD) &&
                ctx->sub[i].fd >= 0) {
       close(ctx->sub[i].fd);
@@ -5942,6 +6020,8 @@ static void drop_submit_payload(loop_ctx *ctx, submit_t *s) {
     /* The record names a registration that belonged to the retired loop epoch, and that loop's teardown already
        failed it. There is no waiter left for this close to report to, and an event queued in the current epoch
        would name a token that epoch's table does not hold, so the status is deliberately discarded here. */
+    (void)close_owned_fd(s->fd);
+  } else if (s->kind == SUB_SRC_OPEN && s->fd >= 0 && s->family != 0) {
     (void)close_owned_fd(s->fd);
   } else if ((s->kind == SUB_ACCEPT_FD || s->kind == SUB_REHOME_FD) && s->fd >= 0) {
     close(s->fd);
@@ -6055,6 +6135,7 @@ static void close_all(loop_ctx *ctx) {
     if (ctx->conns[i].used && !uv_is_closing(conn_handle(&ctx->conns[i])))
       uv_close(conn_handle(&ctx->conns[i]), on_close);
   close_udp_all(ctx);
+  close_sources_all(ctx);
   /* Process handles are deliberately not closed here. A live `uv_process_t` must be reaped by libuv before it
      may be closed, and closing it early is a zombie this shim could not reap later. The Lean loop-release guard
      refuses before a stop while a child is live, so a teardown that reaches here owns only handles that are
@@ -6096,6 +6177,7 @@ static int destroy_loop(loop_ctx *ctx) {
     }
     free(ctx->loop);
     ctx->loop = NULL;
+    src_results_free_all(ctx);
     stopping_set_locked(ctx, 0);
     if (ctx->raw_up) {
       uv_mutex_lock(&ctx->raw_lock);
@@ -6116,6 +6198,7 @@ static int destroy_loop(loop_ctx *ctx) {
     return 1;
   }
   ctx->loop = NULL;
+  src_results_free_all(ctx);
   stopping_set_locked(ctx, 0);
   if (ctx->raw_up) {
     uv_mutex_lock(&ctx->raw_lock);
@@ -8975,6 +9058,651 @@ LEAN_EXPORT lean_object *np_uv_udp_recv_result(uint64_t handle, uint32_t id, uin
   if (plen != 0 && payload != NULL) memcpy(dst + 10 + srclen, payload, plen);
   free(payload);
   CTX_RETURN(lean_io_result_mk_ok(arr));
+}
+
+/* ====================================================================================================
+ * Pollable descriptor source family (`np_uv_ctx_io_*`)
+ *
+ * Only the new source family lives in this appended section (plus its hooks in `apply_submit`, `close_all`,
+ * `drain_submissions`/`drop_submit_payload`, `destroy_loop` and its `srcs`/`src_results` fields in `loop_ctx`).
+ * A source is a POSIX descriptor watched by a `uv_poll_t`: open sets `O_NONBLOCK` on the shared open-file-
+ * description, one outstanding wait/read/write is recorded per slot, close is separate and may carry several
+ * tickets, and a delivered read result record is taken on the loop thread during dispatch.
+ * ==================================================================================================== */
+
+static void on_src_poll(uv_poll_t *h, int status, int events);
+static void on_src_close(uv_handle_t *h);
+
+static void src_clear_pending(src_t *s) {
+  s->pending_kind = 0;
+  s->pending_ticket = 0;
+  s->pending_mask = 0;
+  free(s->read_buf);
+  s->read_buf = NULL;
+  s->read_cap = 0;
+  s->read_size = 0;
+  free(s->write_buf);
+  s->write_buf = NULL;
+  s->write_len = 0;
+}
+
+/* Arm the poll watcher for exactly the pending operation's interest, or stop it when nothing is pending or the
+   source is closing. A level-triggered uv_poll callback would fire again on every iteration for an unstopped
+   one-shot result, so every completed operation leaves pending_kind 0 and stops here. */
+static void src_update_poll(src_t *s) {
+  if (s->closing || s->pending_kind == 0) {
+    if (s->poll_active) { uv_poll_stop(&s->poll); s->poll_active = 0; }
+    return;
+  }
+  int events = 0;
+  if (s->pending_kind == 1) events = (int)(s->pending_mask & (UV_READABLE | UV_WRITABLE));
+  else if (s->pending_kind == 2) events = UV_READABLE;
+  else if (s->pending_kind == 3) events = UV_WRITABLE;
+  if (events == 0) {
+    if (s->poll_active) { uv_poll_stop(&s->poll); s->poll_active = 0; }
+    return;
+  }
+  int status = uv_poll_start(&s->poll, events, on_src_poll);
+  if (status == 0) {
+    s->poll_active = 1;
+    return;
+  }
+  uint64_t ticket = s->pending_ticket;
+  src_clear_pending(s);
+  if (s->poll_active) { uv_poll_stop(&s->poll); s->poll_active = 0; }
+  push_ev(s->owner, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)status, ticket);
+}
+
+static void src_close_enqueue(loop_ctx *ctx, src_t *s, uint64_t ticket) {
+  if (ticket == 0) return;
+  src_close_waiter_t *w = (src_close_waiter_t *)malloc(sizeof(*w));
+  if (w == NULL) {
+    push_ev(ctx, EV_SRC_CLOSE, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, ticket);
+    return;
+  }
+  w->ticket = ticket;
+  w->next = s->close_waiters;
+  s->close_waiters = w;
+}
+
+/* Mark a live source closing: stop the watcher, settle a pending operation with the local closed status (no
+   syscall), queue this close ticket, and close the poll handle once. A later close ticket on an already
+   closing slot is queued for the same close callback. */
+static void src_start_close(loop_ctx *ctx, src_t *s, uint64_t ticket) {
+  if (s->closing) {
+    src_close_enqueue(ctx, s, ticket);
+    return;
+  }
+  s->closing = 1;
+  if (s->poll_active) { uv_poll_stop(&s->poll); s->poll_active = 0; }
+  if (s->pending_kind != 0) {
+    uint64_t pt = s->pending_ticket;
+    src_clear_pending(s);
+    push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)SRC_STATUS_CLOSED, pt);
+  }
+  src_close_enqueue(ctx, s, ticket);
+  if (!uv_is_closing((uv_handle_t *)&s->poll))
+    uv_close((uv_handle_t *)&s->poll, on_src_close);
+}
+
+static void on_src_poll(uv_poll_t *h, int status, int events) {
+  src_t *s = (src_t *)h->data;
+  if (s == NULL || !s->used) return;
+  loop_ctx *ctx = s->owner;
+  if (status < 0) {
+    if (s->pending_kind != 0) {
+      uint64_t ticket = s->pending_ticket;
+      src_clear_pending(s);
+      if (s->poll_active) { uv_poll_stop(&s->poll); s->poll_active = 0; }
+      push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)status, ticket);
+    } else if (s->poll_active) {
+      uv_poll_stop(&s->poll);
+      s->poll_active = 0;
+    }
+    return;
+  }
+  if (s->pending_kind == 1) {
+    if ((events & (int)(s->pending_mask | UV_DISCONNECT)) != 0) {
+      uint64_t ticket = s->pending_ticket;
+      unsigned int mask = (unsigned int)events &
+        (UV_READABLE | UV_WRITABLE | UV_DISCONNECT | UV_PRIORITIZED);
+      s->pending_kind = 0;
+      s->pending_ticket = 0;
+      s->pending_mask = 0;
+      push_ev(ctx, EV_SRC_READY, (uint64_t)s->id, (uint64_t)mask, ticket);
+    }
+  } else if (s->pending_kind == 2) {
+    if (events & UV_READABLE) {
+      ssize_t n;
+      do {
+        n = read(s->fd, s->read_buf, s->read_cap);
+      } while (n < 0 && errno == EINTR);
+      if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+          int st = uv_translate_sys_error(errno);
+          uint64_t ticket = s->pending_ticket;
+          char *buf = s->read_buf;
+          s->pending_kind = 0;
+          s->pending_ticket = 0;
+          s->pending_mask = 0;
+          s->read_buf = NULL;
+          s->read_cap = 0;
+          s->read_size = 0;
+          if (s->poll_active) { uv_poll_stop(&s->poll); s->poll_active = 0; }
+          free(buf);
+          push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)st, ticket);
+        }
+      } else {
+        uint64_t ticket = s->pending_ticket;
+        char *buf = s->read_buf;
+        s->pending_kind = 0;
+        s->pending_ticket = 0;
+        s->pending_mask = 0;
+        s->read_buf = NULL;
+        s->read_cap = 0;
+        s->read_size = 0;
+        if (s->poll_active) { uv_poll_stop(&s->poll); s->poll_active = 0; }
+        if (n == 0) {
+          free(buf);
+          push_ev(ctx, EV_SRC_READ, (uint64_t)s->id, 0xFFFFFFFFu, ticket);
+        } else {
+          src_result_t *rec = (src_result_t *)malloc(sizeof(*rec));
+          if (rec == NULL) {
+            free(buf);
+            push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, ticket);
+          } else {
+            rec->next = ctx->src_results;
+            ctx->src_results = rec;
+            rec->id = s->id;
+            rec->ticket = ticket;
+            rec->bytes = buf;
+            rec->len = (size_t)n;
+            push_ev(ctx, EV_SRC_READ, (uint64_t)s->id, (uint64_t)n, ticket);
+          }
+        }
+      }
+    }
+  } else if (s->pending_kind == 3) {
+    if (events & UV_WRITABLE) {
+      const char *base = s->write_buf != NULL ? s->write_buf : "";
+      size_t len = s->write_len;
+      ssize_t n;
+      if (s->is_socket) {
+        do {
+          n = send(s->fd, base, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        } while (n < 0 && errno == EINTR);
+      } else {
+        sigset_t block, old, pend;
+        sigemptyset(&block);
+        sigaddset(&block, SIGPIPE);
+        pthread_sigmask(SIG_BLOCK, &block, &old);
+        int had_pipe = 0;
+        if (sigpending(&pend) == 0) had_pipe = sigismember(&pend, SIGPIPE);
+        do {
+          n = write(s->fd, base, len);
+        } while (n < 0 && errno == EINTR);
+        int saved = errno;
+        if (n < 0 && saved == EPIPE && !had_pipe) {
+          struct timespec zero = {0, 0};
+          int got;
+          do {
+            got = sigtimedwait(&block, NULL, &zero);
+          } while (got < 0 && errno == EINTR);
+        }
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        if (n < 0) errno = saved;
+      }
+      if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+          int st = uv_translate_sys_error(errno);
+          uint64_t ticket = s->pending_ticket;
+          char *buf = s->write_buf;
+          s->pending_kind = 0;
+          s->pending_ticket = 0;
+          s->pending_mask = 0;
+          s->write_buf = NULL;
+          s->write_len = 0;
+          if (s->poll_active) { uv_poll_stop(&s->poll); s->poll_active = 0; }
+          free(buf);
+          push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)st, ticket);
+        }
+      } else {
+        uint64_t ticket = s->pending_ticket;
+        char *buf = s->write_buf;
+        s->pending_kind = 0;
+        s->pending_ticket = 0;
+        s->pending_mask = 0;
+        s->write_buf = NULL;
+        s->write_len = 0;
+        if (s->poll_active) { uv_poll_stop(&s->poll); s->poll_active = 0; }
+        free(buf);
+        push_ev(ctx, EV_SRC_WRITE, (uint64_t)s->id, (uint64_t)n, ticket);
+      }
+    }
+  }
+  if (s->used && !s->closing) src_update_poll(s);
+}
+
+static void on_src_close(uv_handle_t *h) {
+  uv_poll_t *p = (uv_poll_t *)h;
+  src_t *s = (src_t *)p->data;
+  loop_ctx *ctx = s->owner;
+  uint32_t id = s->id;
+  int status = 0;
+  if (s->owned && s->fd >= 0)
+    status = close_owned_fd(s->fd);
+  s->fd = -1;
+  src_clear_pending(s);
+  src_close_waiter_t *ws = s->close_waiters;
+  s->close_waiters = NULL;
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  s->used = 0;
+  s->closing = 0;
+  s->id = 0;
+  s->owner = NULL;
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  while (ws != NULL) {
+    src_close_waiter_t *next = ws->next;
+    if (ws->ticket != 0)
+      push_ev(ctx, EV_SRC_CLOSE, (uint64_t)id, (uint64_t)(int64_t)status, ws->ticket);
+    free(ws);
+    ws = next;
+  }
+  ctx_cb_release(ctx);
+}
+
+static void src_results_free_all(loop_ctx *ctx) {
+  src_result_t *r = ctx->src_results;
+  ctx->src_results = NULL;
+  while (r != NULL) {
+    src_result_t *next = r->next;
+    free(r->bytes);
+    free(r);
+    r = next;
+  }
+}
+
+static src_t *src_slot_alloc(loop_ctx *ctx) {
+  for (int i = 0; i < MAX_IO_SOURCE; i++) {
+    src_t *s = &ctx->srcs[i];
+    if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+    int free_slot = !s->used;
+    if (free_slot) {
+      uint32_t gen = next_generation();
+      uint32_t id = (gen << 12) | (uint32_t)i;
+      memset(s, 0, sizeof(*s));
+      s->used = 1;
+      s->id = id;
+      s->fd = -1;
+      s->owner = ctx;
+      s->poll.data = s;
+    }
+    if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+    if (free_slot) return s;
+  }
+  return NULL;
+}
+
+static void src_slot_release_uninitialized(loop_ctx *ctx, src_t *s) {
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  s->used = 0;
+  s->id = 0;
+  s->owner = NULL;
+  s->fd = -1;
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+}
+
+/* Report a failed open's descriptor release: close an owned descriptor once and report a close failure status
+   when the close itself failed; a borrowed descriptor stays untouched. */
+static int src_open_failure_status(int owned, int fd, int status) {
+  if (owned && fd >= 0) {
+    int cr = close_owned_fd(fd);
+    if (cr != 0) status = cr;
+  }
+  return status;
+}
+
+static void src_apply_open(loop_ctx *ctx, submit_t *s) {
+  int fd = s->fd;
+  int owned = s->family != 0 ? 1 : 0;
+  int status = 0;
+  if (s->token == 0 || s->ticket == 0) status = UV_EINVAL;
+  else if (fd < 0) status = UV_EBADF;
+  src_t *slot = NULL;
+  if (status == 0) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) status = uv_translate_sys_error(errno);
+    else if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) status = uv_translate_sys_error(errno);
+  }
+  if (status == 0) {
+    slot = src_slot_alloc(ctx);
+    if (slot == NULL) status = UV_ENOMEM;
+  }
+  if (status == 0) {
+    int init = uv_poll_init(ctx->loop, &slot->poll, fd);
+    if (init != 0) {
+      src_slot_release_uninitialized(ctx, slot);
+      slot = NULL;
+      status = init;
+    }
+  }
+  if (status != 0) {
+    status = src_open_failure_status(owned, fd, status);
+    push_ev(ctx, EV_SRC_OPEN_FAIL, (uint64_t)(int64_t)status, s->token, s->ticket);
+    return;
+  }
+  slot->fd = fd;
+  slot->owned = owned;
+  int sock_type = 0;
+  socklen_t slen = sizeof(sock_type);
+  slot->is_socket = (getsockopt(fd, SOL_SOCKET, SO_TYPE, &sock_type, &slen) == 0) ? 1 : 0;
+  ctx_cb_acquire(ctx);
+  push_ev(ctx, EV_SRC_OPEN, (uint64_t)slot->id, s->token, s->ticket);
+}
+
+static src_t *src_live_slot(loop_ctx *ctx, uint32_t id, int *closing) {
+  uint32_t idx = id & CONN_IDX_MASK;
+  src_t *s = idx < MAX_IO_SOURCE ? &ctx->srcs[idx] : NULL;
+  if (s == NULL || !s->used || s->id != id) {
+    if (closing != NULL) *closing = 0;
+    return NULL;
+  }
+  if (s->closing || s->fd < 0) {
+    if (closing != NULL) *closing = 1;
+    return NULL;
+  }
+  return s;
+}
+
+static void src_apply_wait(loop_ctx *ctx, submit_t *s) {
+  int closing = 0;
+  src_t *slot = src_live_slot(ctx, s->id, &closing);
+  if (slot == NULL) {
+    int status = closing ? SRC_STATUS_CLOSED : (int)UV_EBADF;
+    push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)status, s->ticket);
+    return;
+  }
+  if (slot->pending_kind != 0) {
+    push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)UV_EBUSY, s->ticket);
+    return;
+  }
+  unsigned int mask = (unsigned int)s->want &
+    (UV_READABLE | UV_WRITABLE | UV_DISCONNECT | UV_PRIORITIZED);
+  if ((mask & (UV_READABLE | UV_WRITABLE)) == 0) {
+    push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)UV_EINVAL, s->ticket);
+    return;
+  }
+  slot->pending_kind = 1;
+  slot->pending_ticket = s->ticket;
+  slot->pending_mask = mask;
+  src_update_poll(slot);
+}
+
+static void src_apply_read(loop_ctx *ctx, submit_t *s) {
+  int closing = 0;
+  src_t *slot = src_live_slot(ctx, s->id, &closing);
+  if (slot == NULL) {
+    int status = closing ? SRC_STATUS_CLOSED : (int)UV_EBADF;
+    push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)status, s->ticket);
+    return;
+  }
+  if (slot->pending_kind != 0) {
+    push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)UV_EBUSY, s->ticket);
+    return;
+  }
+  if (s->want == 0 || s->want > MAX_SRC_READ) {
+    push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)UV_EINVAL, s->ticket);
+    return;
+  }
+  char *buf = (char *)malloc(s->want);
+  if (buf == NULL) {
+    push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)UV_ENOMEM, s->ticket);
+    return;
+  }
+  slot->read_buf = buf;
+  slot->read_cap = s->want;
+  slot->read_size = s->want;
+  slot->pending_kind = 2;
+  slot->pending_ticket = s->ticket;
+  src_update_poll(slot);
+}
+
+static void src_apply_write(loop_ctx *ctx, submit_t *s) {
+  int closing = 0;
+  src_t *slot = src_live_slot(ctx, s->id, &closing);
+  if (slot == NULL) {
+    free(s->p);
+    int status = closing ? SRC_STATUS_CLOSED : (int)UV_EBADF;
+    push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)status, s->ticket);
+    return;
+  }
+  if (slot->pending_kind != 0) {
+    free(s->p);
+    push_ev(ctx, EV_SRC_FAIL, (uint64_t)s->id, (uint64_t)(int64_t)UV_EBUSY, s->ticket);
+    return;
+  }
+  if (s->n == 0) {
+    free(s->p);
+    push_ev(ctx, EV_SRC_WRITE, (uint64_t)s->id, 0, s->ticket);
+    return;
+  }
+  slot->write_buf = s->p;
+  slot->write_len = s->n;
+  slot->pending_kind = 3;
+  slot->pending_ticket = s->ticket;
+  src_update_poll(slot);
+}
+
+static void src_apply_cancel(loop_ctx *ctx, submit_t *s) {
+  (void)ctx;
+  uint32_t idx = s->id & CONN_IDX_MASK;
+  src_t *slot = idx < MAX_IO_SOURCE ? &ctx->srcs[idx] : NULL;
+  if (slot == NULL || !slot->used || slot->id != s->id || slot->closing) return;
+  if (slot->pending_kind == 0 || slot->pending_ticket != s->ticket) return;
+  src_clear_pending(slot);
+  if (slot->poll_active) {
+    uv_poll_stop(&slot->poll);
+    slot->poll_active = 0;
+  }
+}
+
+static void src_apply_close(loop_ctx *ctx, submit_t *s) {
+  uint32_t idx = s->id & CONN_IDX_MASK;
+  src_t *slot = idx < MAX_IO_SOURCE ? &ctx->srcs[idx] : NULL;
+  if (slot != NULL && slot->used && slot->id == s->id)
+    src_start_close(ctx, slot, s->ticket);
+  else
+    push_ev(ctx, EV_SRC_CLOSE, (uint64_t)s->id, 0, s->ticket);
+}
+
+static void apply_source_submit(loop_ctx *ctx, submit_t *s) {
+  switch (s->kind) {
+    case SUB_SRC_OPEN:   src_apply_open(ctx, s); break;
+    case SUB_SRC_WAIT:   src_apply_wait(ctx, s); break;
+    case SUB_SRC_READ:   src_apply_read(ctx, s); break;
+    case SUB_SRC_WRITE:  src_apply_write(ctx, s); break;
+    case SUB_SRC_CANCEL: src_apply_cancel(ctx, s); break;
+    case SUB_SRC_CLOSE:  src_apply_close(ctx, s); break;
+    default: break;
+  }
+}
+
+static void close_sources_all(loop_ctx *ctx) {
+  for (int i = 0; i < MAX_IO_SOURCE; i++) {
+    src_t *s = &ctx->srcs[i];
+    if (s->used && !uv_is_closing((uv_handle_t *)&s->poll))
+      src_start_close(ctx, s, 0);
+  }
+}
+
+/* Queue one already-built source submission. The prototype's payload pointer (if any) moves into the queue on
+   success; on refusal this returns 0 and the caller releases it. */
+static int src_queue(loop_ctx *ctx, const submit_t *proto) {
+  ensure_ctx_locks(ctx);
+  if (!ctx->mutex_up) return 0;
+  uv_mutex_lock(&ctx->sub_lock);
+  if (ctx->loop == NULL || !submit_room(ctx) || (ctx != &g_default_ctx && ctx->stopping)) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    return 0;
+  }
+  submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
+  *s = *proto;
+  s->epoch = ctx->epoch;
+  if (!ctx->stopping) sub_wake_locked(ctx);
+  uv_mutex_unlock(&ctx->sub_lock);
+  return 1;
+}
+
+/* Release a descriptor a refused source adoption still owns. NULL on success, or the `IO.Error` the caller
+   raises when the close itself failed, so a refusal is never reported as a success that leaked the descriptor. */
+static lean_object *refused_source_close(int fd) {
+  int cr = close_owned_fd(fd);
+  if (cr == 0) return NULL;
+  return pipe_close_error("a refused source adoption could not close its descriptor", cr);
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_io_open(uint64_t handle, uint32_t fd, uint32_t owned,
+                                            uint32_t token, uint64_t ticket) {
+  int32_t sfd = (int32_t)fd;
+  int is_owned = owned != 0 ? 1 : 0;
+  CTX_ADMIT(handle) {
+    if (is_owned && sfd >= 0) {
+      lean_object *refused = refused_source_close(sfd);
+      if (refused != NULL) return refused;
+    }
+    return lean_io_result_mk_ok(lean_box_uint32(0));
+  }
+  if (sfd < 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  submit_t proto;
+  memset(&proto, 0, sizeof proto);
+  proto.kind = SUB_SRC_OPEN;
+  proto.fd = sfd;
+  proto.family = is_owned;
+  proto.token = token;
+  proto.ticket = ticket;
+  if (!src_queue(ctx, &proto)) {
+    if (is_owned) {
+      lean_object *refused = refused_source_close(sfd);
+      if (refused != NULL) CTX_RETURN(refused);
+    }
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_io_wait(uint64_t handle, uint32_t id, uint32_t mask,
+                                            uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  submit_t proto;
+  memset(&proto, 0, sizeof proto);
+  proto.kind = SUB_SRC_WAIT;
+  proto.conn = id & CONN_IDX_MASK;
+  proto.id = id;
+  proto.want = (size_t)mask;
+  proto.ticket = ticket;
+  int ok = src_queue(ctx, &proto);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)(ok ? 1 : 0))));
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_io_read(uint64_t handle, uint32_t id, uint64_t size,
+                                            uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  submit_t proto;
+  memset(&proto, 0, sizeof proto);
+  proto.kind = SUB_SRC_READ;
+  proto.conn = id & CONN_IDX_MASK;
+  proto.id = id;
+  proto.want = (size_t)size;
+  proto.ticket = ticket;
+  int ok = src_queue(ctx, &proto);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)(ok ? 1 : 0))));
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_io_write(uint64_t handle, uint32_t id, lean_object *bytes,
+                                             uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  size_t n = lean_sarray_size(bytes);
+  char *p = NULL;
+  if (n > 0) {
+    p = (char *)malloc(n);
+    if (p == NULL) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+    memcpy(p, lean_sarray_cptr(bytes), n);
+  }
+  submit_t proto;
+  memset(&proto, 0, sizeof proto);
+  proto.kind = SUB_SRC_WRITE;
+  proto.conn = id & CONN_IDX_MASK;
+  proto.id = id;
+  proto.p = p;
+  proto.n = n;
+  proto.ticket = ticket;
+  int ok = src_queue(ctx, &proto);
+  if (!ok) free(p);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)(ok ? 1 : 0))));
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_io_cancel(uint64_t handle, uint32_t id, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  submit_t proto;
+  memset(&proto, 0, sizeof proto);
+  proto.kind = SUB_SRC_CANCEL;
+  proto.conn = id & CONN_IDX_MASK;
+  proto.id = id;
+  proto.ticket = ticket;
+  int ok = src_queue(ctx, &proto);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)(ok ? 1 : 0))));
+}
+
+LEAN_EXPORT lean_object *np_uv_ctx_io_close(uint64_t handle, uint32_t id, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0));
+  submit_t proto;
+  memset(&proto, 0, sizeof proto);
+  proto.kind = SUB_SRC_CLOSE;
+  proto.conn = id & CONN_IDX_MASK;
+  proto.id = id;
+  proto.ticket = ticket;
+  int ok = src_queue(ctx, &proto);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)(ok ? 1 : 0))));
+}
+
+/* Take the completed source read for `(id, ticket)` on the loop thread and copy it into a fresh ByteArray.
+   The recorded buffer is released here; an absent or mismatched record is the empty array. */
+LEAN_EXPORT lean_object *np_uv_ctx_io_take(uint64_t handle, uint32_t id, uint64_t ticket) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  src_result_t **link = &ctx->src_results;
+  src_result_t *found = NULL;
+  while (*link != NULL) {
+    if ((*link)->id == id && (*link)->ticket == ticket) {
+      found = *link;
+      *link = found->next;
+      found->next = NULL;
+      break;
+    }
+    link = &(*link)->next;
+  }
+  if (found == NULL) CTX_RETURN(lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0)));
+  size_t n = found->len;
+  lean_object *arr = lean_alloc_sarray(1, n, n);
+  if (n != 0 && found->bytes != NULL) memcpy(lean_sarray_cptr(arr), found->bytes, n);
+  free(found->bytes);
+  free(found);
+  CTX_RETURN(lean_io_result_mk_ok(arr));
+}
+
+/* The live descriptor of a source, or 0xFFFFFFFF when the slot is absent, closing, released or has no
+   descriptor. */
+LEAN_EXPORT lean_object *np_uv_ctx_io_fd(uint64_t handle, uint32_t id) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu));
+  ensure_ctx_locks(ctx);
+  uint32_t out = 0xFFFFFFFFu;
+  uint32_t idx = id & CONN_IDX_MASK;
+  if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
+  src_t *s = idx < MAX_IO_SOURCE ? &ctx->srcs[idx] : NULL;
+  if (s != NULL && s->used && s->id == id && !s->closing && s->fd >= 0)
+    out = (uint32_t)s->fd;
+  if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(out)));
 }
 
 /* **The calling thread's runtime lane binding.** The scheduler's owner checks consult this binding, which names

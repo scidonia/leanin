@@ -337,6 +337,10 @@ readonly -a merged_collector_paths=(
   tests/stream-job-ownership-contract.sh
   docs/releases/0.30.0.md
   tests/visibility-modifier-contract.sh
+  # P308 pollable descriptor source contract paths.
+  tests/pollable-fd-contract.lean
+  tests/pollable-fd-contract.md
+  tests/pollable-fd-contract.sh
 )
 
 scenario="${1:-}"
@@ -3233,8 +3237,8 @@ run_el8() {
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
-  # docs/design/13-runtime-contract.md is re-pinned after the combined release/0.30.0 and stream-job queue documentation update; hash comparator controls are unchanged.
-  d13_base="09f6d8ea4e56f2664ca820d79166d3cffb548a5853ae63715889f8432655c8e4"
+  # docs/design/13-runtime-contract.md is re-pinned after the P308 pollable descriptor source documentation update; hash comparator controls are unchanged.
+  d13_base="7e9f1d3933882468e993166ac38d4334cf34913e4433dd38e85f3de43d32463c"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2

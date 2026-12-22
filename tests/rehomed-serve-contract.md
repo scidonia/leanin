@@ -443,7 +443,7 @@ its own refusal of an unknown selector, and checks the existing controls in the 
   limits statement in the heading line itself counts) names a measured commit (hex ≥ 7 chars adjacent to
   `measured on`/`measured against` or equivalent) and limits. Existing §15–§20/P280/A255 presence and order
   are detected here; their prefix content pins remain with EA1/EVIDENCE/INJECT-EVIDENCE.
-- `docs/interface.md`'s awaitability table has exactly 10 class headings, 670 table lines and 650 parsed
+- `docs/interface.md`'s awaitability table has exactly 10 class headings, 681 table lines and 661 parsed
   `LeanIn.*` rows, with exactly one row each for `LeanIn.Runtime.Spawn.spawnOn` = `task-op`,
   `LeanIn.Runtime.serveRehomed` = `io`, `LeanIn.Runtime.Carriers.homeWakeCounts` = `io` and
   `LeanIn.Runtime.wakeCarrierLoopIfRegistered` = `plumbing`; no row exists for `Carriers.loopFor?` or the
@@ -454,10 +454,11 @@ its own refusal of an unknown selector, and checks the existing controls in the 
   `## 22.` (exact), the existing MD limits phrase, selectors `PE1`/`MD1` and the refusal hash; every
   absence regex is first matched against a fixture-owned positive line/document before asserting absence,
   the README forbidden-token regex is shown matching a fixture-owned token line, the exact historical
-  README line exclusion is controlled against a one-character near-miss line, an accompanying forbidden
-  line, a history-only README fixture that passes after exclusion and a history-plus-new-forbidden
-  fixture that still fails, and the exact-line filtered README detector accepts a fixture containing only
-  the exact historical 0.29.0 line and rejects a fixture carrying that line plus a separate forbidden-token
+  README line exclusion (0.29.0 and 0.30.0, each asserted once) is controlled against a one-character
+  near-miss line, an accompanying forbidden line, a history-only README fixture that passes after
+  exclusion and a history-plus-new-forbidden fixture that still fails, and the exact-line filtered
+  README detector accepts a fixture containing only the exact historical line and rejects a fixture
+  carrying that line plus a separate forbidden-token
   line, with the historical line asserted to occur exactly once in `README.md`;
   the combined A255/§21/§22 detector accepts a fixture-owned properly placed document and rejects
   later-heading, A255-after-§21 and §22-before-§21 near-misses;
