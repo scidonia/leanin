@@ -175,6 +175,8 @@ Read the loop as a readiness/completion queue owned by a carrier; its owner drai
 
 `Clock` is a five-operation record ([Clock:56-70](../../LeanIn/Runtime/Clock.lean#L56-L70)); `Clock.live` is the production composition, and `HarnessClock` advances a virtual instant. `withTimeout` is a `Join.resolveFirst` race over one `Async`, not a deadline at the serving entry point.
 
+**Owner-lane client operations.** `Pinned.awaitTask`/`Pinned.liftIO` do not add a loop or timer seam: they run on the carrier executing the pinned step, route every task continuation through the connection environment's owner-lane pushes (`env.cleanupPush`/`env.admissionPush`), and register the closed settlement through the existing `onStopItem`/`commitStopOwner` close capability. The `LeanIn.Net.Tcp` streaming exchange uses the existing `PinnedClient` read/write/finish/close paths under its own mutex-guarded session/stream state, with no blocking-pool thread, no new native call, no timer and no background task; one `pumpRequest`/`responseBody.next` call is one chunk or one bounded read. Its loopback contract is `tests/pinned-client-streaming-contract.md` (PCS1–PCS8).
+
 ## References
 
 The transport contract is in [`docs/transport.md`](../transport.md), the pinned client boundary is in [`docs/pinned-conn.md`](../pinned-conn.md), the authoring surface is in [`docs/async-guide.md`](../async-guide.md), and the pipe contract is in [`tests/pipe.md`](../../tests/pipe.md).

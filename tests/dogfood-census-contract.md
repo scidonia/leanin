@@ -29,12 +29,26 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 246 |
-| M2 | 242 |
+| M1 | 247 |
+| M2 | 243 |
 | M3a | 771 |
-| M3b | 509 |
+| M3b | 510 |
 
-Sum of the four marker-line counts: 1768.
+Sum of the four marker-line counts: 1771.
+
+### Re-pin (2026-12-22) — P304 pinned client streaming contract fixture
+
+The P304 pinned client streaming contract adds two scope files under the unchanged detector scope
+`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C` (scope files
+`224 → 226`, 226 scope files): `tests/pinned-client-streaming-contract.lean` contributes `1/1/0/1` (M1 +1 continuation
+lambda, M2 +1 direct continuation invocation, M3b +1 typed `Task.Async` declaration) and
+`tests/pinned-client-streaming-contract.sh` contributes `0/0/0/0`. New totals:
+M1 `246 → 247`, M2 `242 → 243`, M3a `771 → 771`, M3b `509 → 510`, sum `1768 → 1771`.
+The unchanged detector over the scope reports `226 247 243 771 510`. The earlier P292, release-combined,
+L293, A294, O290 and replay-merge entries remain recorded as history; the detector, affirmative needles,
+ported files and migrated-surface arms are unchanged and still hold. Current fixture totals:
+`M1 = 247`, `M2 = 243`, `M3a = 771`, `M3b = 510`. Measured on 2026-12-22; `DC1` exits
+0 with `M1=247 M2=243 M3a=771 M3b=510`.
 
 ### Re-pin (2026-12-21) — combined P292 merge census
 

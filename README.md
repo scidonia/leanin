@@ -139,6 +139,7 @@ nix develop -c bash tests/lane-integration-contract.sh LI1  # wake adapters and 
 nix develop -c bash tests/lane-benchmark-contract.sh LB1  # handoff/native-sync benchmark grammar and campaign records (LB1–LB8)
 nix develop -c bash tests/handoff-hang-contract.sh HH1    # handoff-matrix SPSC hang contract (HH1–HH3)
 nix develop -c bash tests/connected-stream-finish-contract.sh CF1  # connected-stream directional finish: BufferedWriter/Pinned/TCP/Pipe/Unix/Process/self-stdio, released-loop failed finish/retained shutdown (CF1–CF13)
+nix develop -c bash tests/pinned-client-streaming-contract.sh PCS1  # pinned owner-lane client streaming exchange over PinnedClient: body sources, carrier-group route, backpressure, cancel/close (PCS1–PCS8)
 
 nix fmt                                 # treefmt over nix, shell, markdown and TOML
 ```

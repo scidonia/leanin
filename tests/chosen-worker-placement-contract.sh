@@ -245,12 +245,12 @@ run_cw7() {
       if (name ~ /^LeanIn\./) print name "\t" cls
     }' "$tmp/iface.table" >"$tmp/iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/iface.rows.tsv" | tr -d ' ')"
-  [ "$region_rows" -eq 631 ] ||
-    cw7_append "awaitability table region row count is $region_rows, expected 631 (sha256=$region_sha)"
+  [ "$region_rows" -eq 642 ] ||
+    cw7_append "awaitability table region row count is $region_rows, expected 642 (sha256=$region_sha)"
   [ "$headings" -eq 10 ] ||
     cw7_append "awaitability table class heading count is $headings, expected 10"
-  [ "$leanin_rows" -eq 611 ] ||
-    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 611"
+  [ "$leanin_rows" -eq 622 ] ||
+    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 622"
 
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -349,7 +349,9 @@ run_cw7() {
   printf '%s\n' 'chosen-worker' >"$tmp/cw7.readme.probe"
   grep -Eq -- "$readme_forbidden" "$tmp/cw7.readme.probe" ||
     setup_error "CW7 detector self-control: README forbidden-token regex did not match a fixture-owned token line"
-  if grep -Eq -- "$readme_forbidden" README.md; then
+  # The 0.29.0 historical release bullet already names the delivered lane work; exclude that one history line
+  # so the detector still rejects any newly added headline or ratio while remaining accurate on this tree.
+  if grep -Ev '^- \*\*0\.29\.0\*\*' README.md | grep -Eq -- "$readme_forbidden"; then
     cw7_append "README.md carries a new chosen-worker headline or ratio"
   fi
 

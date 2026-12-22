@@ -1112,13 +1112,13 @@ if [ "$scenario" = "OWN11" ]; then
     own11_check_field "$stale" absent_control 'old stale phrase' 'control phrase present'
     own11_expect_rc "stale-absence control rejects a present stale phrase" 1 "$?"
 
-    lc="$dir/lines8681"
-    awk 'BEGIN { for (i = 1; i <= 8681; i++) print i }' >"$lc"
-    own11_check_field "$lc" linecount 8681
-    own11_expect_rc "line-count control accepts 8681 lines" 0 "$?"
-    awk 'BEGIN { for (i = 1; i <= 8680; i++) print i }' >"$dir/lines8680"
-    own11_check_field "$dir/lines8680" linecount 8681
-    own11_expect_rc "line-count control rejects 8680 lines" 1 "$?"
+    lc="$dir/lines8808"
+    awk 'BEGIN { for (i = 1; i <= 8808; i++) print i }' >"$lc"
+    own11_check_field "$lc" linecount 8808
+    own11_expect_rc "line-count control accepts 8808 lines" 0 "$?"
+    awk 'BEGIN { for (i = 1; i <= 8807; i++) print i }' >"$dir/lines8807"
+    own11_check_field "$dir/lines8807" linecount 8808
+    own11_expect_rc "line-count control rejects 8807 lines" 1 "$?"
 
     local netctl="$dir/netctl"
     printf 'def sendOnDeliverRoute\n' >"$netctl"
@@ -1267,7 +1267,7 @@ netEagerNoPerSend	LeanIn/Runtime/Net.lean	fq	no per-send stop registration/mutex
 netFallbackWh7	LeanIn/Runtime/Net.lean	fq	falls back to the existing shim-owned copy path (WH7 unchanged)
 netNoZeroCopyAsyncBorrow	LeanIn/Runtime/Net.lean	fq	no general zero-copy or async-borrow promise
 netStaleAbsent	LeanIn/Runtime/Net.lean	absent_control	no native zero-copy or borrowed-writev malloc avoidance in this change	def sendOnDeliverRoute
-netLineCount	LeanIn/Runtime/Net.lean	linecount	8681
+netLineCount	LeanIn/Runtime/Net.lean	linecount	8808
 perfP295Heading	docs/PERFORMANCE.md	fxq	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
 perfP295HeadingUnique	docs/PERFORMANCE.md	count1	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
 perfP295Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<P297<A255<sec21<sec22
@@ -1387,7 +1387,7 @@ perfP300Provenance	docs/PERFORMANCE.md	fq	Measurements were taken on 2026-12-22 
 perfP300Provenance	docs/PERFORMANCE.md	fq	Recorded 1/5/15-minute load averages were base before `3.24/3.48/3.34` and after `3.45/3.31/3.29`; head before `3.45/3.31/3.29` and after `3.15/3.19/3.24`.
 perfP300Provenance	docs/PERFORMANCE.md	fq	[`bench/results/callgrind-p300-df0a20b.txt`](../bench/results/callgrind-p300-df0a20b.txt)
 perfP300Provenance	docs/PERFORMANCE.md	fq	[`bench/results/campaign-p300-df0a20b.md`](../bench/results/campaign-p300-df0a20b.md)
-perfP300Provenance	docs/PERFORMANCE.md	fq	`LeanIn/Runtime/Net.lean` has `8681` lines at the runtime commit
+perfP300Provenance	docs/PERFORMANCE.md	fq	`LeanIn/Runtime/Net.lean` has `8808` lines at the runtime commit
 perfP300Provenance	docs/PERFORMANCE.md	fq	Each of the 46 measurements ran in a fresh process:
 perfP300Provenance	docs/PERFORMANCE.md	fq	timeout 600 valgrind --tool=callgrind --quiet
 perfP300Provenance	docs/PERFORMANCE.md	fq	Seven eager modes (`recv-fast`, `recv-q-fast`, `recv-with-fast`, `recv-with-query-fast`, `recv-async-fast`, `recv-compiled-with-fast`, `recv-compiled-async-fast`) ran at `N=0`, `N=1` and `N=1000`; the closed-connection `recv-fallback` control ran at `N=0` and `N=1`, on both sides.
@@ -1420,7 +1420,7 @@ campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	**Date (UTC):**
 campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	sha256 1b5b386b64e7829defb5b4d182c384bfb30f47c8697003ed7f4b86d48be4b72b58
 campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	baseAsyncSha256=83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660
 campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	runtimeAsyncSha256=ed0fe693e3b969e3f90ac4c9e5ba332d7d04a6adf431810de41504518167637b
-campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	`LeanIn/Runtime/Net.lean` line count at the runtime commit is `8681`.
+campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	`LeanIn/Runtime/Net.lean` line count at the runtime commit is `8808`.
 campaignP300Commands	bench/results/campaign-p300-df0a20b.md	fq	## Exact commands and staging
 campaignP300Commands	bench/results/campaign-p300-df0a20b.md	fq	cd <repo>
 campaignP300Commands	bench/results/campaign-p300-df0a20b.md	fq	nix develop -c lake build controls
