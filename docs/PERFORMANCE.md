@@ -7420,6 +7420,52 @@ All values are `nsPerOp`, in repeat order 1–3 (ranges are min–max, medians a
   `StreamMailbox`, or the harness changes; corrections are recorded as withdrawn with the
   superseding commit and reason.
 
+### M298 — Owner-wake Join removal and StreamMailbox map-bookkeeping residual (2026-12-22)
+
+The delivered M298 StreamJob/Mpsc owner-wake Join removal was measured deterministically with
+callgrind function-call counts in fresh processes for the same test bytes at base
+`07efc11c34d0b58a8ae90d50e45141516629be51` against head
+`46e7b2a2e1d5f287c4c1a3fad2c8eb98a054aaa5`, dated 2026-12-22. Host snapshot: `guanyin`, kernel
+`6.18.68` x86_64, `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 logical CPUs, no CPU pinning by the
+fixture; record-time load averages 1.80–2.54 (1m), 2.32–2.42 (5m), 2.51–2.53 (15m). The
+head run used a dirty worktree (the committed owner-wake Join removal plus uncommitted
+contract/documentation edits; `dirty=yes`), while the base run used an isolated clean `07efc11`
+archive with the same test bytes. Levels = callgrind exact symbol counts, validated by the same-run
+`Task.Join`/`Task.Cancel` positive controls (`controlJoinNew>=1`,
+`controlJoinOnReady>=1`, `controlJoinResolveFirst>=1`, `controlCancelWatch>=1`, positive control
+`controlCancelWatch=2`).
+
+- **SJ7** (`nix develop -c bash tests/stream-job-queue-contract.sh SJ7`): base
+  `joinNew=1 / joinOnReady=1 / joinResolveFirst=1 / cancelWatch=2` -> head
+  `0 / 0 / 0 / 1`, with `controlJoinNew>=1 / controlJoinOnReady>=1 / controlJoinResolveFirst>=1 /
+  controlCancelWatch>=1` (`controlCancelWatch=2`), `ownerWakePushes=1`, `ownerWakeReady=work`,
+  `ownerContinuationCount=1` and `fallbackCalls=0`.
+- **MH8** (`nix develop -c bash tests/mpsc-handoff-contract.sh MH8`): base
+  `joinNew=2 / joinOnReady=2 / joinResolveFirst=2 / cancelWatch=4` -> head
+  `0 / 0 / 0 / 2`, with two owner continuations (`ownerContinuationCount=2`),
+  `ownerWakePushes=1`, `fallbackCalls=0`; the refusal arm records `refusedCount=1`,
+  `fallbackCalls=0` and `continuationCount=0`.
+- **Decision:** **Keep** the delivered StreamJob/Mpsc owner-wake Join removal; the same-run
+  positive controls show the exact symbol detector finds the removed Join/wake machinery when
+  present and the head removes it from the no-stop owner-wake path.
+- **Limits:** callgrind counts are process-wide function-call counts and include harness
+  setup/teardown; the retained stop-cap `idCell : Task.Join Nat` handshake leaves `Join.new` at
+  `1` for the stop-cap path and the two owner-lane items, outside the measured no-stop arm; MH8
+  uses synthetic no-stop unbound contexts and therefore cannot observe owner-origin versus
+  foreign `commitSettlement`; no threshold, ratio or timing claim is made from these
+  deterministic call counts.
+
+The StreamMailbox outstanding/pending list fast path is deferred: the base lists remain in
+`LeanIn/Runtime/StreamMailbox.lean` with `O(n)` filtering and claiming. Deterministic callgrind
+measurements at outstanding depth 1 vs 1024 against the same-run list-scan control (bound
+122760 instructions) recorded candidate deltas of HashMap `removePending=2,652,388` /
+`register=1,334,177`; TreeMap `removePending=605,495` / `register=223,635` (complete flat); and a
+private persistent bitwise trie `removePending=200,844` / `register=65,294`
+(complete `18,899`), against the base list-scan complete delta `12,400,965`. The root cause is
+Lean 4.35 multi-threaded marking/COW: MT-ref swaps re-mark the new state and a multi-threaded
+hash-map bucket `Array` is copied `O(capacity)` on each update; a true expected-`O(1)` mutable map
+needs a native map/shared-cell primitive and is not provided by this change.
+
 ## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)
 
 This section records the parked/pending wake handshake, event-ready loop iteration and

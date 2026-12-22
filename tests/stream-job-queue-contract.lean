@@ -1241,6 +1241,69 @@ private def runSJ6 (r : Rec) : IO Unit := do
   r.put "destroyFinalizerDelta" (natText (destroyAfterFinalizer - destroyAfter).toNat)
 
 -- =====================================================================================================
+-- SJ7 — Join-free owner wake, strict route and deterministic call-count arm
+-- =====================================================================================================
+
+private def sj7PublicKeys : List String := [
+  "ownerAttach", "ownerPushOutcome", "ownerWakeParked", "ownerWakePushes",
+  "ownerWakeReady", "ownerContinuationCount", "fallbackCalls",
+  "noWaiterPushOutcome", "noWaiterWakeDelta"]
+
+private def runSJ7Public (r : Rec) : IO Unit := do
+  let q ← StreamJob.new (α := String) 2
+  let log ← RouteLog.new
+  let routeSink ← Sink.new
+  StreamJob.attachOwner q (sinkTarget log routeSink)
+  r.put "ownerAttach" "yes"
+  let ownerSink ← Sink.new
+  let token ← Task.Cancel.new
+  let ctx := Task.Ctx.unbound token (Sink.push ownerSink)
+  let contCount ← Std.Mutex.new (0 : Nat)
+  let contValue ← Std.Mutex.new "none"
+  let kOwner : Runtime.StreamJob.OwnerReady → Task.Ctx → IO Unit := fun res _ => do
+    contCount.atomically do modify (fun n => n + 1)
+    contValue.atomically do set (readyText res)
+  (StreamJob.awaitOwner q).step kOwner ctx
+  let parkedBefore ← contCount.atomically do get
+  r.put "ownerWakeParked" (boolText (parkedBefore == 0))
+  let pushOut ← StreamJob.tryPush q "p"
+  r.put "ownerPushOutcome" (pushText pushOut)
+  r.put "ownerWakePushes" (natText (← log.pushCount))
+  fireItems (← routeSink.take)
+  fireItems (← ownerSink.take)
+  r.put "ownerWakeReady" (← contValue.atomically do get)
+  r.put "ownerContinuationCount" (natText (← contCount.atomically do get))
+  r.put "fallbackCalls" (natText (← log.fallbackCount))
+  let beforeNoWaiter ← log.pushCount
+  let noWaiterOut ← StreamJob.tryPush q "p2"
+  let afterNoWaiter ← log.pushCount
+  r.put "noWaiterPushOutcome" (pushText noWaiterOut)
+  r.put "noWaiterWakeDelta" (natText (afterNoWaiter - beforeNoWaiter))
+  StreamJob.cancel q
+
+private def runSJ7Control : IO UInt32 := do
+  try
+    let token ← Task.Cancel.new
+    let sink ← Sink.new
+    let ctx := Task.Ctx.unbound token (Sink.push sink)
+    let cell ← (Task.Join.new : IO (Task.Join Unit))
+    let contCount ← Std.Mutex.new (0 : Nat)
+    let k : Unit → Task.Ctx → IO Unit := fun _ _ => do
+      contCount.atomically do modify (fun n => n + 1)
+    Task.Join.onReady cell ctx k
+    let _ ← Task.Cancel.watch token (pure ())
+    Task.Join.resolveFirst cell (Sink.push sink) ()
+    fireItems (← sink.take)
+    let c ← contCount.atomically do get
+    unless c == 1 do
+      throw (IO.userError s!"stream-job-contract: SJ7 positive control ran {c} continuations, expected 1")
+    say "record:streamjobcontrol|case=SJ7CONTROL|done=1"
+    return 0
+  catch err =>
+    IO.eprintln s!"stream-job-contract: SETUP ERROR: {errorText err}"
+    return 2
+
+-- =====================================================================================================
 -- MEASURE — paired observation arms (no threshold or ratio asserted)
 -- =====================================================================================================
 
@@ -1441,8 +1504,10 @@ private def runScenario (id : String) : IO UInt32 := do
   | "SJ4" => runSimple "SJ4" sj4Keys runSJ4
   | "SJ5" => runSimple "SJ5" sj5Keys runSJ5
   | "SJ6" => runSimple "SJ6" sj6Keys runSJ6
+  | "SJ7" => runSimple "SJ7" sj7PublicKeys runSJ7Public
+  | "SJ7CONTROL" => runSJ7Control
   | _ =>
-      IO.eprintln s!"usage: streamJobContract <SJ1|SJ2|SJ3|SJ4|SJ5|SJ6|MEASURE <arm>>"
+      IO.eprintln s!"usage: streamJobContract <SJ1|SJ2|SJ3|SJ4|SJ5|SJ6|SJ7|SJ7CONTROL|MEASURE <arm>>"
       return 2
 
 end StreamJobQueueContract
@@ -1451,10 +1516,10 @@ public def main (args : List String) : IO UInt32 := do
   match args with
   | [id] =>
       match id with
-      | "SJ1" | "SJ2" | "SJ3" | "SJ4" | "SJ5" | "SJ6" =>
+      | "SJ1" | "SJ2" | "SJ3" | "SJ4" | "SJ5" | "SJ6" | "SJ7" | "SJ7CONTROL" =>
           StreamJobQueueContract.runScenario id
       | _ =>
-          IO.eprintln s!"usage: streamJobContract <SJ1|SJ2|SJ3|SJ4|SJ5|SJ6|MEASURE <arm>>"
+          IO.eprintln s!"usage: streamJobContract <SJ1|SJ2|SJ3|SJ4|SJ5|SJ6|SJ7|SJ7CONTROL|MEASURE <arm>>"
           return 2
   | ["MEASURE", arm] =>
       try
@@ -1464,5 +1529,5 @@ public def main (args : List String) : IO UInt32 := do
         IO.eprintln s!"stream-job-contract: SETUP ERROR: {StreamJobQueueContract.errorText err}"
         return 2
   | _ =>
-      IO.eprintln s!"usage: streamJobContract <SJ1|SJ2|SJ3|SJ4|SJ5|SJ6|MEASURE <arm>>"
+      IO.eprintln s!"usage: streamJobContract <SJ1|SJ2|SJ3|SJ4|SJ5|SJ6|SJ7|SJ7CONTROL|MEASURE <arm>>"
       return 2

@@ -9,14 +9,17 @@
 #   nix develop -c bash tests/stream-job-queue-contract.sh SJ4
 #   nix develop -c bash tests/stream-job-queue-contract.sh SJ5
 #   nix develop -c bash tests/stream-job-queue-contract.sh SJ6
+#   nix develop -c bash tests/stream-job-queue-contract.sh SJ7
 #   nix develop -c bash tests/stream-job-queue-contract.sh BASE
 #   nix develop -c bash tests/stream-job-queue-contract.sh MEASURE
 #
-# SJ1..SJ6 build the LeanIn static library, the native archives (including libstream_job.a before
+# SJ1..SJ7 build the LeanIn static library, the native archives (including libstream_job.a before
 # liblane_handoff_common.a) and the core static export, compile the standalone driver in
 # tests/stream-job-queue-contract.lean from stdin with `lake env lean --stdin -c` into a temporary directory,
 # link it there with `lake env leanc` against the explicit archive list plus temporary test-only probe and
-# measurement wrapper objects, and run the selected scenario under a watchdog. BASE observes the intended public
+# measurement wrapper objects, and run the selected scenario under a watchdog. SJ7 runs its no-stop owner
+# park/wake arm and its same-run public Task.Join/Task.Cancel positive-control arm in fresh processes under
+# callgrind and asserts the deterministic function-call counts beside the public record. BASE observes the intended public
 # surface on the tree selected by LEANIN_ROOT (defaulting to the repository root containing this fixture) with a
 # compile probe, an exact word-bounded declaration search, and same-run controls on both detectors; it does not
 # use the driver. MEASURE prints paired observation records only; it asserts no threshold or ratio.
@@ -47,9 +50,9 @@ readonly run_watchdog="${LEANIN_STREAM_JOB_WATCHDOG:-120}"
 readonly build_watchdog="${LEANIN_STREAM_JOB_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-SJ1 | SJ2 | SJ3 | SJ4 | SJ5 | SJ6 | BASE | PARSER | MEASURE) ;;
+SJ1 | SJ2 | SJ3 | SJ4 | SJ5 | SJ6 | SJ7 | BASE | PARSER | MEASURE) ;;
 *)
-  printf 'stream-job-contract: SETUP ERROR: usage: %s SJ1|SJ2|SJ3|SJ4|SJ5|SJ6|BASE|PARSER|MEASURE\n' "$0" >&2
+  printf 'stream-job-contract: SETUP ERROR: usage: %s SJ1|SJ2|SJ3|SJ4|SJ5|SJ6|SJ7|BASE|PARSER|MEASURE\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -131,6 +134,14 @@ readonly -a sj6_fields=(borrowedAcceptedOutcome borrowedRcBefore borrowedRcAfter
   cancelBeforeDrop cancelAfterCancel cancelRepeatDelta cancelFinalizerDelta destroyBeforeDrop
   destroyAfterDestroy destroyFinalizerDelta)
 
+readonly -a sj7_public_fields=(ownerAttach ownerPushOutcome ownerWakeParked ownerWakePushes
+  ownerWakeReady ownerContinuationCount fallbackCalls noWaiterPushOutcome noWaiterWakeDelta)
+
+readonly -a sj7_fields=(ownerAttach ownerPushOutcome ownerWakeParked ownerWakePushes
+  ownerWakeReady ownerContinuationCount fallbackCalls noWaiterPushOutcome noWaiterWakeDelta
+  joinNew joinOnReady joinResolveFirst cancelWatch
+  controlJoinNew controlJoinOnReady controlJoinResolveFirst controlCancelWatch)
+
 readonly -a measure_driver_fields=(arm iterations items producerWakeRetries ownerWakePushes
   fallbackCalls allocs pthreadLocks done)
 
@@ -150,6 +161,10 @@ readonly expected_sj4='record:streamjob|case=SJ4|canceledParkedBefore=yes|cancel
 readonly expected_sj5='record:streamjob|case=SJ5|capacityZeroTypedRefusal=yes|capacityOverflowTypedRefusal=yes|busyPushOutcome=busy|busyPushContinuationCount=1|busyNoDeliveryItems=0|firstProducerOutcome=pushed|firstProducerContinuationCount=1|busyTakeOrder=b|missingOwnerRefused=yes|duplicateOwnerRefused=yes|mailboxSubmit=submitted|mailboxFull=full|mailboxTakeOrder=a|mailboxPostCancel=closed|channelSend=sent|channelRecv=a|channelClosedSend=closed|channelClosedRecv=closed|poolRan=yes|mpscOfferA=accepted|mpscOfferB=full|mpscTakeOrder=a'
 
 readonly expected_sj6='record:streamjob|case=SJ6|borrowedAcceptedOutcome=pushed|borrowedRcBefore=1|borrowedRcAfter=2|finalizedAfterAccepted=0|borrowedRefusedOutcome=full|refusedRcBefore=1|refusedRcAfter=1|finalizedAfterRefused=1|borrowedTakeTags=0|finalizedAfterTake=2|stressCount=32|stressFifoExactOnce=yes|stressMaxOutstanding=4|stressCapRespected=yes|stressInflightFinal=0|stressFinalized=32|foreignParked=yes|foreignProducerOutcome=pushed|foreignProducerContinuationCount=1|foreignFirstOrder=0,1,2,3|foreignSecondOrder=4|foreignFinalized=5|cancelBeforeDrop=0|cancelAfterCancel=4|cancelRepeatDelta=0|cancelFinalizerDelta=0|destroyBeforeDrop=0|destroyAfterDestroy=2|destroyFinalizerDelta=0'
+
+readonly expected_sj7='record:streamjob|case=SJ7|ownerAttach=yes|ownerPushOutcome=pushed|ownerWakeParked=yes|ownerWakePushes=1|ownerWakeReady=work|ownerContinuationCount=1|fallbackCalls=0|noWaiterPushOutcome=pushed|noWaiterWakeDelta=0|joinNew=0|joinOnReady=0|joinResolveFirst=0|cancelWatch=1'
+
+readonly sj7_canonical='record:streamjob|case=SJ7|ownerAttach=yes|ownerPushOutcome=pushed|ownerWakeParked=yes|ownerWakePushes=1|ownerWakeReady=work|ownerContinuationCount=1|fallbackCalls=0|noWaiterPushOutcome=pushed|noWaiterWakeDelta=0|joinNew=0|joinOnReady=0|joinResolveFirst=0|cancelWatch=1|controlJoinNew=1|controlJoinOnReady=1|controlJoinResolveFirst=1|controlCancelWatch=2'
 
 readonly measure_canonical='record:streamjobmeasure|arm=streamjob-nopark|iterations=64|items=64|instructions=100000|allocs=40|syscalls=12|pthreadLocks=8|producerWakeRetries=0|ownerWakePushes=0|fallbackCalls=0|commit=edc92e5d20eb927b45a1247c6b07ac4ce715be4e|dirty=no|command=nix_develop_-c_bash_tests/stream-job-queue-contract.sh_MEASURE|host=testhost|load=0.00,0.01,0.05|levels=Ir=callgrind;allocs=wrap;syscalls=strace;locks=wrap|limits=no_threshold_no_ratio;process_lifetime_includes_harness'
 
@@ -220,7 +235,8 @@ validate_value() {
     case "$val" in yes | no) return 0 ;; *) return 1 ;; esac
     ;;
   capacityAcceptedA | capacityAcceptedB | fullRefusedC | fullWhileInFlight | producerOutcome | \
-    postCloseTryPush | closePostTryPush | closeParkedProducerOutcome | noWaiterPushOutcome | \
+    ownerPushOutcome | postCloseTryPush | closePostTryPush | closeParkedProducerOutcome | \
+    noWaiterPushOutcome | \
     ownerLanePushOutcome | cancelProducerOutcome | postCancelTryPush | postCancelPush | \
     busyPushOutcome | firstProducerOutcome | closeWinsTryPush | closeWinsPush | \
     ownerTokenPostPush | producerTokenOutcome | settleBeforeParkOutcome | \
@@ -283,6 +299,8 @@ validate_value() {
     stressMaxOutstanding | stressInflightFinal | stressFinalized | foreignProducerContinuationCount | \
     foreignFinalized | cancelBeforeDrop | cancelAfterCancel | cancelRepeatDelta | \
     cancelFinalizerDelta | destroyBeforeDrop | destroyAfterDestroy | destroyFinalizerDelta | \
+    joinNew | joinOnReady | joinResolveFirst | cancelWatch | controlJoinNew | \
+    controlJoinOnReady | controlJoinResolveFirst | controlCancelWatch | \
     iterations | items | instructions | allocs | syscalls | pthreadLocks | producerWakeRetries | \
     fallbackCalls | done)
     is_nat "$val"
@@ -428,6 +446,7 @@ self_test_all() {
   self_test_parser "$expected_sj4" 'record:streamjob|case=SJ4|' "${sj4_fields[@]}"
   self_test_parser "$expected_sj5" 'record:streamjob|case=SJ5|' "${sj5_fields[@]}"
   self_test_parser "$expected_sj6" 'record:streamjob|case=SJ6|' "${sj6_fields[@]}"
+  self_test_parser "$sj7_canonical" 'record:streamjob|case=SJ7|' "${sj7_fields[@]}"
   self_test_parser "$measure_canonical" 'record:streamjobmeasure|' "${measure_final_fields[@]}"
   self_test_parser "$measure_driver_canonical" 'record:streamjobmeasure|' "${measure_driver_fields[@]}"
   self_test_parser 'record:streamjobbase|case=BASE|compileAbsent=yes|sourceAbsent=yes|controlCompile=resolved|controlSource=present' \
@@ -449,6 +468,16 @@ assert_expected() {
     want="${tok#*=}"
     assert_field "$rec" "$key" "$want"
   done < <(tokens "$expected")
+}
+
+assert_at_least() {
+  local rec="$1" key="$2" min="$3" got
+  got="$(field "$key" "$rec")" ||
+    setup_error "${scenario}: field ${key} is missing or repeated after shape validation" "record=[$rec]"
+  is_nat "$got" ||
+    setup_error "${scenario}: field ${key} is not a decimal count" "record=[$rec]"
+  [ "$got" -ge "$min" ] ||
+    then_failed "${key}=${got}, expected >= ${min}" "record=[$rec]"
 }
 
 if [ "$scenario" = PARSER ]; then
@@ -922,6 +951,171 @@ if [ "$scenario" = MEASURE ]; then
   run_measure
 fi
 
+# --- SJ7: public owner-wake behavior plus fresh-process callgrind call counts ----------------------
+
+readonly -a sj7_join_new_syms=(
+  lp_leanin_LeanIn_Task_Join_new___redArg
+  lp_leanin_LeanIn_Task_Join_new
+)
+
+readonly -a sj7_join_on_ready_syms=(
+  lp_leanin_LeanIn_Task_Join_onReady___redArg
+  lp_leanin_LeanIn_Task_Join_onReady
+)
+
+readonly -a sj7_join_resolve_first_syms=(
+  lp_leanin_LeanIn_Task_Join_resolveFirst_x3f___redArg
+  lp_leanin_LeanIn_Task_Join_resolveFirst_x3f
+)
+
+readonly -a sj7_cancel_watch_syms=(
+  lp_leanin_LeanIn_Task_Cancel_watch
+  lp_leanin_LeanIn_Task_Cancel_watch___redArg
+)
+
+callgrind_count() {
+  local cg="$1"
+  shift
+  local wanted
+  wanted="$(IFS=,; printf '%s' "$*")"
+  awk -v wanted="$wanted" '
+    function remember(rest,   id, name) {
+      if (rest ~ /^\([0-9]+\) /) {
+        id = rest
+        sub(/^\(/, "", id)
+        sub(/\).*/, "", id)
+        name = rest
+        sub(/^\([0-9]+\) /, "", name)
+        names[id] = name
+        return name
+      }
+      if (rest ~ /^\([0-9]+\)$/) {
+        id = rest
+        sub(/^\(/, "", id)
+        sub(/\)$/, "", id)
+        return names[id]
+      }
+      return rest
+    }
+    BEGIN {
+      n = split(wanted, w, ",")
+      for (i = 1; i <= n; i++) match_sym[w[i]] = 1
+      cur = ""
+    }
+    /^fn=/ {
+      dummy = remember(substr($0, 4))
+      cur = ""
+      next
+    }
+    /^cfn=/ {
+      cur = remember(substr($0, 5))
+      next
+    }
+    /^calls=/ {
+      if (cur != "" && (cur in match_sym)) {
+        c = $0
+        sub(/^calls=/, "", c)
+        sub(/[ \t].*/, "", c)
+        total += c + 0
+      }
+      next
+    }
+    END { print total + 0 }
+  ' "$cg"
+}
+
+run_sj7() {
+  command -v valgrind >/dev/null 2>&1 ||
+    setup_error "valgrind is absent; SJ7 cannot observe function-call counts"
+  self_test_all
+  build_driver
+  local ns_cg="$tmp/SJ7-nostop.cg" ns_out="$tmp/SJ7-nostop.out"
+  local ns_err="$tmp/SJ7-nostop.err" ns_status=0
+  timeout "$run_watchdog" valgrind --quiet --tool=callgrind \
+    --callgrind-out-file="$ns_cg" "$tmp/streamJobContract" SJ7 \
+    >"$ns_out" 2>"$ns_err" || ns_status=$?
+  if [ "$ns_status" -eq 124 ]; then
+    setup_error "SJ7: the no-stop arm did not finish within ${run_watchdog}s; a bounded wait is not an assertion" \
+      "stdout: $(tail -n 5 "$ns_out" | tr '\n' ' ')" "stderr: $(tail -n 5 "$ns_err" | tr '\n' ' ')"
+  fi
+  if [ "$ns_status" -ne 0 ]; then
+    setup_error "SJ7: the no-stop driver exited $ns_status before its record" \
+      "stderr: $(tail -n 10 "$ns_err" | tr '\n' ' ')" "stdout: $(tail -n 5 "$ns_out" | tr '\n' ' ')"
+  fi
+  [ -s "$ns_cg" ] || setup_error "SJ7: callgrind produced no output file for the no-stop arm"
+  local ns_prefix="record:streamjob|case=SJ7|"
+  local -a ns_lines=()
+  mapfile -t ns_lines <"$ns_out"
+  [ "${#ns_lines[@]}" -eq 1 ] ||
+    setup_error "SJ7: expected exactly one record line on stdout for the no-stop arm, saw ${#ns_lines[@]}" \
+      "stdout: $(tr '\n' ' ' <"$ns_out")"
+  local ns_line="${ns_lines[0]}"
+  case "$ns_line" in
+  "$ns_prefix"?*) ;;
+  *) setup_error "SJ7: no-stop record line does not carry exact prefix ${ns_prefix}" "line=[$ns_line]" ;;
+  esac
+  local ns_body="${ns_line#"$ns_prefix"}"
+  record_is "$ns_body" "${sj7_public_fields[@]}" ||
+    setup_error "SJ7: no-stop record fields are absent, repeated, extra, reordered, or empty" "record=[$ns_body]"
+  validate_record_body "$ns_body" ||
+    setup_error "SJ7: a no-stop record field value is malformed" "record=[$ns_body]"
+  reject_near_misses "$ns_body" "${sj7_public_fields[@]}"
+
+  local ctl_cg="$tmp/SJ7-control.cg" ctl_out="$tmp/SJ7-control.out"
+  local ctl_err="$tmp/SJ7-control.err" ctl_status=0
+  timeout "$run_watchdog" valgrind --quiet --tool=callgrind \
+    --callgrind-out-file="$ctl_cg" "$tmp/streamJobContract" SJ7CONTROL \
+    >"$ctl_out" 2>"$ctl_err" || ctl_status=$?
+  if [ "$ctl_status" -eq 124 ]; then
+    setup_error "SJ7: the positive-control arm did not finish within ${run_watchdog}s; a bounded wait is not an assertion" \
+      "stdout: $(tail -n 5 "$ctl_out" | tr '\n' ' ')" "stderr: $(tail -n 5 "$ctl_err" | tr '\n' ' ')"
+  fi
+  if [ "$ctl_status" -ne 0 ]; then
+    setup_error "SJ7: the positive-control driver exited $ctl_status before its record" \
+      "stderr: $(tail -n 10 "$ctl_err" | tr '\n' ' ')" "stdout: $(tail -n 5 "$ctl_out" | tr '\n' ' ')"
+  fi
+  [ -s "$ctl_cg" ] || setup_error "SJ7: callgrind produced no output file for the positive-control arm"
+  local -a ctl_lines=()
+  mapfile -t ctl_lines <"$ctl_out"
+  [ "${#ctl_lines[@]}" -eq 1 ] ||
+    setup_error "SJ7: expected exactly one control record line on stdout, saw ${#ctl_lines[@]}" \
+      "stdout: $(tr '\n' ' ' <"$ctl_out")"
+  [ "${ctl_lines[0]}" = 'record:streamjobcontrol|case=SJ7CONTROL|done=1' ] ||
+    setup_error "SJ7: positive-control record line is malformed" "line=[${ctl_lines[0]}]"
+
+  local joinNew joinOnReady joinResolveFirst cancelWatch
+  joinNew="$(callgrind_count "$ns_cg" "${sj7_join_new_syms[@]}")"
+  joinOnReady="$(callgrind_count "$ns_cg" "${sj7_join_on_ready_syms[@]}")"
+  joinResolveFirst="$(callgrind_count "$ns_cg" "${sj7_join_resolve_first_syms[@]}")"
+  cancelWatch="$(callgrind_count "$ns_cg" "${sj7_cancel_watch_syms[@]}")"
+  local controlJoinNew controlJoinOnReady controlJoinResolveFirst controlCancelWatch
+  controlJoinNew="$(callgrind_count "$ctl_cg" "${sj7_join_new_syms[@]}")"
+  controlJoinOnReady="$(callgrind_count "$ctl_cg" "${sj7_join_on_ready_syms[@]}")"
+  controlJoinResolveFirst="$(callgrind_count "$ctl_cg" "${sj7_join_resolve_first_syms[@]}")"
+  controlCancelWatch="$(callgrind_count "$ctl_cg" "${sj7_cancel_watch_syms[@]}")"
+  local count
+  for count in "$joinNew" "$joinOnReady" "$joinResolveFirst" "$cancelWatch" \
+    "$controlJoinNew" "$controlJoinOnReady" "$controlJoinResolveFirst" "$controlCancelWatch"; do
+    is_nat "$count" || setup_error "SJ7: callgrind function-call count is not a decimal number" "count=[$count]"
+  done
+
+  local full_line
+  full_line="record:streamjob|case=SJ7|${ns_body}|joinNew=${joinNew}|joinOnReady=${joinOnReady}|joinResolveFirst=${joinResolveFirst}|cancelWatch=${cancelWatch}|controlJoinNew=${controlJoinNew}|controlJoinOnReady=${controlJoinOnReady}|controlJoinResolveFirst=${controlJoinResolveFirst}|controlCancelWatch=${controlCancelWatch}"
+  local full_body="${full_line#"$ns_prefix"}"
+  record_is "$full_body" "${sj7_fields[@]}" ||
+    setup_error "SJ7: composed record fields are absent, repeated, extra, reordered, or empty" "record=[$full_line]"
+  validate_record_body "$full_body" ||
+    setup_error "SJ7: a composed record field value is malformed" "record=[$full_line]"
+  reject_near_misses "$full_body" "${sj7_fields[@]}"
+  printf '%s\n' "$full_line"
+  assert_expected "$full_body" "${expected_sj7#"$ns_prefix"}"
+  assert_at_least "$full_body" controlJoinNew 1
+  assert_at_least "$full_body" controlJoinOnReady 1
+  assert_at_least "$full_body" controlJoinResolveFirst 1
+  assert_at_least "$full_body" controlCancelWatch 1
+  printf 'SJ7: fields and deterministic call-count controls hold\n' >&2
+}
+
 if [ "$scenario" = SJ1 ]; then
   run_sj_scenario sj1_fields expected_sj1
 elif [ "$scenario" = SJ2 ]; then
@@ -934,4 +1128,6 @@ elif [ "$scenario" = SJ5 ]; then
   run_sj_scenario sj5_fields expected_sj5
 elif [ "$scenario" = SJ6 ]; then
   run_sj_scenario sj6_fields expected_sj6
+elif [ "$scenario" = SJ7 ]; then
+  run_sj7
 fi

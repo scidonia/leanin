@@ -1551,6 +1551,7 @@ scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[tests/lane-integration-contract.sh]=1
     scope_allow[tests/mpsc-handoff-contract.sh]=1
     scope_allow[tests/mpsc-handoff-contract.md]=1
+    scope_allow[tests/mpsc-control-contract.sh]=1
     scope_allow[tests/mpsc-handoff/bench.sh]=1
     scope_allow[tests/native-sync-contract.md]=1
     scope_allow[tests/native-sync-contract.sh]=1
@@ -1684,6 +1685,7 @@ scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[bench/results/campaign-owner-origin-d86e73c.md]=1
     # Bounded native stream-job queue coordinator and contract paths.
     scope_allow[LeanIn/Runtime/StreamJob.lean]=1
+    scope_allow[LeanIn/Runtime/LaneHandoff/Mpsc.lean]=1
     scope_allow[c/stream_job.c]=1
     scope_allow[tests/stream-job-queue-contract.md]=1
     scope_allow[tests/stream-job-queue-contract.sh]=1

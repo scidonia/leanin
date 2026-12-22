@@ -220,9 +220,13 @@ trap 'if [ -n "$caller_pid" ] && kill -0 "$caller_pid" 2>/dev/null; then kill "$
 library_built=""
 build_library() {
   [ -n "$library_built" ] && return 0
-  bounded_build lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc \
+  local -a targets=(LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc sync_core)
+  if [ -f leanin-core/lakefile.lean ]; then
+    targets+=(@leanin-core/LeanInCore:static.export)
+  fi
+  bounded_build lake build "${targets[@]}" \
     >"$tmp/library-build.log" 2>&1 ||
-    setup_error "the library's static artifact, socket shim, pinned cell, or lane-handoff archive did not build" \
+    setup_error "the library's static artifact, socket shim, pinned cell, lane-handoff or sync-core archive did not build" \
       "$(tail -n 40 "$tmp/library-build.log")"
   library_built=1
 }
@@ -728,18 +732,33 @@ build_caller() {
   local module="$1" exe="$2" use_probe="$3" c
   c="$tmp/$module.c"
   build_library
+  local -a link_archives=(
+    .lake/build/lib/libleanin_LeanIn.a
+    leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export
+    .lake/build/lib/liblane_handoff_mpsc.a
+    leanin-core/.lake/build/lib/libsync_core.a
+    .lake/build/lib/liblane_handoff_common.a
+    .lake/build/lib/libpinned_cell.a
+    .lake/build/lib/libnetuv.a
+  )
+  local archive
+  for archive in "${link_archives[@]}"; do
+    [ -f "$archive" ] ||
+      setup_error "missing link archive: $archive" \
+        "run: lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc sync_core"
+  done
   bounded_build lake env lean --stdin -c "$c" <"$tmp/$module.lean" >"$tmp/$module.lean.log" 2>&1 ||
     setup_error "the $module caller did not compile" "$(tail -n 40 "$tmp/$module.lean.log")"
   [ -s "$c" ] || setup_error "the $module caller produced no C output"
   if [ "$use_probe" = yes ]; then
     build_probe
     bounded_build lake env leanc -o "$exe" "$c" "$tmp/mpscControlProbe.o" \
-      -L .lake/build/lib -lleanin_LeanIn -llane_handoff_mpsc -llane_handoff_common -lpinned_cell -lnetuv -luv \
+      -L .lake/build/lib -L leanin-core/.lake/build/lib "${link_archives[@]}" -luv \
       >"$tmp/$module.link.log" 2>&1 ||
       setup_error "the $module caller did not link" "$(tail -n 30 "$tmp/$module.link.log")"
   else
     bounded_build lake env leanc -o "$exe" "$c" \
-      -L .lake/build/lib -lleanin_LeanIn -llane_handoff_mpsc -llane_handoff_common -lpinned_cell -lnetuv -luv \
+      -L .lake/build/lib -L leanin-core/.lake/build/lib "${link_archives[@]}" -luv \
       >"$tmp/$module.link.log" 2>&1 ||
       setup_error "the $module caller did not link" "$(tail -n 30 "$tmp/$module.link.log")"
   fi
