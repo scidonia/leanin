@@ -659,13 +659,13 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D42.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 270`, `M2 = 298`, `M3a = 821`, `M3b = 568`, the page's pinned table and sum carry the
-    same four values and sum `1957` (236 scope files), the live `## DC1` Then states the same four
+    `M1 = 270`, `M2 = 302`, `M3a = 821`, `M3b = 568`, the page's pinned table and sum carry the
+    same four values and sum `1961` (236 scope files), the live `## DC1` Then states the same four
     values, and the page retains the old-to-new provenance history for the 2026-12-22 Submitted
     cancel/drain lifecycle contract fixture re-pin
     (`tests/submitted-cancel-contract.lean` contributes `10/6/12/21` adding M1 +10, M2 +6, M3a +12,
     M3b +21; `tests/submitted-cancel-contract.sh` contributes `0/0/0/0`; totals
-    `260/292/809/547` -> `270/298/821/568`, sum `1908 -> 1957`, scope `234 -> 236` files)
+    `260/292/809/547` -> `270/302/821/568`, sum `1908 -> 1961`, scope `234 -> 236` files)
     and for the 2026-12-22 P308 pollable descriptor source contract fixture re-pin
     (`tests/pollable-fd-contract.lean` contributes `2/1/9/0` adding M1 +2, M2 +1, M3a +9, M3b +0;
     `tests/pollable-fd-contract.sh` contributes `0/0/0/0`; totals

@@ -6861,20 +6861,20 @@ EOF
   dm6_require_file "DM6 census page" "$census_md"
   grep -Fxq 'check_equal "total M1" "$total_m1" 270' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M1=270"
-  grep -Fxq 'check_equal "total M2" "$total_m2" 298' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M2=298"
+  grep -Fxq 'check_equal "total M2" "$total_m2" 302' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M2=302"
   grep -Fxq 'check_equal "total M3a" "$total_m3a" 821' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M3a=821"
   grep -Fxq 'check_equal "total M3b" "$total_m3b" 568' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M3b=568"
   for needle in \
     '| M1 | 270 |' \
-    '| M2 | 298 |' \
+    '| M2 | 302 |' \
     '| M3a | 821 |' \
     '| M3b | 568 |' \
-    'Sum of the four marker-line counts: 1957.' \
-    'M1=270 M2=298 M3a=821 M3b=568' \
-    'M1 = 270`, `M2 = 298`, `M3a = 821`, `M3b = 568' \
+    'Sum of the four marker-line counts: 1961.' \
+    'M1=270 M2=302 M3a=821 M3b=568' \
+    'M1 = 270`, `M2 = 302`, `M3a = 821`, `M3b = 568' \
     '234 scope files' \
     '236 scope files' \
     'tests/submitted-cancel-contract.lean' \
@@ -6882,8 +6882,8 @@ EOF
     'tests/submitted-cancel-contract.sh' \
     '0/0/0/0' \
     '260/292/809/547' \
-    '270/298/821/568' \
-    '1908 -> 1957' \
+    '270/302/821/568' \
+    '1908 -> 1961' \
     '234 -> 236' \
     '232 scope files' \
     'tests/pollable-fd-contract.lean' \
@@ -6931,7 +6931,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=270|m2=298|m3a=821|m3b=568|sum=1957|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=270|m2=302|m3a=821|m3b=568|sum=1961|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \
