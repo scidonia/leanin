@@ -29,12 +29,25 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 246 |
-| M2 | 242 |
+| M1 | 247 |
+| M2 | 250 |
 | M3a | 771 |
-| M3b | 509 |
+| M3b | 532 |
 
-Sum of the four marker-line counts: 1768.
+Sum of the four marker-line counts: 1800.
+
+### Re-pin (2026-12-22) — stream-job ownership fixtures census
+
+The per-worker ownership binding and chosen-worker stream-job contract adds two scope files and
+re-pins the census on 2026-12-22 with the unchanged detector over `LeanIn/Exe/*.lean
+LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C`. `tests/stream-job-ownership-contract.sh`
+contributes `0/0/0/0`; `tests/stream-job-ownership-contract.lean` contributes `1/8/0/23` (one
+continuation lambda, eight direct `.step ` invocations and twenty-three typed `Task.Async`
+declarations). Old -> new pinned values: M1 `246 -> 247`, M2 `242 -> 250`, M3a `771 -> 771`,
+M3b `509 -> 532`, sum `1768 -> 1800`, scope files `224 -> 226`. Measured final totals over 226 scope files:
+`226 247 250 771 532`; current fixture totals: `M1 = 247`, `M2 = 250`, `M3a = 771`, `M3b = 532`;
+`DC1` exits 0 with `M1=247 M2=250 M3a=771 M3b=532`. The earlier re-pin sections below remain recorded
+as history and the previous values remain recorded as withdrawn rather than erased.
 
 ### Re-pin (2026-12-21) — combined P292 merge census
 

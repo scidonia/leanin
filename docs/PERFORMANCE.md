@@ -7311,7 +7311,8 @@ All values are `nsPerOp`, in repeat order 1–3 (ranges are min–max, medians a
   evaluated and deferred (existing event batching is unchanged); cross-call TLS `gettid` caching is
   deferred (TLS lane binding is not changed); existing `spawnShared`, `Async.spawn`,
   `spawnBlockingE`, `ParkedLane.Home` and `Task.Sync.Channel` are unchanged; the new primitives are
-  not wired into routes. No new `docs/decisions.md` Dxx entry is added (D40 remains last).
+  not wired into routes. No new `docs/decisions.md` Dxx entry is added for this work (D41 later records the
+  per-worker ownership binding and chosen-worker stream-job additions).
 - **Re-measurement trigger:** re-run `bench/async-primitives.sh` under the global lock when any
   changed wait path, `Drain`/`BlockingPool` storage, `Task.Slot`/`AwaitSlot`/`InlineStart`/
   `StreamMailbox`, or the harness changes; corrections are recorded as withdrawn with the

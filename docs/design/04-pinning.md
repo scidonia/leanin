@@ -4,6 +4,8 @@ Ordinary work is movable. A worker's ordinary queue is local, and a thief can ta
 
 Pinning applies on both ends of a connection: the server side, a connection this process accepted, and the client side, one this process opened. This chapter covers the accepted side first, then the outbound client.
 
+**Per-worker ownership binding reuses the exact worker's home lane.** `LeanIn.Runtime.WorkerBinding` and `LeanIn.Runtime.StreamJobOwner` name one exact executor worker lane, including the accepting carrier of a carrier-group or `PinnedConn` handler, and place roots and the chosen-worker drain loop on that worker's existing home lane through the executor's home admission, with `WorkerBinding.current` verifying the calling step's registered owner-lane identity (executor token and normalized worker index) and refusing absent, foreign-executor, wrong-worker or unregistered lanes with `.foreignWorker` and a stopped lane with `.stoppedLane`. There is no modulo normalization and no worker-0 default. `StreamJobOwner` attaches its mailbox owner wake to that exact worker's home admission with no shared fallback stored, and its owner-stop hook closes admission gracefully so accepted jobs drain on the owner lane; the owner lane is the existing per-worker pinned lane and no new wake or pin primitive is added.
+
 ## The owner-only lane
 
 The cell's concrete sequential model and bounded empirical C trace conformance harness are in

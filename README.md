@@ -12,6 +12,8 @@ The default `LeanIn` library is the concurrency toolkit: `import LeanIn` brings 
 
 A first-time reader should start with [`docs/introduction.md`](docs/introduction.md): the first-principles introduction and design series builds the shared vocabulary and a mental model first, and the rest of this README assumes them.
 
+The runtime exposes exact per-worker ownership binding (`LeanIn.Runtime.WorkerBinding`, including `WorkerBinding.current` for the accepting carrier of a carrier-group or `PinnedConn` handler), owner-lane client actor/session state (`LeanIn.Runtime.OwnerSession`) and explicitly chosen worker stream-job placement (`LeanIn.Runtime.StreamJobOwner`) over the existing home-lane and `StreamMailbox` machinery; it adds no direct proxy route, no HTTP/SSE layer and no timing or throughput guarantee.
+
 The table below is the record of the last run measured through that server — requests to `/bench`, both sides pinned to distinct P-cores — kept because it prices the runtime the server drove:
 
 | shape       | server                    | C=1         | C=8         | C=32        |
@@ -266,7 +268,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/releases/0.28.0.md`](docs/releases/0.28.0.md) | The 0.28.0 release record: owner-lane wait-any-of arms, directional finish, sync_core/SPSC/pinned-cell/runtime-boundary/event-loop-seam refinement and the v0.27.1 patch |
 | [`docs/releases/0.28.1.md`](docs/releases/0.28.1.md) | The 0.28.1 patch record: raw callback MT marking (#286) and carrier-loop raw/direct shutdown drain (#287) |
 | [`ROADMAP-0.14.md`](ROADMAP-0.14.md)                               | The 0.14.0 plan: the stream abstraction, pipes and subprocess stdio, and the accept-time pinning work                               |
-| [`docs/decisions.md`](docs/decisions.md)                           | D0–D40 plus the R1 rider, all closed, each with its evidence — including the `«leanin-core»`/`«leanin-core-proofs»` package split in D40 — and the limits each entry leaves open                                |
+| [`docs/decisions.md`](docs/decisions.md)                           | D0–D41 plus the R1 rider, all closed, each with its evidence — including the `«leanin-core»`/`«leanin-core-proofs»` package split in D40 and the ownership/stream-job decision in D41 — and the limits each entry leaves open                                |
 | [`docs/channels.md`](docs/channels.md)                             | The bounded channel mailbox pattern, its native core, owner-route wake and sibling handoffs                                          |
 | [`docs/pinned-conn.md`](docs/pinned-conn.md)                       | The accepted `PinnedConn` handler contract, including the owner-lane wake adapter, the controlled and plain machine-awaitable receives and the machine-awaitable pinned sends |
 | [`docs/design/03-synchronization.md`](docs/design/03-synchronization.md) | Synchronization primitives, the native sync core, the lane-handoff families and the lane-handoff wake adapters                 |
@@ -290,6 +292,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`tests/formal-impact-contract.md`](tests/formal-impact-contract.md) | Native-seam formal-impact coverage map and disposition checks (FI1–FI2)                                                           |
 | [`tests/interpreter-loader-contract.md`](tests/interpreter-loader-contract.md) | Self-contained `libleanin_LeanIn.so` interpreter loading, downstream/benchmark directories, copied closures and the missing-loader failure (NL1–NL4) |
 | [`tests/compiled-item-guard-contract.md`](tests/compiled-item-guard-contract.md) | Compiled awaited-item guard for raw IO step throws (CIG1–CIG4)                                                              |
+| [`tests/stream-job-ownership-contract.md`](tests/stream-job-ownership-contract.md) | Per-worker `WorkerBinding`, owner-lane `OwnerSession` and chosen worker `StreamJobOwner` placement, typed refusals, close/cancel/stop limits and the documentation/pin consistency check (SJ1–SJ6) |
 | [`tests/connected-stream-finish-contract.md`](tests/connected-stream-finish-contract.md) | Connected-stream directional finish (write-side half-close) contract and limits (CF1–CF13; CF13 released-loop failed finish/retained shutdown) |
 | [`tests/worker-observation-contract.md`](tests/worker-observation-contract.md) | Public `Task.Async` worker and owner-lane observations: live carrier identity, unbound/synthetic `none`, rebound continuation, pinned monadic/compiled parity and the non-pinned compiled limit (WO1–WO6) |
 | [`tests/pinned-placement-entry-contract.md`](tests/pinned-placement-entry-contract.md) | Public pinned-lane placement entry from unpinned `Task.EAsync` and `Shared` steps: current/explicit start, typed refusals, owner-lane body invariants, settlement and cancel/drop/stop semantics, and no connection (PE1–PE13) |

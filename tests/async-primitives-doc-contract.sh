@@ -349,7 +349,8 @@ interface_row_present_file() {
 no_new_d_entry_ok() {
   local file="$1"
   grep -Eq '\bD40\b' "$file" || return 1
-  if grep -Eq '\bD(4[1-9]|[5-9][0-9]|[0-9]{3,})\b' "$file"; then
+  grep -Eq '\bD41\b' "$file" || return 1
+  if grep -Eq '\bD(4[2-9]|[5-9][0-9]|[0-9]{3,})\b' "$file"; then
     return 1
   fi
   return 0
@@ -706,10 +707,10 @@ run_detector_controls() {
   check_bench_script_text "$(normalize_file "$script_aff")" ||
     setup_error "affirmative control: bench script anchor snippet was rejected"
 
-  printf 'D40 synthetic decision.\n' >"$decisions_aff" ||
+  printf 'D40 synthetic decision.\n### D41 synthetic decision.\n' >"$decisions_aff" ||
     setup_error "control: cannot write synthetic decisions snippet"
   no_new_d_entry_ok "$decisions_aff" ||
-    setup_error "affirmative control: D40-only decisions snippet was rejected"
+    setup_error "affirmative control: D40+D41 decisions snippet was rejected"
 
   local valid_raw="bench|protocol=1|repeat=1|scenario=slot-lifecycle|mode=cps|iterations=1000|wallNs=1000|nsPerOp=1|processWallMs=1|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=0-31|commit=${FULL_COMMIT}|kernel=6.18.68|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=5.05/3.60/3.53|loadAfter=5.05/3.60/3.53|arm=slot"
   parse_raw_line "$valid_raw" ||
@@ -783,10 +784,15 @@ run_detector_controls() {
     fi
   done
 
-  printf 'D40 synthetic decision.\n### D41 synthetic decision.\n' >"$near_file" ||
+  printf 'D40 synthetic decision.\n' >"$near_file" ||
     setup_error "near-miss control: cannot write snippet"
   if no_new_d_entry_ok "$near_file"; then
-    setup_error "near-miss control: a D41 decision entry was accepted"
+    setup_error "near-miss control: a D40-only decision history missing D41 was accepted"
+  fi
+  printf 'D40 synthetic decision.\n### D41 synthetic decision.\n### D42 synthetic decision.\n' >"$near_file" ||
+    setup_error "near-miss control: cannot write snippet"
+  if no_new_d_entry_ok "$near_file"; then
+    setup_error "near-miss control: a D42 decision entry was accepted"
   fi
 
   {

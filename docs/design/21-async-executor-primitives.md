@@ -20,8 +20,9 @@ stream-job mailbox. The implemented surface lives in
 [`LeanIn/Runtime/StreamMailbox.lean`](../../LeanIn/Runtime/StreamMailbox.lean).
 
 The design decisions for this work live in this page. **No new `docs/decisions.md` Dxx entry is
-added**: D40 remains the last decision entry, and existing decision history in
-[`docs/decisions.md`](../decisions.md) is unchanged. The page is design and contract documentation,
+added** by this work: D40 was the last decision entry when it landed, and existing decision history in
+[`docs/decisions.md`](../decisions.md) is unchanged; D41 later records the per-worker ownership binding
+and chosen-worker stream-job primitives. The page is design and contract documentation,
 not a scheduler or progress proof; it makes **no general scheduler/progress proof claim** and **no
 integrated serve-route claim**. The awaitability rows for every new public effect verb are in
 [`docs/interface.md`](../interface.md), whose existing rows and refusal-voice table are preserved.
@@ -279,7 +280,8 @@ Contracts: `tests/stream-mailbox-contract.md` AP7 and AP8.
 - Public `Executor` results, metrics, snapshots, placement and wake semantics, `Drain` behavior,
   `BlockingPool` public operation signatures and FIFO/drain-on-stop behavior, and the existing
   direct-route and native-drive loop blocks are unchanged.
-- No new `docs/decisions.md` Dxx entry is added; D40 remains last. New public effect verbs carry
+- No new `docs/decisions.md` Dxx entry is added by this work; D41 later records the per-worker ownership
+  binding and chosen-worker stream-job additions. New public effect verbs carry
   `**Awaitability:**` annotations and the rows in [`docs/interface.md`](../interface.md); the
   existing refusal-voice table (MT01–MT48, 82 rows) is unchanged, and `AwaitSlotRefusal` is a typed
   refusal vocabulary outside that table.

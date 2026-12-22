@@ -13,6 +13,7 @@ public import LeanIn.Runtime.LaneHandoff.Mpsc
 public import LeanIn.Runtime.LaneHandoff.MpscControl
 public import LeanIn.Runtime.Time
 public import LeanIn.Runtime.Scope
+public import LeanIn.Runtime.StreamMailbox
 public import LeanIn.Task.Error
 public import LeanIn.Task.Registry
 public import LeanIn.Task.Sync
@@ -8504,6 +8505,684 @@ def attachLane {α β δ : Type} (h : ParkedLane.Home α β)
       throw (laneRefusal "Pinned.attachLane" lane? env.owner)
 
 end Pinned
+
+/-! ## Per-worker ownership binding, owner sessions and chosen-worker stream jobs -/
+
+/-- Diagnostic for an operation refused because its bound executor's home lane has stopped admitting work. -/
+def workerBindingStoppedMessage : String :=
+  "WorkerBinding: the bound executor's home lane has stopped admitting work, so the operation was refused; create the binding with WorkerBinding.forWorker while the executor is live, or use the bound worker's live owner lane before stop"
+
+/-- Diagnostic for a step that is not firing on the binding's exact executor worker owner lane. -/
+def workerBindingForeignLaneMessage (what : String) : String :=
+  s!"{what}: the calling step is not firing on the binding's exact worker owner lane, or the calling thread is not registered as that lane; run it from the bound worker's owner lane or capture a binding with WorkerBinding.current"
+
+/-- Diagnostic for a new work request refused after the owner session closed admission. -/
+def ownerSessionClosedMessage (what : String) : String :=
+  s!"{what}: the owner session closed admission, so no new step was admitted; submit the step before OwnerSession.close or before the bound executor stops, and let accepted steps drain on the owner lane"
+
+/-- Diagnostic for a new job refused after the stream job owner closed admission. -/
+def streamJobOwnerClosedMessage (what : String) : String :=
+  s!"{what}: the stream job owner closed admission, so no new job was admitted; submit the job before StreamJobOwner.close or before the chosen worker's executor stops, and let accepted jobs drain on that worker"
+
+private structure WorkerBindingImpl where
+  worker : Nat
+  token : Sched.Executor.OwnerToken
+  routeAt : Nat → Task.Item → BaseIO Unit
+  homePush : Task.Item → BaseIO Unit
+  homeAdmission : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  ownerWakeAt : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  ownerStopAt : Nat → Sched.Executor.OwnerStop Task.Item
+  stopCap : Sched.Executor.OwnerStop Task.Item
+  ownerIdentities : Nat → Option Sched.Executor.WorkerId
+  stopped : IO Bool
+
+private def workerBindingImplFor {cap : Nat} (e : Executor cap) (worker : Nat) :
+    WorkerBindingImpl where
+  worker := worker
+  token := Sched.Executor.ownerToken e
+  routeAt := fun n it => (e.route n).enqueue it
+  homePush := fun it => Sched.Executor.pushHome e worker (Task.Item.sendable it).val
+  homeAdmission := fun it =>
+    Sched.Executor.tryPushHomeRaw e worker (Task.Item.sendable it).val
+  ownerWakeAt := fun n it =>
+    Sched.Executor.tryPushPinnedRaw e n (Task.Item.sendable it).val
+  ownerStopAt := fun i => Sched.Executor.ownerStop e (Sched.Executor.workerId e i)
+  stopCap := Sched.Executor.ownerStop e (Sched.Executor.workerId e worker)
+  ownerIdentities := LeanIn.Runtime.ownerIdentities e
+  stopped := e.isStopping
+
+private def bindingRootCtx (impl : WorkerBindingImpl) (cancel : Task.Cancel) (i : Nat) :
+    Task.Ctx :=
+  Task.Ctx.at cancel impl.routeAt impl.homePush impl.ownerWakeAt impl.token {}
+    i (some impl.homeAdmission) (some (impl.ownerStopAt i)) impl.ownerIdentities
+
+private def bindingOwnsCtx (impl : WorkerBindingImpl) (ctx : Task.Ctx) : BaseIO Bool := do
+  match ctx.currentOwnerLane? with
+  | some (laneToken, laneWorker) =>
+      if Sched.Executor.OwnerToken.same laneToken impl.token && laneWorker == impl.worker then
+        match ← ctx.matchesCurrentOwnerStop impl.stopCap with
+        | some true => pure true
+        | _ => pure false
+      else pure false
+  | none => pure false
+
+private structure WorkerBindingSpec where
+  ty : Type
+  ofImpl : WorkerBindingImpl → ty
+  toImpl : ty → WorkerBindingImpl
+
+private def workerBindingSpecImpl : WorkerBindingSpec where
+  ty := WorkerBindingImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque workerBindingSpec : WorkerBindingSpec := workerBindingSpecImpl
+
+/-- **An exact per-worker ownership capability.** A `WorkerBinding` names one exact executor worker lane,
+including the accepting carrier of a carrier-group or pinned handler, without modulo normalization or a worker-0
+fallback. Its representation is private, so a holder can pass it to binding, session and stream-job operations
+but cannot read or forge its executor token, routes or state. -/
+def WorkerBinding : Type := workerBindingSpec.ty
+
+private def WorkerBinding.ofImpl (impl : WorkerBindingImpl) : WorkerBinding :=
+  workerBindingSpec.ofImpl impl
+
+private def WorkerBinding.toImpl (w : WorkerBinding) : WorkerBindingImpl :=
+  workerBindingSpec.toImpl w
+
+namespace WorkerBinding
+
+/-- **Bind one exact in-range worker of an executor.** `worker >= e.workerCount` is refused with
+`.invalidWorker` before any allocation and without modulo normalization; a stopping executor is refused with
+`.stoppedLane`. An explicit executor and worker authorize the target for an off-lane caller, exactly as
+`Runtime.Spawn.spawnOn` does.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def forWorker {cap : Nat} (e : Executor cap) (worker : Nat) :
+    IO (Except WorkerPlacementRefusal WorkerBinding) := do
+  if worker >= Sched.Executor.workerCount e then
+    return .error .invalidWorker
+  if ← e.isStopping then
+    return .error .stoppedLane
+  return .ok (WorkerBinding.ofImpl (workerBindingImplFor e worker))
+
+/-- **Capture the calling step's exact owner lane as a binding.** The step's current owner-lane identity must
+name the supplied executor's token and a normalized worker index in range, and the calling thread must be
+registered by the runtime as exactly that lane; absent identity, another executor, an out-of-range or wrong
+worker, or an unregistered thread returns `.foreignWorker`. A matching lane on a stopping executor returns
+`.stoppedLane`; otherwise it returns a binding for that exact worker, with no worker-0 fallback.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def current {cap : Nat} (e : Executor cap) :
+    Task.Async (Except WorkerPlacementRefusal WorkerBinding) :=
+  ⟨fun k ctx => do
+    let token := Sched.Executor.ownerToken e
+    let outcome : Except WorkerPlacementRefusal WorkerBinding ←
+      match ctx.currentOwnerLane? with
+      | none => pure (.error .foreignWorker)
+      | some (laneToken, laneWorker) =>
+          if !Sched.Executor.OwnerToken.same laneToken token then
+            pure (.error .foreignWorker)
+          else if laneWorker >= Sched.Executor.workerCount e then
+            pure (.error .foreignWorker)
+          else
+            let cap := Sched.Executor.ownerStop e (Sched.Executor.workerId e laneWorker)
+            match ← Sched.Executor.OwnerStop.firesOnRegisteredLane? cap with
+            | some true =>
+                if ← e.isStopping then
+                  pure (.error .stoppedLane)
+                else
+                  pure (.ok (WorkerBinding.ofImpl (workerBindingImplFor e laneWorker)))
+            | _ => pure (.error .foreignWorker)
+    k outcome ctx⟩
+
+/-- The binding's exact worker index. A pure read-only observation. -/
+def worker (b : @& WorkerBinding) : Nat :=
+  (WorkerBinding.toImpl b).worker
+
+/-- **Whether the current firing identity is this binding's exact executor worker and registered owner lane.**
+A read-only observation with no state mutation.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def ownsCurrent (b : @& WorkerBinding) : Task.Async Bool :=
+  let impl := WorkerBinding.toImpl b
+  ⟨fun k ctx => do
+    let owns ← bindingOwnsCtx impl ctx
+    k owns ctx⟩
+
+/-- **Require that the current firing identity is this binding's exact owner lane.** A no-op on the exact
+registered owner lane; `.stoppedLane` when the bound executor is stopping; `.foreignWorker` from any other or
+absent lane, without running a body.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def requireCurrent (b : WorkerBinding) :
+    Task.Async (Except WorkerPlacementRefusal Unit) :=
+  let impl := WorkerBinding.toImpl b
+  ⟨fun k ctx => do
+    if ← bindingOwnsCtx impl ctx then
+      if ← impl.stopped then
+        k (.error .stoppedLane) ctx
+      else
+        k (.ok ()) ctx
+    else
+      k (.error .foreignWorker) ctx⟩
+
+/-- **Run an existing computation rooted on the bound worker's home lane.** The root item is enqueued through the
+worker's home admission with the same root/context/home-push protocol as `Runtime.Spawn.spawnOn`: the first
+step, child tasks and continuations carry that worker's local and home routes, and a mismatched or manual firing
+names its own firing index rather than forging the bound worker. A refused admission returns `.stoppedLane`
+before enqueuing and runs no body; accepted work drains on stop.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def run {α : Type} (b : WorkerBinding) (a : Task.Async α) :
+    Task.Async (Except WorkerPlacementRefusal α) :=
+  let impl := WorkerBinding.toImpl b
+  ⟨fun k ctx => do
+    if ← impl.stopped then
+      k (.error .stoppedLane) ctx
+    else
+      let cell : Task.Join (Except WorkerPlacementRefusal α) ← Task.Join.new
+      let cancel : Task.Cancel ← Task.Cancel.new
+      let item : Task.Item :=
+        Task.Item.ofIndexed (some cancel) (fun i => do
+          let rootCtx := bindingRootCtx impl cancel i
+          a.step (fun v ctx' => do
+            let _ ← Task.Join.resolveFirst? cell ctx'.resume (.ok v)
+            pure ()) rootCtx)
+      match ← impl.homeAdmission item with
+      | .accepted => Task.Join.onReady cell ctx k
+      | .refused => k (.error .stoppedLane) ctx⟩
+
+end WorkerBinding
+
+private structure OwnerSessionPending (σ : Type) where
+  id : Nat
+  run : σ → Task.Async (σ × (Task.Ctx → IO Unit))
+  failStopped : Task.Ctx → IO Unit
+
+private structure OwnerSessionControl (σ : Type) where
+  nextId : Nat := 0
+  closed : Bool := false
+  running : Option Nat := none
+  pending : List (OwnerSessionPending σ) := []
+
+private structure OwnerSessionImpl (σ : Type) where
+  binding : WorkerBindingImpl
+  state : IO.Ref σ
+  control : Std.Mutex (OwnerSessionControl σ)
+
+private structure OwnerSessionSpec (σ : Type) where
+  ty : Type
+  ofImpl : OwnerSessionImpl σ → ty
+  toImpl : ty → OwnerSessionImpl σ
+
+private def ownerSessionSpecImpl (σ : Type) : OwnerSessionSpec σ where
+  ty := OwnerSessionImpl σ
+  ofImpl := id
+  toImpl := id
+
+private opaque ownerSessionSpec (σ : Type) : OwnerSessionSpec σ := ownerSessionSpecImpl σ
+
+/-- **An owner-lane client actor/session state bound to one `WorkerBinding`.** All state mutation and user
+functions execute on the bound worker's owner lane; a short control lock serializes admission and ordered step
+submission. Its representation is private, so a holder can submit steps, close admission and observe closure but
+cannot read or mutate the state off the owner lane. -/
+def OwnerSession (σ : Type) : Type := (ownerSessionSpec σ).ty
+
+private def OwnerSession.ofImpl {σ : Type} (impl : OwnerSessionImpl σ) : OwnerSession σ :=
+  (ownerSessionSpec σ).ofImpl impl
+
+private def OwnerSession.toImpl {σ : Type} (s : OwnerSession σ) : OwnerSessionImpl σ :=
+  (ownerSessionSpec σ).toImpl s
+
+namespace OwnerSession
+
+private def makeRequest {σ α : Type} (f : σ → Task.Async (α × σ))
+    (cell : Task.Join (Except WorkerPlacementRefusal α)) (id : Nat) :
+    OwnerSessionPending σ :=
+  let failStopped : Task.Ctx → IO Unit := fun ctx => do
+    let _ ← Task.Join.resolveFirst? cell ctx.resume
+      (.error (.stoppedLane : WorkerPlacementRefusal))
+    pure ()
+  { id := id
+    run := fun st => do
+      let (a, st') ← f st
+      let resolve : Task.Ctx → IO Unit := fun ctx => do
+        let _ ← Task.Join.resolveFirst? cell ctx.resume (.ok a)
+        pure ()
+      pure (st', resolve)
+    failStopped := failStopped }
+
+private def setClosed {σ : Type} (impl : OwnerSessionImpl σ) : IO Unit :=
+  impl.control.atomically do
+    let c ← get
+    if c.closed then
+      pure ()
+    else
+      set { c with closed := true }
+
+private def popNext {σ : Type} (impl : OwnerSessionImpl σ) (finishedId : Nat) :
+    IO (Option (OwnerSessionPending σ)) :=
+  impl.control.atomically do
+    let c ← get
+    let c :=
+      match c.running with
+      | some id => if id == finishedId then { c with running := none } else c
+      | none => c
+    match c.pending with
+    | [] =>
+        set c
+        return none
+    | nextReq :: rest =>
+        set { c with running := some nextReq.id, pending := rest }
+        return (some nextReq)
+
+private partial def executeRequest {σ : Type} (impl : OwnerSessionImpl σ)
+    (req : OwnerSessionPending σ) (ctx : Task.Ctx) : IO Unit := do
+  let cap := impl.binding.stopCap
+  let advance : Task.Ctx → IO Unit := fun laneCtx => do
+    let next? ← OwnerSession.popNext impl req.id
+    match next? with
+    | some nextReq => OwnerSession.executeRequest impl nextReq laneCtx
+    | none => pure ()
+  let closedItem : Task.Item :=
+    Task.Item.ofIndexed none (fun i => do
+      let laneCtx := ctx.rebind i
+      req.failStopped laneCtx
+      advance laneCtx)
+  match ← Sched.Executor.OwnerStop.registerStrict cap closedItem with
+  | none =>
+      req.failStopped ctx
+      advance ctx
+  | some stopId =>
+      let st ← impl.state.get
+      (req.run st).step (fun result ctx' => do
+        let (st', resolve) := result
+        let resultItem : Task.Item :=
+          Task.Item.ofIndexed none (fun i => do
+            let laneCtx := ctx'.rebind i
+            impl.state.set st'
+            resolve laneCtx
+            advance laneCtx)
+        let _ ← Sched.Executor.OwnerStop.commitOwner cap stopId resultItem
+        pure ()) ctx
+
+private def kick {σ : Type} (impl : OwnerSessionImpl σ) (ctx : Task.Ctx) : IO Unit := do
+  let next? : Option (OwnerSessionPending σ) ← impl.control.atomically do
+    let c ← get
+    match c.running with
+    | some _ => return none
+    | none =>
+        match c.pending with
+        | [] => return none
+        | req :: rest =>
+            set { c with running := some req.id, pending := rest }
+            return (some req)
+  match next? with
+  | some req => executeRequest impl req ctx
+  | none => pure ()
+
+/-- **Create a closed-refusing owner session for a bound worker.** Refuses `.stoppedLane` when the bound
+executor or lane has already stopped; no session state runs off the owner lane. The stop watcher closes
+admission gracefully when the executor stops, leaving accepted steps drainable.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def new {σ : Type} (b : WorkerBinding) (initial : σ) :
+    IO (Except WorkerPlacementRefusal (OwnerSession σ)) := do
+  let bimpl := WorkerBinding.toImpl b
+  if ← bimpl.stopped then
+    return .error .stoppedLane
+  let state ← IO.mkRef initial
+  let control ← Std.Mutex.new ({} : OwnerSessionControl σ)
+  let impl : OwnerSessionImpl σ := { binding := bimpl, state := state, control := control }
+  let stopItem : Task.Item := Task.Item.ofAction (OwnerSession.setClosed impl)
+  match ← Sched.Executor.OwnerStop.register bimpl.stopCap stopItem with
+  | none => return .error .stoppedLane
+  | some stopId =>
+      if ← bimpl.stopped then
+        Sched.Executor.OwnerStop.cancel bimpl.stopCap stopId
+        return .error .stoppedLane
+      return .ok (OwnerSession.ofImpl impl)
+
+/-- **Submit one stateful step onto the session's owner lane from any lane.** The step is admitted in FIFO order;
+a refused admission (closed session or stopped lane) returns `.stoppedLane` and runs `f` zero times. Accepted
+steps run on the bound worker's owner lane, install the returned state there and drain after close/stop.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def step {σ α : Type} (s : OwnerSession σ) (f : σ → Task.Async (α × σ)) :
+    Task.Async (Except WorkerPlacementRefusal α) :=
+  let impl := OwnerSession.toImpl s
+  ⟨fun k ctx => do
+    let cell : Task.Join (Except WorkerPlacementRefusal α) ← Task.Join.new
+    let cancel : Task.Cancel ← Task.Cancel.new
+    let admitted : Except WorkerPlacementRefusal Unit ← impl.control.atomically do
+      let c ← get
+      if c.closed then
+        pure (.error .stoppedLane)
+      else if ← liftM (impl.binding.stopped : IO Bool) then
+        pure (.error .stoppedLane)
+      else
+        let id := c.nextId
+        let req := OwnerSession.makeRequest f cell id
+        set { c with nextId := id + 1, pending := c.pending ++ [req] }
+        let kickItem : Task.Item :=
+          Task.Item.ofIndexed (some cancel) (fun i => do
+            let rootCtx := bindingRootCtx impl.binding cancel i
+            OwnerSession.kick impl rootCtx)
+        match ← liftM (impl.binding.homeAdmission kickItem) with
+        | .accepted => pure (.ok ())
+        | .refused =>
+            set c
+            pure (.error .stoppedLane)
+    match admitted with
+    | .error reason => k (.error reason) ctx
+    | .ok () => Task.Join.onReady cell ctx k⟩
+
+/-- **Run one stateful step from the session's owner lane only.** Closed admission or a stopped executor returns
+`.stoppedLane`; any other lane returns `.foreignWorker` without running `f`, mutating state or consuming a state
+update. On the bound owner lane the step is serialized in FIFO order with accepted steps and commits the returned
+state on that lane.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def stepOnOwner {σ α : Type} (s : OwnerSession σ) (f : σ → Task.Async (α × σ)) :
+    Task.Async (Except WorkerPlacementRefusal α) :=
+  let impl := OwnerSession.toImpl s
+  ⟨fun k ctx => do
+    let closedNow ← impl.control.atomically do
+      let c ← get
+      return c.closed
+    if closedNow || (← impl.binding.stopped) then
+      k (.error .stoppedLane) ctx
+    else if !(← bindingOwnsCtx impl.binding ctx) then
+      k (.error .foreignWorker) ctx
+    else
+      let cell : Task.Join (Except WorkerPlacementRefusal α) ← Task.Join.new
+      let admitted : Except WorkerPlacementRefusal (Option (OwnerSessionPending σ)) ←
+        impl.control.atomically do
+          let c ← get
+          if c.closed || (← liftM (impl.binding.stopped : IO Bool)) then
+            pure (.error .stoppedLane)
+          else
+            let id := c.nextId
+            let req := OwnerSession.makeRequest f cell id
+            let c := { c with nextId := id + 1, pending := c.pending ++ [req] }
+            match c.running with
+            | some _ =>
+                set c
+                pure (.ok none)
+            | none =>
+                match c.pending with
+                | [] => pure (.ok none)
+                | head :: rest =>
+                    set { c with running := some head.id, pending := rest }
+                    pure (.ok (some head))
+      match admitted with
+      | .error reason => k (.error reason) ctx
+      | .ok none => Task.Join.onReady cell ctx k
+      | .ok (some req) =>
+          OwnerSession.executeRequest impl req ctx
+          Task.Join.onReady cell ctx k⟩
+
+/-- The session's bound worker index. A pure read-only observation. -/
+def worker {σ : Type} (s : @& OwnerSession σ) : Nat :=
+  (OwnerSession.toImpl s).binding.worker
+
+/-- **Close admission gracefully, idempotently.** Later `step`/`stepOnOwner` calls are refused with `.stoppedLane`;
+already accepted steps remain ordered and runnable to completion on the owner lane.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def close {σ : Type} (s : OwnerSession σ) : IO Unit :=
+  OwnerSession.setClosed (OwnerSession.toImpl s)
+
+/-- **Whether the session has closed admission.** A read-only closure observation that does not touch the
+session state.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def isClosed? {σ : Type} (s : @& OwnerSession σ) : IO Bool := do
+  let impl := OwnerSession.toImpl s
+  let closed ← impl.control.atomically do
+    let c ← get
+    return c.closed
+  if closed then
+    return true
+  else
+    impl.binding.stopped
+
+end OwnerSession
+
+private inductive StreamJobLoopMode where
+  | awaitWork
+  | drain
+
+private structure StreamJobOwnerImpl (α β : Type) where
+  binding : WorkerBindingImpl
+  mailbox : StreamMailbox α β
+  doneCell : Task.Join (Except IO.Error Unit)
+  errorRef : Std.Mutex (Option IO.Error)
+
+private structure StreamJobOwnerSpec (α β : Type) where
+  ty : Type
+  ofImpl : StreamJobOwnerImpl α β → ty
+  toImpl : ty → StreamJobOwnerImpl α β
+
+private def streamJobOwnerSpecImpl (α β : Type) : StreamJobOwnerSpec α β where
+  ty := StreamJobOwnerImpl α β
+  ofImpl := id
+  toImpl := id
+
+private opaque streamJobOwnerSpec (α β : Type) : StreamJobOwnerSpec α β :=
+  streamJobOwnerSpecImpl α β
+
+/-- **An opaque chosen-worker stream-job owner.** It composes one `StreamMailbox α β` with an owner drain loop
+bound to an exact `WorkerBinding`'s worker; its mailbox, rows, completion cell and error state are private, so a
+holder can submit, await completion, close or cancel but cannot construct or inspect the loop. -/
+def StreamJobOwner (α β : Type) : Type := (streamJobOwnerSpec α β).ty
+
+private def StreamJobOwner.ofImpl {α β : Type} (impl : StreamJobOwnerImpl α β) :
+    StreamJobOwner α β := (streamJobOwnerSpec α β).ofImpl impl
+
+private def StreamJobOwner.toImpl {α β : Type} (s : StreamJobOwner α β) :
+    StreamJobOwnerImpl α β := (streamJobOwnerSpec α β).toImpl s
+
+private def streamJobOwnerRecordError {α β : Type} (impl : StreamJobOwnerImpl α β) (err : IO.Error) :
+    IO Unit :=
+  impl.errorRef.atomically do
+    let cur ← get
+    match cur with
+    | none => set (some err)
+    | some _ => pure ()
+
+private def streamJobOwnerFinish {α β : Type} (impl : StreamJobOwnerImpl α β) (ctx : Task.Ctx) :
+    IO Unit := do
+  let err? : Option IO.Error ← impl.errorRef.atomically do
+    let cur ← get
+    return cur
+  let outcome : Except IO.Error Unit :=
+    match err? with
+    | some err => .error err
+    | none => .ok ()
+  let _ ← Task.Join.resolveFirst? impl.doneCell ctx.resume outcome
+  pure ()
+
+private def streamJobOwnerFinalize {α β : Type} (impl : StreamJobOwnerImpl α β)
+    (completed : Std.Mutex Bool) (job : StreamMailbox.Job α β)
+    (result : Except IO.Error β) (recordFailure : Bool) : IO Unit := do
+  let won : Bool ← completed.atomically do
+    let done ← get
+    if done then
+      return false
+    else
+      set true
+      return true
+  if won then
+    let _ ← StreamMailbox.Job.complete job result
+    let _ ← StreamMailbox.settle impl.mailbox 1
+    pure ()
+  if recordFailure then
+    match result with
+    | .error err => streamJobOwnerRecordError impl err
+    | .ok _ => pure ()
+
+private partial def streamJobOwnerProcess {α β : Type} (impl : StreamJobOwnerImpl α β)
+    (handle : StreamMailbox.Job α β → Task.Async (Except IO.Error β))
+    (jobs : List (StreamMailbox.Job α β)) (next : Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit :=
+  match jobs with
+  | [] => next ctx
+  | job :: rest => do
+      let cap := impl.binding.stopCap
+      let stoppedError : IO.Error := .userError workerBindingStoppedMessage
+      let finalizeFlag ← Std.Mutex.new false
+      let advanceOnce ← Std.Mutex.new false
+      let advance : Task.Ctx → IO Unit := fun laneCtx => do
+        let go : Bool ← advanceOnce.atomically do
+          let done ← get
+          if done then
+            return false
+          else
+            set true
+            return true
+        if go then
+          streamJobOwnerProcess impl handle rest next laneCtx
+        else
+          pure ()
+      let jobStopItem : Task.Item :=
+        Task.Item.ofIndexed none (fun i => do
+          let laneCtx := ctx.rebind i
+          streamJobOwnerFinalize impl finalizeFlag job (.error stoppedError) false
+          advance laneCtx)
+      match ← Sched.Executor.OwnerStop.registerStrict cap jobStopItem with
+      | none =>
+          streamJobOwnerFinalize impl finalizeFlag job (.error stoppedError) false
+          advance ctx
+      | some stopId =>
+          let doneHandler : Except IO.Error β → Task.Ctx → IO Unit := fun result ctx' => do
+            let resultItem : Task.Item :=
+              Task.Item.ofIndexed none (fun i => do
+                let laneCtx := ctx'.rebind i
+                streamJobOwnerFinalize impl finalizeFlag job result true
+                advance laneCtx)
+            let admitted : Sched.Executor.PinnedAdmission ←
+              Sched.Executor.OwnerStop.commitOwner cap stopId resultItem
+            match admitted with
+            | .accepted => pure ()
+            | .refused =>
+                streamJobOwnerFinalize impl finalizeFlag job result true
+                pure ()
+          try
+            (handle job).step doneHandler ctx
+          catch err =>
+            Sched.Executor.OwnerStop.cancel cap stopId
+            streamJobOwnerFinalize impl finalizeFlag job (.error err) true
+            advance ctx
+
+private partial def streamJobOwnerLoop {α β : Type} (mode : StreamJobLoopMode)
+    (impl : StreamJobOwnerImpl α β)
+    (handle : StreamMailbox.Job α β → Task.Async (Except IO.Error β))
+    (ctx : Task.Ctx) : IO Unit := do
+  try
+    match mode with
+    | .awaitWork =>
+        if ← impl.binding.stopped then
+          StreamMailbox.close impl.mailbox
+          streamJobOwnerLoop .drain impl handle ctx
+        else
+          (StreamMailbox.awaitOwner impl.mailbox).step
+            (fun ready ctx' => do
+              match ready with
+              | .work => streamJobOwnerLoop .drain impl handle ctx'
+              | .sealed => streamJobOwnerLoop .drain impl handle ctx'
+              | .closed => streamJobOwnerLoop .drain impl handle ctx')
+            ctx
+    | .drain =>
+        match ← StreamMailbox.takeBatch impl.mailbox 32 with
+        | .batch jobs =>
+            streamJobOwnerProcess impl handle jobs
+              (fun ctx' => streamJobOwnerLoop .drain impl handle ctx') ctx
+        | .empty =>
+            streamJobOwnerLoop .awaitWork impl handle ctx
+        | .closed =>
+            streamJobOwnerFinish impl ctx
+  catch err =>
+    streamJobOwnerRecordError impl err
+    streamJobOwnerFinish impl ctx
+
+namespace StreamJobOwner
+
+/-- **Start a chosen-worker stream-job owner over an existing `StreamMailbox` contract.** Creates the mailbox
+with the existing capacity validation (zero capacity keeps `StreamMailbox.new`'s typed `IO.Error.userError`),
+attaches its strict owner wake to the binding's exact worker home-lane push with no shared fallback stored,
+registers the binding's owner-stop hook to close admission gracefully on the owner lane, and enqueues the drain
+loop on that worker. A stopping binding or refused home admission cancels the mailbox and returns
+`.stoppedLane` with no loop or job admitted.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def start {α β : Type} (b : WorkerBinding) (capacity : Nat)
+    (handle : StreamMailbox.Job α β → Task.Async (Except IO.Error β)) :
+    IO (Except WorkerPlacementRefusal (StreamJobOwner α β)) := do
+  let bimpl := WorkerBinding.toImpl b
+  let mb : StreamMailbox α β ← StreamMailbox.new (α := α) (β := β) capacity
+  if ← bimpl.stopped then
+    StreamMailbox.cancel mb
+    return .error .stoppedLane
+  let target : LaneHandoff.WakeTarget :=
+    LaneHandoff.WakeTarget.owner bimpl.homeAdmission (fun _ => pure ())
+  try
+    StreamMailbox.attachOwner mb target
+  catch err =>
+    StreamMailbox.cancel mb
+    throw err
+  let doneCell : Task.Join (Except IO.Error Unit) ← Task.Join.new
+  let errorRef ← Std.Mutex.new (none : Option IO.Error)
+  let impl : StreamJobOwnerImpl α β :=
+    { binding := bimpl, mailbox := mb, doneCell := doneCell, errorRef := errorRef }
+  let stopItem : Task.Item := Task.Item.ofAction (StreamMailbox.close mb)
+  match ← Sched.Executor.OwnerStop.register bimpl.stopCap stopItem with
+  | none =>
+      StreamMailbox.cancel mb
+      return .error .stoppedLane
+  | some stopId =>
+      let cancelTok : Task.Cancel ← Task.Cancel.new
+      let loopItem : Task.Item :=
+        Task.Item.ofIndexed (some cancelTok) (fun i => do
+          let rootCtx := bindingRootCtx bimpl cancelTok i
+          streamJobOwnerLoop .awaitWork impl handle rootCtx)
+      match ← bimpl.homeAdmission loopItem with
+      | .accepted => return .ok (StreamJobOwner.ofImpl impl)
+      | .refused =>
+          Sched.Executor.OwnerStop.cancel bimpl.stopCap stopId
+          StreamMailbox.cancel mb
+          return .error .stoppedLane
+
+/-- **Submit one stream job with parking on a full mailbox.** Delegates to `StreamMailbox.submit`; returns
+`.submitted`, `.full` or `.closed` and keeps the exact ticket, full and closed semantics.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def submit {α β : Type} (s : StreamJobOwner α β) (payload : α) :
+    Task.Async (StreamMailbox.SubmitResult β) :=
+  StreamMailbox.submit (StreamJobOwner.toImpl s).mailbox payload
+
+/-- **Try to submit one stream job without parking.** Delegates to `StreamMailbox.trySubmit`, returning
+`.submitted`, `.full` or `.closed`.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def trySubmit {α β : Type} (s : StreamJobOwner α β) (payload : α) :
+    IO (StreamMailbox.SubmitResult β) :=
+  StreamMailbox.trySubmit (StreamJobOwner.toImpl s).mailbox payload
+
+/-- **Await the owner loop's terminal settlement.** Resolves once the loop has drained all accepted jobs and
+exited, or with the first handler or loop error; every observer sees the one terminal value.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def awaitDone {α β : Type} (s : StreamJobOwner α β) :
+    Task.Async (Except IO.Error Unit) :=
+  let impl := StreamJobOwner.toImpl s
+  ⟨fun k ctx => Task.Join.onReady impl.doneCell ctx k⟩
+
+/-- **Close admission gracefully.** Delegates to `StreamMailbox.close`/`sealData`: new jobs return `.closed`,
+accepted jobs remain drainable and their tickets remain pending until the owner completes them.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def close {α β : Type} (s : StreamJobOwner α β) : IO Unit :=
+  StreamMailbox.close (StreamJobOwner.toImpl s).mailbox
+
+/-- **Cancel the stream job owner and settle unfinished tickets.** Delegates to the idempotent
+`StreamMailbox.cancel`: destroys admission, settles every unfinished ticket first-wins with
+`StreamMailbox.closedError`, wakes the owner lane, and lets an in-flight handler return with its late completion
+refused first-wins.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def cancel {α β : Type} (s : StreamJobOwner α β) : IO Unit :=
+  StreamMailbox.cancel (StreamJobOwner.toImpl s).mailbox
+
+/-- The chosen worker index of this stream job owner. A pure read-only observation. -/
+def worker {α β : Type} (s : @& StreamJobOwner α β) : Nat :=
+  (StreamJobOwner.toImpl s).binding.worker
+
+end StreamJobOwner
 
 end LeanIn.Runtime
 

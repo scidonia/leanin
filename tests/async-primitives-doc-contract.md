@@ -111,7 +111,7 @@ The detector requires:
     `NewPrimitivesBench.lean`; both driver files exist. The design page names `ExistingBench` and
     `NewPrimitivesBench`, and the PERFORMANCE section and sidecar name the `.lean` driver paths.
     No required file contains the stale token `NewBench.lean`.
-12. **Decision history.** `docs/decisions.md` contains `D40` and no `D41` or higher entry.
+12. **Decision history.** `docs/decisions.md` contains `D40` and `D41` and no `D42` or higher entry.
 
 **Same-run controls.** The fixture self-tests the AP9 and BASE record parsers (canonical records
 accepted, missing/reordered/duplicated/empty/extra/malformed near misses rejected; a self-test
@@ -119,7 +119,7 @@ failure exits `2`). On the same checker functions it accepts synthetic affirmati
 containing every required anchor and a valid `bench|protocol=1|...` record with an optional `arm`
 (`affirmative=yes`). It rejects synthetic near misses missing a design primitive, limit anchor or
 PERFORMANCE provenance/command anchor, an interface row or its awaitability class, a malformed or
-reordered raw record, a `D41` decision entry, a sidecar or AGENTS anchor, a bench-script driver name,
+reordered raw record, a `D40`-only decision history missing `D41`, a `D42` decision entry, a sidecar or AGENTS anchor, a bench-script driver name,
 and a stale `NewBench.lean` token (`nearMiss=rejected`). A control that does not hold is a setup
 error (exit `2`).
 

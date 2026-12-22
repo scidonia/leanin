@@ -245,12 +245,12 @@ run_cw7() {
       if (name ~ /^LeanIn\./) print name "\t" cls
     }' "$tmp/iface.table" >"$tmp/iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/iface.rows.tsv" | tr -d ' ')"
-  [ "$region_rows" -eq 631 ] ||
-    cw7_append "awaitability table region row count is $region_rows, expected 631 (sha256=$region_sha)"
+  [ "$region_rows" -eq 647 ] ||
+    cw7_append "awaitability table region row count is $region_rows, expected 647 (sha256=$region_sha)"
   [ "$headings" -eq 10 ] ||
     cw7_append "awaitability table class heading count is $headings, expected 10"
-  [ "$leanin_rows" -eq 611 ] ||
-    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 611"
+  [ "$leanin_rows" -eq 627 ] ||
+    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 627"
 
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -343,13 +343,29 @@ run_cw7() {
     fi
   fi
 
-  # README.md carries no new headline ratio or route-name headline. Same-run affirmative control:
-  # the same regex must match a fixture-owned line carrying one of the forbidden tokens.
+  # README.md carries no new headline ratio or route-name headline. The single exact historical 0.29.0
+  # changelog bullet line carrying chosen-worker (present at base) is excluded by exact full-line equality;
+  # the forbidden-token regex itself is unchanged. Same-run controls: the regex matches a fixture token
+  # line and a near-miss historical line, and the exact-line filter removes only an exact historical line.
   local readme_forbidden='L293|Spawn\.spawnOn|serveRehomed|chosen-worker'
+  local readme_historical_line='- **0.29.0** — downstream performance follow-ups: netuv event-ready/parked wake handshake (#291), owner-origin commit/TLS lane/targeted wake (#290), pinned owner-lane primitives (#292), chosen-worker placement/rehome/direct-slot lanes (#293), async/executor primitives (#294), plus the `leanin-core`/`leanin-core-proofs` package split (#285) and carried 0.28.1 patch; #278 formalization deferred. Released as `v0.29.0` ([`docs/releases/0.29.0.md`](docs/releases/0.29.0.md)).'
   printf '%s\n' 'chosen-worker' >"$tmp/cw7.readme.probe"
   grep -Eq -- "$readme_forbidden" "$tmp/cw7.readme.probe" ||
     setup_error "CW7 detector self-control: README forbidden-token regex did not match a fixture-owned token line"
-  if grep -Eq -- "$readme_forbidden" README.md; then
+  printf '%s' "$readme_historical_line" | sed 's/#293/#294/' >"$tmp/cw7.readme.nearmiss"
+  [ "$(cat "$tmp/cw7.readme.nearmiss")" != "$readme_historical_line" ] ||
+    setup_error "CW7 detector self-control: README near-miss line equals the historical exclusion line"
+  grep -Eq -- "$readme_forbidden" "$tmp/cw7.readme.nearmiss" ||
+    setup_error "CW7 detector self-control: README forbidden-token regex did not match a near-miss historical line"
+  printf '%s\n%s\n' "$readme_historical_line" 'chosen-worker' >"$tmp/cw7.readme.mixed"
+  grep -Fxv -- "$readme_historical_line" "$tmp/cw7.readme.mixed" | grep -Eq -- "$readme_forbidden" ||
+    setup_error "CW7 detector self-control: exact historical line exclusion dropped the accompanying forbidden line"
+  [ "$(grep -Fxc -- "$readme_historical_line" "$tmp/cw7.readme.mixed" || true)" -eq 1 ] ||
+    setup_error "CW7 detector self-control: exact historical line count did not find the seeded line once"
+  if [ "$(grep -Fxc -- "$readme_historical_line" README.md || true)" -ne 1 ]; then
+    cw7_append "README.md no longer carries the single exact historical 0.29.0 changelog bullet line"
+  fi
+  if grep -Fxv -- "$readme_historical_line" README.md | grep -Eq -- "$readme_forbidden"; then
     cw7_append "README.md carries a new chosen-worker headline or ratio"
   fi
 

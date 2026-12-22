@@ -27,7 +27,7 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 300-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 305-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 8 L293 placement/rehome paths, the 32 A294 async/executor-primitives
 # paths, the 16 merged release/0.26.0 and authorized integration paths, the 4 stop-drain-owned paths,
 # the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths already changed at base
@@ -1578,6 +1578,8 @@ IODIRECTCALLERS
     # P297 owner-lane eager-read caller path and the v0.29.1 release note already changed at the item base.
     scope_allow[tests/pinned-owner-lane/OWN12-caller.lean]=1
     scope_allow[docs/releases/0.29.1.md]=1
+    # v0.29.2 release note already changed between SCOPE's c4373a6 base and item base edc92e5.
+    scope_allow[docs/releases/0.29.2.md]=1
     # v0.29.0 base-diff paths already changed between the c4373a6 SCOPE base and item base 494592a.
     scope_allow[docs/releases/0.29.0.md]=1
     scope_allow[examples/handler-package/lake-manifest.json]=1
@@ -1644,6 +1646,10 @@ IODIRECTCALLERS
     scope_allow[tests/stream-mailbox-contract.lean]=1
     scope_allow[tests/stream-mailbox-contract.md]=1
     scope_allow[tests/stream-mailbox-contract.sh]=1
+    # P305 per-worker ownership binding and chosen-worker stream-job contract paths.
+    scope_allow[tests/stream-job-ownership-contract.lean]=1
+    scope_allow[tests/stream-job-ownership-contract.md]=1
+    scope_allow[tests/stream-job-ownership-contract.sh]=1
     # Owner-origin commit contract, owner-fast-path, targeted-wake and paired evidence paths.
     scope_allow[tests/owner-origin-commit-contract.md]=1
     scope_allow[tests/owner-origin-commit-contract.sh]=1
