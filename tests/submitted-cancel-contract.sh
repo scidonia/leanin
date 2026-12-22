@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 #
-# The submitted/select-owner cancel lifecycle contract: SCC5–SCC6 over the public
+# The submitted/select-owner cancel lifecycle contract: SCC1–SCC6 over the public
 # Submitted / SelectArm / selectOwner / PinnedConn / Runtime.servePinned / Executor.stop boundary.
 # See tests/submitted-cancel-contract.md.
 #
 # Select one scenario, from the repository root:
 #
+#   nix develop -c bash tests/submitted-cancel-contract.sh SCC1
+#   nix develop -c bash tests/submitted-cancel-contract.sh SCC2
+#   nix develop -c bash tests/submitted-cancel-contract.sh SCC3
+#   nix develop -c bash tests/submitted-cancel-contract.sh SCC4
 #   nix develop -c bash tests/submitted-cancel-contract.sh SCC5
 #   nix develop -c bash tests/submitted-cancel-contract.sh SCC6
 #
@@ -39,9 +43,9 @@ readonly watchdog_seconds="${LEANIN_SUBMITTED_CANCEL_WATCHDOG:-120}"
 readonly build_watchdog="${LEANIN_SUBMITTED_CANCEL_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-SCC5 | SCC6) ;;
+SCC1 | SCC2 | SCC3 | SCC4 | SCC5 | SCC6) ;;
 *)
-  printf 'setup error: usage: %s SCC5|SCC6\n' "$0" >&2
+  printf 'setup error: usage: %s SCC1|SCC2|SCC3|SCC4|SCC5|SCC6\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -319,6 +323,57 @@ write_rec(["connected=1", "eof=1"])
 PY
 }
 
+write_peer_exchange() {
+  cat >"$tmp/peer_exchange.py" <<'PY'
+import socket
+import sys
+
+portfile = sys.argv[1]
+recfile = sys.argv[2]
+
+
+def write_rec(fields):
+    with open(recfile, "w") as f:
+        f.write("|".join(fields) + "\n")
+
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(4)
+with open(portfile, "w") as f:
+    f.write(str(srv.getsockname()[1]) + "\n")
+conn, _ = srv.accept()
+write_rec(["connected=1"])
+try:
+    trigger = conn.recv(1)
+except OSError:
+    trigger = b""
+triggered = 1 if trigger else 0
+write_rec(["connected=1", f"triggered={triggered}"])
+sent = 0
+if triggered == 1:
+    try:
+        conn.sendall(b"Z")
+        sent = 1
+    except OSError:
+        sent = 0
+write_rec(["connected=1", f"triggered={triggered}", f"sent={sent}"])
+eof = 0
+try:
+    while conn.recv(4096):
+        pass
+    eof = 1
+except OSError:
+    pass
+try:
+    conn.close()
+except OSError:
+    pass
+write_rec(["connected=1", f"triggered={triggered}", f"sent={sent}", f"eof={eof}"])
+PY
+}
+
 wait_peer_exit() {
   local i
   if [ -z "$peer_pid" ]; then return 0; fi
@@ -555,7 +610,378 @@ run_scc6() {
   printf '%s ok: %s\n' "$scenario" "$(grep '^record:submittedcancel|case=SCC6|' "$out_f" | head -n 1)"
 }
 
+# --- SCC1 — pending op cancellation, withdrawal, first-wins/no-loss and later read ——————————————
+
+run_scc1() {
+  build_driver
+  write_peer_exchange
+  local port_file="$tmp/scc1.port" peer_rec="$tmp/scc1.peer" peer_log="$tmp/peer.log"
+  : >"$port_file"
+  : >"$peer_rec"
+  : >"$peer_log"
+  python3 "$tmp/peer_exchange.py" "$port_file" "$peer_rec" >"$peer_log" 2>&1 &
+  peer_pid=$!
+  local i port=""
+  for ((i = 0; i < 600; i++)); do
+    [ -s "$port_file" ] && break
+    kill -0 "$peer_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  if [ -s "$port_file" ]; then
+    port="$(tr -d '\r\n' <"$port_file")"
+  fi
+  if [ -z "$port" ] || ! is_decimal "$port"; then
+    setup_error "SCC1: the peer listener did not publish a decimal port" \
+      "peer log=[$(tr '\n' ' ' <"$peer_log" | cut -c1-400)]"
+  fi
+
+  local out_f="$tmp/scc1.out" err_f="$tmp/scc1.err" status=0
+  timeout -k 5 "$watchdog_seconds" "$tmp/submittedCancel" SCC1 "$port" >"$out_f" 2>"$err_f" || status=$?
+  wait_peer_exit
+
+  if [ "$status" -eq 124 ]; then
+    setup_error "SCC1: the driver did not finish within ${watchdog_seconds}s — a bounded wait, neither a red nor a pass" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]" \
+      "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+  fi
+  local marker
+  marker="$(grep '^record:submittedcancel|case=SCC1|setupError=' "$out_f" | head -n 1 || true)"
+  if [ -n "$marker" ]; then
+    setup_error "SCC1: the driver reported a setup failure before completing its record" \
+      "marker: $marker" "output=[$out_f]"
+  fi
+  if [ "$status" -ne 0 ]; then
+    setup_error "SCC1: the driver exited $status before the scenario's assertion" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]" \
+      "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+  fi
+  grep -qx 'submitted-cancel-contract driver' "$out_f" ||
+    setup_error "SCC1: the driver did not print its baseline header" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]"
+  [ -s "$err_f" ] && fail "SCC1 wrote to stderr" \
+    "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+
+  local body
+  select_record SCC1 body "$out_f"
+  local -a fields=(FailureVoice StartA GateWaitA CancelA CancelWorkerA CancelTokenA GateWaitAfterA DrainA DrainWorkerA DrainTokenA RepeatCancelA RepeatDrainA Take1A Take2A LateOpRunsA SlotWcA CancelB DrainB RepeatCancelB RepeatDrainB Take1B Take2B OpRunsB StartC WitnessC EarlyC CancelC DrainC Take1C Take2C SendC LaterC RouteC JoinC)
+  record_is "$body" "${fields[@]}" ||
+    setup_error "SCC1: the record is not the fixture's shape: [${body}]"
+  local k
+  for k in GateWaitA CancelWorkerA GateWaitAfterA DrainWorkerA LateOpRunsA SlotWcA OpRunsB; do
+    require_nat_field "$body" "$k"
+  done
+  detector_control "$body" "${fields[@]}"
+
+  assert_eq_val "$body" FailureVoice none "SCC1 failure voice"
+  assert_eq_val "$body" StartA ok "SCC1 pending op start"
+  assert_eq_val "$body" GateWaitA 1 "SCC1 gate waiter registered before cancel"
+  assert_eq_val "$body" CancelA ok "SCC1 cancel pending op"
+  assert_eq_val "$body" CancelWorkerA 0 "SCC1 cancel worker"
+  assert_eq_val "$body" CancelTokenA yes "SCC1 cancel executor token match"
+  assert_eq_val "$body" GateWaitAfterA 0 "SCC1 gate waiter withdrawn by cancellation"
+  assert_eq_val "$body" DrainA ok "SCC1 drain after cancel"
+  assert_eq_val "$body" DrainWorkerA 0 "SCC1 drain worker"
+  assert_eq_val "$body" DrainTokenA yes "SCC1 drain executor token match"
+  assert_eq_val "$body" RepeatCancelA ok "SCC1 repeated cancel"
+  assert_eq_val "$body" RepeatDrainA ok "SCC1 repeated drain"
+  assert_eq_val "$body" Take1A some:99 "SCC1 first take receives cancellation value"
+  assert_eq_val "$body" Take2A none "SCC1 second take is empty"
+  assert_eq_val "$body" LateOpRunsA 0 "SCC1 late gate resolution runs no op body"
+  assert_eq_val "$body" SlotWcA 0 "SCC1 slot waiter count after cancellation"
+  assert_eq_val "$body" CancelB ok "SCC1 cancel after completion"
+  assert_eq_val "$body" DrainB ok "SCC1 drain after completion"
+  assert_eq_val "$body" RepeatCancelB ok "SCC1 repeated cancel after completion"
+  assert_eq_val "$body" RepeatDrainB ok "SCC1 repeated drain after completion"
+  assert_eq_val "$body" Take1B some:7 "SCC1 completed value wins over cancel"
+  assert_eq_val "$body" Take2B none "SCC1 completed value consumed once"
+  assert_eq_val "$body" OpRunsB 1 "SCC1 completed op ran once"
+  assert_eq_val "$body" StartC ok "SCC1 readEvent start"
+  assert_eq_val "$body" WitnessC yes "SCC1 read-step witness fired"
+  assert_eq_val "$body" EarlyC no "SCC1 pending read did not settle early"
+  assert_eq_val "$body" CancelC ok "SCC1 cancel pending readEvent"
+  assert_eq_val "$body" DrainC ok "SCC1 drain canceled readEvent"
+  assert_eq_val "$body" Take1C some:cancelled "SCC1 take receives cancelled value"
+  assert_eq_val "$body" Take2C none "SCC1 take after cancellation is empty"
+  assert_eq_val "$body" SendC ok "SCC1 trigger byte sent"
+  assert_eq_val "$body" LaterC readable:1 "SCC1 later direct read sees the peer byte"
+  assert_eq_val "$body" RouteC ok "SCC1 route body returned ok"
+  assert_eq_val "$body" JoinC ok "SCC1 stop and carrier join"
+
+  local peer_connected peer_triggered peer_sent peer_eof
+  peer_field peer_connected connected "$peer_rec"
+  peer_field peer_triggered triggered "$peer_rec"
+  peer_field peer_sent sent "$peer_rec"
+  peer_field peer_eof eof "$peer_rec"
+  [ "$peer_connected" = 1 ] || fail "the peer did not connect" \
+    "peer record=[$(cat "$peer_rec")]"
+  [ "$peer_triggered" = 1 ] || fail "the peer did not receive the trigger byte" \
+    "peer record=[$(cat "$peer_rec")]"
+  [ "$peer_sent" = 1 ] || fail "the peer did not send the later byte" \
+    "peer record=[$(cat "$peer_rec")]"
+  [ "$peer_eof" = 1 ] || fail "the loopback connection did not close" \
+    "peer record=[$(cat "$peer_rec")]"
+
+  printf '%s ok: %s\n' "$scenario" "$(grep '^record:submittedcancel|case=SCC1|' "$out_f" | head -n 1)"
+}
+
+# --- SCC2 — mailbox owner await and parked selectOwner waiter settlement ——————————————————————————
+
+run_scc2() {
+  build_driver
+  local out_f="$tmp/scc2.out" err_f="$tmp/scc2.err" status=0
+  timeout -k 5 "$watchdog_seconds" "$tmp/submittedCancel" SCC2 >"$out_f" 2>"$err_f" || status=$?
+
+  if [ "$status" -eq 124 ]; then
+    setup_error "SCC2: the driver did not finish within ${watchdog_seconds}s — a bounded wait, neither a red nor a pass" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]" \
+      "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+  fi
+  local marker
+  marker="$(grep '^record:submittedcancel|case=SCC2|setupError=' "$out_f" | head -n 1 || true)"
+  if [ -n "$marker" ]; then
+    setup_error "SCC2: the driver reported a setup failure before completing its record" \
+      "marker: $marker" "output=[$out_f]"
+  fi
+  if [ "$status" -ne 0 ]; then
+    setup_error "SCC2: the driver exited $status before the scenario's assertion" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]" \
+      "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+  fi
+  grep -qx 'submitted-cancel-contract driver' "$out_f" ||
+    setup_error "SCC2: the driver did not print its baseline header" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]"
+  [ -s "$err_f" ] && fail "SCC2 wrote to stderr" \
+    "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+
+  local body
+  select_record SCC2 body "$out_f"
+  local -a fields=(FailureVoice Join OwnerWorker OwnerTokenSame PreArmedA CancelA CancelWorkerA CancelTokenA DrainA DrainWorkerA DrainTokenA RepeatCancelA RepeatDrainA Take1A Take2A OfferControlA OfferDataA TurnControlA TurnDataA TurnPhaseA WakeRefusedA PostAwaitA PostOfferA PostTurnA PreArmedB PreWcB PrePendB PreContB CancelB DrainB PostPendB PostWcB WinnerB ContB ContWorkerB ContTokenB TakeB SpentRefusalB RepeatCancelB RepeatDrainB ContAfterB OfferDataB TurnDataB)
+  record_is "$body" "${fields[@]}" ||
+    setup_error "SCC2: the record is not the fixture's shape: [${body}]"
+  local k
+  for k in OwnerWorker CancelWorkerA DrainWorkerA TurnControlA TurnDataA WakeRefusedA PostTurnA PreWcB PrePendB PreContB PostPendB PostWcB ContB ContWorkerB ContAfterB TurnDataB; do
+    require_nat_field "$body" "$k"
+  done
+  detector_control "$body" "${fields[@]}"
+
+  assert_eq_val "$body" FailureVoice none "SCC2 failure voice"
+  assert_eq_val "$body" Join ok "SCC2 carrier join"
+  assert_eq_val "$body" OwnerWorker 0 "SCC2 owner worker"
+  assert_eq_val "$body" OwnerTokenSame yes "SCC2 owner token match"
+  assert_eq_val "$body" PreArmedA yes "SCC2 mailbox owner armed before cancel"
+  assert_eq_val "$body" CancelA ok "SCC2 cancel mailbox await"
+  assert_eq_val "$body" CancelWorkerA 0 "SCC2 cancel worker"
+  assert_eq_val "$body" CancelTokenA yes "SCC2 cancel token match"
+  assert_eq_val "$body" DrainA ok "SCC2 drain after cancel"
+  assert_eq_val "$body" DrainWorkerA 0 "SCC2 drain worker"
+  assert_eq_val "$body" DrainTokenA yes "SCC2 drain token match"
+  assert_eq_val "$body" RepeatCancelA ok "SCC2 repeated cancel"
+  assert_eq_val "$body" RepeatDrainA ok "SCC2 repeated drain"
+  assert_eq_val "$body" Take1A some:sealed "SCC2 take receives sealed value"
+  assert_eq_val "$body" Take2A none "SCC2 second take empty"
+  assert_eq_val "$body" OfferControlA accepted "SCC2 control offer accepted"
+  assert_eq_val "$body" OfferDataA accepted "SCC2 data offer accepted"
+  assert_eq_val "$body" TurnControlA 303 "SCC2 control item drained"
+  assert_eq_val "$body" TurnDataA 404 "SCC2 data item drained"
+  assert_eq_val "$body" TurnPhaseA open "SCC2 queue phase open"
+  assert_eq_val "$body" WakeRefusedA 0 "SCC2 no refused owner wake"
+  assert_eq_val "$body" PostAwaitA work "SCC2 fresh owner await sees work"
+  assert_eq_val "$body" PostOfferA accepted "SCC2 later data offer accepted"
+  assert_eq_val "$body" PostTurnA 606 "SCC2 later data drained"
+  assert_eq_val "$body" PreArmedB yes "SCC2 mailbox B owner armed"
+  assert_eq_val "$body" PreWcB 1 "SCC2 parked select submitted waiter"
+  assert_eq_val "$body" PrePendB 1 "SCC2 parked select timer pending"
+  assert_eq_val "$body" PreContB 0 "SCC2 select continuation not yet run"
+  assert_eq_val "$body" CancelB ok "SCC2 cancel parked select submitted slot"
+  assert_eq_val "$body" DrainB ok "SCC2 drain after cancel"
+  assert_eq_val "$body" PostPendB 0 "SCC2 timer withdrawn after winner"
+  assert_eq_val "$body" PostWcB 0 "SCC2 submitted waiter withdrawn after winner"
+  assert_eq_val "$body" WinnerB ok:ready:sealed "SCC2 select winner cancellation value"
+  assert_eq_val "$body" ContB 1 "SCC2 select continuation count"
+  assert_eq_val "$body" ContWorkerB 0 "SCC2 select continuation worker"
+  assert_eq_val "$body" ContTokenB yes "SCC2 select continuation token match"
+  assert_eq_val "$body" TakeB none "SCC2 consumed slot taken once"
+  assert_eq_val "$body" SpentRefusalB err:spentSubmitted:selectOwner "SCC2 spent slot refused"
+  assert_eq_val "$body" RepeatCancelB ok "SCC2 repeated cancel after win"
+  assert_eq_val "$body" RepeatDrainB ok "SCC2 repeated drain after win"
+  assert_eq_val "$body" ContAfterB 1 "SCC2 continuation unchanged after repeat"
+  assert_eq_val "$body" OfferDataB accepted "SCC2 data item offered"
+  assert_eq_val "$body" TurnDataB 505 "SCC2 data item drained"
+
+  printf '%s ok: %s\n' "$scenario" "$(grep '^record:submittedcancel|case=SCC2|' "$out_f" | head -n 1)"
+}
+
+# --- SCC3 — typed owner-lane refusals for all three operations ————————————————————————————————————
+
+run_scc3() {
+  build_driver
+  local out_f="$tmp/scc3.out" err_f="$tmp/scc3.err" status=0
+  timeout -k 5 "$watchdog_seconds" "$tmp/submittedCancel" SCC3 >"$out_f" 2>"$err_f" || status=$?
+
+  if [ "$status" -eq 124 ]; then
+    setup_error "SCC3: the driver did not finish within ${watchdog_seconds}s — a bounded wait, neither a red nor a pass" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]" \
+      "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+  fi
+  local marker
+  marker="$(grep '^record:submittedcancel|case=SCC3|setupError=' "$out_f" | head -n 1 || true)"
+  if [ -n "$marker" ]; then
+    setup_error "SCC3: the driver reported a setup failure before completing its record" \
+      "marker: $marker" "output=[$out_f]"
+  fi
+  if [ "$status" -ne 0 ]; then
+    setup_error "SCC3: the driver exited $status before the scenario's assertion" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]" \
+      "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+  fi
+  grep -qx 'submitted-cancel-contract driver' "$out_f" ||
+    setup_error "SCC3: the driver did not print its baseline header" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]"
+  [ -s "$err_f" ] && fail "SCC3 wrote to stderr" \
+    "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+
+  local body
+  select_record SCC3 body "$out_f"
+  local -a fields=(FailureVoice Join OwnerWorker OwnerTokenSame UnboundCancel UnboundDrain UnboundCancelAndDrain NoLaneCancel NoLaneDrain NoLaneCancelAndDrain MismatchCancel MismatchDrain MismatchCancelAndDrain NoRouteCancel NoRouteDrain NoRouteCancelAndDrain WrongCancel WrongDrain WrongCancelAndDrain ForeignCancel ForeignDrain ForeignCancelAndDrain SynthWc WrongWc ForeignWc RefusalPending RefusalExtraOk SynthTakeBefore WrongOwnerCancel WrongOwnerDrain WrongOwnerTake ForeignTake CtlCancel CtlDrain CtlTake)
+  record_is "$body" "${fields[@]}" ||
+    setup_error "SCC3: the record is not the fixture's shape: [${body}]"
+  local k
+  for k in OwnerWorker SynthWc WrongWc ForeignWc RefusalPending RefusalExtraOk; do
+    require_nat_field "$body" "$k"
+  done
+  detector_control "$body" "${fields[@]}"
+
+  assert_eq_val "$body" FailureVoice none "SCC3 failure voice"
+  assert_eq_val "$body" Join ok "SCC3 carrier join"
+  assert_eq_val "$body" OwnerWorker 0 "SCC3 owner worker"
+  assert_eq_val "$body" OwnerTokenSame yes "SCC3 owner token match"
+  assert_eq_val "$body" UnboundCancel err:noOwnerCapability:Submitted.cancel "SCC3 unbound cancel refusal"
+  assert_eq_val "$body" UnboundDrain err:noOwnerCapability:Submitted.drain "SCC3 unbound drain refusal"
+  assert_eq_val "$body" UnboundCancelAndDrain err:noOwnerCapability:Submitted.cancelAndDrain "SCC3 unbound cancelAndDrain refusal"
+  assert_eq_val "$body" NoLaneCancel err:noLaneIdentity:Submitted.cancel "SCC3 no-lane cancel refusal"
+  assert_eq_val "$body" NoLaneDrain err:noLaneIdentity:Submitted.drain "SCC3 no-lane drain refusal"
+  assert_eq_val "$body" NoLaneCancelAndDrain err:noLaneIdentity:Submitted.cancelAndDrain "SCC3 no-lane cancelAndDrain refusal"
+  assert_eq_val "$body" MismatchCancel err:ownerCapabilityMismatch:Submitted.cancel:0 "SCC3 mismatch cancel refusal"
+  assert_eq_val "$body" MismatchDrain err:ownerCapabilityMismatch:Submitted.drain:0 "SCC3 mismatch drain refusal"
+  assert_eq_val "$body" MismatchCancelAndDrain err:ownerCapabilityMismatch:Submitted.cancelAndDrain:0 "SCC3 mismatch cancelAndDrain refusal"
+  assert_eq_val "$body" NoRouteCancel err:noOwnerRoute:Submitted.cancel "SCC3 no-route cancel refusal"
+  assert_eq_val "$body" NoRouteDrain err:noOwnerRoute:Submitted.drain "SCC3 no-route drain refusal"
+  assert_eq_val "$body" NoRouteCancelAndDrain err:noOwnerRoute:Submitted.cancelAndDrain "SCC3 no-route cancelAndDrain refusal"
+  assert_eq_val "$body" WrongCancel err:wrongLane:Submitted.cancel:1:0 "SCC3 wrong-lane cancel refusal"
+  assert_eq_val "$body" WrongDrain err:wrongLane:Submitted.drain:1:0 "SCC3 wrong-lane drain refusal"
+  assert_eq_val "$body" WrongCancelAndDrain err:wrongLane:Submitted.cancelAndDrain:1:0 "SCC3 wrong-lane cancelAndDrain refusal"
+  assert_eq_val "$body" ForeignCancel err:foreignSubmitted:Submitted.cancel:0:0 "SCC3 foreign cancel refusal"
+  assert_eq_val "$body" ForeignDrain err:foreignSubmitted:Submitted.drain:0:0 "SCC3 foreign drain refusal"
+  assert_eq_val "$body" ForeignCancelAndDrain err:foreignSubmitted:Submitted.cancelAndDrain:0:0 "SCC3 foreign cancelAndDrain refusal"
+  assert_eq_val "$body" SynthWc 0 "SCC3 synthetic slot waiter count"
+  assert_eq_val "$body" WrongWc 0 "SCC3 wrong-lane slot waiter count"
+  assert_eq_val "$body" ForeignWc 0 "SCC3 foreign slot waiter count"
+  assert_eq_val "$body" RefusalPending 0 "SCC3 no timer armed by refusals"
+  assert_eq_val "$body" RefusalExtraOk 0 "SCC3 no refusal returned ok"
+  assert_eq_val "$body" SynthTakeBefore none "SCC3 synth slot still pending"
+  assert_eq_val "$body" WrongOwnerCancel ok "SCC3 owner cleanup cancel of wrong-lane slot"
+  assert_eq_val "$body" WrongOwnerDrain ok "SCC3 owner cleanup drain of wrong-lane slot"
+  assert_eq_val "$body" WrongOwnerTake some:77 "SCC3 owner cleanup take"
+  assert_eq_val "$body" ForeignTake some:5 "SCC3 foreign slot value retained"
+  assert_eq_val "$body" CtlCancel ok "SCC3 affirmative control cancel"
+  assert_eq_val "$body" CtlDrain ok "SCC3 affirmative control drain"
+  assert_eq_val "$body" CtlTake some:55 "SCC3 affirmative control take"
+
+  printf '%s ok: %s\n' "$scenario" "$(grep '^record:submittedcancel|case=SCC3|' "$out_f" | head -n 1)"
+}
+
+# --- SCC4 — selectOwner composition plus explicit losing/canceled arm cleanup ——————————————————————
+
+run_scc4() {
+  build_driver
+  local out_f="$tmp/scc4.out" err_f="$tmp/scc4.err" status=0
+  timeout -k 5 "$watchdog_seconds" "$tmp/submittedCancel" SCC4 >"$out_f" 2>"$err_f" || status=$?
+
+  if [ "$status" -eq 124 ]; then
+    setup_error "SCC4: the driver did not finish within ${watchdog_seconds}s — a bounded wait, neither a red nor a pass" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]" \
+      "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+  fi
+  local marker
+  marker="$(grep '^record:submittedcancel|case=SCC4|setupError=' "$out_f" | head -n 1 || true)"
+  if [ -n "$marker" ]; then
+    setup_error "SCC4: the driver reported a setup failure before completing its record" \
+      "marker: $marker" "output=[$out_f]"
+  fi
+  if [ "$status" -ne 0 ]; then
+    setup_error "SCC4: the driver exited $status before the scenario's assertion" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]" \
+      "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+  fi
+  grep -qx 'submitted-cancel-contract driver' "$out_f" ||
+    setup_error "SCC4: the driver did not print its baseline header" \
+      "output=[$(tr '\n' ' ' <"$out_f" | cut -c1-800)]"
+  [ -s "$err_f" ] && fail "SCC4 wrote to stderr" \
+    "stderr=[$(tr '\n' ' ' <"$err_f" | cut -c1-800)]"
+
+  local body
+  select_record SCC4 body "$out_f"
+  local -a fields=(FailureVoice aGateWaitBefore aPreWc aPrePend aWinner aCont aPendPost aWcPost aTakePending aCancelAndDrain aCleanWorker aCleanTokenSame aGateWaitAfter aTakeAfterCancel aTakeAgain aLateOpRuns aContAfter bWinner bCont bPendPost bWcPost bTakeAfterWin bCancelAfterWin bDrainAfterWin bContAfter bSpentRefusal bTakeAfterCancel cGateWaitBefore cPreWc cPrePend cPreCont cCancelValue cCont cPostWc cPostPend cTakePending cCancel cDrain cGateWaitAfter cTakeAfter cTakeAgain cLateOpRuns cContAfter)
+  record_is "$body" "${fields[@]}" ||
+    setup_error "SCC4: the record is not the fixture's shape: [${body}]"
+  local k
+  for k in aGateWaitBefore aPreWc aPrePend aCont aPendPost aWcPost aCleanWorker aGateWaitAfter aLateOpRuns aContAfter bCont bPendPost bWcPost bContAfter cGateWaitBefore cPreWc cPrePend cPreCont cCont cPostWc cPostPend cGateWaitAfter cLateOpRuns cContAfter; do
+    require_nat_field "$body" "$k"
+  done
+  detector_control "$body" "${fields[@]}"
+
+  assert_eq_val "$body" FailureVoice none "SCC4 failure voice"
+  assert_eq_val "$body" aGateWaitBefore 1 "SCC4 pending op gate waiter before select"
+  assert_eq_val "$body" aPreWc 1 "SCC4 submitted waiter before advance"
+  assert_eq_val "$body" aPrePend 2 "SCC4 timer and deadline pending before advance"
+  assert_eq_val "$body" aWinner ok:timer "SCC4 timer wins"
+  assert_eq_val "$body" aCont 1 "SCC4 select continuation count"
+  assert_eq_val "$body" aPendPost 0 "SCC4 losing deadline withdrawn"
+  assert_eq_val "$body" aWcPost 0 "SCC4 losing submitted waiter withdrawn"
+  assert_eq_val "$body" aTakePending none "SCC4 losing slot still pending"
+  assert_eq_val "$body" aCancelAndDrain ok "SCC4 explicit cancelAndDrain on losing arm"
+  assert_eq_val "$body" aCleanWorker 0 "SCC4 cleanup worker"
+  assert_eq_val "$body" aCleanTokenSame yes "SCC4 cleanup token match"
+  assert_eq_val "$body" aGateWaitAfter 0 "SCC4 cleanup withdraws op gate waiter"
+  assert_eq_val "$body" aTakeAfterCancel some:66 "SCC4 cleanup retains cancellation value"
+  assert_eq_val "$body" aTakeAgain none "SCC4 cleanup value taken once"
+  assert_eq_val "$body" aLateOpRuns 0 "SCC4 late op gate resolution runs nothing"
+  assert_eq_val "$body" aContAfter 1 "SCC4 continuation unchanged after cleanup"
+  assert_eq_val "$body" bWinner ok:submitted:11 "SCC4 completed submitted arm wins"
+  assert_eq_val "$body" bCont 1 "SCC4 submitted winner continuation count"
+  assert_eq_val "$body" bPendPost 0 "SCC4 pending arms withdrawn"
+  assert_eq_val "$body" bWcPost 0 "SCC4 submitted waiter withdrawn"
+  assert_eq_val "$body" bTakeAfterWin none "SCC4 winner consumed value"
+  assert_eq_val "$body" bCancelAfterWin ok "SCC4 cancel after win is inert"
+  assert_eq_val "$body" bDrainAfterWin ok "SCC4 drain after win is inert"
+  assert_eq_val "$body" bContAfter 1 "SCC4 continuation unchanged after cancel/drain"
+  assert_eq_val "$body" bSpentRefusal err:spentSubmitted:selectOwner "SCC4 spent slot refusal"
+  assert_eq_val "$body" bTakeAfterCancel none "SCC4 no value after win cancellation"
+  assert_eq_val "$body" cGateWaitBefore 1 "SCC4 C pending op gate waiter"
+  assert_eq_val "$body" cPreWc 1 "SCC4 C submitted waiter"
+  assert_eq_val "$body" cPrePend 1 "SCC4 C timer pending"
+  assert_eq_val "$body" cPreCont 0 "SCC4 C select continuation not yet run"
+  assert_eq_val "$body" cCancelValue cancelled "SCC4 canceled selecting task value"
+  assert_eq_val "$body" cCont 0 "SCC4 canceled select runs no continuation"
+  assert_eq_val "$body" cPostWc 0 "SCC4 canceled select withdraws submitted waiter"
+  assert_eq_val "$body" cPostPend 0 "SCC4 canceled select withdraws timer"
+  assert_eq_val "$body" cTakePending none "SCC4 canceled select leaves slot pending"
+  assert_eq_val "$body" cCancel ok "SCC4 explicit cancel of pending slot"
+  assert_eq_val "$body" cDrain ok "SCC4 explicit drain of pending slot"
+  assert_eq_val "$body" cGateWaitAfter 0 "SCC4 cancel withdraws op gate waiter"
+  assert_eq_val "$body" cTakeAfter some:88 "SCC4 explicit cancel retains cancellation value"
+  assert_eq_val "$body" cTakeAgain none "SCC4 explicit cancel value taken once"
+  assert_eq_val "$body" cLateOpRuns 0 "SCC4 late op gate resolution runs nothing"
+  assert_eq_val "$body" cContAfter 0 "SCC4 canceled select continuation stays zero"
+
+  printf '%s ok: %s\n' "$scenario" "$(grep '^record:submittedcancel|case=SCC4|' "$out_f" | head -n 1)"
+}
+
 case "$scenario" in
+SCC1) run_scc1 ;;
+SCC2) run_scc2 ;;
+SCC3) run_scc3 ;;
+SCC4) run_scc4 ;;
 SCC5) run_scc5 ;;
 SCC6) run_scc6 ;;
 esac
