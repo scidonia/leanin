@@ -1058,6 +1058,8 @@ private inductive Eff where
   | sleep (sched : Term) (deadline : Term)  -- `Io.sleepRaw sched d` → `Unit`
   | runVM (m : Term)            -- `VM.runAsync m` → the machine's result (spawn + await a sub-computation)
   | awaitOp (push : Term) (op : Term)  -- `Async.awaitOp push op` / `Async.Machine.awaitOp push op` → the pending computation's result
+  | pinnedRecvWithOp (push : Term) (pc : Term) (clock : Term) (controls : Term)  -- awaited `PinnedConn.recvWith?` on the carried connection in a pinned body → the awaited outcome
+  | pinnedRecvAsyncOp (push : Term) (pc : Term) (size : Term)  -- awaited `PinnedConn.recvAsync` on the carried connection in a pinned body → the awaited outcome
   | chanRecvOp (push : Term) (ch : Term) (elem? : Option Term)  -- awaited `Channel.recv ch`, with α when ch's parameter type names it
   | chanSendOp (push : Term) (ch : Term) (v : Term)  -- awaited `Channel.send ch v` → `SendResult`
   | mutexLockOp (push : Term) (m : Term)  -- awaited `Mutex.lock m` → `Unit`
@@ -1160,6 +1162,58 @@ private meta def classifyChannelOp (ctx : Ctx) (push : Syntax) (op : Syntax) : M
     | none => pure none
   | _ => pure none
 
+/-- Whether an operand is written as the carried connection parameter's identifier (parentheses
+stripped, macro scopes erased) — the only connection spelling the eager pinned-receive lowering
+recognizes. -/
+private meta def isCarriedConnOperand (ctx : Ctx) (s : Syntax) : Bool :=
+  match unparen s with
+  | .ident _ _ n _ => n.eraseMacroScopes == ctx.conn.eraseMacroScopes
+  | _ => false
+
+/-- Classify the awaited pinned receive shape inside a pinned body: an `awaitOp` operand that is an
+application resolving to `LeanIn.Runtime.PinnedConn.recvWith?` or
+`LeanIn.Runtime.PinnedConn.recvAsync`, whose first operand is written as the carried connection identifier
+`ctx.conn` (parentheses stripped), with the receive's declared arity (`recvWith?` with two operands supplies
+the default `PinnedRecvControls`, `recvAsync` with one supplies the default size). The lowering recognizes
+only that application; a stored or aliased op operand, a different or aliased connection operand, an ascribed
+term, another arity or a non-pinned body keeps the existing generic `awaitOp` lowering unchanged. This is an
+internal lowering exception only: no classifier table pattern, public declaration or awaitability row is
+added, and the emitted helper's fallback preserves stop, fresh-token, closed-abort, buffer-lifetime and
+no-loss semantics through the existing route path. -/
+private meta def classifyPinnedRecvOp (ctx : Ctx) (push : Syntax) (op : Syntax) : MacroM (Option Eff) := do
+  if !ctx.pinnedBody then return none
+  match unparen op with
+  | `($fn:ident $args*) =>
+    match ← resolveGlobalUnique? ctx fn with
+    | some resolved =>
+      if resolved == `LeanIn.Runtime.PinnedConn.recvWith? then
+        match args.toList with
+        | [pc, clock] =>
+          if isCarriedConnOperand ctx pc then
+            let controls ← `(({} : LeanIn.Runtime.PinnedRecvControls))
+            pure (some (.pinnedRecvWithOp ⟨push⟩ ⟨pc⟩ ⟨clock⟩ ⟨controls⟩))
+          else pure none
+        | [pc, clock, controls] =>
+          if isCarriedConnOperand ctx pc then
+            pure (some (.pinnedRecvWithOp ⟨push⟩ ⟨pc⟩ ⟨clock⟩ ⟨controls⟩))
+          else pure none
+        | _ => pure none
+      else if resolved == `LeanIn.Runtime.PinnedConn.recvAsync then
+        match args.toList with
+        | [pc] =>
+          if isCarriedConnOperand ctx pc then
+            let size ← `((65536 : UInt64))
+            pure (some (.pinnedRecvAsyncOp ⟨push⟩ ⟨pc⟩ ⟨size⟩))
+          else pure none
+        | [pc, size] =>
+          if isCarriedConnOperand ctx pc then
+            pure (some (.pinnedRecvAsyncOp ⟨push⟩ ⟨pc⟩ ⟨size⟩))
+          else pure none
+        | _ => pure none
+      else pure none
+    | none => pure none
+  | _ => pure none
+
 /-- The name an effect is known by, for a diagnostic that must name the effect it saw. -/
 private meta def effLabel : Eff → String
   | .recv .. => "recvRaw"
@@ -1168,6 +1222,8 @@ private meta def effLabel : Eff → String
   | .sleep .. => "sleepRaw"
   | .runVM .. => "runAsync"
   | .awaitOp .. => "awaitOp"
+  | .pinnedRecvWithOp .. => "pinned recvWith?"
+  | .pinnedRecvAsyncOp .. => "pinned recvAsync"
   | .chanRecvOp .. => "channel recv"
   | .chanSendOp .. => "channel send"
   | .mutexLockOp .. => "mutex lock"
@@ -1200,7 +1256,7 @@ interface forms) are not Tier-1 in this cut — the compositional route (a runne
 suspension under its full policy and resolves a staged cell, raced against a `timerRaw` arm) covers them. -/
 private meta def timeoutBodyTier1? : Eff → Bool
   | .runMachine .. | .runMachineResult .. | .spawnAwait .. => true
-  | .awaitOp .. | .chanRecvOp .. | .chanSendOp .. => true
+  | .awaitOp .. | .pinnedRecvWithOp .. | .pinnedRecvAsyncOp .. | .chanRecvOp .. | .chanSendOp .. => true
   | .mutexLockOp .. | .semaphoreAcquireOp .. | .selectOp .. => true
   | .sleep .. | .join .. => true
   | _ => false
@@ -1249,11 +1305,17 @@ private meta partial def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
   | `(LeanIn.Async.Machine.awaitOp $push $op) => do
     match ← classifyChannelOp ctx push op with
     | some eff => pure eff
-    | none => pure (.awaitOp ⟨push⟩ ⟨op⟩)
+    | none =>
+      match ← classifyPinnedRecvOp ctx push op with
+      | some eff => pure eff
+      | none => pure (.awaitOp ⟨push⟩ ⟨op⟩)
   | `(LeanIn.Async.awaitOp $push $op) => do
     match ← classifyChannelOp ctx push op with
     | some eff => pure eff
-    | none => pure (.awaitOp ⟨push⟩ ⟨op⟩)
+    | none =>
+      match ← classifyPinnedRecvOp ctx push op with
+      | some eff => pure eff
+      | none => pure (.awaitOp ⟨push⟩ ⟨op⟩)
   | `(LeanIn.Runtime.Io.recvStallRaw $c $d $z) => pure (.stallRead ⟨c⟩ ⟨d⟩ ⟨z⟩)
   | `(LeanIn.Runtime.Io.recvTimeoutRaw $c $s $d $z) => pure (.recvTimeout ⟨c⟩ ⟨s⟩ ⟨d⟩ ⟨z⟩)
   | `(LeanIn.Runtime.Io.sleepRaw $s $d) => pure (.sleep ⟨s⟩ ⟨d⟩)
@@ -2270,7 +2332,8 @@ private meta def resultBind (scope : List (Name × Bind)) (eff : Eff) : Bind :=
   | .timeout .. => .pureB
   | .join h => joinResultBind scope h
   | .callback _ res _ => .typed res
-  | .runMachine .. | .runMachineResult .. | .awaitOp .. | .selectOp .. => .pureB
+  | .runMachine .. | .runMachineResult .. | .awaitOp .. | .pinnedRecvWithOp .. | .pinnedRecvAsyncOp ..
+    | .selectOp .. => .pureB
   | _ => .pureB
 
 /-- The fail slot for a raw `IO.Error` channel (`awaitOp`, channel ops, a `timeout` body), routed through
@@ -2331,6 +2394,33 @@ private meta def awaitFallbackTerm (ctx : Ctx) (fail : Term) (k : Term) (pushId 
     `((LeanIn.Runtime.PinnedConn.route $cId).awaitOp $pushId $op $k $fail $abortId)
   else
     `(LeanIn.Async.Machine.awaitOp $pushId $op $k $fail)
+
+/-- The internal lowering exception for an awaited pinned receive in a compiled pinned body:
+bind the push and receive operands once and emit the pure-headed eager-await helper call for the carried
+connection, applying `run` to its plan. The helper attempts one owner-lane buffered settle and otherwise
+runs the exact carried-route `awaitOp` path, so a declined take, present controls, an aliased or different
+connection, a closed gate or a parked receive keeps the existing stop, fresh-token, closed-abort,
+buffer-lifetime and no-loss semantics unchanged. -/
+private meta def pinnedEagerAwaitTerm (ctx : Ctx) (eff : Eff) (k : Term) : CompileM Term := do
+  let fail ← ioFailTerm ctx
+  let cId := mkIdent ctx.conn
+  let abortId := mkIdent asyncAbortField
+  let pushId ← freshTermIdent ctx
+  match eff with
+  | .pinnedRecvWithOp push pc clock controls =>
+    let pcId ← freshTermIdent ctx
+    let clockId ← freshTermIdent ctx
+    let controlsId ← freshTermIdent ctx
+    let body ←
+      `((LeanIn.Runtime.PinnedConn.awaitEagerRecvWith? $cId $pcId $clockId $controlsId $pushId $k $fail $abortId).run)
+    wrapTermLets [(pushId, push), (pcId, pc), (clockId, clock), (controlsId, controls)] body
+  | .pinnedRecvAsyncOp push pc size =>
+    let pcId ← freshTermIdent ctx
+    let sizeId ← freshTermIdent ctx
+    let body ←
+      `((LeanIn.Runtime.PinnedConn.awaitEagerRecvAsync $cId $pcId $sizeId $pushId $k $fail $abortId).run)
+    wrapTermLets [(pushId, push), (pcId, pc), (sizeId, size)] body
+  | _ => Macro.throwError "async: internal: not a pinned eager receive operation"
 
 /-- The in-step ready lowering for an awaited channel send/receive, mutex lock or semaphore acquire:
 bind the push and operand terms once, run the public synchronous `try…` action on those bindings,
@@ -2474,6 +2564,13 @@ private meta def timeoutStartTerm (ctx : Ctx) (body : Eff) : CompileM Term := do
       `(fun k => (LeanIn.Runtime.PinnedConn.route $cId).awaitOp $push $op k $fail $abortId)
     else
       `(fun k => LeanIn.Async.Machine.awaitOp $push $op k $fail)
+  | .pinnedRecvWithOp .. | .pinnedRecvAsyncOp .. =>
+    -- The internal lowering exception inside a timeout body: keep the continuation binder fresh and the
+    -- operand bindings inside the lambda, applying `run` to the pure plan; the helper falls back to the
+    -- exact carried-route `awaitOp` path, keeping stop, fresh-token and closed-abort semantics unchanged.
+    let kId ← freshTermIdent ctx
+    let inner ← pinnedEagerAwaitTerm ctx body ⟨kId.raw⟩
+    `(fun $kId => $inner)
   | .chanRecvOp .. | .chanSendOp .. | .mutexLockOp .. | .semaphoreAcquireOp .. =>
     let kId ← freshTermIdent ctx
     let inner ← readyOpTerm ctx body ⟨kId.raw⟩
@@ -2550,6 +2647,14 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let bv := bnd.getD `v
     let k ← annot bv
     `(LeanIn.Runtime.VM.runAsync $m $k)
+  | .pinnedRecvWithOp .. | .pinnedRecvAsyncOp .. =>
+    -- The internal lowering exception for an awaited pinned receive in a pinned body: bind push and
+    -- receive operands once and run the pure-headed eager helper on the carried connection; a declined
+    -- take, present controls, aliased connection or closed gate falls back inside the helper to the exact
+    -- existing route `awaitOp` path, preserving stop, fresh-token, closed-abort and no-loss semantics.
+    let bv := bnd.getD `v
+    let k ← annot bv
+    pinnedEagerAwaitTerm ctx eff k
   | .awaitOp push op =>
     -- No cell and no carrier hop of the generator's own: the backend's `Awaitable` instance starts the
     -- computation as one step and resumes this machine's continuation with its result, or the machine's

@@ -186,6 +186,19 @@ ma17_in_note_both_bit() {
   if [ "$first" = 1 ] && [ "$second" = 1 ]; then printf 1; else printf 0; fi
 }
 
+ma17_not_in_note_bit() {
+  if [ "$(ma17_in_note_bit "$1" "$2" "$3")" = 0 ]; then printf 1; else printf 0; fi
+}
+
+ma17_not_in_notes_bit() {
+  if [ "$(ma17_in_note_bit "$1" "$2" "$4")" = 0 ] &&
+    [ "$(ma17_in_note_bit "$1" "$3" "$4")" = 0 ]; then
+    printf 1
+  else
+    printf 0
+  fi
+}
+
 ma17_old_deferral_phrases=(
   'The owner-origin commit fast path (S2) is deferred:'
   '**S2 deferral:** the owner-origin commit fast path is not implemented;'
@@ -215,6 +228,36 @@ ma17_old_deferral_in_docs() {
   local file
   for file in "$@"; do
     if ma17_old_deferral_in_file "$file"; then return 0; fi
+  done
+  return 1
+}
+
+ma17_old_no_fast_path_phrases=(
+  'The per-await stop registration is retained, and no no-controls fast path is implemented or claimed.'
+  'retained per-await stop registration with no no-controls fast path'
+  'no no-controls fast path is implemented or claimed'
+)
+
+ma17_old_no_fast_path_in_text() {
+  local phrase
+  for phrase in "${ma17_old_no_fast_path_phrases[@]}"; do
+    if grep -Fq -- "$phrase" <<< "$1"; then return 0; fi
+  done
+  return 1
+}
+
+ma17_old_no_fast_path_in_file() {
+  local phrase
+  for phrase in "${ma17_old_no_fast_path_phrases[@]}"; do
+    if grep -Fq -- "$phrase" "$1"; then return 0; fi
+  done
+  return 1
+}
+
+ma17_old_no_fast_path_in_docs() {
+  local file
+  for file in "$@"; do
+    if ma17_old_no_fast_path_in_file "$file"; then return 0; fi
   done
   return 1
 }
@@ -263,7 +306,15 @@ ma17_keys=(
   retainedAsyncPinnedBody retainedAsyncPinnedOnly retainedSpecOpRouteRow retainedSpecControlledRow
   retainedSpecPlainRow retainedSpecControlledStatus retainedSpecPlainStatus retainedSpecChannelMatrix
   retainedSpecChannelMatrixExclusion retainedConnControlledSection retainedConnPlainSection
-  retainedDesign04StreamNote retainedDesign06Controlled retainedDecisionsLastEntry done
+  retainedDesign04StreamNote retainedDesign06Controlled retainedDecisionsLastEntry
+  ctlOldNoFastPathSample oldNoFastPathPresent
+  ifaceRecvWithEager ifaceRecvWithHelper ifaceRecvAsyncEager ifaceRecvAsyncHelper ifaceRecvOldLoweringAbsent
+  asyncRecvControlledInternal asyncRecvPlainInternal asyncRecvClassifierUnchanged asyncRecvOldLoweringAbsent
+  connRecvWithInternal connRecvAsyncInternal connRecvEagerPath connRecvEagerLimit connRecvOldLoweringAbsent
+  pinningRecvEager pinningRecvOldLoweringAbsent
+  ioTimersRecvEager ioTimersRecvOldLoweringAbsent
+  specRecvWithRowEager specRecvAsyncRowEager specRecvWithStatusEager specRecvAsyncStatusEager
+  specRecvOldLoweringAbsent decisionsP300Note done
 )
 
 ma17_value() {
@@ -286,7 +337,7 @@ ma17_value() {
   local specOwnerCommitHeading='**Owner-origin commit fast path status.**'
   local connOwnerCommitHeading='**Owner-origin commit fast path and limits.**'
   local ownerCommitState='The owner-origin commit fast path is implemented: a commit from a registered owner lane takes the lane-only owner append with no readiness store, broadcast or wake, and a foreign or off-lane commit takes the foreign commit with readiness, broadcast and the installed wake of the target lane.'
-  local retainedRegistration='The per-await stop registration is retained, and no no-controls fast path is implemented or claimed.'
+  local retainedRegistration='The per-await stop registration is retained for awaited, parked and fallback operations; a no-controls owner-lane eager buffered receive fast path is implemented for direct pinned receives and carried compiled pinned-body `recvWith?`/`recvAsync` awaits, while the machine-awaitable pinned sends take no such path.'
   local postR228Conditions='The post-R228 stop-versus-commit arbitration, owner-affinity, accepted-prefix/remaining-suffix across short writes, in-flight buffer lifetime after a losing select arm, no-resend from a refused resume and readiness-versus-completion conditions remain preserved and contract-tested rather than newly proved.'
   local scopeStatement='D39 supplies no socket refinement proof, and these conditions remain with the #185/#188 scope decision.'
   local measurementClaim='A bounded paired measurement record with its stated limits is kept in'
@@ -317,6 +368,8 @@ ma17_value() {
     ctlMeasurementSample) ma17_text_both_bit "sample measurement wording: $measurementClaim [docs/PERFORMANCE.md](PERFORMANCE.md); $measurementLimit" "$measurementClaim" "$measurementLimit" ;;
     ctlOldDeferralSample) ma17_status_bit ma17_old_deferral_in_text 'sample text: **S2 deferral.** The owner-origin commit fast path is deferred:' ;;
     oldDeferralPresent) ma17_status_bit ma17_old_deferral_in_docs "$iface" "$async" "$conn" "$pinning" "$iotimers" "$spec" ;;
+    ctlOldNoFastPathSample) ma17_status_bit ma17_old_no_fast_path_in_text 'sample text: The per-await stop registration is retained, and no no-controls fast path is implemented or claimed.' ;;
+    oldNoFastPathPresent) ma17_status_bit ma17_old_no_fast_path_in_docs "$iface" "$async" "$conn" "$pinning" "$iotimers" "$spec" ;;
     ifaceSendAsyncRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.sendAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
     ifaceSendAllAsyncRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.sendAllAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
     ifaceSendNoteHeading) ma17_bit "$iface" "$ifaceNote" ;;
@@ -467,6 +520,38 @@ ma17_value() {
     retainedDesign04StreamNote) ma17_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' ;;
     retainedDesign06Controlled) ma17_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' ;;
     retainedDecisionsLastEntry) ma17_bit "$decisions" "and D41 is this register's last entry" ;;
+    ifaceRecvWithEager) ma17_in_note_bit "$iface" '**A pinned connection exposes a controlled machine-awaitable receive.**' 'On the no-controls owner-lane direct path and the carried compiled pinned-body awaited shape, already-buffered bytes or observed EOF settle inline through the internal `np_ctx_owner_read_buffered` export with no per-request `OwnerStop` registration/commit, `Leaf.watchCancel`, `Task.Cancel.new`, `Task.Join`/pinned-lane item, or native read registration' ;;
+    ifaceRecvWithHelper) ma17_in_note_bit "$iface" '**A pinned connection exposes a controlled machine-awaitable receive.**' 'The internal compiler-lowering helper for the carried no-controls awaited shape falls back to `(PinnedConn.route c).awaitOp`; no existing public API, signature, awaitability row, typed outcome, field or consumer semantics changes, while the additive internal non-consumer plumbing (`OwnerBufferedRead`, `OwnerBufferedReadPlan`, `ownerBufferedRead`, `PinnedConnEagerAwaitPlan`, `PinnedConn.awaitEagerRecvWith?`, `PinnedConn.awaitEagerRecvAsync`) carries no awaitability row or effect verb and is excluded by EN1, with classifier groups and awaitability rows unchanged' ;;
+    ifaceRecvAsyncEager) ma17_in_note_bit "$iface" '**A pinned connection exposes a plain machine-awaitable receive.**' 'On the no-controls owner-lane direct path and the carried compiled pinned-body awaited shape, already-buffered bytes or observed EOF settle inline through the internal `np_ctx_owner_read_buffered` export with no per-request `OwnerStop` registration/commit, `Leaf.watchCancel`, `Task.Cancel.new`, `Task.Join`/pinned-lane item, or native read registration' ;;
+    ifaceRecvAsyncHelper) ma17_in_note_bit "$iface" '**A pinned connection exposes a plain machine-awaitable receive.**' 'The internal compiler-lowering helper for the carried awaited shape falls back to `(PinnedConn.route c).awaitOp`; no existing public API, signature, awaitability row, typed outcome, field or consumer semantics changes, while the additive internal non-consumer plumbing (`OwnerBufferedRead`, `OwnerBufferedReadPlan`, `ownerBufferedRead`, `PinnedConnEagerAwaitPlan`, `PinnedConn.awaitEagerRecvWith?`, `PinnedConn.awaitEagerRecvAsync`) carries no awaitability row or effect verb and is excluded by EN1, with classifier groups and awaitability rows unchanged' ;;
+    ifaceRecvOldLoweringAbsent) ma17_not_in_notes_bit "$iface" '**A pinned connection exposes a controlled machine-awaitable receive.**' '**A pinned connection exposes a plain machine-awaitable receive.**' 'lowers through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
+    asyncRecvControlledInternal) ma17_in_note_bit "$async" '**Controlled pinned receive through the op route.**' 'on the carried connection with default controls (no deadline, no stop) is recognized by an internal compiler-lowering helper that attempts the owner-lane eager buffered receive and falls back to `(PinnedConn.route c).awaitOp`' ;;
+    asyncRecvPlainInternal) ma17_in_note_bit "$async" '**Plain pinned receive through the op route.**' 'on the carried connection is recognized by an internal compiler-lowering helper that attempts the owner-lane eager buffered receive and falls back to `(PinnedConn.route c).awaitOp`' ;;
+    asyncRecvClassifierUnchanged) ma17_in_note_bit "$async" '**Controlled pinned receive through the op route.**' 'the classifier groups, awaitability rows and public signatures are unchanged (the internal lowering exception)' ;;
+    asyncRecvOldLoweringAbsent) ma17_not_in_notes_bit "$async" '**Controlled pinned receive through the op route.**' '**Plain pinned receive through the op route.**' 'lowers through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
+    connRecvWithInternal) ma17_in_note_bit "$conn" 'Its signature and controls are in `LeanIn/Runtime/Net.lean`' 'on the carried connection with default controls (no deadline, no stop) is recognized by an internal compiler-lowering helper that attempts the owner-lane eager buffered receive and falls back to `(PinnedConn.route c).awaitOp`' ;;
+    connRecvAsyncInternal) ma17_in_note_bit "$conn" 'Its declaration and contract are in `LeanIn/Runtime/Net.lean`' 'on the carried connection is recognized by an internal compiler-lowering helper that attempts the owner-lane eager buffered receive and falls back to `(PinnedConn.route c).awaitOp`' ;;
+    connRecvEagerPath) ma17_in_note_bit "$conn" '`PinnedConn.recvOnDeliverRoute` and `PinnedConn.recv?` first attempt the owner-lane eager buffered receive path' 'On an eager buffered success, already-buffered bytes are copied out or an observed EOF is reported inline on the owner thread and settled through the existing typed outcome with no per-request `OwnerStop` registration/commit, `Leaf.watchCancel` observer, `Task.Cancel.new`, `Task.Join`/pinned-lane `Task.Item`, or native read registration' ;;
+    connRecvEagerLimit) ma17_in_note_bit "$conn" '**Limit:**' 'The first EOF before the native EOF flag is observed falls back to the existing typed path, while repeated EOF after EOF observation is eager.' ;;
+    connRecvOldLoweringAbsent) ma17_not_in_notes_bit "$conn" 'Its signature and controls are in `LeanIn/Runtime/Net.lean`' 'Its declaration and contract are in `LeanIn/Runtime/Net.lean`' 'lowers through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
+    pinningRecvEager) ma17_in_note_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' 'On the no-controls owner-lane direct path and the carried compiled awaited shape, already-buffered bytes or observed EOF settle inline through `np_ctx_owner_read_buffered` with no per-request `OwnerStop` registration/commit, `Leaf.watchCancel`, `Task.Cancel.new`, `Task.Join`/pinned-lane item, or native read registration' ;;
+    pinningRecvOldLoweringAbsent) ma17_not_in_note_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' 'lowers through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
+    ioTimersRecvEager) ma17_in_note_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' 'On the no-controls owner-lane direct path and the carried compiled awaited shape, already-buffered bytes or observed EOF settle inline through `np_ctx_owner_read_buffered`' ;;
+    ioTimersRecvOldLoweringAbsent) ma17_not_in_note_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' 'lowers through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
+    specRecvWithRowEager) ma17_in_row_bit "$spec" '| Controlled pinned receive (`PinnedConn.recvWith?`) |' 'is recognized on the carried connection with default controls by an internal compiler-lowering helper that attempts the owner-lane eager buffered receive (`np_ctx_owner_read_buffered`)' ;;
+    specRecvAsyncRowEager) ma17_in_row_bit "$spec" '| Plain pinned receive (`PinnedConn.recvAsync`) |' 'is recognized on the carried connection by an internal compiler-lowering helper that attempts the owner-lane eager buffered receive (`np_ctx_owner_read_buffered`)' ;;
+    specRecvWithStatusEager) ma17_in_note_bit "$spec" '**Controlled pinned receive machine-op status.**' 'with an internal compiler-lowering helper for the carried no-controls awaited shape that attempts the owner-lane eager buffered receive (`np_ctx_owner_read_buffered`)' ;;
+    specRecvAsyncStatusEager) ma17_in_note_bit "$spec" '**Plain pinned receive machine-op status.**' 'with an internal compiler-lowering helper for the carried awaited shape that attempts the owner-lane eager buffered receive (`np_ctx_owner_read_buffered`)' ;;
+    specRecvOldLoweringAbsent)
+      if [ "$(ma17_in_row_bit "$spec" '| Controlled pinned receive (`PinnedConn.recvWith?`) |' 'lowers through `(PinnedConn.route c).awaitOp` with no compiler or classifier change')" = 0 ] &&
+        [ "$(ma17_in_row_bit "$spec" '| Plain pinned receive (`PinnedConn.recvAsync`) |' 'lowers through `(PinnedConn.route c).awaitOp` with no compiler or classifier change')" = 0 ] &&
+        [ "$(ma17_in_note_bit "$spec" '**Controlled pinned receive machine-op status.**' 'with the pinned-body `route.awaitOp` lowering unchanged and no compiler or classifier change')" = 0 ] &&
+        [ "$(ma17_in_note_bit "$spec" '**Plain pinned receive machine-op status.**' 'with the pinned-body `route.awaitOp` lowering unchanged and no compiler or classifier change')" = 0 ]; then
+        printf 1
+      else
+        printf 0
+      fi ;;
+    decisionsP300Note) ma17_in_note_both_bit "$decisions" '**Later state — pinned receive eager/fallback lowering exception (P300).**' 'private lowering-time helpers recognize a carried no-controls operand of either `awaitOp` spelling and emit the internal pure-headed `PinnedConnEagerAwaitPlan` helpers' 'No existing public API/signature/typed-outcome/field or consumer semantic change is made; the additive internal non-consumer plumbing (`OwnerBufferedRead`, `OwnerBufferedReadPlan`, `ownerBufferedRead`, `PinnedConnEagerAwaitPlan`, `PinnedConn.awaitEagerRecvWith?`, `PinnedConn.awaitEagerRecvAsync`) adds no type attribute, effect verb, awaitability table row, classifier-recognized top-level name or generated declaration and is excluded by EN1, with classifier groups and awaitability rows unchanged' ;;
     done) printf 1 ;;
     *) printf 0 ;;
   esac
@@ -537,6 +622,7 @@ run_ma17() {
   ma17_assert ctlScopeSample 1 "the scope literal detector did not find its present sample"
   ma17_assert ctlMeasurementSample 1 "the measurement literal detector did not find its present sample"
   ma17_assert ctlOldDeferralSample 1 "the old-deferral detector did not find its present sample"
+  ma17_assert ctlOldNoFastPathSample 1 "the old no-no-controls-fast-path detector did not find its present sample"
 
   # Pass 2: required new rows, notes, claims and the implemented owner-origin commit state.
   ma17_assert ifaceSendAsyncRow 1 "docs/interface.md is missing the exact PinnedConn.sendAsync machine-op row"
@@ -558,7 +644,12 @@ run_ma17() {
   ma17_assert ifaceExistingUnchanged 1 "docs/interface.md note does not record unchanged existing send/sendAll"
   ma17_assert ifaceWithdrawalLimit 1 "docs/interface.md note does not record the withdrawal and native-write limit"
   ma17_assert ifaceOwnerCommit 1 "docs/interface.md note does not record the implemented owner-origin commit state"
-  ma17_assert ifacePerAwaitRetained 1 "docs/interface.md note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert ifacePerAwaitRetained 1 "docs/interface.md note does not record the retained per-await stop registration for awaited/parked/fallback operations and the implemented no-controls eager receive fast path"
+  ma17_assert ifaceRecvWithEager 1 "docs/interface.md controlled receive note does not record the implemented no-controls eager buffered receive"
+  ma17_assert ifaceRecvWithHelper 1 "docs/interface.md controlled receive note does not record the internal compiler-lowering helper and preserved public/classifier surface"
+  ma17_assert ifaceRecvAsyncEager 1 "docs/interface.md plain receive note does not record the implemented no-controls eager buffered receive"
+  ma17_assert ifaceRecvAsyncHelper 1 "docs/interface.md plain receive note does not record the internal compiler-lowering helper and preserved public/classifier surface"
+  ma17_assert ifaceRecvOldLoweringAbsent 1 "docs/interface.md receive notes still claim route.awaitOp lowering with no compiler or classifier change"
   ma17_assert ifacePostR228 1 "docs/interface.md note does not record the preserved post-R228 conditions"
   ma17_assert ifaceScope 1 "docs/interface.md note does not record the D39 socket-refinement limit and #185/#188 scope"
   ma17_assert ifaceMeasurement 1 "docs/interface.md note does not record the bounded measurement record, its limits and downstream ownership"
@@ -580,10 +671,14 @@ run_ma17() {
   ma17_assert asyncExistingUnchanged 1 "docs/async-guide.md note does not record unchanged existing send/sendAll"
   ma17_assert asyncWithdrawalLimit 1 "docs/async-guide.md note does not record the withdrawal and native-write limit"
   ma17_assert asyncOwnerCommit 1 "docs/async-guide.md note does not record the implemented owner-origin commit state"
-  ma17_assert asyncPerAwaitRetained 1 "docs/async-guide.md note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert asyncPerAwaitRetained 1 "docs/async-guide.md note does not record the retained per-await stop registration for awaited/parked/fallback operations and the implemented no-controls eager receive fast path"
   ma17_assert asyncPostR228 1 "docs/async-guide.md note does not record the preserved post-R228 conditions"
   ma17_assert asyncScope 1 "docs/async-guide.md note does not record the D39 socket-refinement limit and #185/#188 scope"
   ma17_assert asyncMeasurement 1 "docs/async-guide.md note does not record the bounded measurement record, its limits and downstream ownership"
+  ma17_assert asyncRecvControlledInternal 1 "docs/async-guide.md controlled receive note does not record the internal compiler-lowering helper and route.awaitOp fallback"
+  ma17_assert asyncRecvPlainInternal 1 "docs/async-guide.md plain receive note does not record the internal compiler-lowering helper and route.awaitOp fallback"
+  ma17_assert asyncRecvClassifierUnchanged 1 "docs/async-guide.md receive note does not record the unchanged classifier/awaitability/public surface exception"
+  ma17_assert asyncRecvOldLoweringAbsent 1 "docs/async-guide.md receive notes still claim route.awaitOp lowering with no compiler or classifier change"
   ma17_assert connSendSectionHeading 1 "docs/pinned-conn.md is missing the machine-awaitable pinned sends section"
   ma17_assert connSendAsyncSig 1 "docs/pinned-conn.md section does not record the sendAsync signature"
   ma17_assert connSendAllAsyncSig 1 "docs/pinned-conn.md section does not record the sendAllAsync signature"
@@ -599,7 +694,7 @@ run_ma17() {
   ma17_assert connExistingUnchanged 1 "docs/pinned-conn.md section does not record unchanged existing send/sendAll"
   ma17_assert connOwnerCommitHeading 1 "docs/pinned-conn.md is missing the owner-origin commit fast-path note"
   ma17_assert connOwnerCommit 1 "docs/pinned-conn.md note does not record the implemented owner-origin commit state"
-  ma17_assert connPerAwaitRetained 1 "docs/pinned-conn.md note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert connPerAwaitRetained 1 "docs/pinned-conn.md note does not record the retained per-await stop registration for awaited/parked/fallback operations and the implemented no-controls eager receive fast path"
   ma17_assert connPostR228 1 "docs/pinned-conn.md note does not record the preserved post-R228 conditions"
   ma17_assert connScope 1 "docs/pinned-conn.md note does not record the D39 socket-refinement limit and #185/#188 scope"
   ma17_assert connMeasurement 1 "docs/pinned-conn.md note does not record the bounded measurement record, its limits and downstream ownership"
@@ -607,6 +702,11 @@ run_ma17() {
   ma17_assert connLimitsOwnerStopClosed 1 "docs/pinned-conn.md limits does not record owner-stop .closed versus explicit close .io"
   ma17_assert connLimitsOwnerCommit 1 "docs/pinned-conn.md limits bullet does not record the implemented owner-origin commit state"
   ma17_assert connIntroSend 1 "docs/pinned-conn.md intro does not record the machine-awaitable pinned send contract"
+  ma17_assert connRecvWithInternal 1 "docs/pinned-conn.md controlled receive note does not record the internal compiler-lowering helper and route.awaitOp fallback"
+  ma17_assert connRecvAsyncInternal 1 "docs/pinned-conn.md plain receive note does not record the internal compiler-lowering helper and route.awaitOp fallback"
+  ma17_assert connRecvEagerPath 1 "docs/pinned-conn.md receive fast path does not record the eager buffered inline settlement"
+  ma17_assert connRecvEagerLimit 1 "docs/pinned-conn.md receive limits do not record first-EOF fallback and repeated-EOF eager behavior"
+  ma17_assert connRecvOldLoweringAbsent 1 "docs/pinned-conn.md receive notes still claim route.awaitOp lowering with no compiler or classifier change"
   ma17_assert pinningSendHeading 1 "docs/design/04-pinning.md is missing the machine-awaitable pinned sends note"
   ma17_assert pinningRouteLowering 1 "docs/design/04-pinning.md note does not record route.awaitOp lowering"
   ma17_assert pinningOwnerStopClosed 1 "docs/design/04-pinning.md note does not record owner-stop .closed"
@@ -615,20 +715,24 @@ run_ma17() {
   ma17_assert pinningOrderNoCoalesce 1 "docs/design/04-pinning.md note does not record order and no coalescing or retry"
   ma17_assert pinningWithdrawal 1 "docs/design/04-pinning.md note does not record the native-write withdrawal limit"
   ma17_assert pinningOwnerCommit 1 "docs/design/04-pinning.md note does not record the implemented owner-origin commit state"
-  ma17_assert pinningPerAwaitRetained 1 "docs/design/04-pinning.md note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert pinningPerAwaitRetained 1 "docs/design/04-pinning.md note does not record the retained per-await stop registration for awaited/parked/fallback operations and the implemented no-controls eager receive fast path"
   ma17_assert pinningPostR228 1 "docs/design/04-pinning.md note does not record the preserved post-R228 conditions"
   ma17_assert pinningScope 1 "docs/design/04-pinning.md note does not record the D39 socket-refinement limit and #185/#188 scope"
   ma17_assert pinningMeasurement 1 "docs/design/04-pinning.md note does not record the bounded measurement record, its limits and downstream ownership"
+  ma17_assert pinningRecvEager 1 "docs/design/04-pinning.md stream note does not record the eager buffered receive path and typed fallback"
+  ma17_assert pinningRecvOldLoweringAbsent 1 "docs/design/04-pinning.md receive note still claims route.awaitOp lowering with no compiler or classifier change"
   ma17_assert ioTimersSendHeading 1 "docs/design/06-io-and-timers.md is missing the machine-awaitable pinned sends note"
   ma17_assert ioTimersRouteLowering 1 "docs/design/06-io-and-timers.md note does not record route.awaitOp lowering"
   ma17_assert ioTimersEmptyNoop 1 "docs/design/06-io-and-timers.md note does not record the empty payload explicit no-op"
   ma17_assert ioTimersOwnerLane 1 "docs/design/06-io-and-timers.md note does not record owner-lane settlement"
   ma17_assert ioTimersWithdrawal 1 "docs/design/06-io-and-timers.md note does not record the withdrawal and native-write limit"
   ma17_assert ioTimersOwnerCommit 1 "docs/design/06-io-and-timers.md note does not record the implemented owner-origin commit state"
-  ma17_assert ioTimersPerAwaitRetained 1 "docs/design/06-io-and-timers.md note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert ioTimersPerAwaitRetained 1 "docs/design/06-io-and-timers.md note does not record the retained per-await stop registration for awaited/parked/fallback operations and the implemented no-controls eager receive fast path"
   ma17_assert ioTimersPostR228 1 "docs/design/06-io-and-timers.md note does not record the preserved post-R228 conditions"
   ma17_assert ioTimersScope 1 "docs/design/06-io-and-timers.md note does not record the D39 socket-refinement limit and #185/#188 scope"
   ma17_assert ioTimersMeasurement 1 "docs/design/06-io-and-timers.md note does not record the bounded measurement record, its limits and downstream ownership"
+  ma17_assert ioTimersRecvEager 1 "docs/design/06-io-and-timers.md controlled receive note does not record the eager buffered receive path"
+  ma17_assert ioTimersRecvOldLoweringAbsent 1 "docs/design/06-io-and-timers.md controlled receive note still claims route.awaitOp lowering with no compiler or classifier change"
   ma17_assert specSendAsyncRow 1 "docs/design/12-machine-spec.md is missing the Plain pinned send (PinnedConn.sendAsync) row"
   ma17_assert specSendAsyncRowStructure 1 "docs/design/12-machine-spec.md sendAsync row is not a structured six-column table row"
   ma17_assert specSendAllAsyncRow 1 "docs/design/12-machine-spec.md is missing the Vectored pinned send (PinnedConn.sendAllAsync) row"
@@ -654,11 +758,18 @@ run_ma17() {
   ma17_assert specStatusExistingUnchanged 1 "docs/design/12-machine-spec.md status does not record unchanged existing send/sendAll"
   ma17_assert specOwnerCommitHeading 1 "docs/design/12-machine-spec.md is missing the owner-origin commit fast-path status note"
   ma17_assert specOwnerCommit 1 "docs/design/12-machine-spec.md status note does not record the implemented owner-origin commit state"
-  ma17_assert specPerAwaitRetained 1 "docs/design/12-machine-spec.md status note does not record the retained per-await stop registration and absent no-controls fast path"
+  ma17_assert specPerAwaitRetained 1 "docs/design/12-machine-spec.md status note does not record the retained per-await stop registration for awaited/parked/fallback operations and the implemented no-controls eager receive fast path"
   ma17_assert specPostR228 1 "docs/design/12-machine-spec.md status note does not record the preserved post-R228 conditions"
   ma17_assert specScope 1 "docs/design/12-machine-spec.md status note does not record the #185/#188 scope and D39 limit"
   ma17_assert specMeasurement 1 "docs/design/12-machine-spec.md status note does not record the bounded measurement record, its limits and downstream ownership"
+  ma17_assert specRecvWithRowEager 1 "docs/design/12-machine-spec.md controlled receive row does not record the internal compiler-lowering helper and eager receive"
+  ma17_assert specRecvAsyncRowEager 1 "docs/design/12-machine-spec.md plain receive row does not record the internal compiler-lowering helper and eager receive"
+  ma17_assert specRecvWithStatusEager 1 "docs/design/12-machine-spec.md controlled receive status does not record the internal compiler-lowering helper and eager receive"
+  ma17_assert specRecvAsyncStatusEager 1 "docs/design/12-machine-spec.md plain receive status does not record the internal compiler-lowering helper and eager receive"
+  ma17_assert specRecvOldLoweringAbsent 1 "docs/design/12-machine-spec.md controlled receive row/status still claim route.awaitOp lowering with no compiler or classifier change"
+  ma17_assert decisionsP300Note 1 "docs/decisions.md does not record the P300 pinned receive eager/fallback lowering exception while preserving D41 last"
   ma17_assert oldDeferralPresent 0 "an old owner-origin commit deferral statement remains in a reader page"
+  ma17_assert oldNoFastPathPresent 0 "an old no-no-controls fast-path statement remains in a reader page"
   ma17_assert readmeContractRange 1 "README.md contract command does not name MA1–MA17"
   ma17_assert readmeContractSend 1 "README.md contract command does not name machine-awaitable pinned sends"
   ma17_assert readmeDocIndexSend 1 "README.md pinned-conn index row does not name machine-awaitable pinned sends"
