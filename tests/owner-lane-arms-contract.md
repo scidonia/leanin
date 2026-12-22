@@ -42,11 +42,16 @@ inductive OwnerArmRefusal where
   | spentSubmitted (op : String)
 deriving BEq, Repr, Inhabited
 
-def Submitted (α : Type) : Type  -- opaque; no public fields, eliminators or cancel
+def Submitted (α : Type) : Type  -- opaque; no public fields or eliminators
 namespace Submitted
   def start {α : Type} (a : Task.Async α) : Task.EAsync OwnerArmRefusal (Submitted α)
   def take? {α : Type} (s : Submitted α) : IO (Option α)
   def waiterCount {α : Type} (s : Submitted α) : IO Nat
+  def cancel {α : Type} (s : Submitted α) (cancelled : α) :
+      Task.EAsync OwnerArmRefusal Unit
+  def drain {α : Type} (s : Submitted α) : Task.EAsync OwnerArmRefusal Unit
+  def cancelAndDrain {α : Type} (s : Submitted α) (cancelled : α) :
+      Task.EAsync OwnerArmRefusal Unit
 end Submitted
 
 inductive SelectArm (ρ : Type) where
@@ -71,6 +76,16 @@ only public operations: `Submitted.start`/`take?`/`waiterCount`, the `SelectArm`
 operations, and public `Ctx` record update inside a `Task.Async.step` wrapper. No scenario inspects private
 fields, eliminates the opaque `Submitted` or `OwnerArmRefusal` internal state, or uses `casesOn` on an opaque
 type.
+
+**Opt-in cancel and drain.** The additive public surface `Submitted.cancel (s : Submitted α) (cancelled : α)`,
+`Submitted.drain (s : Submitted α)` and `Submitted.cancelAndDrain (s : Submitted α) (cancelled : α)`
+(`Task.EAsync OwnerArmRefusal Unit`) lets a caller cancel/withdraw a retained submission on its owner lane,
+validated with the same typed `OwnerArmRefusal` values, settling the slot first-wins with the caller-supplied
+value unless an operation already completed (which wins and is retained unchanged, no loss), and draining after
+prior owner-lane deliveries until the slot is terminal without consuming the result. Losing arms themselves
+still do not cancel submitted operations, and the OA1–OA9 driver and assertions below are unchanged;
+cancellation is opt-in and callers cancel and drain pending arms before route return or connection shutdown.
+The lifecycle is pinned by [tests/submitted-cancel-contract.md](submitted-cancel-contract.md) SCC1–SCC6.
 
 ## Running
 

@@ -6254,13 +6254,13 @@ EOF
   if_sha="$(sha256sum "$d6/interface.table" | awk '{print $1}')"
   if_headings="$(grep -c '^#### ' "$d6/interface.table" || true)"
   if_rows="$(grep -c '^| ' "$d6/interface.table" || true)"
-  [ "$if_sha" = '0759e8a7c31ea6237844785002edb855615ea8b62f927bac73e0723c3afd9e16' ] ||
+  [ "$if_sha" = '6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529' ] ||
     then_failed "DM6 interface awaitability table Then: class/row region changed" \
-      "sha256=$if_sha" "expected_sha256=0759e8a7c31ea6237844785002edb855615ea8b62f927bac73e0723c3afd9e16"
+      "sha256=$if_sha" "expected_sha256=6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529"
   [ "$if_headings" -eq 10 ] ||
     then_failed "DM6 interface awaitability table Then: expected 10 class headings, got $if_headings"
-  [ "$if_rows" -eq 683 ] ||
-    then_failed "DM6 interface awaitability table Then: expected 683 table lines, got $if_rows"
+  [ "$if_rows" -eq 688 ] ||
+    then_failed "DM6 interface awaitability table Then: expected 688 table lines, got $if_rows"
   for needle in '#### machine-op' '#### machine-direct' '#### cps-only' '#### io'; do
     grep -Fxq -- "$needle" "$d6/interface.table" ||
       then_failed "DM6 interface awaitability table Then: required class heading is absent" "heading=[$needle]"
@@ -6859,26 +6859,37 @@ EOF
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"
   dm6_require_file "DM6 census page" "$census_md"
-  grep -Fxq 'check_equal "total M1" "$total_m1" 272' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M1=272"
-  grep -Fxq 'check_equal "total M2" "$total_m2" 300' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M2=300"
-  grep -Fxq 'check_equal "total M3a" "$total_m3a" 839' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3a=839"
-  grep -Fxq 'check_equal "total M3b" "$total_m3b" 561' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3b=561"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 282' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=282"
+  grep -Fxq 'check_equal "total M2" "$total_m2" 310' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M2=310"
+  grep -Fxq 'check_equal "total M3a" "$total_m3a" 851' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3a=851"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 582' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=582"
   for needle in \
-    '| M1 | 272 |' \
-    '| M2 | 300 |' \
-    '| M3a | 839 |' \
-    '| M3b | 561 |' \
-    'Sum of the four marker-line counts: 1972.' \
-    'M1=272 M2=300 M3a=839 M3b=561' \
-    'M1 = 272`, `M2 = 300`, `M3a = 839`, `M3b = 561' \
+    '| M1 | 282 |' \
+    '| M2 | 310 |' \
+    '| M3a | 851 |' \
+    '| M3b | 582 |' \
+    'Sum of the four marker-line counts: 2025.' \
+    'M1=282 M2=310 M3a=851 M3b=582' \
+    'M1 = 282`, `M2 = 310`, `M3a = 851`, `M3b = 582' \
     'tests/owner-lane-readiness-contract.lean' \
+    'tests/owner-lane-readiness-contract.sh' \
     '12/8/30/14' \
-    '234 -> 236' \
+    '236 -> 238' \
+    '238 scope files' \
     '234 scope files' \
+    '236 scope files' \
+    'tests/submitted-cancel-contract.lean' \
+    '10/6/12/21' \
+    'tests/submitted-cancel-contract.sh' \
+    '0/0/0/0' \
+    '260/292/809/547' \
+    '270/302/821/568' \
+    '1908 -> 1961' \
+    '234 -> 236' \
     '232 scope files' \
     'tests/pollable-fd-contract.lean' \
     '2/1/9/0' \
@@ -6925,7 +6936,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=272|m2=300|m3a=839|m3b=561|sum=1972|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=282|m2=310|m3a=851|m3b=582|sum=2025|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \

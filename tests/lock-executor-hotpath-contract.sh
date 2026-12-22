@@ -1119,7 +1119,7 @@ run_scope_pin() {
     "leanin-core/c/sync_core.c"
   )
   local -a protected_hashes=(
-    "e621dcba6e090fe09e9567cf72411f5b29b31b9390def880eea0863472c47ef2"
+    "226d041f51ded8cfa8bdf31e641d93c2a4500739c27b9056e967fc97ab7252ac"
     "3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db"
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
@@ -1551,6 +1551,7 @@ scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[tests/lane-integration-contract.sh]=1
     scope_allow[tests/mpsc-handoff-contract.sh]=1
     scope_allow[tests/mpsc-handoff-contract.md]=1
+    scope_allow[tests/mpsc-control-contract.sh]=1
     scope_allow[tests/mpsc-handoff/bench.sh]=1
     scope_allow[tests/native-sync-contract.md]=1
     scope_allow[tests/native-sync-contract.sh]=1
@@ -1684,6 +1685,7 @@ scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[bench/results/campaign-owner-origin-d86e73c.md]=1
     # Bounded native stream-job queue coordinator and contract paths.
     scope_allow[LeanIn/Runtime/StreamJob.lean]=1
+    scope_allow[LeanIn/Runtime/LaneHandoff/Mpsc.lean]=1
     scope_allow[c/stream_job.c]=1
     scope_allow[tests/stream-job-queue-contract.md]=1
     scope_allow[tests/stream-job-queue-contract.sh]=1
@@ -1729,6 +1731,10 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[tests/event-loop-seam-contract.sh]=1
     scope_allow[tests/dogfood-census-contract.md]=1
     scope_allow[tests/dogfood-census-contract.sh]=1
+    # S316 submitted cancel/drain lifecycle contract paths.
+    scope_allow[tests/submitted-cancel-contract.lean]=1
+    scope_allow[tests/submitted-cancel-contract.md]=1
+    scope_allow[tests/submitted-cancel-contract.sh]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

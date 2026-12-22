@@ -1269,6 +1269,8 @@ the unguarded hand-written `Async.finallyWith` body and raw IO-lift step-`throw`
 EOF
 }
 
+# The embedded table predates the Submitted cancel/drain task-op rows, the two Runtime plumbing rows and the two PinnedConn readiness rows;
+# insert them at their table positions so the canonical fixture matches the current docs/interface.md extraction.
 cig4_decode_awaitability_table() {
   base64 -d <<'EOF' | gzip -dc | awk '
     index($0, "| `LeanIn.Runtime.PinnedConn.readEvent` |") == 1 {
@@ -1279,6 +1281,23 @@ cig4_decode_awaitability_table() {
     index($0, "| `LeanIn.Runtime.PinnedConn.liftIO` |") == 1 {
       print
       print "| `LeanIn.Runtime.PinnedConn.observeReadiness` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |"
+      next
+    }
+    index($0, "| `LeanIn.Runtime.Submitted.start` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |") == 1 {
+      print
+      print "| `LeanIn.Runtime.Submitted.cancel` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |"
+      print "| `LeanIn.Runtime.Submitted.drain` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |"
+      print "| `LeanIn.Runtime.Submitted.cancelAndDrain` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |"
+      next
+    }
+    index($0, "| `LeanIn.Runtime.fired` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |") == 1 {
+      print
+      print "| `LeanIn.Runtime.inCarrierTeardown` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |"
+      next
+    }
+    index($0, "| `LeanIn.Runtime.npUvRunNowait` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |") == 1 {
+      print
+      print "| `LeanIn.Runtime.ownerLanePush` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |"
       next
     }
     { print }
@@ -1516,12 +1535,12 @@ cig4_detect() { # <root> <scratch> <log>; returns 0 held, 1 own-Then failure, 2 
       "$iface" >"$scratch/cig4.awaitability.table" || return 2
     if_rows="$(grep -c '^| ' "$scratch/cig4.awaitability.table" || true)"
     if_sha="$(sha256sum "$scratch/cig4.awaitability.table" | awk '{print $1}')" || return 2
-    if [ "$if_rows" -ne 683 ]; then
-      printf 'docs/interface.md: awaitability table has %s rows, expected 683\n' "$if_rows" >>"$log"
+    if [ "$if_rows" -ne 688 ]; then
+      printf 'docs/interface.md: awaitability table has %s rows, expected 688\n' "$if_rows" >>"$log"
       missing=1
     fi
-    if [ "$if_sha" != "0759e8a7c31ea6237844785002edb855615ea8b62f927bac73e0723c3afd9e16" ]; then
-      printf 'docs/interface.md: awaitability table sha256 %s, expected 0759e8a7c31ea6237844785002edb855615ea8b62f927bac73e0723c3afd9e16\n' \
+    if [ "$if_sha" != "6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529" ]; then
+      printf 'docs/interface.md: awaitability table sha256 %s, expected 6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529\n' \
         "$if_sha" >>"$log"
       missing=1
     fi

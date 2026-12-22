@@ -146,6 +146,9 @@ readonly -a merged_collector_paths=(
   tests/owner-lane-readiness-contract.lean
   tests/owner-lane-readiness-contract.md
   tests/owner-lane-readiness-contract.sh
+  tests/submitted-cancel-contract.lean
+  tests/submitted-cancel-contract.md
+  tests/submitted-cancel-contract.sh
   tests/pinned-cell-core-refinement-contract.md
   tests/pinned-cell-core-refinement-contract.sh
   tests/pinned-cell-core-refinement-driver.c
@@ -198,6 +201,7 @@ readonly -a merged_collector_paths=(
   tests/machine-await-contract.sh
   tests/mpsc-handoff-contract.md
   tests/mpsc-handoff-contract.sh
+  tests/mpsc-control-contract.sh
   tests/mpsc-handoff/bench.sh
   tests/native-sync-contract.md
   tests/native-sync-contract.sh
@@ -309,6 +313,7 @@ readonly -a merged_collector_paths=(
   tests/stream-mailbox-contract.sh
   # Combined release/0.30.0 (P300/P303/P304) and bounded stream-job queue paths over base_commit.
   LeanIn/Runtime/StreamJob.lean
+  LeanIn/Runtime/LaneHandoff/Mpsc.lean
   c/stream_job.c
   docs/releases/0.29.0.md
   docs/releases/0.29.1.md
@@ -3244,8 +3249,8 @@ run_el8() {
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
-  # docs/design/13-runtime-contract.md is re-pinned after the 0.32.0 issue #317 owner-lane readiness documentation update; hash comparator controls are unchanged.
-  d13_base="97ecd22dee7d3caa9387047d804496dfeb1752fdecc6253eca6f98e01e131a21"
+  # docs/design/13-runtime-contract.md is re-pinned after the combined 0.32.0 S316 submitted cancel/drain and issue #317 owner-lane readiness documentation updates; hash comparator controls are unchanged.
+  d13_base="efac561515c798980850d67ceade0744df74a8535e50ebbdcddc4a0725261018"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2
