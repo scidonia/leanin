@@ -30,6 +30,13 @@
 # public-API-only `OWN9-measure` executable in fresh processes under Valgrind callgrind for deterministic
 # lock/allocation/symbol assertions and the same-run eager fast-path probe.
 #
+# OWN12 drives the public `Runtime.PinnedConn.recvOnDeliverRoute`, `recv?`, `recvWith?`, `recvWithPinned`,
+# `recvAsync`, `close`, `liftIO`, `route.run`, `Pinned.start`, `PinnedEntry.await`, `serveGroupCarriers` and
+# `connectPinned` from a temporary public-API-only caller linked with the same peer fixture (exact/short/no-loss
+# bytes, EOF, close/stop/cancel first-wins typed outcomes and foreign-lane refusal), and runs the
+# `OWN9-measure` receive modes (`recv-fast`, `recv-with-fast`, `recv-with-query-fast`, `recv-fallback`) under
+# Valgrind callgrind for deterministic eager-path symbol and slope evidence.
+#
 # OWN8 and OWN11 are pure-text reader-facing documentation detectors: OWN8 pins the existing direct
 # receive/send and P292 documentation claims, and OWN11 pins the final eager fast-path limits, README/AGENTS
 # updates, Net.lean doc comments and the P295 measurement record. Neither reads a build tree or runs a
@@ -585,6 +592,7 @@ if [ "$scenario" = "OWN11" ]; then
   }
 
   readonly OWN11_P295_HEADING='## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)'
+  readonly OWN11_P297_HEADING='## P297: owner-lane eager pinned receive fast path (measured on 2ecbab4 against 1141cf43)'
   readonly OWN11_SEC21='## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)'
   readonly OWN11_SEC22='## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)'
 
@@ -596,18 +604,25 @@ if [ "$scenario" = "OWN11" ]; then
     ifaceStaleAbsent
     pconnEagerHeading pconnEagerGate pconnEagerNoPerSend pconnEagerBorrowFallbackBullet
     pconnEagerBorrowFallbackLimit pconnEagerFailureVoice pconnStaleAbsent
+    pconnRecvEagerHeading pconnRecvEagerPath pconnRecvEagerFallback pconnRecvEagerRemaining pconnRecvEagerH1P
+    pconnRecvEagerLimit pconnRecvEagerNoApiChange
     asyncEagerHeading asyncEagerGate asyncEagerNoPerSend asyncEagerBorrowFallbackLimit asyncEagerOwnRefs
     asyncStaleAbsent
     specEagerHeading specEagerGate specEagerNoPerSend specEagerLimits specEagerOwnRefs specStaleAbsent
     design06EagerHeading design06EagerGate design06EagerNoPerSend design06EagerBorrowFallbackLimit
     agentsOwnRange agentsOwn11Detector agentsEagerSummary agentsOwn9Pin agentsOwn10Pin agentsOwn11Pin
-    readmeOwnRange readmeEagerSummary readmeIndexOwnRange readmeIndexEagerSummary
+    agentsOwn12Pin agentsRecvEagerSummary
+    readmeOwnRange readmeEagerSummary readmeRecvEagerSummary readmeIndexOwnRange readmeIndexEagerSummary
+    readmeIndexRecvEagerSummary
     netSendLimitBorrowed netSendAllLimitBorrowed netEagerNoPerSend netFallbackWh7 netNoZeroCopyAsyncBorrow
     netStaleAbsent netLineCount
     perfP295Heading perfP295HeadingUnique perfP295Order perfNumberedOrder perfA255BeforeSec21 perfSec22Last
     perfP295MeasuredCommit perfP295BaseCommit perfP295Provenance perfP295Slopes perfP295Symbols
     perfP295FallbackControl perfP295WallInconclusive perfP295DecisionKeep perfP295P292Historical
     perfP295CommentOnlyProof perfP295NoThreshold perfP295Limits perfP292Retained
+    perfP297MeasuredCommit perfP297BaseCommit perfP297Provenance perfP297Slopes perfP297Symbols
+    perfP297BaseRed perfP297Probes perfP297RemainingLocks perfP297H1PResiduals perfP297Metered
+    perfP297NoLossless perfP297DecisionKeep perfP297NoThreshold perfP297Limits
   )
 
   own11_tmp=""
@@ -732,6 +747,7 @@ if [ "$scenario" = "OWN11" ]; then
     awk -v sec21str="$OWN11_SEC21" -v sec22str="$OWN11_SEC22" '
       BEGIN {
         fence = 0; n = 0; p280 = 0; p292 = 0; o290 = 0; p295 = 0; p295n = 0
+        p297 = 0; p297n = 0
         a255 = 0; sec21 = 0; sec22 = 0; last = ""
       }
       /^```/ { fence = !fence; next }
@@ -742,15 +758,16 @@ if [ "$scenario" = "OWN11" ]; then
         if (substr($0, 1, 8) == "## P292:") p292 = n
         if (substr($0, 1, 8) == "## O290:") o290 = n
         if (substr($0, 1, 8) == "## P295:") { p295 = n; p295n++ }
+        if (substr($0, 1, 8) == "## P297:") { p297 = n; p297n++ }
         if (substr($0, 1, 8) == "## A255:") a255 = n
         if ($0 == sec21str) sec21 = n
         if ($0 == sec22str) sec22 = n
         last = $0
       }
       END {
-        ok = (p280 > 0 && p292 > 0 && o290 > 0 && p295 > 0 && a255 > 0 && sec21 > 0 && sec22 > 0)
-        ok = ok && p280 < p292 && p292 < o290 && o290 < p295 && p295 < a255 && a255 < sec21 && sec21 < sec22
-        ok = ok && p295n == 1 && last == sec22str
+        ok = (p280 > 0 && p292 > 0 && o290 > 0 && p295 > 0 && p297 > 0 && a255 > 0 && sec21 > 0 && sec22 > 0)
+        ok = ok && p280 < p292 && p292 < o290 && o290 < p295 && p295 < p297 && p297 < a255 && a255 < sec21 && sec21 < sec22
+        ok = ok && p295n == 1 && p297n == 1 && last == sec22str
         exit ok ? 0 : 1
       }
     ' "$file"
@@ -862,6 +879,7 @@ if [ "$scenario" = "OWN11" ]; then
       printf '%s\n' '## P292: synthetic heading'
       printf '%s\n' '## O290: synthetic heading'
       printf '%s\n' "$OWN11_P295_HEADING"
+      printf '%s\n' "$OWN11_P297_HEADING"
       printf '%s\n' '## A255: synthetic heading'
       printf '%s\n' "$OWN11_SEC21"
       printf '%s\n' "$OWN11_SEC22"
@@ -872,7 +890,8 @@ if [ "$scenario" = "OWN11" ]; then
         own11_check_field "$1" numbered "numbered headings 1..22 in order" &&
         own11_check_field "$1" a255sec21 "A255 before exact §21" &&
         own11_check_field "$1" sec22last "exact §22 is last top-level heading" &&
-        own11_check_field "$1" count1 "$OWN11_P295_HEADING"
+        own11_check_field "$1" count1 "$OWN11_P295_HEADING" &&
+        own11_check_field "$1" count1 "$OWN11_P297_HEADING"
     }
 
     own11_perf_ok "$perf"
@@ -890,6 +909,19 @@ if [ "$scenario" = "OWN11" ]; then
       own11_setup_error "cannot write the P295-after-A255 mutation"
     own11_perf_ok "$dir/perf_p295_after_a255"
     own11_expect_rc "P295 after A255 mutation rejected" 1 "$?"
+
+    awk -v p="$OWN11_P297_HEADING" -v a='## A255: synthetic heading' '
+      { lines[NR] = $0; if ($0 == p) pidx = NR; if ($0 == a) aidx = NR }
+      END {
+        for (i = 1; i <= NR; i++) {
+          if (i == pidx) { print lines[aidx]; print lines[pidx] }
+          else if (i == aidx) continue
+          else print lines[i]
+        }
+      }' "$perf" >"$dir/perf_p297_after_a255" ||
+      own11_setup_error "cannot write the P297-after-A255 mutation"
+    own11_perf_ok "$dir/perf_p297_after_a255"
+    own11_expect_rc "P297 after A255 mutation rejected" 1 "$?"
 
     own11_swap_lines "$perf" "$dir/perf_a255_after_sec21" '## A255: synthetic heading' "$OWN11_SEC21"
     own11_perf_ok "$dir/perf_a255_after_sec21"
@@ -909,6 +941,12 @@ if [ "$scenario" = "OWN11" ]; then
       own11_setup_error "cannot write the duplicate-P295 mutation"
     own11_perf_ok "$dir/perf_duplicate_p295"
     own11_expect_rc "duplicate P295 mutation rejected" 1 "$?"
+
+    awk -v p="$OWN11_P297_HEADING" '{ print; if ($0 == p) print }' "$perf" \
+      >"$dir/perf_duplicate_p297" ||
+      own11_setup_error "cannot write the duplicate-P297 mutation"
+    own11_perf_ok "$dir/perf_duplicate_p297"
+    own11_expect_rc "duplicate P297 mutation rejected" 1 "$?"
 
     own11_swap_lines "$perf" "$dir/perf_wrong_numbered" \
       '## 1. synthetic heading' '## 2. synthetic heading'
@@ -1035,16 +1073,16 @@ design06EagerGate	docs/design/06-io-and-timers.md	fq	The strictly lock-free gate
 design06EagerNoPerSend	docs/design/06-io-and-timers.md	fq	no per-send `Std.Mutex`/`Std.Condvar`, stop registration, raw/direct-slot registry, `Leaf.watchCancel` observer lock, `sub_lock`/submission wake/`uv_async_send`/wake-all, or payload malloc or copy
 design06EagerBorrowFallbackLimit	docs/design/06-io-and-timers.md	fq	the eager path borrows the payload only for its synchronous call and the kernel copies accepted bytes, the fallback engine copies the remaining bytes into shim-owned memory, and the WH7 queued-copy decision is retained for asynchronous queued writes
 design06EagerBorrowFallbackLimit	docs/design/06-io-and-timers.md	fq	no lossless-cancelable write promise and no general weak-memory proof
-agentsOwnRange	AGENTS.md	fq	OWN5–OWN7, OWN9, OWN10, OWN11
+agentsOwnRange	AGENTS.md	fq	OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12
 agentsOwn11Detector	AGENTS.md	fq	OWN11 is the reader-facing documentation detector
 agentsEagerSummary	AGENTS.md	fq	owner-lane eager fast path shared by `PinnedConn.sendOnDeliverRoute`/`sendAllOnDeliverRoute`/`send`/`sendAll`
 agentsEagerSummary	AGENTS.md	fq	strictly lock-free gate, fixed per-connection native atomic write-order guard
 agentsOwn9Pin	AGENTS.md	fq	`OWN9` pins the deterministic callgrind/lock/alloc fast-path relations
 agentsOwn10Pin	AGENTS.md	fq	`OWN10` pins concurrent close/stop/cancel, refused-lane, no-resend and accepted-write-residual semantics with a same-run eager probe
 agentsOwn11Pin	AGENTS.md	fq	`OWN11` pins the reader-facing documentation
-readmeOwnRange	README.md	fq	OWN5–OWN7, OWN8, OWN9, OWN10, OWN11
+readmeOwnRange	README.md	fq	OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12
 readmeEagerSummary	README.md	fq	owner-lane eager single/vector send fast path
-readmeIndexOwnRange	README.md	fq	(OWN1a–OWN1f, OWN2a–OWN2c, OWN3a–OWN3c, OWN4a–OWN4b, OWN5–OWN7, OWN8, OWN9, OWN10, OWN11)
+readmeIndexOwnRange	README.md	fq	(OWN1a–OWN1f, OWN2a–OWN2c, OWN3a–OWN3c, OWN4a–OWN4b, OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12)
 readmeIndexEagerSummary	README.md	fq	owner-lane eager single/vector send fast path with lock-free gate and fallback/no-recall limits
 netSendLimitBorrowed	LeanIn/Runtime/Net.lean	fq	the owner-lane eager path uses one synchronous owner-thread borrowed `uv_try_write` with no copy
 netSendAllLimitBorrowed	LeanIn/Runtime/Net.lean	fq	the owner-lane eager path uses one synchronous owner-thread borrowed `uv_try_writev` with no copy
@@ -1055,7 +1093,7 @@ netStaleAbsent	LeanIn/Runtime/Net.lean	absent_control	no native zero-copy or bor
 netLineCount	LeanIn/Runtime/Net.lean	linecount	8510
 perfP295Heading	docs/PERFORMANCE.md	fxq	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
 perfP295HeadingUnique	docs/PERFORMANCE.md	count1	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
-perfP295Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<A255<sec21<sec22
+perfP295Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<P297<A255<sec21<sec22
 perfNumberedOrder	docs/PERFORMANCE.md	numbered	numbered headings 1..22 in order
 perfA255BeforeSec21	docs/PERFORMANCE.md	a255sec21	A255 before exact §21
 perfSec22Last	docs/PERFORMANCE.md	sec22last	exact §22 is last top-level heading
@@ -1102,6 +1140,66 @@ perfP295Limits	docs/PERFORMANCE.md	fq	accepted native bytes or an eager prefix c
 perfP292Retained	docs/PERFORMANCE.md	fxq	## P292: pinned owner-lane measurement campaign (measured on `2119db6`, bases `260dfda` and `d90ca0e`)
 perfP292Retained	docs/PERFORMANCE.md	fq	The measured code commit is `2119db604f0b520f0bc17d962f4838e32d46fd28` (`2119db6`).
 perfP292Retained	docs/PERFORMANCE.md	fq	**Decision (reject as an Ir improvement; inconclusive):**
+pconnRecvEagerHeading	docs/pinned-conn.md	fxq	## The owner-lane direct raw receive fast path
+pconnRecvEagerPath	docs/pinned-conn.md	fq	`PinnedConn.recvOnDeliverRoute` and `PinnedConn.recv?` take the owner-lane direct raw receive fast path through `Io.recvRaw` when the connection's owner delivery route is open. Default no-controls `PinnedConn.recvWithPinned` and `PinnedConn.recvWith?` take the matching owner-lane admission through `fastControlledRecv -> Io.recvWithdrawable`; `PinnedConn.recvAsync` calls `Io.recvWithdrawable` directly with its own mutex/condvar arbiter and its underlying read can take that same owner-lane admission.
+pconnRecvEagerFallback	docs/pinned-conn.md	fq	A decline, timed or stall receive (`recvTimeoutWithdrawable`/`recvStallWithdrawable`), a direct-view connection, or an awaited Join receive (`Conn.recv`/`PinnedConn.recv`) keeps the existing ticketed/general path. A stop-only no-deadline controlled receive goes through `generalControlledRecv`, whose `deadline = none` arm calls `Io.recvWithdrawable` and can still take the owner-read fast path; `recvAsync`'s own withdrawal uses `np_ctx_owner_read_take` for an admitted read. All receive surfaces keep the same ticket and error voices, and there is no public API, signature, typed-outcome or semantic change.
+pconnRecvEagerRemaining	docs/pinned-conn.md	fq	What remains on the eager receive submit/complete path is owner-thread TLS admission and the direct-gate atomics, the lazy per-entry atomic spin bit for exact-ticket cross-thread withdrawal versus owner completion, the lock-free global atomic `np_ticket_next`, the native loop `sub_lock` park/wake/application handshake (+2 `uv_mutex_lock` per read), foreign withdrawal's existing context-registry lock, and the direct gate/drain and timed/stalled/direct-view/general controlled-receive paths.
+pconnRecvEagerH1P	docs/pinned-conn.md	fq	Stop registration (`onStopItem`/`commitStopItemCore`, H1P 3.0/request), the `Leaf.watchCancel`/context-cancel observer (H1P 8.0/request) and `Task.Cancel.new` (inline 1/request, mailbox 2/request) are retained first-wins residuals; pinned scheduling, `ProcessWaits.register` and the mailbox mutex/pthread locks are outside this raw read/ticket fast path and routed to #298.
+pconnRecvEagerLimit	docs/pinned-conn.md	fq	withdrawing the Lean registration clears the exact owner-read callback and makes completion inert, but an accepted native libuv read cannot be recalled; bytes from a delivery with no consumer remain in the shim buffer for the next read, preserving the original data-loss rules, and there is no lossless-cancelable receive promise.
+pconnRecvEagerNoApiChange	docs/pinned-conn.md	fq	The receive fast path adds no public API or signature and makes no threshold, ratio or wall-time speedup claim.
+agentsOwn12Pin	AGENTS.md	fq	`OWN12` pins the caller-visible eager-receive behavior, callgrind evidence and receive-fast-path limits
+agentsRecvEagerSummary	AGENTS.md	fq	owner-lane eager pinned receive fast path shared by `PinnedConn.recvOnDeliverRoute`/`recv?`/`recvWith?`/`recvWithPinned`/`recvAsync`
+readmeRecvEagerSummary	README.md	fq	eager single/vector send fast path, eager pinned receive fast path and documentation checks
+readmeIndexRecvEagerSummary	README.md	fq	owner-lane eager pinned receive fast path with direct owner-read slot, remaining-lock limits and fallback/no-recall limits
+perfP297Heading	docs/PERFORMANCE.md	fxq	## P297: owner-lane eager pinned receive fast path (measured on 2ecbab4 against 1141cf43)
+perfP297HeadingUnique	docs/PERFORMANCE.md	count1	## P297: owner-lane eager pinned receive fast path (measured on 2ecbab4 against 1141cf43)
+perfP297Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<P297<A255<sec21<sec22
+perfP297MeasuredCommit	docs/PERFORMANCE.md	fq	2ecbab4af5491b26519e597522b139350da65455
+perfP297BaseCommit	docs/PERFORMANCE.md	fq	1141cf43eb44188f6f35176e4cd71dced090b129
+perfP297Provenance	docs/PERFORMANCE.md	fq	Measurements were taken on 2026-12-21 UTC on shared host `guanyin`, Linux `6.18.68` x86_64, 32 CPUs, valgrind 3.27.1 and Lean 4.35.0.
+perfP297Provenance	docs/PERFORMANCE.md	fq	head run start `2.13/2.83/2.64` and end `1.61/2.57/2.56`; base run start `1.56/2.55/2.55` and end `1.49/2.31/2.47`
+perfP297Provenance	docs/PERFORMANCE.md	fq	base controls built with `nix develop -c lake build controls`
+perfP297Provenance	docs/PERFORMANCE.md	fq	Runner scratch was `/tmp/p297-measure-head` and `/tmp/p297-measure-base`
+perfP297Provenance	docs/PERFORMANCE.md	fq	LEANIN_PINNED_OWNER_LANE_SCRATCH=/tmp/p297-measure-head
+perfP297Provenance	docs/PERFORMANCE.md	fq	LEANIN_PINNED_OWNER_LANE_WATCHDOG=600
+perfP297Provenance	docs/PERFORMANCE.md	fq	nix develop -c bash tests/pinned-owner-lane-contract.sh OWN12
+perfP297Slopes	docs/PERFORMANCE.md	fq	| recv-fast | 0/1000 | head `2ecbab4` | 171,331,824 | 195,707,581 | 24,375.757 |
+perfP297Slopes	docs/PERFORMANCE.md	fq	| recv-with-fast | 0/200 | base `1141cf43` | 171,341,558 | 181,031,843 | 48,451.425 |
+perfP297Slopes	docs/PERFORMANCE.md	fq	| recv-fallback | 0/1 | head `2ecbab4` | 170,042,946 | 170,010,074 | -32,872.0 |
+perfP297Symbols	docs/PERFORMANCE.md	fq	np_ctx_owner_read
+perfP297Symbols	docs/PERFORMANCE.md	fq	np_ctx_owner_read_take
+perfP297Symbols	docs/PERFORMANCE.md	fq	np_ctx_raw_register_t
+perfP297Symbols	docs/PERFORMANCE.md	fq	np_ctx_raw_take_t
+perfP297Symbols	docs/PERFORMANCE.md	fq	np_uv_ctx_read_t
+perfP297Symbols	docs/PERFORMANCE.md	fq	OwnerStop.register
+perfP297Symbols	docs/PERFORMANCE.md	fq	pthread_mutex_lock@@GLIBC_2.2.5
+perfP297Symbols	docs/PERFORMANCE.md	fq	uv_mutex_lock
+perfP297BaseRed	docs/PERFORMANCE.md	fq	pinned-owner-lane-contract: OWN12 assertion failed: OWN12 eager probe recv-fast ownerReadCalls (value 0, want 1)
+perfP297BaseRed	docs/PERFORMANCE.md	fq	Base red observation: base exited 1 after its behavior record completed and parsed
+perfP297BaseRed	docs/PERFORMANCE.md	fq	Head exited 0 with one validated OWN12 record.
+perfP297Probes	docs/PERFORMANCE.md	fq	pinnedSendMeasure|n=1|mode=recv-fast|sent=1|done=1
+perfP297Probes	docs/PERFORMANCE.md	fq	np_ctx_owner_read=1
+perfP297Probes	docs/PERFORMANCE.md	fq	stop-registration is positive on recv-with-fast (1) and recv-with-query-fast (2)
+perfP297RemainingLocks	docs/PERFORMANCE.md	fq	What remains on the eager submit/complete path and why: owner-thread TLS context admission (`np_ctx_owner_read` via `direct_admit_ctx`/`direct_gate` atomics), the tiny per-entry atomic spin bit for exact-ticket cross-thread withdrawal versus owner completion in the lazy owner-read slot array (no pthread/Lean mutex), the global atomic ticket mint (`np_ticket_next`, lock-free), and the native loop `ctx->sub_lock` park/wake/application handshake in `np_uv_ctx_run_once_timeout`/`apply_submits` (+2 `uv_mutex_lock`/read; raw pthread setup floor plus that).
+perfP297RemainingLocks	docs/PERFORMANCE.md	fq	Foreign withdrawal (`np_ctx_owner_read_take` from a cancel observer off the owner thread) uses `ctx_acquire`'s existing context-registry lock
+perfP297RemainingLocks	docs/PERFORMANCE.md	fq	direct gate/drain and fallback paths remain: timed/stalled controlled receives (`recvTimeoutWithdrawable`/`recvStallWithdrawable`), awaited Join receives (`Conn.recv`/`PinnedConn.recv`), and direct-view connections keep the existing ticketed/general paths.
+perfP297RemainingLocks	docs/PERFORMANCE.md	fq	`recvAsync` calls `Io.recvWithdrawable` directly with its own mutex/condvar arbiter and its underlying read can take the owner-read fast path
+perfP297RemainingLocks	docs/PERFORMANCE.md	fq	A stop-only no-deadline controlled receive uses `generalControlledRecv`, whose `deadline = none` arm calls `Io.recvWithdrawable` and may still take the fast path.
+perfP297H1PResiduals	docs/PERFORMANCE.md	fq	H1P path accounting: `PinnedConn.recvWithPinned -> fastControlledRecv -> Io.recvWithdrawable` gets the owner-read fast path
+perfP297H1PResiduals	docs/PERFORMANCE.md	fq	retained first-wins residuals are stop registration (`onStopItem`/`commitStopItemCore`, H1P 3.0/request), `Leaf.watchCancel`/context-cancel observer (H1P 8.0/request), and `Task.Cancel.new` (inline 1/request, mailbox 2/request)
+perfP297H1PResiduals	docs/PERFORMANCE.md	fq	out of scope for this raw read/ticket fast path and routed to #298
+perfP297Metered	docs/PERFORMANCE.md	fq	Metered executor limit: `Sched.Executor.newMetered` adds its own per-fired-item `Executor.fireMetered` Lean basemutex counter lock
+perfP297Metered	docs/PERFORMANCE.md	fq	the receive callgrind fixture uses unmetered `Sched.Executor.new` to isolate the runtime receive path, so that metering lock is not attributed to the receive fast path.
+perfP297Metered	docs/PERFORMANCE.md	fq	`recv-fallback` retains the metered `connectPinned` harness and its positive general-path raw registry increments.
+perfP297NoLossless	docs/PERFORMANCE.md	fq	No lossless-cancelable receive promise: withdrawing the Lean registration clears the exact owner-read callback, and bytes from a delivery with no consumer remain in the shim buffer for the next read; an accepted native read cannot be recalled, and the original data-loss rules are preserved.
+perfP297NoLossless	docs/PERFORMANCE.md	fq	There is no public API, signature or semantic change.
+perfP297DecisionKeep	docs/PERFORMANCE.md	fq	**Decision:** keep the owner-lane eager pinned receive fast path on the deterministic callgrind/lock/registry evidence and OWN12 contracts; no public API/signature/semantic change is made, no wall time was measured, and no throughput claim is made.
+perfP297NoThreshold	docs/PERFORMANCE.md	fq	no threshold, ratio, wall-time speedup or cross-invocation guarantee is claimed.
+perfP297Limits	docs/PERFORMANCE.md	fq	Callgrind serializes execution and models no cache hierarchy
+perfP297Limits	docs/PERFORMANCE.md	fq	Whole-process Ir includes about 169.7
+perfP297Limits	docs/PERFORMANCE.md	fq	fixed startup/executor/loopback scaffolding and constant peer loopback setup/write
+perfP297Limits	docs/PERFORMANCE.md	fq	the single head/base callgrind run per side is deterministic symbol evidence, not a timing threshold or ratio claim.
+perfP297Limits	docs/PERFORMANCE.md	fq	an accepted native read cannot be recalled
 OWN11_FIELDS_EOF
 
     local rec="record:pinnedOwnerLane|case=OWN11"
@@ -1133,9 +1231,9 @@ readonly build_watchdog="${LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG:-1800}"
 readonly measure_watchdog="${LEANIN_PINNED_OWNER_LANE_MEASURE_WATCHDOG:-600}"
 
 case "$scenario" in
-  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7 | OWN9 | OWN10) ;;
+  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7 | OWN9 | OWN10 | OWN12) ;;
   *)
-    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8|OWN9|OWN10|OWN11\n' "$0" >&2
+    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8|OWN9|OWN10|OWN11|OWN12\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -1327,6 +1425,36 @@ readonly -a OWN10_KEYS=(
   cancelParentResume cancelParentResumeTid cancelLateFence cancelCountFinal
   cancelDone done
 )
+readonly -a OWN12_KEYS=(
+  routeOwnerTid routeExactTid routeShortTid routeEofTid
+  routeExactClass routeExactHex routeExactLen routeExactSize routeExactCount
+  routeShortClass routeShortHex routeShortLen routeShortSize routeShortCount
+  routeEofClass routeEofCount
+  recvQOwnerTid recvQData1Tid recvQData2Tid recvQEofTid
+  recvQData1Class recvQData1Hex recvQData1Len recvQData1Size recvQData1Count
+  recvQData2Class recvQData2Hex recvQData2Len recvQData2Size recvQData2Count
+  recvQEofClass recvQEofCount
+  withPOwnerTid withPData1Tid withPData2Tid withPEofTid
+  withPData1Class withPData1Hex withPData1Len withPData1Size withPData1Count
+  withPLateStopTokenSet withPData1CountAfterStop
+  withPData2Class withPData2Hex withPData2Len withPData2Size withPData2Count
+  withPEofClass withPEofCount
+  withQOwnerTid withQData1Tid withQData2Tid withQEofTid
+  withQData1Class withQData1Hex withQData1Len withQData1Size withQData1Count
+  withQData2Class withQData2Hex withQData2Len withQData2Size withQData2Count
+  withQEofClass withQEofCount
+  asyncOwnerTid asyncData1Tid asyncData2Tid asyncEofTid
+  asyncData1Class asyncData1Hex asyncData1Len asyncData1Size asyncData1Count
+  asyncData2Class asyncData2Hex asyncData2Len asyncData2Size asyncData2Count
+  asyncEofClass asyncEofCount
+  closeOwnerTid closeClass closeErrKind closeDetailLen closeCount
+  stopOwnerTid stopClass stopErrKind stopDetailLen stopCount
+  cancelOwnerTid cancelClass cancelErrKind cancelDetailLen cancelCount cancelTokenSet
+  keepClass keepHex keepLen keepSize keepCount keepTid
+  withQCancelClass withQCancelErrKind withQCancelDetailLen withQCancelCount
+  foreignOwnerTid foreignCallerTid foreignBodyTid foreignSettlement foreignClass
+  foreignErrKind foreignDetailLen foreignCount done
+)
 
 case "$scenario" in
   OWN1a) scenario_keys=("${OWN1A_KEYS[@]}") ;;
@@ -1348,6 +1476,7 @@ case "$scenario" in
   OWN7) scenario_keys=("${OWN7_KEYS[@]}") ;;
   OWN9) scenario_keys=("${OWN9_KEYS[@]}") ;;
   OWN10) scenario_keys=("${OWN10_KEYS[@]}") ;;
+  OWN12) scenario_keys=("${OWN12_KEYS[@]}") ;;
 esac
 
 check_nat() {
@@ -1762,6 +1891,52 @@ validate_fields() {
       check_text stopRouteText
       check_done
       ;;
+    OWN12)
+      for key in routeOwnerTid routeExactTid routeShortTid routeEofTid \
+          recvQOwnerTid recvQData1Tid recvQData2Tid recvQEofTid \
+          withPOwnerTid withPData1Tid withPData2Tid withPEofTid \
+          withQOwnerTid withQData1Tid withQData2Tid withQEofTid \
+          asyncOwnerTid asyncData1Tid asyncData2Tid asyncEofTid \
+          closeOwnerTid stopOwnerTid cancelOwnerTid keepTid \
+          foreignOwnerTid foreignCallerTid foreignBodyTid; do
+        check_nat_or_none "$key"
+      done
+      for key in routeExactClass routeShortClass routeEofClass \
+          recvQData1Class recvQData2Class recvQEofClass \
+          withPData1Class withPData2Class withPEofClass \
+          withQData1Class withQData2Class withQEofClass \
+          asyncData1Class asyncData2Class asyncEofClass \
+          closeClass stopClass cancelClass keepClass withQCancelClass foreignClass; do
+        check_class "$key"
+      done
+      for key in closeErrKind stopErrKind cancelErrKind foreignErrKind withQCancelErrKind; do
+        check_err_kind "$key"
+      done
+      for key in routeExactHex routeShortHex recvQData1Hex recvQData2Hex \
+          withPData1Hex withPData2Hex withQData1Hex withQData2Hex \
+          asyncData1Hex asyncData2Hex keepHex; do
+        check_hex "$key"
+      done
+      for key in routeExactLen routeExactSize routeExactCount \
+          routeShortLen routeShortSize routeShortCount routeEofCount \
+          recvQData1Len recvQData1Size recvQData1Count \
+          recvQData2Len recvQData2Size recvQData2Count recvQEofCount \
+          withPData1Len withPData1Size withPData1Count withPData1CountAfterStop \
+          withPData2Len withPData2Size withPData2Count withPEofCount \
+          withQData1Len withQData1Size withQData1Count \
+          withQData2Len withQData2Size withQData2Count withQEofCount \
+          asyncData1Len asyncData1Size asyncData1Count \
+          asyncData2Len asyncData2Size asyncData2Count asyncEofCount \
+          closeDetailLen closeCount stopDetailLen stopCount \
+          cancelDetailLen cancelCount keepLen keepSize keepCount \
+          withQCancelDetailLen withQCancelCount foreignDetailLen foreignCount; do
+        check_nat "$key"
+      done
+      check_bit withPLateStopTokenSet
+      check_bit cancelTokenSet
+      check_settlement foreignSettlement
+      check_done
+      ;;
     OWN7)
       for key in vecCallerTid vecOwnerTid vecContTid dropOwnerTid dropMetricTid \
           dropContTid dropParentResumeTid nativeOwnerTid nativeMetricTid nativeContTid \
@@ -1947,6 +2122,7 @@ record_loader_selftest() {
       OWN7) keys=("${OWN7_KEYS[@]}") ;;
       OWN9) keys=("${OWN9_KEYS[@]}") ;;
       OWN10) keys=("${OWN10_KEYS[@]}") ;;
+      OWN12) keys=("${OWN12_KEYS[@]}") ;;
     esac
     ( load_record_file "$file" "$case_id" "${keys[@]}" ) >/dev/null 2>&1
     rc=$?
@@ -2003,15 +2179,16 @@ record_loader_selftest() {
   printf '%s\n' "${valid4/peerSlotClosed=1/peerSlotClosed=2}" >"$dir/new_bad_bit"
   selftest_new_case OWN2c "$dir/new_bad_bit" "an out-of-domain bit on a new case" reject
 
-  local nid newkeys valid5 valid6 valid7 valid9 valid10
+  local nid newkeys valid5 valid6 valid7 valid9 valid10 valid12
   local -a newkeys
-  for nid in OWN5 OWN6 OWN7 OWN9 OWN10; do
+  for nid in OWN5 OWN6 OWN7 OWN9 OWN10 OWN12; do
     case "$nid" in
       OWN5) newkeys=("${OWN5_KEYS[@]}") ;;
       OWN6) newkeys=("${OWN6_KEYS[@]}") ;;
       OWN7) newkeys=("${OWN7_KEYS[@]}") ;;
       OWN9) newkeys=("${OWN9_KEYS[@]}") ;;
       OWN10) newkeys=("${OWN10_KEYS[@]}") ;;
+      OWN12) newkeys=("${OWN12_KEYS[@]}") ;;
     esac
     own2_mk_record "$nid" "${newkeys[@]}" >"$dir/valid_$nid"
     selftest_new_case "$nid" "$dir/valid_$nid" "a well-formed $nid record" accept
@@ -2021,6 +2198,7 @@ record_loader_selftest() {
   valid7="$(cat "$dir/valid_OWN7")"
   valid9="$(cat "$dir/valid_OWN9")"
   valid10="$(cat "$dir/valid_OWN10")"
+  valid12="$(cat "$dir/valid_OWN12")"
 
   printf '%s\n' "${valid5/emptyByteResult=ok/emptyByteResult=bogus}" >"$dir/own5_bad_result"
   selftest_new_case OWN5 "$dir/own5_bad_result" "a wrong Result on OWN5" reject
@@ -2110,6 +2288,27 @@ record_loader_selftest() {
   selftest_new_case OWN10 "$dir/own10_bad_bit" "an out-of-domain bit on OWN10" reject
   printf '%s\n' "${valid10/foreignNonEmptyResult=ok/foreignNonEmptyResult=error}" >"$dir/own10_valid_error"
   selftest_new_case OWN10 "$dir/own10_valid_error" "a valid error Result on OWN10" accept
+
+  printf '%s\n' "${valid12/routeExactClass=data/routeExactClass=bogus}" >"$dir/own12_bad_class"
+  selftest_new_case OWN12 "$dir/own12_bad_class" "a wrong Class on OWN12" reject
+  printf '%s\n' "${valid12/closeErrKind=none/closeErrKind=bogus}" >"$dir/own12_bad_err_kind"
+  selftest_new_case OWN12 "$dir/own12_bad_err_kind" "a wrong ErrKind on OWN12" reject
+  printf '%s\n' "${valid12/foreignSettlement=completed/foreignSettlement=bogus}" >"$dir/own12_bad_settlement"
+  selftest_new_case OWN12 "$dir/own12_bad_settlement" "a wrong Settlement on OWN12" reject
+  printf '%s\n' "${valid12/case=OWN12/case=OWN9}" >"$dir/own12_wrong_case"
+  selftest_new_case OWN12 "$dir/own12_wrong_case" "a wrong case id on OWN12" reject
+  printf '%s\n' "$valid12|extra=1" >"$dir/own12_extra_key"
+  selftest_new_case OWN12 "$dir/own12_extra_key" "an extra key on OWN12" reject
+  printf '%s\n' "${valid12/|routeExactCount=1/}" >"$dir/own12_missing_key"
+  selftest_new_case OWN12 "$dir/own12_missing_key" "a missing key on OWN12" reject
+  printf '%s\n' "${valid12/|routeExactCount=1/|routeExactCount=1|routeExactCount=1}" >"$dir/own12_repeated_key"
+  selftest_new_case OWN12 "$dir/own12_repeated_key" "a repeated key on OWN12" reject
+  printf '%s\n' "${valid12/|routeOwnerTid=1|routeExactTid=1/|routeExactTid=1|routeOwnerTid=1}" >"$dir/own12_reordered_key"
+  selftest_new_case OWN12 "$dir/own12_reordered_key" "out-of-order keys on OWN12" reject
+  printf '%s\n' "${valid12/withPLateStopTokenSet=1/withPLateStopTokenSet=2}" >"$dir/own12_bad_bit"
+  selftest_new_case OWN12 "$dir/own12_bad_bit" "an out-of-domain bit on OWN12" reject
+  printf '%s\n' "${valid12/routeExactHex=4142/routeExactHex=41zz}" >"$dir/own12_bad_hex"
+  selftest_new_case OWN12 "$dir/own12_bad_hex" "a non-hex digit on OWN12" reject
 }
 
 assert_present() {
@@ -2248,6 +2447,16 @@ readonly -a CG_JOIN_SYMBOLS=(
   lp_leanin_LeanIn_Task_Join_resolveFirst___redArg
   lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_Join_deliverWaiters___redArg
 )
+readonly -a CG_RECV_DIRECT_SYMBOLS=(
+  np_ctx_direct_read np_ctx_direct_take np_ctx_direct_register np_uv_ctx_read_t
+  np_uv_ctx_write_t np_uv_ctx_writev_t np_ctx_direct_write np_ctx_direct_writev
+)
+readonly -a CG_FAST_WRITE_EXPORTS=(
+  np_ctx_owner_try_write np_ctx_owner_try_writev uv_try_write
+)
+readonly -a CG_FAST_READ_EXPORTS=(
+  np_ctx_owner_read np_ctx_owner_read_take np_uv_ctx_take_t
+)
 
 cg_build_queries() {
   local qfile="$1" sym caller callee
@@ -2255,6 +2464,7 @@ cg_build_queries() {
   for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}" \
       "${CG_LOCK_EXTRA_SYMBOLS[@]}" "${CG_RAW_REG_SYMBOLS[@]}" \
       "${CG_DIRECT_SYMBOLS[@]}" "${CG_STOP_SYMBOLS[@]}" "${CG_JOIN_SYMBOLS[@]}" \
+      "${CG_RECV_DIRECT_SYMBOLS[@]}" "${CG_FAST_READ_EXPORTS[@]}" \
       np_ctx_owner_try_write np_ctx_owner_try_writev uv_try_write; do
     printf 'total\t%s\n' "$sym" >>"$qfile"
   done
@@ -2398,7 +2608,8 @@ measure_load_record() {
   is_nat "$measure_n" || setup_error "measurement n is not decimal: [$measure_n]" "record=[$line]"
   is_nat "$measure_sent" || setup_error "measurement sent is not decimal: [$measure_sent]" "record=[$line]"
   case "$measure_mode" in
-    direct-byte | direct-vector | pinned-byte | pinned-vector | fallback-control) ;;
+    direct-byte | direct-vector | pinned-byte | pinned-vector | fallback-control | \
+      recv-fast | recv-with-fast | recv-with-query-fast | recv-fallback) ;;
     *) setup_error "measurement mode is not a known mode: [$measure_mode]" "record=[$line]" ;;
   esac
   measure_line="$line"
@@ -2470,6 +2681,19 @@ CGV_EOF
   rc=$?
   [ "$rc" -eq 0 ] ||
     setup_error "measurement loader self-test: a well-formed record was rejected with exit $rc"
+  local rmode
+  for rmode in recv-fast recv-with-fast recv-with-query-fast recv-fallback; do
+    printf 'pinnedSendMeasure|n=1|mode=%s|sent=1|done=1\n' "$rmode" >"$dir/m_valid_recv"
+    ( measure_load_record "$dir/m_valid_recv" ) >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 0 ] ||
+      setup_error "measurement loader self-test: a well-formed $rmode record was rejected with exit $rc"
+  done
+  printf 'pinnedSendMeasure|n=1|mode=recv-unknown|sent=1|done=1\n' >"$dir/m_unknown_mode"
+  ( measure_load_record "$dir/m_unknown_mode" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "measurement loader self-test: an unknown mode was not rejected with exit 2 (got $rc)"
   : >"$dir/m_missing"
   ( measure_load_record "$dir/m_missing" ) >/dev/null 2>&1
   rc=$?
@@ -3240,6 +3464,178 @@ assert_own10() {
   assert_eq cancelDone 1 "the cancel episode did not complete"
 }
 
+assert_own12() {
+  local key expected_hex
+  # Episode A: recvOnDeliverRoute exact/short/no-loss/EOF (eager route).
+  for key in routeOwnerTid routeExactTid routeShortTid routeEofTid; do
+    assert_present "$key" "the OWN12 route $key observation is absent"
+  done
+  assert_same_num routeOwnerTid routeExactTid "OWN12 routeExactTid differs from routeOwnerTid"
+  assert_same_num routeOwnerTid routeShortTid "OWN12 routeShortTid differs from routeOwnerTid"
+  assert_same_num routeOwnerTid routeEofTid "OWN12 routeEofTid differs from routeOwnerTid"
+  assert_eq routeExactClass data "OWN12 routeExact did not complete as data"
+  expected_hex="$(expected_hex_of 'OWN12-ab')"
+  assert_eq routeExactHex "$expected_hex" "OWN12 routeExact hex differs"
+  assert_num_eq routeExactLen 8 "OWN12 routeExact length is not 8"
+  assert_num_eq routeExactSize 8 "OWN12 routeExact requested size is not 8"
+  assert_num_eq routeExactCount 1 "OWN12 routeExact did not settle exactly once"
+  assert_hex_len routeExactHex routeExactLen "OWN12 routeExact hex length differs from routeExactLen"
+  assert_eq routeShortClass data "OWN12 routeShort did not complete as data"
+  expected_hex="$(expected_hex_of 'cd-efgh')"
+  assert_eq routeShortHex "$expected_hex" "OWN12 routeShort hex differs"
+  assert_num_eq routeShortLen 7 "OWN12 routeShort length is not 7"
+  assert_num_eq routeShortSize 64 "OWN12 routeShort requested size is not 64"
+  assert_num_eq routeShortCount 1 "OWN12 routeShort did not settle exactly once"
+  assert_hex_len routeShortHex routeShortLen "OWN12 routeShort hex length differs from routeShortLen"
+  assert_eq routeEofClass eof "OWN12 routeEof did not complete as eof"
+  assert_num_eq routeEofCount 1 "OWN12 routeEof did not settle exactly once"
+
+  # Episode B: recv? data/short/no-loss/EOF (eager route).
+  for key in recvQOwnerTid recvQData1Tid recvQData2Tid recvQEofTid; do
+    assert_present "$key" "the OWN12 recvQ $key observation is absent"
+  done
+  assert_same_num recvQOwnerTid recvQData1Tid "OWN12 recvQData1Tid differs from recvQOwnerTid"
+  assert_same_num recvQOwnerTid recvQData2Tid "OWN12 recvQData2Tid differs from recvQOwnerTid"
+  assert_same_num recvQOwnerTid recvQEofTid "OWN12 recvQEofTid differs from recvQOwnerTid"
+  assert_eq recvQData1Class data "OWN12 recvQData1 did not complete as data"
+  expected_hex="$(expected_hex_of 'recv')"
+  assert_eq recvQData1Hex "$expected_hex" "OWN12 recvQData1 hex differs"
+  assert_num_eq recvQData1Len 4 "OWN12 recvQData1 length is not 4"
+  assert_num_eq recvQData1Size 4 "OWN12 recvQData1 requested size is not 4"
+  assert_num_eq recvQData1Count 1 "OWN12 recvQData1 did not settle exactly once"
+  assert_hex_len recvQData1Hex recvQData1Len "OWN12 recvQData1 hex length differs from recvQData1Len"
+  assert_eq recvQData2Class data "OWN12 recvQData2 did not complete as data"
+  expected_hex="$(expected_hex_of '?-ok')"
+  assert_eq recvQData2Hex "$expected_hex" "OWN12 recvQData2 hex differs"
+  assert_num_eq recvQData2Len 4 "OWN12 recvQData2 length is not 4"
+  assert_num_eq recvQData2Size 64 "OWN12 recvQData2 requested size is not 64"
+  assert_num_eq recvQData2Count 1 "OWN12 recvQData2 did not settle exactly once"
+  assert_hex_len recvQData2Hex recvQData2Len "OWN12 recvQData2 hex length differs from recvQData2Len"
+  assert_eq recvQEofClass eof "OWN12 recvQEof did not complete as eof"
+  assert_num_eq recvQEofCount 1 "OWN12 recvQEof did not settle exactly once"
+
+  # Episode C: recvWithPinned default no-controls data, short, EOF, read-win vs late stop.
+  for key in withPOwnerTid withPData1Tid withPData2Tid withPEofTid; do
+    assert_present "$key" "the OWN12 withP $key observation is absent"
+  done
+  assert_same_num withPOwnerTid withPData1Tid "OWN12 withPData1Tid differs from withPOwnerTid"
+  assert_same_num withPOwnerTid withPData2Tid "OWN12 withPData2Tid differs from withPOwnerTid"
+  assert_same_num withPOwnerTid withPEofTid "OWN12 withPEofTid differs from withPOwnerTid"
+  assert_eq withPData1Class data "OWN12 withPData1 did not complete as data"
+  expected_hex="$(expected_hex_of 'with')"
+  assert_eq withPData1Hex "$expected_hex" "OWN12 withPData1 hex differs"
+  assert_num_eq withPData1Len 4 "OWN12 withPData1 length is not 4"
+  assert_num_eq withPData1Size 4 "OWN12 withPData1 requested size is not 4"
+  assert_num_eq withPData1Count 1 "OWN12 withPData1 did not settle exactly once"
+  assert_hex_len withPData1Hex withPData1Len "OWN12 withPData1 hex length differs from withPData1Len"
+  assert_eq withPLateStopTokenSet 1 "OWN12 late stop did not set its token"
+  assert_num_eq withPData1CountAfterStop 1 "OWN12 late stop resettled or replaced the data winner"
+  assert_eq withPData2Class data "OWN12 withPData2 did not complete as data"
+  expected_hex="$(expected_hex_of 'p-a')"
+  assert_eq withPData2Hex "$expected_hex" "OWN12 withPData2 hex differs"
+  assert_num_eq withPData2Len 3 "OWN12 withPData2 length is not 3"
+  assert_num_eq withPData2Size 64 "OWN12 withPData2 requested size is not 64"
+  assert_num_eq withPData2Count 1 "OWN12 withPData2 did not settle exactly once"
+  assert_hex_len withPData2Hex withPData2Len "OWN12 withPData2 hex length differs from withPData2Len"
+  assert_eq withPEofClass eof "OWN12 withPEof did not complete as eof"
+  assert_num_eq withPEofCount 1 "OWN12 withPEof did not settle exactly once"
+
+  # Episode D: recvWith? through route.run default no-controls.
+  for key in withQOwnerTid withQData1Tid withQData2Tid withQEofTid; do
+    assert_present "$key" "the OWN12 withQ $key observation is absent"
+  done
+  assert_same_num withQOwnerTid withQData1Tid "OWN12 withQData1Tid differs from withQOwnerTid"
+  assert_same_num withQOwnerTid withQData2Tid "OWN12 withQData2Tid differs from withQOwnerTid"
+  assert_same_num withQOwnerTid withQEofTid "OWN12 withQEofTid differs from withQOwnerTid"
+  assert_eq withQData1Class data "OWN12 withQData1 did not complete as data"
+  expected_hex="$(expected_hex_of 'with')"
+  assert_eq withQData1Hex "$expected_hex" "OWN12 withQData1 hex differs"
+  assert_num_eq withQData1Len 4 "OWN12 withQData1 length is not 4"
+  assert_num_eq withQData1Size 4 "OWN12 withQData1 requested size is not 4"
+  assert_num_eq withQData1Count 1 "OWN12 withQData1 did not settle exactly once"
+  assert_hex_len withQData1Hex withQData1Len "OWN12 withQData1 hex length differs from withQData1Len"
+  assert_eq withQData2Class data "OWN12 withQData2 did not complete as data"
+  expected_hex="$(expected_hex_of 'q')"
+  assert_eq withQData2Hex "$expected_hex" "OWN12 withQData2 hex differs"
+  assert_num_eq withQData2Len 1 "OWN12 withQData2 length is not 1"
+  assert_num_eq withQData2Size 64 "OWN12 withQData2 requested size is not 64"
+  assert_num_eq withQData2Count 1 "OWN12 withQData2 did not settle exactly once"
+  assert_hex_len withQData2Hex withQData2Len "OWN12 withQData2 hex length differs from withQData2Len"
+  assert_eq withQEofClass eof "OWN12 withQEof did not complete as eof"
+  assert_num_eq withQEofCount 1 "OWN12 withQEof did not settle exactly once"
+
+  # Episode F: recvAsync through route.run.
+  for key in asyncOwnerTid asyncData1Tid asyncData2Tid asyncEofTid; do
+    assert_present "$key" "the OWN12 async $key observation is absent"
+  done
+  assert_same_num asyncOwnerTid asyncData1Tid "OWN12 asyncData1Tid differs from asyncOwnerTid"
+  assert_same_num asyncOwnerTid asyncData2Tid "OWN12 asyncData2Tid differs from asyncOwnerTid"
+  assert_same_num asyncOwnerTid asyncEofTid "OWN12 asyncEofTid differs from asyncOwnerTid"
+  assert_eq asyncData1Class data "OWN12 asyncData1 did not complete as data"
+  expected_hex="$(expected_hex_of 'asyn')"
+  assert_eq asyncData1Hex "$expected_hex" "OWN12 asyncData1 hex differs"
+  assert_num_eq asyncData1Len 4 "OWN12 asyncData1 length is not 4"
+  assert_num_eq asyncData1Size 4 "OWN12 asyncData1 requested size is not 4"
+  assert_num_eq asyncData1Count 1 "OWN12 asyncData1 did not settle exactly once"
+  assert_hex_len asyncData1Hex asyncData1Len "OWN12 asyncData1 hex length differs from asyncData1Len"
+  assert_eq asyncData2Class data "OWN12 asyncData2 did not complete as data"
+  expected_hex="$(expected_hex_of 'c-ok')"
+  assert_eq asyncData2Hex "$expected_hex" "OWN12 asyncData2 hex differs"
+  assert_num_eq asyncData2Len 4 "OWN12 asyncData2 length is not 4"
+  assert_num_eq asyncData2Size 64 "OWN12 asyncData2 requested size is not 64"
+  assert_num_eq asyncData2Count 1 "OWN12 asyncData2 did not settle exactly once"
+  assert_hex_len asyncData2Hex asyncData2Len "OWN12 asyncData2 hex length differs from asyncData2Len"
+  assert_eq asyncEofClass eof "OWN12 asyncEof did not complete as eof"
+  assert_num_eq asyncEofCount 1 "OWN12 asyncEof did not settle exactly once"
+
+  # Episode E1: explicit close then recvWithPinned typed error.
+  assert_present closeOwnerTid "the OWN12 closeOwnerTid observation is absent"
+  assert_eq closeClass error "OWN12 close did not complete as error"
+  assert_eq closeErrKind io "OWN12 close error is not io"
+  assert_num_gt closeDetailLen 0 "OWN12 close error detail is empty"
+  assert_num_eq closeCount 1 "OWN12 close did not settle exactly once"
+
+  # Episode E2: parked recvWithPinned settled by coordinator stop with typed .closed.
+  assert_present stopOwnerTid "the OWN12 stopOwnerTid observation is absent"
+  assert_eq stopClass error "OWN12 stop did not complete as error"
+  assert_eq stopErrKind closed "OWN12 stop error is not closed"
+  assert_num_eq stopDetailLen 0 "OWN12 stop error carried a detail"
+  assert_num_eq stopCount 1 "OWN12 stop did not settle exactly once"
+
+  # Episode E3: cancel ready first-wins, recvWith? cancel, no-loss bytes after canceled consumer.
+  assert_present cancelOwnerTid "the OWN12 cancelOwnerTid observation is absent"
+  assert_eq cancelClass error "OWN12 cancel did not complete as error"
+  assert_eq cancelErrKind cancelled "OWN12 cancel error is not cancelled"
+  assert_num_eq cancelDetailLen 0 "OWN12 cancel error carried a detail"
+  assert_num_eq cancelCount 1 "OWN12 cancel did not settle exactly once"
+  assert_eq cancelTokenSet 1 "OWN12 cancel did not set its token"
+  assert_eq withQCancelClass error "OWN12 withQCancel did not complete as error"
+  assert_eq withQCancelErrKind cancelled "OWN12 withQCancel error is not cancelled"
+  assert_num_eq withQCancelDetailLen 0 "OWN12 withQCancel error carried a detail"
+  assert_num_eq withQCancelCount 1 "OWN12 withQCancel did not settle exactly once"
+  assert_eq keepClass data "OWN12 keep did not complete as data"
+  expected_hex="$(expected_hex_of 'OWN12-keep')"
+  assert_eq keepHex "$expected_hex" "OWN12 keep hex differs"
+  assert_num_eq keepLen 10 "OWN12 keep length is not 10"
+  assert_num_eq keepSize 64 "OWN12 keep requested size is not 64"
+  assert_num_eq keepCount 1 "OWN12 keep did not settle exactly once"
+  assert_hex_len keepHex keepLen "OWN12 keep hex length differs from keepLen"
+  assert_present keepTid "the OWN12 keepTid observation is absent"
+  assert_same_num keepTid cancelOwnerTid "OWN12 keepTid differs from cancelOwnerTid"
+
+  # Episode E4: foreign-lane refusal typed .io.
+  assert_present foreignOwnerTid "the OWN12 foreignOwnerTid observation is absent"
+  assert_present foreignCallerTid "the OWN12 foreignCallerTid observation is absent"
+  assert_present foreignBodyTid "the OWN12 foreignBodyTid observation is absent"
+  assert_same_num foreignBodyTid foreignCallerTid "OWN12 foreignBodyTid differs from foreignCallerTid"
+  assert_num_ne foreignOwnerTid foreignBodyTid "OWN12 foreign body ran on the owner identity"
+  assert_eq foreignSettlement completed "OWN12 foreign entry did not settle completed"
+  assert_eq foreignClass error "OWN12 foreign receive did not fail"
+  assert_eq foreignErrKind io "OWN12 foreign refusal is not io"
+  assert_num_gt foreignDetailLen 0 "OWN12 foreign refusal detail is empty"
+  assert_num_eq foreignCount 1 "OWN12 foreign receive did not settle exactly once"
+}
+
 declare -A MEASURE_N=() MEASURE_MODE=() MEASURE_SENT=() MEASURE_LINE=() CG_OUT=()
 
 run_callgrind_measure() {
@@ -3438,6 +3834,124 @@ assert_own10_probe() {
   assert_num_val_eq "OWN10 eager probe fastToForbiddenArcs" "$FAST_FORBIDDEN_SUM" 0
 }
 
+cg_probe_positive() {
+  local out="$1" what="$2"
+  shift 2
+  local sym v
+  for sym in "$@"; do
+    cg_get "$out" total "$sym"; v="$CG_VALUE"
+    if [ "$v" -gt 0 ]; then return 0; fi
+  done
+  assertion_failed "$what has no positive total"
+}
+
+collect_own12_measurements() {
+  cg_build_queries "$cg_queries"
+  run_callgrind_measure own12_probe recv-fast 1
+  run_callgrind_measure own12_probe_with recv-with-fast 1
+  run_callgrind_measure own12_probe_with_q recv-with-query-fast 1
+  run_callgrind_measure rf0 recv-fast 0
+  run_callgrind_measure rf1000 recv-fast 1000
+  run_callgrind_measure rwf0 recv-with-fast 0
+  run_callgrind_measure rwf200 recv-with-fast 200
+  run_callgrind_measure rfb0 recv-fallback 0
+  run_callgrind_measure rfb1 recv-fallback 1
+}
+
+assert_own12_measurements() {
+  local out out0 out1 sym probe_exact
+  # Eager path probes first (base red): exact record line and owner-read admission/withdrawal/take counts.
+  assert_measure_record own12_probe recv-fast 1 1
+  probe_exact=0
+  if [ "${MEASURE_LINE[own12_probe]:-}" = "pinnedSendMeasure|n=1|mode=recv-fast|sent=1|done=1" ]; then
+    probe_exact=1
+  fi
+  assert_num_val_eq "OWN12 eager probe recv-fast recordExact" "$probe_exact" 1
+  out="${CG_OUT[own12_probe]}"
+  cg_get "$out" total np_ctx_owner_read
+  assert_num_val_eq "OWN12 eager probe recv-fast ownerReadCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_ctx_owner_read_take
+  assert_num_val_eq "OWN12 eager probe recv-fast ownerReadTakeCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_uv_ctx_take_t
+  assert_num_val_eq "OWN12 eager probe recv-fast ctxTakeBytes" "$CG_VALUE" 1
+
+  assert_measure_record own12_probe_with recv-with-fast 1 1
+  probe_exact=0
+  if [ "${MEASURE_LINE[own12_probe_with]:-}" = "pinnedSendMeasure|n=1|mode=recv-with-fast|sent=1|done=1" ]; then
+    probe_exact=1
+  fi
+  assert_num_val_eq "OWN12 eager probe recv-with-fast recordExact" "$probe_exact" 1
+  out="${CG_OUT[own12_probe_with]}"
+  cg_get "$out" total np_ctx_owner_read
+  assert_num_val_eq "OWN12 eager probe recv-with-fast ownerReadCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_ctx_owner_read_take
+  assert_num_val_eq "OWN12 eager probe recv-with-fast ownerReadTakeCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_uv_ctx_take_t
+  assert_num_val_eq "OWN12 eager probe recv-with-fast ctxTakeBytes" "$CG_VALUE" 1
+  cg_probe_positive "$out" "OWN12 eager probe recv-with-fast stopRegistration" "${CG_STOP_SYMBOLS[@]}"
+
+  assert_measure_record own12_probe_with_q recv-with-query-fast 1 1
+  probe_exact=0
+  if [ "${MEASURE_LINE[own12_probe_with_q]:-}" = "pinnedSendMeasure|n=1|mode=recv-with-query-fast|sent=1|done=1" ]; then
+    probe_exact=1
+  fi
+  assert_num_val_eq "OWN12 eager probe recv-with-query-fast recordExact" "$probe_exact" 1
+  out="${CG_OUT[own12_probe_with_q]}"
+  cg_get "$out" total np_ctx_owner_read
+  assert_num_val_eq "OWN12 eager probe recv-with-query-fast ownerReadCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_ctx_owner_read_take
+  assert_num_val_eq "OWN12 eager probe recv-with-query-fast ownerReadTakeCalls" "$CG_VALUE" 1
+  cg_get "$out" total np_uv_ctx_take_t
+  assert_num_val_eq "OWN12 eager probe recv-with-query-fast ctxTakeBytes" "$CG_VALUE" 1
+  cg_probe_positive "$out" "OWN12 eager probe recv-with-query-fast stopRegistration" "${CG_STOP_SYMBOLS[@]}"
+
+  # recv-fast N=0 vs N=1000 eager slopes.
+  assert_measure_record rf0 recv-fast 0 0
+  assert_measure_record rf1000 recv-fast 1000 1000
+  out0="${CG_OUT[rf0]}"
+  out1="${CG_OUT[rf1000]}"
+  assert_slope_eq "$out0" "$out1" "recv-fast ownerReadCalls" np_ctx_owner_read 1000
+  assert_slope_eq "$out0" "$out1" "recv-fast ownerReadTakeCalls" np_ctx_owner_read_take 1000
+  assert_slope_eq "$out0" "$out1" "recv-fast ctxTakeBytes" np_uv_ctx_take_t 1000
+  for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}"; do
+    if [ "$sym" = "lean_io_condvar_wait" ] || [ "$sym" = "lean_io_condvar_notify_all" ]; then
+      assert_slope_between "$out0" "$out1" "recv-fast condvar setup-floor band" "$sym" -1 1
+    else
+      assert_slope_zero "$out0" "$out1" "recv-fast forbidden lock/condvar" "$sym"
+    fi
+  done
+  for sym in "${CG_RAW_REG_SYMBOLS[@]}" "${CG_RECV_DIRECT_SYMBOLS[@]}" \
+      "${CG_STOP_SYMBOLS[@]}" "${CG_JOIN_SYMBOLS[@]}" "${CG_FAST_WRITE_EXPORTS[@]}"; do
+    assert_slope_zero "$out0" "$out1" "recv-fast forbidden raw/direct/stop/join/write" "$sym"
+  done
+
+  # recv-with-fast N=0 vs N=200 eager slopes (retained stop registration is visible).
+  assert_measure_record rwf0 recv-with-fast 0 0
+  assert_measure_record rwf200 recv-with-fast 200 200
+  out0="${CG_OUT[rwf0]}"
+  out1="${CG_OUT[rwf200]}"
+  assert_slope_eq "$out0" "$out1" "recv-with-fast ownerReadCalls" np_ctx_owner_read 200
+  assert_slope_eq "$out0" "$out1" "recv-with-fast ownerReadTakeCalls" np_ctx_owner_read_take 200
+  assert_slope_eq "$out0" "$out1" "recv-with-fast ctxTakeBytes" np_uv_ctx_take_t 200
+  for sym in "${CG_RAW_REG_SYMBOLS[@]}" "${CG_RECV_DIRECT_SYMBOLS[@]}"; do
+    assert_slope_zero "$out0" "$out1" "recv-with-fast forbidden raw/direct" "$sym"
+  done
+  cg_any_positive_increment "$out0" "$out1" \
+    "OWN12 recv-with-fast stop registration family" "${CG_STOP_SYMBOLS[@]}"
+
+  # recv-fallback N=0 vs N=1 general-path affirmative control.
+  assert_measure_record rfb0 recv-fallback 0 0
+  assert_measure_record rfb1 recv-fallback 1 0
+  out0="${CG_OUT[rfb0]}"
+  out1="${CG_OUT[rfb1]}"
+  assert_slope_eq "$out0" "$out1" "recv-fallback ownerReadCalls" np_ctx_owner_read 1
+  assert_slope_eq "$out0" "$out1" "recv-fallback ownerReadTakeCalls" np_ctx_owner_read_take 0
+  assert_slope_eq "$out0" "$out1" "recv-fallback ctxTakeBytes" np_uv_ctx_take_t 0
+  assert_slope_eq "$out0" "$out1" "recv-fallback general read submission" np_uv_ctx_read_t 1
+  cg_any_positive_increment "$out0" "$out1" \
+    "OWN12 recv-fallback raw registry family" "${CG_RAW_REG_SYMBOLS[@]}"
+}
+
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
 [[ -f LeanIn/Runtime/Net.lean ]] || setup_error "LeanIn/Runtime/Net.lean is absent"
@@ -3458,7 +3972,7 @@ cg_queries="$tmp/cg-queries"
 
 record_loader_selftest
 case "$scenario" in
-  OWN9 | OWN10) cg_parser_selftest ;;
+  OWN9 | OWN10 | OWN12) cg_parser_selftest ;;
 esac
 
 readonly loader_so="$tmp/lp-atomic.so"
@@ -3644,6 +4158,18 @@ build_own10_driver() {
   [ -x "$tmp/caller" ] || setup_error "the OWN10 caller was not produced"
 }
 
+build_own12_driver() {
+  prepare_own9_common own12-caller
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN12-caller.c" \
+    <tests/pinned-owner-lane/OWN12-caller.lean >"$tmp/own12-caller-lean.log" 2>&1 ||
+    setup_error "the OWN12 caller did not compile" "$(tail -n 60 "$tmp/own12-caller-lean.log")"
+  [ -s "$tmp/OWN12-caller.c" ] || setup_error "the OWN12 caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/caller" "$tmp/OWN12-caller.c" \
+    "$tmp/own12-caller-peer.o" "@$tmp/own12-caller-link.rsp" >"$tmp/own12-caller-link.log" 2>&1 ||
+    setup_error "the OWN12 caller did not link" "$(tail -n 40 "$tmp/own12-caller-link.log")"
+  [ -x "$tmp/caller" ] || setup_error "the OWN12 caller was not produced"
+}
+
 build_own9_measure() {
   prepare_own9_common own9-measure
   bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN9-measure.c" \
@@ -3662,6 +4188,7 @@ case "$scenario" in
   OWN5 | OWN6 | OWN7) build_own5_driver ;;
   OWN9) build_own9_driver; build_own9_measure ;;
   OWN10) build_own10_driver; build_own9_measure ;;
+  OWN12) build_own12_driver; build_own9_measure ;;
 esac
 
 timeout "$watchdog" "$tmp/caller" "$scenario" >"$tmp/run.log" 2>"$tmp/run.err"
@@ -3697,6 +4224,7 @@ case "$scenario" in
   OWN7) assert_own7 ;;
   OWN9) assert_own9; collect_own9_measurements; assert_own9_measure ;;
   OWN10) assert_own10; collect_own10_probe; assert_own10_probe ;;
+  OWN12) assert_own12; collect_own12_measurements; assert_own12_measurements ;;
 esac
 
 printf '%s\n' "$record"

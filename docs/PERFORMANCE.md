@@ -6663,6 +6663,120 @@ lossless-cancelable write promise and no general zero-copy/async-borrow promise.
 `logs/symbol-discovery.txt`, `logs/wall-samples.tsv`, `logs/wall-derived.txt`, `logs/chunk-env.log`,
 `logs/build-env.txt`, `logs/smoke-env.txt`, `logs/cgtest-env.txt`) are external and not committed.
 
+## P297: owner-lane eager pinned receive fast path (measured on 2ecbab4 against 1141cf43)
+
+### P297.1 Provenance, sources, commands, build and scratch
+
+The measured runtime/test commit is `2ecbab4af5491b26519e597522b139350da65455` (`2ecbab4`), branch `wi/p297`, with base `1141cf43eb44188f6f35176e4cd71dced090b129` (`1141cf43`, v0.29.1). Measurements were taken on 2026-12-21 UTC on shared host `guanyin`, Linux `6.18.68` x86_64, 32 CPUs, valgrind 3.27.1 and Lean 4.35.0. Recorded host load averages (1/5/15-minute) were head run start `2.13/2.83/2.64` and end `1.61/2.57/2.56`; base run start `1.56/2.55/2.55` and end `1.49/2.31/2.47`.
+
+Head ran from the clean worktree at `2ecbab4` with `.lake` built; base ran from the isolated archive `/tmp/p297-base-KY0nAF` extracted with `git archive 1141cf43eb44188f6f35176e4cd71dced090b129 | tar -x -C /tmp/p297-base-KY0nAF`, with the four final test paths (`tests/pinned-owner-lane-contract.{md,sh}`, `tests/pinned-owner-lane/OWN9-measure.lean`, `tests/pinned-owner-lane/OWN12-caller.lean`) copied byte-identically from head and base controls built with `nix develop -c lake build controls`. Runner scratch was `/tmp/p297-measure-head` and `/tmp/p297-measure-base`; raw `.cg`, parsed outputs and logs are external and not committed.
+
+Commands, with `OWN12` as the selector:
+
+```bash
+rm -rf /tmp/p297-measure-head && mkdir -p /tmp/p297-measure-head
+flock -x /tmp/maren-heavy-build.lock env \
+  LEANIN_PINNED_OWNER_LANE_SCRATCH=/tmp/p297-measure-head \
+  LEANIN_PINNED_OWNER_LANE_WATCHDOG=600 \
+  nix develop -c bash tests/pinned-owner-lane-contract.sh OWN12
+rm -rf /tmp/p297-measure-base && mkdir -p /tmp/p297-measure-base
+flock -x /tmp/maren-heavy-build.lock env \
+  LEANIN_PINNED_OWNER_LANE_SCRATCH=/tmp/p297-measure-base \
+  LEANIN_PINNED_OWNER_LANE_WATCHDOG=600 \
+  bash -c "cd /tmp/p297-base-KY0nAF && nix develop -c bash tests/pinned-owner-lane-contract.sh OWN12"
+```
+
+Head exited 0 with a single validated OWN12 record, 2026-12-21T23:25:50Z–23:26:45Z.
+
+### P297.2 Callgrind campaign — raw Ir and slopes
+
+Callgrind ran one head/base run per side and mode; raw whole-process Ir and slopes `(Ir(max) - Ir(0)) / N` are:
+
+| mode | N range | side | Ir(N=0) | Ir(max) | slope Ir/op |
+| --- | --- | --- | ---: | ---: | ---: |
+| recv-fast | 0/1000 | base `1141cf43` | 171,271,283 | 200,001,157 | 28,729.874 |
+| recv-fast | 0/1000 | head `2ecbab4` | 171,331,824 | 195,707,581 | 24,375.757 |
+| recv-with-fast | 0/200 | base `1141cf43` | 171,341,558 | 181,031,843 | 48,451.425 |
+| recv-with-fast | 0/200 | head `2ecbab4` | 171,269,774 | 180,309,925 | 45,200.755 |
+| recv-fallback | 0/1 | base `1141cf43` | 169,769,220 | 169,800,594 | 31,374.0 |
+| recv-fallback | 0/1 | head `2ecbab4` | 170,042,946 | 170,010,074 | -32,872.0 |
+
+Whole-process Ir includes about 169.7–171.3M fixed startup/executor/loopback scaffolding and constant peer loopback setup/write; the single head/base callgrind run per side is deterministic symbol evidence, not a timing threshold or ratio claim.
+
+### P297.3 Symbol increments, probe records and base red observation
+
+Symbol increments are `count(N=max) - count(N=0)` per side. On `recv-fast` (`recvOnDeliverRoute`, N=0→1000):
+
+| symbol | base delta | head delta |
+| --- | ---: | ---: |
+| `np_ctx_owner_read` | 0 | 1000 |
+| `np_ctx_owner_read_take` | 0 | 1000 |
+| `np_uv_ctx_take_t` | 1000 | 1000 |
+| `np_uv_ctx_read_t` | 1000 | 0 |
+| `np_ctx_raw_register_t` | 1000 | 0 |
+| `np_ctx_raw_take_t` | 1000 | 0 |
+| `lean_io_basemutex_lock` / `unlock` | 4000 / 4000 | 0 / 0 |
+| `pthread_mutex_lock@@GLIBC_2.2.5` / `unlock` | 10000 / 10000 | 2000 / 2000 |
+| `uv_mutex_lock` | 6000 | 2000 |
+| direct/stop/join/fast-write families | 0 | 0 |
+
+The remaining head `pthread_mutex_lock`/`unlock` +2000 and `uv_mutex_lock` +2000 per 1000 reads are the native loop `sub_lock` park/wake handshake (`np_uv_ctx_run_once_timeout`); base also paid raw-registry, Lean `carrierLoops`/readGate/poll locks. `np_ticket_next` is atomic (not a mutex in the shell map).
+
+`lean_io_condvar_new` is 0 in both runs; `lean_io_condvar_wait` and `lean_io_condvar_notify_all` are startup-floor symbols asserted within the bounded setup-floor band `-1 <= increment <= 1` (observed `lean_io_condvar_wait` N=0=4, N=1000=3, delta=-1 on the committed-bytes rerun; a per-read regression +1000 fails).
+
+On `recv-with-fast` (`PinnedConn.recvWithPinned`, N=0→200; H1P path):
+
+| symbol | base delta | head delta |
+| --- | ---: | ---: |
+| `np_ctx_owner_read` / `_take` | 0 / 0 | 200 / 200 |
+| `np_uv_ctx_take_t` | 200 | 200 |
+| `np_uv_ctx_read_t` | 200 | 0 |
+| `np_ctx_raw_register_t` / `np_ctx_raw_take_t` | 200 / 200 | 0 / 0 |
+| `OwnerStop.register` / `commitOwner` / `identifies` | 200 / 200 / 200 | 200 / 200 / 200 |
+| `lean_io_basemutex_lock` / `unlock` | 1800 / 1800 | 1000 / 1000 |
+| `pthread_mutex_lock` / `unlock` | 3000 / 3000 | 1400 / 1400 |
+| `uv_mutex_lock` | 1200 | 400 |
+| `np_ctx_direct_*`/raw/direct reads, condvar | 0 | 0 (condvar wait -1 both) |
+
+Head retains 5 Lean basemutex locks/request on this path (stop registration, `Leaf.watchCancel`/context-cancel, Task cancel observer etc.); raw-registry register/take and `carrierLoops`/readGate/notePoll locks are gone; native loop `sub_lock` contributes 2 `uv_mutex_lock`/request and pthread total includes it plus retained Lean locks.
+
+On `recv-fallback` (`recvOnDeliverRoute` closed-connection fallback, N=0→1):
+
+| symbol | base delta | head delta |
+| --- | ---: | ---: |
+| `np_ctx_owner_read` | 0 | 1 (declined admission) |
+| `np_ctx_owner_read_take` | 0 | 0 |
+| `np_uv_ctx_take_t` | 0 | 0 |
+| `np_uv_ctx_read_t` | 1 | 1 |
+| `np_ctx_raw_register_t` / `np_ctx_raw_take_t` | 1 / 1 | 1 / 1 |
+| `pthread_mutex_lock` / `unlock` | 16 / 16 | 15 / 15 |
+| `uv_mutex_lock` | 8 | 8 |
+
+Positive general raw-registry/read-submission increments show the fallback detector responds on both sides.
+
+Probe records on head are:
+- `pinnedSendMeasure|n=1|mode=recv-fast|sent=1|done=1`
+- `pinnedSendMeasure|n=1|mode=recv-with-fast|sent=1|done=1`
+- `pinnedSendMeasure|n=1|mode=recv-with-query-fast|sent=1|done=1`
+
+Head probes record `np_ctx_owner_read=1`, `np_ctx_owner_read_take=1`, `np_uv_ctx_take_t=1` each; stop-registration is positive on recv-with-fast (1) and recv-with-query-fast (2). Base probes record owner read/take `0`, `np_uv_ctx_take_t=1`, and recv-with-fast/query stop registration 1/2.
+
+Base red observation: base exited 1 after its behavior record completed and parsed; the first failing assertion was `pinned-owner-lane-contract: OWN12 assertion failed: OWN12 eager probe recv-fast ownerReadCalls (value 0, want 1)` (2026-12-21T23:26:47Z–23:28:00Z). Head exited 0 with one validated OWN12 record.
+
+### P297.4 Remaining locks, registry, H1P residuals, metered executor and limits
+
+What remains on the eager submit/complete path and why: owner-thread TLS context admission (`np_ctx_owner_read` via `direct_admit_ctx`/`direct_gate` atomics), the tiny per-entry atomic spin bit for exact-ticket cross-thread withdrawal versus owner completion in the lazy owner-read slot array (no pthread/Lean mutex), the global atomic ticket mint (`np_ticket_next`, lock-free), and the native loop `ctx->sub_lock` park/wake/application handshake in `np_uv_ctx_run_once_timeout`/`apply_submits` (+2 `uv_mutex_lock`/read; raw pthread setup floor plus that). Foreign withdrawal (`np_ctx_owner_read_take` from a cancel observer off the owner thread) uses `ctx_acquire`'s existing context-registry lock (owner thread uses the TLS fast path); foreign delivery wake uses the existing route; direct gate/drain and fallback paths remain: timed/stalled controlled receives (`recvTimeoutWithdrawable`/`recvStallWithdrawable`), awaited Join receives (`Conn.recv`/`PinnedConn.recv`), and direct-view connections keep the existing ticketed/general paths. Default no-controls `recvWithPinned`/`recvWith?` use `fastControlledRecv -> Io.recvWithdrawable`; `recvAsync` calls `Io.recvWithdrawable` directly with its own mutex/condvar arbiter and its underlying read can take the owner-read fast path (the `recv-with-fast` callgrind claim covers `recvWithPinned`, not `recvAsync`'s arbiter). A stop-only no-deadline controlled receive uses `generalControlledRecv`, whose `deadline = none` arm calls `Io.recvWithdrawable` and may still take the fast path. All fallback uses the same ticket and error voices.
+
+H1P path accounting: `PinnedConn.recvWithPinned -> fastControlledRecv -> Io.recvWithdrawable` gets the owner-read fast path; retained first-wins residuals are stop registration (`onStopItem`/`commitStopItemCore`, H1P 3.0/request), `Leaf.watchCancel`/context-cancel observer (H1P 8.0/request), and `Task.Cancel.new` (inline 1/request, mailbox 2/request). Pinned scheduling (`pinnedTaken` steady 2/request group, inline 6.1/request mailbox), `ProcessWaits.register` (4.07/request), mailbox basemutex 41.07/request and pthread 60.18/request, broadcasts 0 and `gettid` 1.19 are out of scope for this raw read/ticket fast path and routed to #298. H1P v0.29.1 counted `carrierLoopForCtx?` 1.0/request and `tryRegisterRawCtx` 2.0/request; both are removed on the admitted owner-read path in this change.
+
+Metered executor limit: `Sched.Executor.newMetered` adds its own per-fired-item `Executor.fireMetered` Lean basemutex counter lock; the receive callgrind fixture uses unmetered `Sched.Executor.new` to isolate the runtime receive path, so that metering lock is not attributed to the receive fast path. `recv-fallback` retains the metered `connectPinned` harness and its positive general-path raw registry increments.
+
+No lossless-cancelable receive promise: withdrawing the Lean registration clears the exact owner-read callback, and bytes from a delivery with no consumer remain in the shim buffer for the next read; an accepted native read cannot be recalled, and the original data-loss rules are preserved. There is no public API, signature or semantic change. Callgrind serializes execution and models no cache hierarchy; no threshold, ratio, wall-time speedup or cross-invocation guarantee is claimed. The single bounded exception is the `recv-fast` condvar setup-floor band `-1 <= increment <= 1` for `lean_io_condvar_wait`/`lean_io_condvar_notify_all` (observed `lean_io_condvar_wait` N=0=4, N=1000=3, delta=-1 on the committed-bytes rerun); `lean_io_condvar_new`, the Lean mutex family and every other forbidden symbol remain deterministic per-read zero.
+
+### P297.5 Decision
+
+**Decision:** keep the owner-lane eager pinned receive fast path on the deterministic callgrind/lock/registry evidence and OWN12 contracts; no public API/signature/semantic change is made, no wall time was measured, and no throughput claim is made.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method
