@@ -234,6 +234,7 @@ readonly -a merged_collector_paths=(
   tests/pinned-owner-lane/OWN5-base-probe.lean
   tests/pinned-owner-lane/OWN5-caller.lean
   tests/pinned-owner-lane/OWN5-measure.lean
+  tests/pinned-owner-lane/OWN13-caller.lean
   tests/pinned-private-lane.sh
   # W291 wake-handshake contract and formal-impact paths.
   bench/results/w291-formal-impact.md

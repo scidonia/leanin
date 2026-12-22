@@ -1868,6 +1868,160 @@ is used.
    `lean_io_condvar_new`, the Lean mutex family and every other forbidden symbol remain deterministic
    per-read exact zero; a per-read regression (+1000) is rejected.
 
+## OWN13 — owner-lane eager buffered receive zero pinned-lane take delta and fallback controls
+
+`PinnedConn.recvOnDeliverRoute`, `PinnedConn.recv?` and default no-controls `PinnedConn.recvWithPinned`
+settle already-buffered bytes or repeatable end of stream inline on the connection's owner lane without taking a
+pinned-lane item, while a parked receive, a ready caller-stop control, an explicit connection close and a
+foreign-lane call keep the existing typed controlled/fallback path and a positive pinned-lane take count. The
+same run records the behavior-only `recvWith?` and `recvAsync` outcomes through `PinnedConn.route.run`, exact
+loopback bytes/end of stream, owner-lane TIDs and the `Sched.Executor.snapshot`/`Snapshot.pinnedTaken` deltas.
+No existing public API, signature, awaitability row, typed-outcome shape, field or consumer semantic change is
+made; additive internal non-consumer plumbing (`OwnerBufferedRead`, `OwnerBufferedReadPlan`, `ownerBufferedRead`,
+`PinnedConnEagerAwaitPlan`, `awaitEagerRecvWith?`, `awaitEagerRecvAsync`) adds no awaitability row or effect
+verb and is excluded by the effect-naming EN1 rule.
+
+**Focused command.** After `nix develop -c lake build controls`, run
+`nix develop -c bash tests/pinned-owner-lane-contract.sh OWN13`. The scenario builds
+`tests/pinned-owner-lane/OWN13-caller.lean` and `tests/pinned-owner-lane/OWN1-peer.c` into `mktemp` scratch
+with the same `lake env lean --load-dynlib=... --stdin -c` and `lake env leanc` recipe as OWN1/OWN2/OWN5/OWN9/
+OWN10/OWN12, links the peer object and runs the caller under the watchdog
+(`LEANIN_PINNED_OWNER_LANE_WATCHDOG`, default 300; build watchdog
+`LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG`, default 1800). No tracked executable or Lake target is added.
+
+**Actor and boundary.** A downstream Lean server-engine consumer supplying a public
+`PinnedConn -> Pinned Unit` handler through `Runtime.serveGroupCarriers` on a fresh one-worker
+`Sched.Executor.newMetered LeanIn.Task.Item 256 1` per episode, plus a same-host raw loopback TCP peer from
+`OWN1-peer.c` and, for the foreign-refusal episode, a second one-worker executor with a `Runtime.Pinned.start`
+body. Public surfaces only: `Runtime.PinnedConn.recvOnDeliverRoute`, `Runtime.PinnedConn.recv?`,
+`Runtime.PinnedConn.recvWithPinned`, `Runtime.PinnedConn.recvWith?`, `Runtime.PinnedConn.recvAsync`,
+`Runtime.PinnedConn.close`, `Runtime.PinnedConn.liftIO`, `Runtime.PinnedConn.awaitLeaf`,
+`Runtime.PinnedConn.route`, `Runtime.Pinned.start`, `Runtime.PinnedEntry.await`,
+`Runtime.HarnessClock` (public `Clock`, never read or advanced for ordering), `Sched.Executor.snapshot`,
+`Sched.Executor.Snapshot.pinnedTaken`, `Sched.Executor.tryPushPinnedRaw`, `LeanIn.Task.Item.ofAction`,
+`Task.Join`/`Task.Task`/`Task.Cancel`, `Runtime.sharedPush`, and the peer's own observed bytes. No private field,
+queue, registry, flag, test hook or private source is read or called.
+
+**Mock/fake shape and no-clock/no-network.** One in-process loopback listener on `127.0.0.1` with an ephemeral
+port per episode; one `OWN1-peer.c` client slot per episode (returned index, not assumed 0); one-shot
+`Std.Mutex`/`Std.Condvar` fixture events, gates and owner-lane fences; `Runtime.HarnessClock` only as the public
+`Clock` where a receive takes one; no live clock, external network, model or filesystem outside mktemp scratch.
+The watchdog only bounds a hang as setup (exit 2), never as `Then`.
+
+**Deterministic buffered staging.** For an eager episode the peer connects, writes a fixed short payload string
+with one blocking peer write and shuts down its write side before the coordinator signals the handler gate. The
+handler waits the gate, then performs one unmeasured warm-up default receive of size 1 that arms the shim read
+(the first read is necessarily fallback because no read has been armed before it) and leaves the remainder
+buffered by the keep-armed read-ahead. The peer shutdown's EOF is observed by the native loop only on a later
+iteration, so the first EOF after draining the buffered bytes declines and takes the preserved typed fallback
+path; once that fallback observes EOF, the repeated EOF takes the eager buffered path. After the warm-up
+returns the handler records the owner TID and takes `Snapshot.pinnedTaken` immediately before and after each
+direct eager receive call. No live sleep or elapsed-time ordering is used.
+
+**Episodes (Given / When / Then).**
+
+1. **Eager `recvOnDeliverRoute`.** Peer payload `"ZOWN13-route"`, shutdown, gate; handler warm-up size 1, then
+   `recvOnDeliverRoute` size 4, size 64 and size 64. Then: `routeWarmClass = data`; all route TIDs present and
+   equal; exact = `data`/hex(`OWN1`)/len 4/size 4, short = `data`/hex(`3-route`)/len 7/size 64, eof = `eof`;
+   paired hex-length relations; eager data deltas `routeExactDelta` and `routeShortDelta` are `0`; the first
+   EOF `routeEofDelta` is `> 0` (preserved fallback until EOF is observed).
+2. **Eager `recv?`.** Peer payload `"QOWN13-recvq"`, shutdown, gate; handler warm-up size 1, then `recv?`
+   size 4, size 64 and size 64. Then: `recvQWarmClass = data`; all recvQ TIDs present and equal; data1 =
+   `data`/hex(`OWN1`)/len 4/size 4, data2 = `data`/hex(`3-recvq`)/len 7/size 64, eof = `eof`; paired hex-length
+   relations; eager data deltas `recvQData1Delta` and `recvQData2Delta` are `0`; the first EOF `recvQEofDelta`
+   is `> 0`.
+3. **Eager `recvWithPinned` default controls.** Peer payload `"POWN13-withp"`, shutdown, gate; handler warm-up
+   size 1, then default controls `{ size := 4, deadline := none, stop := none }`, size 64, size 64 and a
+   repeated size 64 EOF. Then: `withPWarmClass = data`; all withP TIDs present and equal; data1 =
+   `data`/hex(`OWN1`)/len 4/size 4, data2 = `data`/hex(`3-withp`)/len 7/size 64, `withPEofClass = eof`,
+   `withPEofAgainClass = eof`; paired hex-length relations; eager data deltas `withPData1Delta` and
+   `withPData2Delta` are `0`; the first EOF `withPEofDelta` is `> 0`; the repeated EOF `withPEofAgainDelta` is
+   `0` (eager repeated EOF after the EOF state is observed).
+4. **Behavior-only `recvWith?` through `PinnedConn.route.run`.** Peer payload `"withq"`, shutdown, gate;
+   handler awaits `recvWith?` size 4, size 64 and size 64 through `route.run`/`awaitEAsync`. Then: all withQ TIDs
+   present and equal; data1 = `data`/hex(`with`)/len 4/size 4, data2 = `data`/hex(`q`)/len 1/size 64,
+   `withQEofClass = eof`. No pinned-lane zero assertion is made for the `route.run` wrapper.
+5. **Behavior-only `recvAsync` through `PinnedConn.route.run`.** Peer payload `"async-ok"`, shutdown, gate;
+   handler awaits `recvAsync` size 4, size 64 and size 64 through `route.run`/`awaitEAsync`. Then: all async TIDs
+   present and equal; data1 = `data`/hex(`asyn`)/len 4/size 4, data2 = `data`/hex(`c-ok`)/len 4/size 64,
+   `asyncEofClass = eof`.
+6. **Parked no-bytes fallback control.** Peer connects without writing. Handler records `fallbackOwnerTid`,
+   signals `fbReady`, takes the before snapshot and calls default `recvWithPinned` size 64; coordinator waits
+   `fbReady`, pushes the public owner-lane fence
+   `Sched.Executor.tryPushPinnedRaw e 0 (LeanIn.Task.Item.ofAction ...)` (requiring `.accepted`), waits the
+   fence action, writes `"OWN13-fallback"` and shuts down; handler resumes with data and takes the after
+   snapshot. Then: `fallbackFence = 1`; data = `data`/hex(`OWN13-fallback`)/len 14/size 64; paired hex-length
+   relation; `fallbackDelta > 0` (same-run affirmative control that the snapshot detector observes the non-fast
+   fallback item path).
+7. **Ready caller-stop fallback with buffered remainder.** Peer payload `"COWN13-keep"`, shutdown, gate;
+   handler warm-up size 1 (leaving `"OWN13-keep"` buffered), creates and cancels a public caller-owned stop task,
+   calls `recvWithPinned` with `{ size := 64, deadline := none, stop := some stop }`, then calls default
+   `recvWithPinned` size 64. Then: controls = `error`/`cancelled`/detailLen 0, `controlsDelta > 0`; retained =
+   `data`/hex(`OWN13-keep`)/len 10/size 64, `controlsRetainTid = controlsOwnerTid`, `controlsRetainDelta = 0`
+   (no loss and controls-before-eager preservation).
+8. **Explicit-close fallback.** Handler takes the before snapshot, calls public `PinnedConn.close pc`, then
+   default `recvWithPinned` size 64, and records through public `PinnedConn.awaitLeaf` the after snapshot and
+   outcome. Then: `closedClass = error`, `closedErrKind = io`, `closedDetailLen > 0`, `closedDelta > 0`.
+9. **Foreign-lane refusal control.** Handler on `e1` records `foreignOwnerTid`, publishes its `PinnedConn`,
+   signals `pcReady`, waits `foreignDone`; main runs `Runtime.runFresh e2` recording `foreignCallerTid` and a
+   `Runtime.Pinned.start e2` body recording `foreignBodyTid` and calling default `recvWithPinned` on the captured
+   connection with `e2`'s clock. Then: all three TIDs present, `foreignBodyTid = foreignCallerTid`,
+   `foreignOwnerTid != foreignBodyTid`, `foreignSettlement = completed`, `foreignClass = error`,
+   `foreignErrKind = io`, `foreignDetailLen > 0`. No positive-delta requirement is made for the refusal.
+
+**Record line (exact key order).**
+```
+record:pinnedOwnerLane|case=OWN13|routeOwnerTid=<n|none>|routeWarmClass=<data|eof|none|error>|routeExactTid=<n|none>|routeExactClass=<data|eof|none|error>|routeExactHex=<hex>|routeExactLen=<n>|routeExactSize=<n>|routeExactDelta=<n>|routeShortTid=<n|none>|routeShortClass=<data|eof|none|error>|routeShortHex=<hex>|routeShortLen=<n>|routeShortSize=<n>|routeShortDelta=<n>|routeEofTid=<n|none>|routeEofClass=<data|eof|none|error>|routeEofDelta=<n>|recvQOwnerTid=<n|none>|recvQWarmClass=<data|eof|none|error>|recvQData1Tid=<n|none>|recvQData1Class=<data|eof|none|error>|recvQData1Hex=<hex>|recvQData1Len=<n>|recvQData1Size=<n>|recvQData1Delta=<n>|recvQData2Tid=<n|none>|recvQData2Class=<data|eof|none|error>|recvQData2Hex=<hex>|recvQData2Len=<n>|recvQData2Size=<n>|recvQData2Delta=<n>|recvQEofTid=<n|none>|recvQEofClass=<data|eof|none|error>|recvQEofDelta=<n>|withPOwnerTid=<n|none>|withPWarmClass=<data|eof|none|error>|withPData1Tid=<n|none>|withPData1Class=<data|eof|none|error>|withPData1Hex=<hex>|withPData1Len=<n>|withPData1Size=<n>|withPData1Delta=<n>|withPData2Tid=<n|none>|withPData2Class=<data|eof|none|error>|withPData2Hex=<hex>|withPData2Len=<n>|withPData2Size=<n>|withPData2Delta=<n>|withPEofTid=<n|none>|withPEofClass=<data|eof|none|error>|withPEofDelta=<n>|withPEofAgainClass=<data|eof|none|error>|withPEofAgainDelta=<n>|withQOwnerTid=<n|none>|withQData1Tid=<n|none>|withQData1Class=<data|eof|none|error>|withQData1Hex=<hex>|withQData1Len=<n>|withQData1Size=<n>|withQData2Tid=<n|none>|withQData2Class=<data|eof|none|error>|withQData2Hex=<hex>|withQData2Len=<n>|withQData2Size=<n>|withQEofTid=<n|none>|withQEofClass=<data|eof|none|error>|asyncOwnerTid=<n|none>|asyncData1Tid=<n|none>|asyncData1Class=<data|eof|none|error>|asyncData1Hex=<hex>|asyncData1Len=<n>|asyncData1Size=<n>|asyncData2Tid=<n|none>|asyncData2Class=<data|eof|none|error>|asyncData2Hex=<hex>|asyncData2Len=<n>|asyncData2Size=<n>|asyncEofTid=<n|none>|asyncEofClass=<data|eof|none|error>|fallbackOwnerTid=<n|none>|fallbackClass=<data|eof|none|error>|fallbackHex=<hex>|fallbackLen=<n>|fallbackSize=<n>|fallbackDelta=<n>|fallbackFence=<0|1>|controlsOwnerTid=<n|none>|controlsClass=<data|eof|none|error>|controlsErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|controlsDetailLen=<n>|controlsDelta=<n>|controlsRetainTid=<n|none>|controlsRetainClass=<data|eof|none|error>|controlsRetainHex=<hex>|controlsRetainLen=<n>|controlsRetainSize=<n>|controlsRetainDelta=<n>|closedOwnerTid=<n|none>|closedClass=<data|eof|none|error>|closedErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|closedDetailLen=<n>|closedDelta=<n>|foreignOwnerTid=<n|none>|foreignCallerTid=<n|none>|foreignBodyTid=<n|none>|foreignSettlement=<none|refused|completed|failed|cancelled|laneStopped>|foreignClass=<data|eof|none|error>|foreignErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|foreignDetailLen=<n>|done=1
+```
+
+**Reachability / Base observation.** `red` at the nominated pre-fix base
+`f9f2456d9c563628c08cf2b2bd275c703e232d55`. All five public receive APIs, `Sched.Executor.snapshot`,
+`Snapshot.pinnedTaken` and the peer/clock/gate fixtures exist at that base, so the boundary is reached and the
+record parses strictly. In an isolated throwaway archive outside the repository
+(`git archive f9f2456d9c563628c08cf2b2bd275c703e232d55 | tar -x -C <mktemp dir>`), with the contracted test paths
+copied byte-identically (`tests/pinned-owner-lane/OWN13-caller.lean`, `tests/pinned-owner-lane-contract.{md,sh}`,
+`tests/lock-executor-hotpath-contract.{md,sh}`, `tests/event-loop-seam-contract.sh`), `.lake/packages` created and
+`lake build controls` completed (`163` jobs, exit 0), the command
+`bash tests/pinned-owner-lane-contract.sh OWN13` exited `1` with the scenario's own assertion:
+
+```text
+pinned-owner-lane-contract: OWN13 assertion failed: OWN13 routeExact pinnedTaken delta is not zero (field routeExactDelta=1, want 0)
+```
+
+The behavior, owner-TID and typed-outcome relations held on the base; the base direct path takes pinned-lane
+item(s) on each buffered direct receive, so the recorded zero-delta assertions fail at their own fields (for
+example `routeExactDelta = 1`, `routeShortDelta = 1`, `routeEofDelta = 1`, `recvQData1Delta = 2`,
+`recvQData2Delta = 2`, `recvQEofDelta = 2`). No staged cut is used. On the implemented tree the same command
+exits `0` with the one validated `OWN13` record line: buffered data eager deltas and the repeated
+`withPEofAgainDelta` are `0`, the first-EOF fallbacks `routeEofDelta`, `recvQEofDelta` and `withPEofDelta`
+are positive, and the fallback controls remain positive. A setup failure, timeout, missing build, malformed
+record or a pass on the base is not valid base evidence.
+
+**Scenario limits.**
+1. **Public-API-only behavioral detector.** The scenario uses only public runtime APIs, the loopback peer and
+   deterministic `Runtime.HarnessClock` (never read or advanced for ordering); it reads no private field, queue,
+   flag or registry and reaches no live clock, external network or model.
+2. **Narrow `pinnedTaken` scope.** The `Snapshot.pinnedTaken` zero-delta assertion covers the direct pinned
+   eager buffered data calls (`recvOnDeliverRoute`, `recv?`, default no-controls `recvWithPinned`) after the
+   unmeasured warm-up and the repeated EOF (`withPEofAgainDelta = 0`); the first EOF after draining buffered
+   bytes declines because EOF is not yet observed and takes the preserved typed fallback (`routeEofDelta`,
+   `recvQEofDelta`, `withPEofDelta > 0`). It makes no zero assertion for the `route.run`/`placeOn` wrapper
+   floors of `recvWith?`/`recvAsync`, and no positive-delta requirement for the foreign-lane refusal, which
+   reports before submission.
+3. **Fallback delta is a detector control, not a performance number.** The positive `fallbackDelta`,
+   `controlsDelta` and `closedDelta` are same-run affirmative controls that the snapshot detector observes the
+   non-fast fallback item path; they are not performance or timing claims.
+4. **Existing scenarios own the other controls.** OWN12 E1/E2/E3, OWN4a, OWN6/OWN7 and PR-b–PR-f remain the
+   pinned scenarios for owner-stop `.closed`, context-cancel first-wins, deadline/stall, no-loss and
+   late-completion inertness; OWN13 covers the eager zero-delta path and the parked, ready-stop, closed and
+   foreign-lane controls listed above.
+5. **No timing or API claim.** No elapsed time, throughput, ratio or wall-time observation is asserted; no
+   existing public API, signature, awaitability row, field or typed-outcome shape is added or changed, and no
+   consumer semantic change is made. The additive internal non-consumer plumbing declarations
+   (`OwnerBufferedRead`, `OwnerBufferedReadPlan`, `ownerBufferedRead`, `PinnedConnEagerAwaitPlan`,
+   `awaitEagerRecvWith?`, `awaitEagerRecvAsync`) carry no awaitability row or effect verb and are excluded by
+   the effect-naming EN1 rule. Compiled pinned-body awaited receive episodes are specified separately.
+
 ## OWN8 — reader-facing documentation detector
 
 **Scope and command.** The separate read-only documentation selector reads `docs/interface.md`,
@@ -1984,7 +2138,7 @@ the README group asserts the command range/index row with `OWN8`/`OWN9`/`OWN10`/
 single/vector fast-path summary; the Net.lean group asserts both borrowed `uv_try_write`/`uv_try_writev`
 no-copy limits, `no per-send stop registration/mutex/wake`, the `(WH7 unchanged)` fallback, `no general
 zero-copy or async-borrow promise`, the old stale phrase absent with a `def sendOnDeliverRoute` affirmative
-control and line count `8510`; and the P295/P297 group asserts the exact P295 and P297 headings once each, the top-level order `## P280:` < `## P292:` < `## O290:` < `## P295:` < `## P297:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last top-level heading, numbered headings `## 1.`..`## 22.` in order, the measured commits `2ecbab4af5491b26519e597522b139350da65455` and `1141cf43eb44188f6f35176e4cd71dced090b129`, P297 provenance/date/host/load/commands/scratch, the P297 callgrind Ir table including `| recv-fast | 0/1000 | head `2ecbab4` | 171,331,824 | 195,707,581 | 24,375.757 |`, the P297 symbol increments and probe records, the base red observation `pinned-owner-lane-contract: OWN12 assertion failed: OWN12 eager probe recv-fast ownerReadCalls (value 0, want 1)`, the remaining locks/registry/H1P/#298/metered-executor/no-lossless-cancelable-receive/no-threshold limits, and `**Decision:** keep the owner-lane eager pinned receive fast path on the deterministic callgrind/lock/registry evidence and OWN12 contracts; no public API/signature/semantic change is made, no wall time was measured, and no throughput claim is made.`, plus the pinned `docs/pinned-conn.md` owner-lane direct raw receive fast-path subsection literals (`## The owner-lane direct raw receive fast path`, the `Io.recvRaw`/`fastControlledRecv -> Io.recvWithdrawable` path, fallback/ticket voices, remaining locks/direct-gate/drain, H1P stop/Leaf.watchCancel/Task.Cancel.new residuals and #298 routing, no-lossless/no-recall/original-data-loss limit and no-public-API/no-threshold/no-speedup statement). It also asserts the updated AGENTS range `OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12`, the receive-fast-path summary and the `OWN12` pin, and the updated README command/table ranges and receive-fast-path summaries, while all existing P295/P292/Net/AGENTS/README anchors and the `OWN8` range/controls remain intact. A missing required file, malformed record or failed self-control is a setup error
+control and line count `8678`; and the P295/P297 group asserts the exact P295 and P297 headings once each, the top-level order `## P280:` < `## P292:` < `## O290:` < `## P295:` < `## P297:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last top-level heading, numbered headings `## 1.`..`## 22.` in order, the measured commits `2ecbab4af5491b26519e597522b139350da65455` and `1141cf43eb44188f6f35176e4cd71dced090b129`, P297 provenance/date/host/load/commands/scratch, the P297 callgrind Ir table including `| recv-fast | 0/1000 | head `2ecbab4` | 171,331,824 | 195,707,581 | 24,375.757 |`, the P297 symbol increments and probe records, the base red observation `pinned-owner-lane-contract: OWN12 assertion failed: OWN12 eager probe recv-fast ownerReadCalls (value 0, want 1)`, the remaining locks/registry/H1P/#298/metered-executor/no-lossless-cancelable-receive/no-threshold limits, and `**Decision:** keep the owner-lane eager pinned receive fast path on the deterministic callgrind/lock/registry evidence and OWN12 contracts; no public API/signature/semantic change is made, no wall time was measured, and no throughput claim is made.`, plus the pinned `docs/pinned-conn.md` owner-lane direct raw receive fast-path subsection literals (`## The owner-lane direct raw receive fast path`, the `Io.recvRaw`/`fastControlledRecv -> Io.recvWithdrawable` path, fallback/ticket voices, remaining locks/direct-gate/drain, H1P stop/Leaf.watchCancel/Task.Cancel.new residuals and #298 routing, no-lossless/no-recall/original-data-loss limit and no-public-API/no-threshold/no-speedup statement). It also asserts the updated AGENTS range `OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12`, the receive-fast-path summary and the `OWN12` pin, and the updated README command/table ranges and receive-fast-path summaries, while all existing P295/P292/Net/AGENTS/README anchors and the `OWN8` range/controls remain intact. A missing required file, malformed record or failed self-control is a setup error
 (exit 2); any claim/order/absence mismatch is the scenario's own assertion failure (exit 1) naming the key and
 literal. The selector prints one `record:pinnedOwnerLane|case=OWN11|...|done=1` line on success.
 
@@ -2006,7 +2160,7 @@ scratch:
 - the literal checker: two required phrases are accepted and a removed phrase is rejected with exit 1;
 - the stale-absence control: the old phrase absent with its affirmative control present is accepted and the
   injected old phrase is rejected with exit 1;
-- the line-count control: 8510 lines are accepted and 8509 lines are rejected with exit 1;
+- the line-count control: 8678 lines are accepted and 8677 lines are rejected with exit 1;
 - the Net.lean stale-absence control: a file with only `def sendOnDeliverRoute` is accepted and injecting the
   old phrase is rejected with exit 1.
 

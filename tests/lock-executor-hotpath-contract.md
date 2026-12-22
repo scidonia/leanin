@@ -811,15 +811,18 @@ working tree/index and untracked nonignored files.
 * **Token line-set invariants.** Sorted (`LC_ALL=C sort`) matching-line SHA-256 and exact line counts:
   - `c/netuv.c` `uv_async_send`: 3 lines, `f8087620f352933ba7e62cd343418b15e3e4e4a56212bd6d7e6d12cfa662b748`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
-  - `c/netuv.c` `direct`: 311 lines, `12c0fc531003c53451800aaf43bc009ee20d3c8e802de7324cc9d4cd1d993fd5`;
-    `LeanIn/Runtime/Io.lean` `direct`: 225 lines, `2c277fa1fe46aeb8a011220d97bd94b7607cff907be0b71aabc14714b04d08ee`
+  - `c/netuv.c` `direct`: 313 lines, `0bfb0fa802f684246a6880572826ecea644bbd96cd83c284411684992b0aac14`;
+    `LeanIn/Runtime/Io.lean` `direct`: 230 lines, `afeb29bb7059423b31095d3ca01a07b1be597387468477d3f74a7068aa012a20`
     (includes the merged D254 doc-comment lines plus the #287 direct teardown-gate comments and helpers,
     including the direct drain-done publication in `c/netuv.c`, the #286 teardown-aggregation lines in
     `LeanIn/Runtime/Io.lean`, the A294 loop-decision `DirectDue`/`NextDue` lines and updated
     `CarrierLoop.driveOnce` combined-poll call, the P295 owner-lane eager-write admission comments and
-    helpers referencing `direct_admit_ctx`/`direct_admit_release` in `c/netuv.c`, and the P297 owner-lane
+    helpers referencing `direct_admit_ctx`/`direct_admit_release` in `c/netuv.c`, the P297 owner-lane
     eager-read comments, helpers, the `np_ctx_owner_read`/`np_ctx_owner_read_take` exports and the
-    owner-read slot references in both files; the #287 gate edits, #286 `drainDirectOn` edit, P295
+    owner-read slot references in both files, and the P300 owner-lane buffered-receive additions: the
+    `np_ctx_owner_read_buffered` export calling `direct_admit_ctx`/`direct_admit_release` in `c/netuv.c`
+    and the `OwnerBufferedRead`/`OwnerBufferedReadPlan`/`ownerBufferedRead` comments and plan bridge in
+    `LeanIn/Runtime/Io.lean`; the #287 gate edits, #286 `drainDirectOn` edit, P295
     `write_guard` edits and P297 owner-read drain edits (including the guarded `owner_read_live_dec`
     helper and the retained owner-read array) changed those direct-route bodies, and their final
     bytes are pinned below while the untouched bodies stay byte-identical).
@@ -938,7 +941,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 300-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the 32 A294 async/executor-primitives paths, the `raw-vm-multi-carrier` release paths, the 8 L293 chosen-worker placement, rehomed-serve and placement-measurement paths, the owner-origin commit, targeted-wake and paired evidence paths, the 11 wake-handshake contract and formal-impact paths, the 4 wake-handshake benchmark, harness and campaign-record paths, the `leanin-core`/`sync_core` migration paths, the 25 P292 pinned owner-lane/owner-cell contract and measurement paths, the 8 v0.29.0 base-diff paths already changed between SCOPE's `c4373a6` base and the item base `494592a` (`docs/releases/0.29.0.md`, `examples/handler-package/lake-manifest.json`, `examples/handler-package/lakefile.lean`, `tests/async-diagnostics.sh`, `tests/handler-package.sh`, `tests/native-abort-contract.sh`, `tests/pinned-api-contract.sh`, `tests/visibility-modifier-contract.sh`; unrelated to P295), the 3 P295 owner-lane eager-send caller and measurement fixture paths `tests/pinned-owner-lane/OWN9-caller.lean`, `tests/pinned-owner-lane/OWN9-measure.lean` and `tests/pinned-owner-lane/OWN10-caller.lean`, the v0.29.1 release note `docs/releases/0.29.1.md`, and the P297 owner-lane eager-read caller path `tests/pinned-owner-lane/OWN12-caller.lean`). Any path outside it fails the Then (`exit 1`).
+  the script's exact 303-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the 32 A294 async/executor-primitives paths, the `raw-vm-multi-carrier` release paths, the 8 L293 chosen-worker placement, rehomed-serve and placement-measurement paths, the owner-origin commit, targeted-wake and paired evidence paths, the 11 wake-handshake contract and formal-impact paths, the 4 wake-handshake benchmark, harness and campaign-record paths, the `leanin-core`/`sync_core` migration paths, the 25 P292 pinned owner-lane/owner-cell contract and measurement paths, the 8 v0.29.0 base-diff paths already changed between SCOPE's `c4373a6` base and the item base `494592a` (`docs/releases/0.29.0.md`, `examples/handler-package/lake-manifest.json`, `examples/handler-package/lakefile.lean`, `tests/async-diagnostics.sh`, `tests/handler-package.sh`, `tests/native-abort-contract.sh`, `tests/pinned-api-contract.sh`, `tests/visibility-modifier-contract.sh`; unrelated to P295), the 3 P295 owner-lane eager-send caller and measurement fixture paths `tests/pinned-owner-lane/OWN9-caller.lean`, `tests/pinned-owner-lane/OWN9-measure.lean` and `tests/pinned-owner-lane/OWN10-caller.lean`, the v0.29.1 release note `docs/releases/0.29.1.md`, the P297 owner-lane eager-read caller path `tests/pinned-owner-lane/OWN12-caller.lean`, the v0.29.2 release-note path `docs/releases/0.29.2.md` already changed at the item base `f9f2456`, and the P300 owner-lane eager-receive contract caller path `tests/pinned-owner-lane/OWN13-caller.lean`). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-3 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git
