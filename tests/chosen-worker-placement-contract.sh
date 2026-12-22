@@ -245,12 +245,12 @@ run_cw7() {
       if (name ~ /^LeanIn\./) print name "\t" cls
     }' "$tmp/iface.table" >"$tmp/iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/iface.rows.tsv" | tr -d ' ')"
-  [ "$region_rows" -eq 631 ] ||
-    cw7_append "awaitability table region row count is $region_rows, expected 631 (sha256=$region_sha)"
+  [ "$region_rows" -eq 633 ] ||
+    cw7_append "awaitability table region row count is $region_rows, expected 633 (sha256=$region_sha)"
   [ "$headings" -eq 10 ] ||
     cw7_append "awaitability table class heading count is $headings, expected 10"
-  [ "$leanin_rows" -eq 611 ] ||
-    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 611"
+  [ "$leanin_rows" -eq 613 ] ||
+    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 613"
 
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -344,12 +344,23 @@ run_cw7() {
   fi
 
   # README.md carries no new headline ratio or route-name headline. Same-run affirmative control:
-  # the same regex must match a fixture-owned line carrying one of the forbidden tokens.
+  # the same regex must match a fixture-owned line carrying one of the forbidden tokens. The exact
+  # base 0.29.0 release-note line is excluded before the regex runs; history-only passes and
+  # history plus a new forbidden line still fails.
   local readme_forbidden='L293|Spawn\.spawnOn|serveRehomed|chosen-worker'
+  local readme_historical='- **0.29.0** — downstream performance follow-ups: netuv event-ready/parked wake handshake (#291), owner-origin commit/TLS lane/targeted wake (#290), pinned owner-lane primitives (#292), chosen-worker placement/rehome/direct-slot lanes (#293), async/executor primitives (#294), plus the `leanin-core`/`leanin-core-proofs` package split (#285) and carried 0.28.1 patch; #278 formalization deferred. Released as `v0.29.0` ([`docs/releases/0.29.0.md`](docs/releases/0.29.0.md)).'
   printf '%s\n' 'chosen-worker' >"$tmp/cw7.readme.probe"
   grep -Eq -- "$readme_forbidden" "$tmp/cw7.readme.probe" ||
     setup_error "CW7 detector self-control: README forbidden-token regex did not match a fixture-owned token line"
-  if grep -Eq -- "$readme_forbidden" README.md; then
+  printf '%s\n' "$readme_historical" >"$tmp/cw7.readme.history"
+  if grep -Fvx -- "$readme_historical" "$tmp/cw7.readme.history" | grep -Eq -- "$readme_forbidden"; then
+    setup_error "CW7 detector self-control: historical-only README control did not pass"
+  fi
+  { printf '%s\n' "$readme_historical"; printf '%s\n' 'chosen-worker headline'; } >"$tmp/cw7.readme.history.plus"
+  if ! grep -Fvx -- "$readme_historical" "$tmp/cw7.readme.history.plus" | grep -Eq -- "$readme_forbidden"; then
+    setup_error "CW7 detector self-control: history-plus-new-forbidden README control did not fail"
+  fi
+  if grep -Fvx -- "$readme_historical" README.md | grep -Eq -- "$readme_forbidden"; then
     cw7_append "README.md carries a new chosen-worker headline or ratio"
   fi
 

@@ -562,8 +562,8 @@ documents, and runs same-run controls on temporary copies.
   interchangeable backing/object-lifetime join and legal teardown replay premise, the explicit
   specificity/H9b/common-cancellation residuals, issue #241, and the undischarged native
   refinement/ABI/compiler/weak-memory limits.
-- `docs/decisions.md` has headings D0–D40 present once each in order with D38 after D37 and D39 after
-  D38 and D40 after D39 (D37 and D38 remain historical entries); D38 links the contract
+- `docs/decisions.md` has headings D0–D41 present once each in order with D38 after D37, D39 after
+  D38, D40 after D39 and D41 after D40 (D37 and D38 remain historical entries); D38 links the contract
   and model paths, records the categorized 12 assumptions/8 obligation ids/specifications and trace
   criterion, non-goals (no Sealean/zigolean, no scheduler/cancellation policy moved out of Lean,
   no libuv replacement, libuv one adapter, no libuv types in the seam), missing dependencies,
@@ -571,8 +571,8 @@ documents, and runs same-run controls on temporary copies.
   `#188`, `#214`, `#215`, `#216` and `#241`, contains the corrected per-route/strict-owner fallback
   wording and preserves the historical #235/#236 paragraphs while adding the issue #241 post-review
   paragraph (with the channel, capability, ordered-read-replay, common-history H9a/H9b, ownership
-  and residual scope); D40 is the last `Dxx` heading before `## Open`, and the `## Open` note names
-  D40 as the register's last entry. The fallback-phrase helper requires
+  and residual scope); D41 is the last `Dxx` heading before `## Open`, and the `## Open` note names
+  D41 as the register's last entry. The fallback-phrase helper requires
   the corrected phrase `targeted wake with per-route fallback/refusal (strict owner routes never
   shared fallback)` and rejects the retired phrase `targeted wake with shared fallback/refusal`.
 - The glossary table rows `Lower-layer runtime contract`, `Capability seam` and `History relation`
@@ -594,10 +594,10 @@ documents, and runs same-run controls on temporary copies.
   rejected; a copy of a glossary row removing an issue #241 required term is rejected by the same
   row matcher while the real rows are accepted. A categorized-register control accepts the real decisions copy through the fixed-term
   checker and rejects a copy with the `platformGuarantee` class term removed. A decisions copy with
-  the D38 heading removed is rejected by the heading-order helper, a copy with the D40 heading
+  the D38 heading removed is rejected by the heading-order helper, a copy with the D41 heading
   removed is rejected by the heading-order and last-entry helpers, a copy with a later `Dxx` heading
   before `## Open` is rejected by the heading-order and last-entry helpers, and a copy whose
-  `## Open` last-entry literal names D39 instead of D40 is rejected by the last-entry helper,
+  `## Open` last-entry literal names D40 instead of D41 is rejected by the last-entry helper,
   while a valid decisions copy is accepted by both helpers. The real `docs/interface.md` paragraph
   and `docs/decisions.md` are run through the helpers for the positive-control check, and each
   control record is printed only after its helper result is observed.
@@ -605,7 +605,7 @@ documents, and runs same-run controls on temporary copies.
 The issue #250 repair updates the linked owned pages' lower-layer/D38 text for the resolved model repairs (same-gen
 cancellation/repark disposition and closing drain, read coverage/refusal/endpoint/order, completion
 replay/commit cutoff/closed-take/profile restriction, capability child claims and the residual-credit
-root guard) while the fixed terms, anchors, D0–D40 order, fallback wording and same-run controls stay
+root guard) while the fixed terms, anchors, D0–D41 order, fallback wording and same-run controls stay
 as stated above.
 
 The issue #253 repair extends the deterministic fixed-term checks on `docs/primitive-theory.md`,
@@ -632,7 +632,7 @@ read-profile visibility and raw-terminal choices (`readCallCreditOK`,
 (`history_credit_binding_invariant`, `history_completion_fixture_prefix_states`,
 `history_accepted_transfer_folds_match_replay`), the shared-observation gate
 (`SharedObservation`, `SharedIdentityMatches`, `implementation_refines_applicable_domains`) and
-`issue #253`, while keeping D0–D40 order, historical D38 paragraphs, fallback wording, anchors,
+`issue #253`, while keeping D0–D41 order, historical D38 paragraphs, fallback wording, anchors,
 issue links including `#253` and all existing same-run controls. A same-run control removes a new
 required term from a temporary glossary row and D38 copy and shows the same matcher rejects both
 while accepting the real files.
@@ -661,7 +661,7 @@ exact ordered occurrence sequence, settled twin, completion settlement identity,
 non-closed guard, mismatched completion-event call ID, reversed tie, the settled-twin/pre-send/
 read-coverage fixture and theorem names, `CompletionSettlementKey`, `read_common_coverage_exact_once`,
 `common_completion_paired_one_settlement`, and `read_joined_uncredited_call_agreement_false`.
-D0–D40 order, historical D38 paragraphs, fallback
+D0–D41 order, historical D38 paragraphs, fallback
 wording, anchors, issue links including `#258`/`#260` and all existing same-run controls remain;
 new same-run controls remove `historyRepeatedPayloadAfterDrain` or `channelCut` from temporary
 decisions copies and `credited visible submits` from a temporary glossary copy, confirm the same
@@ -672,7 +672,7 @@ zero-target collision control, explicit-presence encoding, and the close-only re
 control rejecting a close-only common history with no channel view through
 `channel_close_capture_requires_channel` and `channel_close_only_missing_channel_not_refines`)
 remain within the shared-history settlement scope of the owned pages; they add no new public API or
-replacement claim and leave the existing link, anchor, D0-D40, fallback-phrase and same-run
+replacement claim and leave the existing link, anchor, D0-D41, fallback-phrase and same-run
 controls unchanged. The owned-page issue #258 wording is read with the corrected consumer
 attribution: projected sends encode producer, notice and target identity with receiver `none` and
 no fresh-registration consumer, takes match the consumer owner route and waiter/generation, and
@@ -681,7 +681,7 @@ on call ID, `RequestId`, credit, holder, actor and visible/commit/return times w
 `RequestKey` event binding remains the separate read-side `readFullKeyBindingOK` check.
 
 **Why.** The owned docs must agree with the contract and model without weakening existing public
-promises, axioms, TCB rows, the D0–D40 heading order or the D37/D38 historical checks; link-target
+promises, axioms, TCB rows, the D0–D41 heading order or the D37/D38 historical checks; link-target
 resolution and heading/register bindings establish agreement rather than token presence.
 
 ## LL4 — Model build, required declarations/behavior and built-in-only axiom audit
@@ -1653,7 +1653,7 @@ profile and full common-history keyed cancellation open; H9b full ordered `Domai
 minimal projection strengthening only); no native refinement, Lean/native ABI mapping, compiler/FFI
 correspondence, weak-memory proof, linearizability proof or progress/fairness bound; all eight
 obligations remain undischarged. §9 references issue #241 alongside `#125`, `#188`, `#214`, `#215`
-and `#216`, keeps the missing-dependency/liveness-only/never-safety/A1–A7/D40-last wording, and the
+and `#216`, keeps the missing-dependency/liveness-only/never-safety/A1–A7/D41-last wording, and the
 existing removed-row, class-mismatch, model-class-mismatch and discharged-marker controls remain.
 
 The issue #250 repair keeps the register sizes, classes, ids and undischarged facts unchanged and extends the

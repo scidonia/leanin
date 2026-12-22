@@ -309,7 +309,7 @@ ma17_value() {
     ctlDesign04StreamNote) ma17_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' ;;
     ctlDesign06ControlledReceive) ma17_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' ;;
     ctlDecisionsD39) ma17_bit "$decisions" '### D39 —' ;;
-    ctlDecisionsLastEntry) ma17_bit "$decisions" "and D40 is this register's last entry" ;;
+    ctlDecisionsLastEntry) ma17_bit "$decisions" "and D41 is this register's last entry" ;;
     ctlOwnerCommitSample) ma17_text_bit "sample implemented wording: $ownerCommitState" "$ownerCommitState" ;;
     ctlRetainedRegistrationSample) ma17_text_bit "sample retained registration: $retainedRegistration" "$retainedRegistration" ;;
     ctlPostR228Sample) ma17_text_bit "sample post-R228 limits: $postR228Conditions" "$postR228Conditions" ;;
@@ -466,7 +466,7 @@ ma17_value() {
     retainedConnPlainSection) ma17_bit "$conn" '## The plain, machine-awaitable receive (PinnedConn.recvAsync)' ;;
     retainedDesign04StreamNote) ma17_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' ;;
     retainedDesign06Controlled) ma17_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' ;;
-    retainedDecisionsLastEntry) ma17_bit "$decisions" "and D40 is this register's last entry" ;;
+    retainedDecisionsLastEntry) ma17_bit "$decisions" "and D41 is this register's last entry" ;;
     done) printf 1 ;;
     *) printf 0 ;;
   esac
@@ -530,7 +530,7 @@ run_ma17() {
   ma17_assert ctlDesign04StreamNote 1 "docs/design/04-pinning.md does not contain the existing pinned stream record note"
   ma17_assert ctlDesign06ControlledReceive 1 "docs/design/06-io-and-timers.md does not contain the existing controlled pinned receive note"
   ma17_assert ctlDecisionsD39 1 "docs/decisions.md does not contain the retained D39 heading"
-  ma17_assert ctlDecisionsLastEntry 1 "docs/decisions.md does not retain the D40 last-entry sentence"
+  ma17_assert ctlDecisionsLastEntry 1 "docs/decisions.md does not retain the D41 last-entry sentence"
   ma17_assert ctlOwnerCommitSample 1 "the owner-origin commit literal detector did not find its present sample"
   ma17_assert ctlRetainedRegistrationSample 1 "the retained-registration literal detector did not find its present sample"
   ma17_assert ctlPostR228Sample 1 "the post-R228 literal detector did not find its present sample"
@@ -691,7 +691,7 @@ run_ma17() {
   ma17_assert retainedConnPlainSection 1 "docs/pinned-conn.md lost the retained plain pinned receive section"
   ma17_assert retainedDesign04StreamNote 1 "docs/design/04-pinning.md lost the retained pinned stream record note"
   ma17_assert retainedDesign06Controlled 1 "docs/design/06-io-and-timers.md lost the retained controlled pinned receive note"
-  ma17_assert retainedDecisionsLastEntry 1 "docs/decisions.md lost the retained D40 last-entry sentence"
+  ma17_assert retainedDecisionsLastEntry 1 "docs/decisions.md lost the retained D41 last-entry sentence"
   ma17_assert done 1 "the MA17 detector record did not complete"
   printf 'machine-await-contract|MA17|ok=1\n'
 }

@@ -6254,13 +6254,13 @@ EOF
   if_sha="$(sha256sum "$d6/interface.table" | awk '{print $1}')"
   if_headings="$(grep -c '^#### ' "$d6/interface.table" || true)"
   if_rows="$(grep -c '^| ' "$d6/interface.table" || true)"
-  [ "$if_sha" = 'eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2' ] ||
+  [ "$if_sha" = '09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a' ] ||
     then_failed "DM6 interface awaitability table Then: class/row region changed" \
-      "sha256=$if_sha" "expected_sha256=eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2"
+      "sha256=$if_sha" "expected_sha256=09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a"
   [ "$if_headings" -eq 10 ] ||
     then_failed "DM6 interface awaitability table Then: expected 10 class headings, got $if_headings"
-  [ "$if_rows" -eq 631 ] ||
-    then_failed "DM6 interface awaitability table Then: expected 631 table lines, got $if_rows"
+  [ "$if_rows" -eq 633 ] ||
+    then_failed "DM6 interface awaitability table Then: expected 633 table lines, got $if_rows"
   for needle in '#### machine-op' '#### machine-direct' '#### cps-only' '#### io'; do
     grep -Fxq -- "$needle" "$d6/interface.table" ||
       then_failed "DM6 interface awaitability table Then: required class heading is absent" "heading=[$needle]"
@@ -6852,30 +6852,34 @@ EOF
       then_failed "DM6 decisions historical preservation Then: historical heading is missing or changed" \
         "heading=[$needle]"
   done
-  grep -Fq "and D40 is this register's last entry" "$decisions" ||
-    then_failed "DM6 decisions register Then: the last-entry sentence does not name D40"
-  printf 'dm6|decisions|d39=present|d33-d36-d38=preserved|last-entry=D40|status=ok\n'
+  grep -Fq "and D41 is this register's last entry" "$decisions" ||
+    then_failed "DM6 decisions register Then: the last-entry sentence does not name D41"
+  printf 'dm6|decisions|d39=present|d33-d36-d38=preserved|last-entry=D41|status=ok\n'
 
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"
   dm6_require_file "DM6 census page" "$census_md"
-  grep -Fxq 'check_equal "total M1" "$total_m1" 246' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M1=246"
-  grep -Fxq 'check_equal "total M2" "$total_m2" 242' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M2=242"
-  grep -Fxq 'check_equal "total M3a" "$total_m3a" 771' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3a=771"
-  grep -Fxq 'check_equal "total M3b" "$total_m3b" 509' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3b=509"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 254' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=254"
+  grep -Fxq 'check_equal "total M2" "$total_m2" 248' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M2=248"
+  grep -Fxq 'check_equal "total M3a" "$total_m3a" 795' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3a=795"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 520' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=520"
   for needle in \
-    '| M1 | 246 |' \
-    '| M2 | 242 |' \
-    '| M3a | 771 |' \
-    '| M3b | 509 |' \
-    'Sum of the four marker-line counts: 1768.' \
-    'M1=246 M2=242 M3a=771 M3b=509' \
-    'M1 = 246`, `M2 = 242`, `M3a = 771`, `M3b = 509' \
-    '218 scope files' \
+    '| M1 | 254 |' \
+    '| M2 | 248 |' \
+    '| M3a | 795 |' \
+    '| M3b | 520 |' \
+    'Sum of the four marker-line counts: 1817.' \
+    'M1=254 M2=248 M3a=795 M3b=520' \
+    'M1 = 254`, `M2 = 248`, `M3a = 795`, `M3b = 520' \
+    '226 scope files' \
+    'tests/proxy-owner-readiness-contract.lean' \
+    '8/6/24/11' \
+    'tests/proxy-owner-readiness-contract.sh' \
+    '246 -> 254' \
     'tests/chosen-worker-placement-contract.sh' \
     '1/0/0/25' \
     'tests/rehomed-serve-contract.sh' \
@@ -6904,7 +6908,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=246|m2=242|m3a=771|m3b=509|sum=1768|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=254|m2=248|m3a=795|m3b=520|sum=1817|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \

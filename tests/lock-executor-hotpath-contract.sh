@@ -27,7 +27,7 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 300-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 304-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 8 L293 placement/rehome paths, the 32 A294 async/executor-primitives
 # paths, the 16 merged release/0.26.0 and authorized integration paths, the 4 stop-drain-owned paths,
 # the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths already changed at base
@@ -39,7 +39,9 @@
 # with the A294 paths), the 8 v0.29.0 base-diff paths already changed between SCOPE's `c4373a6`
 # base and the item base `494592a` (independent of P295), the 3 new P295 owner-lane eager-send
 # caller and measurement fixture paths (OWN9-caller.lean, OWN9-measure.lean and OWN10-caller.lean),
-# the v0.29.1 release-note path, and the P297 owner-lane eager-read caller path (OWN12-caller.lean));
+# the v0.29.1 and v0.29.2 release-note paths, the P297 owner-lane eager-read caller path
+# (OWN12-caller.lean), and the 3 P303 proxy owner readiness contract paths
+# (tests/proxy-owner-readiness-contract.md, .sh and .lean));
 # without `.git`
 # metadata it runs the file
 # and symbol checks only.
@@ -1541,7 +1543,7 @@ IODIRECTCALLERS
     scope_allow[tests/channel-mailbox-contract.md]=1
     scope_allow[tests/channel-owner-route-contract.sh]=1
     scope_allow[tests/channel-owner-route-contract.md]=1
-    # Machine-await documentation paths updated for the D40 last-entry pin.
+    # Machine-await documentation paths updated for the D41 last-entry pin.
     scope_allow[tests/machine-await-contract.sh]=1
     scope_allow[tests/machine-await-contract.md]=1
     # P292 pinned owner-lane and owner-cell contract and measurement paths.
@@ -1578,6 +1580,7 @@ IODIRECTCALLERS
     # P297 owner-lane eager-read caller path and the v0.29.1 release note already changed at the item base.
     scope_allow[tests/pinned-owner-lane/OWN12-caller.lean]=1
     scope_allow[docs/releases/0.29.1.md]=1
+    scope_allow[docs/releases/0.29.2.md]=1
     # v0.29.0 base-diff paths already changed between the c4373a6 SCOPE base and item base 494592a.
     scope_allow[docs/releases/0.29.0.md]=1
     scope_allow[examples/handler-package/lake-manifest.json]=1
@@ -1650,6 +1653,10 @@ IODIRECTCALLERS
     scope_allow[bench/results/owner-origin-paired-harness.sh]=1
     scope_allow[bench/results/owner-origin-paired-d86e73c.txt]=1
     scope_allow[bench/results/campaign-owner-origin-d86e73c.md]=1
+    # P303 proxy owner readiness contract paths.
+    scope_allow[tests/proxy-owner-readiness-contract.md]=1
+    scope_allow[tests/proxy-owner-readiness-contract.sh]=1
+    scope_allow[tests/proxy-owner-readiness-contract.lean]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

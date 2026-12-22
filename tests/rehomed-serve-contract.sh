@@ -603,14 +603,14 @@ run_rr8() {
     }' "$tmp/rr8.iface.table" >"$tmp/rr8.iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/rr8.iface.rows.tsv" | tr -d ' ')"
   checks=$((checks + 1))
-  [ "$region_rows" -eq 631 ] ||
-    rr8_fail "awaitability table region row count is $region_rows, expected 631"
+  [ "$region_rows" -eq 633 ] ||
+    rr8_fail "awaitability table region row count is $region_rows, expected 633"
   checks=$((checks + 1))
   [ "$headings" -eq 10 ] ||
     rr8_fail "awaitability table class heading count is $headings, expected 10"
   checks=$((checks + 1))
-  [ "$leanin_rows" -eq 611 ] ||
-    rr8_fail "awaitability table LeanIn data rows are $leanin_rows, expected 611"
+  [ "$leanin_rows" -eq 613 ] ||
+    rr8_fail "awaitability table LeanIn data rows are $leanin_rows, expected 613"
 
   rr8_row_class "$tmp/rr8.iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   rr8_row_class "$tmp/rr8.iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -710,13 +710,26 @@ run_rr8() {
     'rehomed-serve-contract' 'RR[1-9]' '(loopback|no-clock|no clock|live clock)'
 
   # README.md unchanged: no new route or placement headline. Same detector matches a fixture-owned probe.
+  # The exact base 0.29.0 release-note line is excluded before the regex runs; history-only passes and
+  # history plus a new forbidden line still fails.
   local readme_forbidden='L293|serveRehomed|RehomedServeFailure|Spawn\.spawnOn|chosen-worker'
+  local readme_historical='- **0.29.0** — downstream performance follow-ups: netuv event-ready/parked wake handshake (#291), owner-origin commit/TLS lane/targeted wake (#290), pinned owner-lane primitives (#292), chosen-worker placement/rehome/direct-slot lanes (#293), async/executor primitives (#294), plus the `leanin-core`/`leanin-core-proofs` package split (#285) and carried 0.28.1 patch; #278 formalization deferred. Released as `v0.29.0` ([`docs/releases/0.29.0.md`](docs/releases/0.29.0.md)).'
   printf '%s\n' 'serveRehomed' >"$tmp/rr8.readme.probe"
   controls=$((controls + 1))
   grep -Eq -- "$readme_forbidden" "$tmp/rr8.readme.probe" ||
     rr8_fail "control: README forbidden-token detector did not match a fixture-owned token line"
+  controls=$((controls + 1))
+  printf '%s\n' "$readme_historical" >"$tmp/rr8.readme.history"
+  if grep -Fvx -- "$readme_historical" "$tmp/rr8.readme.history" | grep -Eq -- "$readme_forbidden"; then
+    rr8_fail "control: historical-only README control did not pass"
+  fi
+  controls=$((controls + 1))
+  { printf '%s\n' "$readme_historical"; printf '%s\n' 'chosen-worker headline'; } >"$tmp/rr8.readme.history.plus"
+  if ! grep -Fvx -- "$readme_historical" "$tmp/rr8.readme.history.plus" | grep -Eq -- "$readme_forbidden"; then
+    rr8_fail "control: history-plus-new-forbidden README control did not fail"
+  fi
   checks=$((checks + 1))
-  if grep -Eq -- "$readme_forbidden" README.md; then
+  if grep -Fvx -- "$readme_historical" README.md | grep -Eq -- "$readme_forbidden"; then
     rr8_fail "README.md carries a new L293/serveRehomed/Spawn.spawnOn/chosen-worker headline"
   fi
 
