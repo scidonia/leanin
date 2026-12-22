@@ -1,217 +1,208 @@
-# Roadmap: 0.29.0 - leanin-core split and downstream performance asks
+# Roadmap: 0.30.0 proxy and streaming primitives
 
-This release lands the `leanin-core` / `leanin-core-proofs` package split (C285) and then prioritizes the sc-http-lean server-arm synthesis asks for the runtime/hot path: netuv event-ready/parked-only wake and owner-submit reductions, owner-origin commit + targeted wake + TLS lane identity, Pinned owner-lane primitives, chosen-worker/rehome/direct slots, and async/executor primitives.
-
-The bounded sequential sync_core Sealean formalization (#278) is deferred to the release after 0.29.0 so the downstream asks stay on the current release. The v0.28.1 bug-fix patch lane (#286/#287, PR #288) is merged into this release at `4740b9a`.
+This collector is the next-minor package for sc-http-lean's proxy/streaming shapes: owner-lane readiness/select over socket events and application stream queues (#303), public Pinned owner-lane client streaming exchange (#304), per-carrier/per-worker client actor/session ownership and chosen-worker stream jobs (#305), and the bounded native stream-job/queue primitive (#298). The v0.29.3 patch lane is merged into this branch before release.
 
 ```json
 {
   "version": 2,
-  "amendments": [
-    {
-      "revision": 2,
-      "source": "#proposal",
-      "reason": "P292 needs append-only native symbols in c/pinned_cell.c for owner-lane non-MT cell; W291 owns c/netuv.c",
-      "changes": [
-        {
-          "item": "P292",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "LeanIn",
-            "tests",
-            "docs",
-            "AGENTS.md",
-            "README.md"
-          ],
-          "to": [
-            "LeanIn",
-            "tests",
-            "docs",
-            "AGENTS.md",
-            "README.md",
-            "c/pinned_cell.c"
-          ],
-          "basis": "shared-surface"
-        }
-      ]
-    }
-  ],
-  "collector": "dag/0.29",
-  "base": "b99e894f1af982c73e08485ae515a83efd967e69",
+  "collector": "dag/0.30",
+  "base": "f9f2456d9c563628c08cf2b2bd275c703e232d55",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop -c lake build",
-  "interfaces": [
-    {
-      "id": "COREPKG",
-      "name": "leanin-core package boundary and sync_core contract surface",
-      "owner": "C285",
-      "surface": [
-        "leanin-core/",
-        "leanin-core-proofs/"
-      ]
-    }
-  ],
+  "interfaces": [],
   "items": [
     {
-      "id": "C285",
-      "title": "Create leanin-core and leanin-core-proofs packages and migrate the sync_core slice",
-      "outcome": "A Lake workspace contains a dependency-light leanin-core package (native primitive seam, contract types and assumption register) and a separate leanin-core-proofs package (concrete Lean models, refinement proofs, Sealean integration and C trace harnesses). The sync_core channel/semaphore/mutex/waiter family is moved into that split without duplicate paths or public shims; LeanIn depends on core, ordinary LeanIn builds do not resolve Sealean or proof modules, and downstream interpreter loading keeps one stable entry.",
+      "id": "P303",
+      "title": "Owner-lane non-blocking readiness/select over socket events and application stream queues (#303)",
+      "outcome": "A public typed owner-lane readiness/select primitive waits without parking a blocking-pool thread or blocking the carrier between a PinnedConn socket event (peer close/RST/readable) and an application stream queue/promise, with clear peer-close/write-shutdown observation and preserved stop/cancel/close/no-lost-wake behavior.",
       "dependsOn": [],
       "ownedPaths": [
-        "leanin-core/",
-        "leanin-core-proofs/",
-        "LeanIn/",
-        "c/",
-        "tests/",
-        "docs/",
-        "bench/",
-        "lakefile.lean",
-        "lake-manifest.json",
-        "flake.nix",
-        "flake.lock",
+        "LeanIn/Runtime/VM.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Async.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/proxy-owner-readiness-contract.md",
+        "tests/proxy-owner-readiness-contract.sh",
+        "tests/proxy-owner-readiness-contract.lean",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/pinned-conn.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/design/13-runtime-contract.md",
+        "docs/decisions.md",
         "AGENTS.md",
-        "README.md"
+        "README.md",
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "tests/lock-executor-hotpath-contract.md",
+        "tests/lock-executor-hotpath-contract.sh",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh"
       ],
       "overlap": "advisory",
       "order": 1,
-      "overlapNote": "Foundational package split and sync_core migration; already landed on the collector (f12804b + b173536).",
-      "profile": "Assurance",
+      "overlapNote": "Runtime/Net and interface/docs pins overlap P304/P305/N298; conductor integrates and re-gates.",
+      "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "workspace manifests and builds show leanin-core and leanin-core-proofs as separate packages; normal LeanIn build has no Sealean/proof dependency",
-        "sync_core family migration leaves no duplicate runtime/contract paths; existing runtime, trace, formal-impact, census and loader checks are re-pinned and green",
-        "package boundary, dependency direction, ABI/GC non-isolation and stable interpreter-loader limits are documented; no public duplicate shim remains"
+        "focused owner-lane readiness/select contract over local loopback socket and stream queue/promise with peer-close/write-shutdown observation",
+        "owner-lane affinity, stop/cancel/close, first-ready and no-lost-wake/no-loss scenarios plus negative controls",
+        "build, focused contract, awaitability/doc/census pins green and limits stated"
       ],
-      "commit": "build: split leanin-core and leanin-core-proofs packages"
+      "commit": "runtime: add owner-lane readiness select over socket events and stream queues"
     },
     {
-      "id": "W291",
-      "title": "netuv event-ready return, parked-only wake, owner-submit and write/wake syscall reductions",
-      "outcome": "The netuv loop returns from blocking wait when submissions are queued (no hidden 100ms wheel-timeout stall), uses a lifecycle-safe parked-only wake handshake across submit/write/writev/wheel/stop/abort/rehome, avoids owner-thread uv_async_send and owner-loop wheel wakes, avoids pre-uv_try_write request malloc, evaluates borrowed vectored write, and does not hold the global registry mutex across per-loop wakes. Focused wake/lifecycle contracts and paired measurements are recorded with exact limits.",
+      "id": "P304",
+      "title": "Public Pinned owner-lane client StreamHandle/session operations and streaming exchange (#304)",
+      "outcome": "A public supported Pinned-compatible client streaming exchange runs and awaits StreamHandle/session operations on the same owner lane, with owner-lane access to request/response body sources, carrier-group compatibility, typed refusals, and preserved cancellation/close/backpressure semantics.",
       "dependsOn": [],
       "ownedPaths": [
-        "c/",
-        "LeanIn/",
-        "tests/",
-        "docs/",
-        "bench/",
+        "LeanIn/Net/Transport.lean",
+        "LeanIn/Net/Tcp.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Async.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/pinned-client-streaming-contract.md",
+        "tests/pinned-client-streaming-contract.sh",
+        "tests/pinned-client-streaming-contract.lean",
+        "docs/interface.md",
+        "docs/transport.md",
+        "docs/async-guide.md",
+        "docs/pinned-conn.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/design/13-runtime-contract.md",
+        "docs/decisions.md",
         "AGENTS.md",
-        "README.md"
+        "README.md",
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "tests/lock-executor-hotpath-contract.md",
+        "tests/lock-executor-hotpath-contract.sh",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh"
       ],
       "overlap": "advisory",
       "order": 2,
-      "overlapNote": "All five downstream performance items share LeanIn/Runtime/Io.lean, Net.lean, Sched/Executor.lean and docs/PERFORMANCE.md; they run concurrently and the conductor integrates textual conflicts and re-pins at acceptance.",
+      "overlapNote": "Runtime/Net, transport docs and pins overlap P303/P305/N298; conductor integrates and re-gates.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "focused queued-submit, owner-thread submit, parked-only wake, stop/close/abort/rehome lifecycle contracts",
-        "existing native-sync, raw-registry, owner-lane, stop-drain and loader contracts stay green",
-        "paired before/after measurements and docs/PERFORMANCE.md record with exact limits; no unsupported timing claim"
+        "public Pinned-compatible client streaming exchange contract with owner-lane StreamHandle/session operations and body-source access",
+        "carrier-group route/refusal, cancellation/close/backpressure and fallback controls",
+        "build, focused contract, docs/pins green and limits stated"
       ],
-      "commit": "runtime: add netuv event-ready wake and owner-submit reductions"
+      "commit": "runtime: add public Pinned client streaming exchange and owner-lane stream ops"
     },
     {
-      "id": "O290",
-      "title": "Owner-origin commit audit (all 11 sites), targeted wake and TLS lane identity",
-      "outcome": "Owner-origin settlement commits are audited and implemented at all 11 commitStop sites including commitCallerItem, using registered-lane provenance with foreign fallback; Executor.tryPushPinnedRaw/Conn.deliverOn use an owner-lane fast path and owner-targeted single-loop wake instead of all-loop wakes; lane identity uses TLS lane binding/owner predicate without per-op gettid/global mutex scans. Stop/close/cancel/first-wins/owner-lane semantics remain contract-verified with paired n=1/n=8 measurements.",
+      "id": "P305",
+      "title": "Per-carrier/per-worker client actor/session ownership and chosen-worker stream jobs (#305)",
+      "outcome": "Carrier-group/server-handler shapes can bind client actors/sessions to the appropriate per-carrier/per-worker ownership context and place stream jobs on chosen workers without worker-0 caller-loop pool coupling, with typed refusals and preserved owner-lane/close/stop behavior.",
       "dependsOn": [],
       "ownedPaths": [
-        "LeanIn/",
-        "c/",
-        "tests/",
-        "docs/",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Driver.lean",
+        "LeanIn/Async.lean",
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/stream-job-ownership-contract.md",
+        "tests/stream-job-ownership-contract.sh",
+        "tests/stream-job-ownership-contract.lean",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/04-pinning.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/design/13-runtime-contract.md",
+        "docs/decisions.md",
         "AGENTS.md",
-        "README.md"
+        "README.md",
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "tests/lock-executor-hotpath-contract.md",
+        "tests/lock-executor-hotpath-contract.sh",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh"
       ],
       "overlap": "advisory",
       "order": 3,
-      "overlapNote": "Shared Runtime/Net, Io, Executor and PERFORMANCE surfaces with the other downstream performance items; concurrent work is integrated by the conductor, with semantic conflicts sent back to the owning item.",
+      "overlapNote": "Executor/Net and pins overlap P303/P304/N298; conductor integrates and re-gates.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "all 11 commitStop sites audited with provenance/stop-vs-commit/first-wins/close/cancel/post-R228 contracts",
-        "owner-lane fast path and TLS lane identity preserve foreign fallback and no-loss semantics",
-        "paired n=1/n=8 measurements and PERFORMANCE record; no cross-run ratio claim"
+        "per-carrier/per-worker actor/session ownership and chosen-worker stream-job placement contract with typed wrong-lane/refusal controls",
+        "carrier-group route compatibility and preserved owner-lane/close/stop/no-loss behavior",
+        "build, focused contract, docs/pins green and limits stated"
       ],
-      "commit": "runtime: add owner-origin commits, targeted wake and TLS lane identity"
+      "commit": "runtime: bind client actors and stream jobs to per-carrier ownership"
     },
     {
-      "id": "P292",
-      "title": "Pinned owner-lane primitives, owner-lane non-MT state and representation overhead",
-      "outcome": "Contract-verified pinned owner-lane primitives are available or evaluated with explicit limits: PinnedConn.liftIO, direct recvWithPinned, no-controls receive fast path, owner-lane raw send/recv with deadline/stop/cancel/close settlement and borrowed vectored sendAll, owner-lane non-MT mutable cell/mark-on-publish, and Pinned combinator/representation overhead reductions. Focused owner-lane/lifetime/error-precedence contracts and paired measurements are recorded.",
+      "id": "N298",
+      "title": "Bounded native stream-job/queue primitive for long-lived streaming sources (#298)",
+      "outcome": "A bounded native stream-job/queue primitive supports long-lived streaming response sources with bounded backpressure, cancellation and owner-lane handoff, replacing blocking-pool-thread-per-source and per-stream Task/Channel on the supported shape without changing fallback behavior.",
       "dependsOn": [],
       "ownedPaths": [
-        "LeanIn",
-        "tests",
-        "docs",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/StreamJob.lean",
+        "LeanIn/Async.lean",
+        "c/netuv.c",
+        "c/stream_job.c",
+        "lakefile.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/stream-job-queue-contract.md",
+        "tests/stream-job-queue-contract.sh",
+        "tests/stream-job-queue-contract.lean",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/design/13-runtime-contract.md",
+        "docs/decisions.md",
         "AGENTS.md",
         "README.md",
-        "c/pinned_cell.c"
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "tests/lock-executor-hotpath-contract.md",
+        "tests/lock-executor-hotpath-contract.sh",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh"
       ],
       "overlap": "advisory",
       "order": 4,
-      "overlapNote": "Shared Runtime/Net, Async.lean, Test/Control.lean and docs/PERFORMANCE.md with the other downstream asks; concurrent work is integrated by the conductor, with semantic conflicts sent back to the owning item.",
+      "overlapNote": "Native/Basic and pins overlap P303/P304/P305; conductor integrates and re-gates.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "owner-lane affinity, stop/close/cancel/abort, no lost completion, buffer lifetime and error-precedence contracts",
-        "no lossless-cancelable receive promise added; non-MT cell publication rules explicit",
-        "paired measurements and PERFORMANCE record; limits documented"
+        "bounded native stream-job queue contract with backpressure, cancel/close, owner-lane handoff and fallback controls",
+        "paired allocation/instruction/syscall evidence and no-leak/no-loss stress",
+        "build, focused contract, docs/pins green and limits stated"
       ],
-      "commit": "runtime: add pinned owner-lane primitives and non-MT state"
-    },
-    {
-      "id": "L293",
-      "title": "Chosen-worker placement, connection rehome and direct raw-slot lanes",
-      "outcome": "Public carrier loop handles and Spawn-on-worker placement exist with home-lane single-waiter/targeted wake; an accepted connection can be rehomed to a chosen worker loop, with a buffered body run on that worker's owner lane and direct raw-slot admission or general fallback. Typed refusals and owner-lane/stop/close/no-loss semantics are contract-verified with paired queued-placement measurements.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "LeanIn/",
-        "tests/",
-        "docs/",
-        "bench/",
-        "AGENTS.md",
-        "README.md"
-      ],
-      "overlap": "advisory",
-      "order": 5,
-      "overlapNote": "Shared Runtime/Net, Io, Basic, Executor and docs/PERFORMANCE surfaces with the other downstream asks; concurrent work is integrated by the conductor, with semantic conflicts sent back to the owning item.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "chosen-worker/refusal/rehome/home-lane/direct-slot contracts preserving owner-lane/stop/close/no-loss",
-        "paired queued-placement measurements distinguish placement correctness from throughput",
-        "limitations and fallback behavior documented"
-      ],
-      "commit": "runtime: add chosen-worker placement and connection rehome lanes"
-    },
-    {
-      "id": "A294",
-      "title": "Async and executor bookkeeping, stream-job/mailbox and wake primitives",
-      "outcome": "Bounded async/executor primitives reduce per-request bookkeeping while preserving Task/async/owner-lane/stop/cancel semantics: reusable await context/completion slot, lightweight native-ring stream job/mailbox, inline first-step completion for spawnShared/Task handlers, blocking-pool direct continuation, O(1) drain/ticket and allocation trimming, and condvar/cell wait replacing 1ms sleep polling. Focused lifecycle/cancellation contracts and paired measurements are recorded.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "LeanIn/",
-        "tests/",
-        "docs/",
-        "bench/",
-        "AGENTS.md",
-        "README.md"
-      ],
-      "overlap": "advisory",
-      "order": 6,
-      "overlapNote": "Shared Task/Basic, Executor, Runtime/Basic, Io and docs/PERFORMANCE surfaces with the other downstream asks; concurrent work is integrated by the conductor, with semantic conflicts sent back to the owning item.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "await-context/stream-job/inline-completion/blocking-pool/drain/ticketing contracts preserve cancellation and owner-lane semantics",
-        "no 1ms sleep polling remains on the targeted wait paths; limits documented",
-        "paired measurements and PERFORMANCE record; no scheduler/progress proof claim"
-      ],
-      "commit": "runtime: add async and executor fast-path primitives"
+      "commit": "runtime: add bounded native stream-job queue for long-lived streaming sources"
     }
   ]
 }
