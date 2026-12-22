@@ -98,9 +98,14 @@ A watchdog expiry bounds a hang and is reported as a setup error, never as the s
      `c4373a601aeeeda8db413209c01520cfdc202e79`, `baseShort` equal to its first 7 characters
      (`c4373a6`), `measuredHead=wi/a255 worktree` (or a 40-hex head with dirty=1) with prose naming
      branch `wi/a255`/base `c4373a6` and the uncommitted worktree, UTC `measuredDate`, nonempty
-     `host`/`kernel`/`cpu`, positive integer `cpus`, and `asyncSha256`/`machineSha256`/
-     `taskBasicSha256`/`defuncEchoSha256` relationally equal to the current SHA-256 of the four
-     owned source files. Provenance prose/tables carry host/date/kernel/CPU and per-arm load
+     `host`/`kernel`/`cpu`, positive integer `cpus`, and `machineSha256`/`taskBasicSha256`/
+     `defuncEchoSha256` relationally equal to the current SHA-256 of those three owned source
+     files, while the historical A255 `asyncSha256` equals the recorded A255 measured hash
+     `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660` (A255's own measured
+     `LeanIn/Async.lean` provenance; a later internal lowering update is recorded separately by its
+     own source-hash provenance without mutating this historical metadata). A scratch malformed
+     `asyncSha256` and a scratch well-formed wrong `asyncSha256` each fail the detector with exit 1
+     under the same detector before the tracked document is checked. Provenance prose/tables carry host/date/kernel/CPU and per-arm load
      snapshots parsing as three comma-separated positive decimals (or `n/a` only when `/proc/loadavg`
      unavailability is stated).
   3. **A255.2 async record.** The six exact `### A255.1`–`### A255.6` headings occur once each in

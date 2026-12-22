@@ -648,7 +648,9 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   (21,706,889/792,360 = 217,068.89 Ir/round, 108,534.44 Ir/await, 7,923.6 lock-sum/round), symbol
   self-Ir table (38,400/13,400/18,400/14,800/14,600, sum 99,600 = 996/round = 498/await ~0.46%),
   non-material disposition (#232 S2 deferred/closed, no second fast path, `Async.lean`/
-  `DefuncEcho.lean` unchanged), limits, and the 7 exact `MEASURE` command lines with scratch out
+  `DefuncEcho.lean` unchanged, which records the historical §18.5 measured state; a later internal
+  pinned-receive lowering update changes `LeanIn/Async.lean` and is superseded by its own performance
+  record without altering the §18.5 numbers), limits, and the 7 exact `MEASURE` command lines with scratch out
   directories outside the repository and head
   `--commit 8b87d0446c545754fee124801a657053519d0288`. It also keeps the exact L256
   `## 19. Lock/executor hot-path owner-direct and fallback fast paths (measured on 14a0ea4)`
