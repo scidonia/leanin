@@ -165,9 +165,10 @@ private structure ControlWaiter where
 private structure ControlWaiterState where
   waiters : List ControlWaiter
 
-/-- A parked owner await: its fresh `Join` cell, the registering owner context, and its owner-stop settlement. -/
+/-- A parked owner await: its prebuilt deferred retry item, the registering owner context, and its
+owner-stop and cancellation registrations. -/
 private structure OwnerWaiter where
-  wake : LeanIn.Task.Join Unit
+  retry : LeanIn.Task.Item
   ctx : LeanIn.Task.Ctx
   stopCap : Option (LeanIn.Sched.Executor.OwnerStop LeanIn.Task.Item) := none
   stopId : Option Nat := none
@@ -453,8 +454,9 @@ private def ownerBarrier (impl : MpscImpl) : IO Unit :=
   impl.owner.atomically (pure ())
 
 /-- The owner wake item's action. It runs on the recorded owner lane: it sets the durable pending bit, takes
-all parked owner waiters, and resolves each through the waiter's captured lane route or its owner-stop
-registration, so the continuation runs on the owner lane. An extra or stale wake only causes a recheck. -/
+all parked owner waiters, and delivers each waiter's prebuilt deferred retry through its owner-stop settlement
+or captured owner route, so the continuation runs on the owner lane. An extra or stale wake only causes a
+recheck. -/
 private def fireOwnerWake (impl : MpscImpl) : IO Unit := do
   let ws ← impl.owner.atomically do
     let s ← get
@@ -464,14 +466,11 @@ private def fireOwnerWake (impl : MpscImpl) : IO Unit := do
     match w.watchId with
     | some id => LeanIn.Task.Cancel.unwatch w.ctx.cancel id
     | none => pure ()
-    let push : LeanIn.Task.Item → BaseIO Unit :=
-      match w.stopCap, w.stopId with
-      | some cap, some id =>
-          fun it => do
-            let _ ← LeanIn.Sched.Executor.OwnerStop.commit cap id it
-            pure ()
-      | _, _ => w.ctx.resume
-    LeanIn.Task.Join.resolveFirst w.wake push ()
+    match w.stopCap, w.stopId with
+    | some cap, some id =>
+        let _ ← commitSettlement (some w.ctx) cap id w.retry
+        pure ()
+    | _, _ => w.ctx.resume w.retry
 
 /-- Push exactly one wake item through the stored strict owner route, outside every lock. A refused owner push
 increments the refusal count and never invokes the discarded fallback. -/
@@ -723,19 +722,20 @@ pushes exactly one wake item through the attached strict owner route. An owner-s
 before parking. -/
 private partial def awaitOwnerStep (impl : MpscImpl)
     (k : OwnerReady → LeanIn.Task.Ctx → IO Unit) (ctx : LeanIn.Task.Ctx) : IO Unit := do
-  let attached ← impl.owner.atomically do
+  let pending? ← impl.owner.atomically do
     let s ← get
-    return s.push.isSome
-  unless attached do
-    throw (IO.userError
-      "LaneHandoff.Mpsc.awaitOwner: no owner wake route is attached; call Mpsc.attachOwner first")
-  let pending ← impl.owner.atomically do
-    let s ← get
-    if s.pending then
+    if s.push.isNone then
+      return none
+    else if s.pending then
       set { s with pending := false }
-      return true
+      return some true
     else
-      return false
+      return some false
+  let pending ← match pending? with
+    | none =>
+        throw (IO.userError
+          "LaneHandoff.Mpsc.awaitOwner: no owner wake route is attached; call Mpsc.attachOwner first")
+    | some p => pure p
   if pending then
     disarmRaw impl.native
   let armStatus ← armRaw impl.native
@@ -751,7 +751,8 @@ private partial def awaitOwnerStep (impl : MpscImpl)
       else
         k .sealed ctx
     return ()
-  let j ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let retry : LeanIn.Task.Item :=
+    LeanIn.Task.Item.ofDeferred ctx (fun ctx' => awaitOwnerStep impl k ctx')
   match ctx.ownerStop with
   | none =>
       let regRef ← IO.mkRef (none : Option Nat)
@@ -776,11 +777,10 @@ private partial def awaitOwnerStep (impl : MpscImpl)
               return AwaitDecision.resolved .closed
             else
               set { s with
-                waiters := { wake := j, ctx := ctx, watchId := some watchId } :: s.waiters }
+                waiters := { retry := retry, ctx := ctx, watchId := some watchId } :: s.waiters }
               return AwaitDecision.parked
           match decision with
-          | .parked =>
-              LeanIn.Task.Join.onReady j ctx (fun () ctx' => awaitOwnerStep impl k ctx')
+          | .parked => pure ()
           | .cancelled =>
               LeanIn.Task.Cancel.unwatch ctx.cancel watchId
               disarmRaw impl.native
@@ -807,7 +807,6 @@ private partial def awaitOwnerStep (impl : MpscImpl)
           k .closed ctx
       | some stopId =>
           let _ ← LeanIn.Task.Join.resolveFirst? idCell (fun _ => pure ()) stopId
-          LeanIn.Task.Join.onReady j ctx (fun () ctx' => awaitOwnerStep impl k ctx')
           let regRef ← IO.mkRef (none : Option Nat)
           let remove : IO Unit := do
             match ← regRef.get with
@@ -829,7 +828,7 @@ private partial def awaitOwnerStep (impl : MpscImpl)
                   return AwaitDecision.pendingSeen
                 else
                   set { s with
-                    waiters := { wake := j, ctx := ctx, stopCap := some cap,
+                    waiters := { retry := retry, ctx := ctx, stopCap := some cap,
                                  stopId := some stopId, watchId := some watchId } :: s.waiters }
                   return AwaitDecision.parked
               match decision with
@@ -842,10 +841,8 @@ private partial def awaitOwnerStep (impl : MpscImpl)
               | .pendingSeen =>
                   LeanIn.Task.Cancel.unwatch ctx.cancel watchId
                   disarmRaw impl.native
-                  let push : LeanIn.Task.Item → BaseIO Unit := fun it => do
-                    let _ ← commitSettlement (some ctx) cap stopId it
-                    pure ()
-                  LeanIn.Task.Join.resolveFirst j push ()
+                  let _ ← commitSettlement (some ctx) cap stopId retry
+                  pure ()
               | .resolved result =>
                   LeanIn.Task.Cancel.unwatch ctx.cancel watchId
                   LeanIn.Sched.Executor.OwnerStop.cancel cap stopId

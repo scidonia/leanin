@@ -22,7 +22,11 @@ module together with a temporary native probe payload class generated
 under the fixture's temporary directory; the probe observes only a payload's own tag, MT flag, reference count,
 and finalizer count, never a `SlotTable` internal. MH6 is the preservation control: a compiled Lean consumer
 importing only `LeanIn.Runtime.Net` and `LeanIn.Task.Sync` exercises `ParkedLane.Home` and `Task.Sync.Channel`
-at their public boundary on the base and final trees. MHB1 drives `tests/mpsc-handoff/bench.sh`, strictly
+at their public boundary on the base and final trees. MH8 exercises two parked owner waiters on a capacity-1
+queue through a strict owner route: one accepted offer pushes one wake item, both continuations run `.work`,
+a later offer adds no route push, a refusing route records refusal with no fallback and no continuation, and
+fresh-process callgrind counts assert no Join wake machinery beside the two cancellation watches, validated by
+a public `Task.Join`/`Task.Cancel` positive control. MHB1 drives `tests/mpsc-handoff/bench.sh`, strictly
 validates and forwards the paired `BENCH-RECORD` rows for the six canonical arms and repeats, and prints the
 benchmark summary. No scenario reads source text, a private field, or a native pointer, and no scenario reaches
 a network service, a language model, or a live clock; the benchmark reads `IO.monoNanosNow` only for its
@@ -39,6 +43,7 @@ nix develop -c bash tests/mpsc-handoff-contract.sh MH3
 nix develop -c bash tests/mpsc-handoff-contract.sh MH4
 nix develop -c bash tests/mpsc-handoff-contract.sh MH5
 nix develop -c bash tests/mpsc-handoff-contract.sh MH6
+nix develop -c bash tests/mpsc-handoff-contract.sh MH8
 nix develop -c bash tests/mpsc-handoff-contract.sh MHB1
 nix develop -c bash tests/mpsc-handoff-contract.sh base
 nix develop -c bash tests/mpsc-handoff-contract.sh base-i2
@@ -60,7 +65,8 @@ caller. MHB1 invokes `bash tests/mpsc-handoff/bench.sh` once with the default kn
 `6*3` rows (the driver itself compiles a temporary Lean benchmark driver under its own `mktemp -d`). The
 temporary Lean caller, the temporary native probe source and object, and every log live under a `mktemp -d`
 directory removed on exit; no tracked file is written outside the contract files and fixture directory. Each
-invocation runs one caller or the one benchmark and does not run the wider suite.
+invocation runs one caller or the one benchmark and does not run the wider suite; MH8 runs its caller in
+separate fresh processes for its measured arm, refusing-route arm, and positive-control mode.
 
 ### Base absence observations
 
@@ -72,7 +78,8 @@ checks that `tests/mpsc-handoff/bench.sh` and `tests/mpsc-handoff/bench.md` are 
 `benchMdPresent=0`). `MH6` does **not** use the full-absence mode: on a tree with candidate sources absent it
 builds the existing targets (`LeanIn:static netuv pinned_cell lane_handoff_common`), links the MH6 preservation
 caller without `-llane_handoff_mpsc`, runs it, and exits `0`/`1`/`2` on its unchanged-behaviour record. `MH2`,
-`MH3`, and `MH4` are setup errors on a source-absent tree; they require `base-i2`/`base-i3` below. The fixture
+`MH3`, `MH4`, and `MH8` are setup errors on a source-absent tree; the first three require `base-i2`/`base-i3`
+below and `MH8` requires a tree with the candidate sources present. The fixture
 builds `LeanIn:static`, `netuv`, `pinned_cell`, and `lane_handoff_common`, runs the compile and file/grep
 detectors described in the base-observation roles, prints the separate `mh|role=...` records, and exits `3`. A
 check that the candidate sources are present but report absent, or that the existing-module control fails, is a
@@ -100,7 +107,7 @@ the isolated archive with `MH_BASE_COMMIT` naming the observed post-I2 revision.
 
 The fixture never stages a cut or manufactures a failure. An absent boundary is reported by the base absence
 observation and its contract is accepted only when the same contract runs green on the final bytes. When the
-candidate sources are present, `MH1`–`MH6` and `MHB1` dispatch normally, and the base selectors are setup errors
+candidate sources are present, `MH1`–`MH6`, `MH8`, and `MHB1` dispatch normally, and the base selectors are setup errors
 unless run on their named isolated base trees (`base-i2` at `c005f8d`, `base-i3` at `e18424d`).
 
 ## Exit status
@@ -624,6 +631,80 @@ the candidate archive linked.
 
 ```text
 mh|scenario=MH6|homeOffer1=offered|homeOffer2=closed|channelSend=sent|channelRecvClass=value|channelRecvValue=5|channelRecvEmpty=empty|channelSendClosed=closed|channelRecvClosed=closed|done=1
+```
+
+### MH8 — Two owner waiters, strict route wake, refusal, and Join-free deterministic counts
+
+**Actor.** A public caller acting on the main test thread with two synthetic `Task.Ctx.unbound` contexts, each
+carrying its own public `Task.Cancel.new` token and continuation sink; a fresh-process fixture-owned
+positive-control mode using public `Task.Join.new`, `Task.Join.onReady`, `Task.Join.resolveFirst`, and
+`Task.Cancel.watch`; callgrind function-call counts collected by the fixture for the same executable bytes.
+
+**Boundary.** Public `Mpsc.new`, `Mpsc.attachOwner` with a strict `LaneHandoff.WakeTarget.owner` route,
+`Mpsc.awaitOwner` (`Task.Async.step`), `Mpsc.tryOffer`, `Mpsc.takeDataBatch`, `Mpsc.settleInFlight`,
+`Mpsc.ownerWakeRefusedCount`, `Mpsc.destroy`, and public `Task.Item.fireWith`, `Task.Cancel.new`, and
+`Task.Ctx.unbound` (whose synthetic contexts carry no `ownerStop` capability); no private field, ring, waiter
+list, or native pointer is read, and the measured arm creates no `Task.Join` of its own and no executor spawn.
+The strict route is a fixture `RouteLog`/`Sink` pair whose owner push records and accepts items while its
+fallback increments a separate counter. External deterministic measurement is `valgrind --tool=callgrind`
+symbol counting with the symbols `lp_leanin_LeanIn_Task_Join_new___redArg`/`...Join_new`,
+`lp_leanin_LeanIn_Task_Join_onReady___redArg`/`...Join_onReady`,
+`lp_leanin_LeanIn_Task_Join_resolveFirst_x3f___redArg`/`...Join_resolveFirst_x3f`, and
+`lp_leanin_LeanIn_Task_Cancel_watch`/`...Cancel_watch___redArg`.
+
+**Given.** A capacity-1 data and capacity-1 control `Mpsc.new 1 1` queue with an attached strict owner route;
+two `Task.Ctx.unbound` contexts with distinct tokens and sinks, both with no `ownerStop`; both continuation
+closures initially unrun. The refusing-route arm uses a separate capacity-1 queue whose owner push returns
+`.refused` and whose fallback counts calls.
+
+**When.** In the measured fresh process: step `Mpsc.awaitOwner q` with each continuation and context, leaving
+both parked; one accepted `Mpsc.tryOffer q 7`; fire the one route wake item and then both delivered
+continuation items from the two sinks; drain the accepted item with `takeDataBatch`/`settleInFlight`; offer
+`Mpsc.tryOffer q 8` with no waiter parked; destroy the queue. In the refusing-route fresh process: attach the
+refusing route, park one owner waiter, perform one accepted `tryOffer`, observe the refused count, fallback
+count, and continuation count, cancel the token, and destroy the queue. In the positive-control fresh process:
+create a `Task.Join`, register one waiter with `onReady`, register one explicit `Task.Cancel.watch`, resolve
+with `resolveFirst`, and fire the delivered item. Each fresh process runs once under the fixture watchdog; the
+measured and positive-control processes run under callgrind.
+
+**Then.** Parse the one `mh|scenario=MH8|...|done=1` record, the one `mh|scenario=MH8REFUSE|...|done=1`
+record, and the one `mh|scenario=MH8CONTROL|done=1` control line. Assert the public behavior fields exactly:
+`ownerAttach=yes`, `syntheticOwnerStop=none`, `twoOwnerWaitersParked=yes`, `ownerOfferOutcome=accepted`,
+`ownerWakePushes=1`, `ownerWakeReady0=work`, `ownerWakeReady1=work`, `ownerContinuationCount=2`,
+`fallbackCalls=0`, `noWaiterOfferOutcome=accepted`, `noWaiterWakeDelta=0`; and the refusal arm:
+`ownerAttach=yes`, `waiterParked=yes`, `offerOutcome=accepted`, `routePushes=1`, `refusedCount=1`,
+`fallbackCalls=0`, `continuationCount=0`. Assert the positive-control counts are each at least `1`
+(`controlJoinNew>=1`, `controlJoinOnReady>=1`, `controlJoinResolveFirst>=1`, `controlCancelWatch>=1`), then
+the measured two-waiter no-stop counts exactly: `joinNew=0`, `joinOnReady=0`, `joinResolveFirst=0`,
+`cancelWatch=2`. Destroy/seal/close and cancel preservation remain covered by `MH3`/`MH4`/`OA5`/`OA7` reruns,
+not re-asserted here. Owner-origin versus foreign `commitSettlement` is not observable in this synthetic
+no-stop context (no `ownerStop` or executor capability) and is recorded as an observable limit, covered by
+`MH3`/`OA5`/`OA7`/`SJ4` reruns.
+
+**Why.** The owner-wake path must wake every parked owner waiter through one strict route push per arm without
+allocating a Join cell or second cancellation watch per waiter, and must refuse without fallback and without
+admitting a continuation. The public behavior fields bind every outcome to its named record field, and the
+callgrind counts prove the Join-free and single-watch property deterministically in a fresh process whose
+symbol matcher is validated on the public `Task.Join`/`Task.Cancel` positive control.
+
+**Base observation and classification.** `red` at the nominated base
+`07efc11c34d0b58a8ae90d50e45141516629be51`: the public `Mpsc` boundary exists at that revision, and the same
+two contract files run against an isolated `07efc11` archive pass the public and refusal behavior fields while
+the base two-waiter no-stop arm records `joinNew=2`, `joinOnReady=2`, `joinResolveFirst=2`, `cancelWatch=4`.
+The scenario's own `Then` count assertion therefore fails with exit `1`; no cut or reconstruction is staged.
+
+**Mock shape.** Public `Mpsc`, `LaneHandoff.WakeTarget`, `Task.Ctx.unbound`, `Task.Cancel`, `Task.Item.fireWith`,
+and fixture `Sink`/`RouteLog` counters; the refusing route returns `.refused` and counts fallback calls; the
+positive control uses public `Task.Join`/`Task.Cancel`; external deterministic measurement is
+`valgrind --tool=callgrind` symbol count; no live clock, network, model, or timing threshold. Synchronization
+uses only synchronous ordered steps and firing under the fixture watchdog.
+
+**Expected records.**
+
+```text
+mh|scenario=MH8|ownerAttach=yes|syntheticOwnerStop=none|twoOwnerWaitersParked=yes|ownerOfferOutcome=accepted|ownerWakePushes=1|ownerWakeReady0=work|ownerWakeReady1=work|ownerContinuationCount=2|fallbackCalls=0|noWaiterOfferOutcome=accepted|noWaiterWakeDelta=0|joinNew=0|joinOnReady=0|joinResolveFirst=0|cancelWatch=2|controlJoinNew=1|controlJoinOnReady=1|controlJoinResolveFirst=1|controlCancelWatch=2|done=1
+mh|scenario=MH8REFUSE|ownerAttach=yes|waiterParked=yes|offerOutcome=accepted|routePushes=1|refusedCount=1|fallbackCalls=0|continuationCount=0|done=1
+mh|scenario=MH8CONTROL|done=1
 ```
 
 ### MHB1 — MPSC dispatch versus Channel/Home connection-dispatch benchmark
