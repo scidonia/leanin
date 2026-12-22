@@ -1355,6 +1355,7 @@ IODIRECTCALLERS
     scope_allow[docs/PERFORMANCE.md]=1
     scope_allow[tests/lock-executor-hotpath-contract.md]=1
     scope_allow[tests/lock-executor-hotpath-contract.sh]=1
+scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[docs/design/10-using.md]=1
     scope_allow[docs/releases/0.27.1.md]=1
     scope_allow[tests/interpreter-loader-contract.md]=1
