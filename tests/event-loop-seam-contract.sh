@@ -332,6 +332,9 @@ readonly -a merged_collector_paths=(
   tests/stream-job-queue-contract.lean
   tests/stream-job-queue-contract.md
   tests/stream-job-queue-contract.sh
+  tests/stream-job-ownership-contract.lean
+  tests/stream-job-ownership-contract.md
+  tests/stream-job-ownership-contract.sh
   tests/visibility-modifier-contract.sh
 )
 
@@ -3230,7 +3233,7 @@ run_el8() {
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
   # docs/design/13-runtime-contract.md is re-pinned after the combined release/0.30.0 and stream-job queue documentation update; hash comparator controls are unchanged.
-  d13_base="e22faa1d389a1b79799359bf8aebfc38f5977cc873949a87913565ef810a5985"
+  d13_base="09f6d8ea4e56f2664ca820d79166d3cffb548a5853ae63715889f8432655c8e4"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2

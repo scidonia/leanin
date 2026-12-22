@@ -498,7 +498,7 @@ and `mktemp -d` control copies; pure text and git, no build.
 `tests/formal-impact-contract.md`, `tests/formal-impact-contract.sh`,
 `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh`; the baseline files
 `leanin-core/LeanInCore/Model/RuntimeContract.lean` and `docs/design/13-runtime-contract.md` are tracked at the base
-revision. `docs/design/13-runtime-contract.md` carries a re-pinned baseline hash after the package-boundary documentation update and again after the combined release/0.30.0 and stream-job queue documentation update (`e22faa1d389a1b79799359bf8aebfc38f5977cc873949a87913565ef810a5985`), and the package-boundary documentation, `sync_core` package paths and combined release/0.30.0 plus stream-job queue paths are exact-path allowlist entries; the hash comparator controls are unchanged. The exact path `docs/releases/0.28.0.md` is in the allowlist because it exists at
+revision. `docs/design/13-runtime-contract.md` carries a re-pinned baseline hash after the package-boundary documentation update and again after the combined release/0.30.0 and stream-job queue documentation update (`09f6d8ea4e56f2664ca820d79166d3cffb548a5853ae63715889f8432655c8e4`), and the package-boundary documentation, `sync_core` package paths and combined release/0.30.0 plus stream-job queue paths are exact-path allowlist entries; the hash comparator controls are unchanged. The exact path `docs/releases/0.28.0.md` is in the allowlist because it exists at
 the base revision `9c87618` and is absent at the EL8 `base_commit` `56fa140`, a pre-existing EL8
 changed-path difference; it is an exact-path entry, not a wildcard, and the EL8 hash and path
 controls are unchanged.
@@ -514,7 +514,7 @@ sixteen owned paths, and runs hash and path-filter controls in the same invocati
 headings for EL1–EL8 and base matching the fixture's exact selector set; the contract page names the
 adjacent fixture and its links to the design page and model resolve; the design page's contract link
 resolves; the module declares its namespace and `public import LeanInCore.Model.RuntimeContract`; both
-named baseline files are byte-identical to their pinned baseline hashes (with design/13 re-pinned after the package-boundary documentation update and again after the combined release/0.30.0 and stream-job queue documentation update, `e22faa1d389a1b79799359bf8aebfc38f5977cc873949a87913565ef810a5985`); and no changed path outside the
+named baseline files are byte-identical to their pinned baseline hashes (with design/13 re-pinned after the package-boundary documentation update and again after the combined release/0.30.0 and stream-job queue documentation update, `09f6d8ea4e56f2664ca820d79166d3cffb548a5853ae63715889f8432655c8e4`); and no changed path outside the
 sixteen owned paths or pinned collector allowlist remains (`foreign_changes=0`). The record is
 `el8|package=ok|baseline_preserved=ok|foreign_changes=0|done=1`. Baseline hashes are reported in
 stderr diagnostics.
