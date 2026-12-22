@@ -615,9 +615,10 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D40.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 246`, `M2 = 242`, `M3a = 771`, `M3b = 509`, the page's pinned table and sum carry the
-    same four values and sum `1768` (218 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for the 2026-12-21 replay merge
+    `M1 = 247`, `M2 = 243`, `M3a = 771`, `M3b = 510`, the page's pinned table and sum carry the
+    same four values and sum `1771` (226 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-22 P304 re-pin
+    (`tests/pinned-client-streaming-contract.lean` adding `1/1/0/1` over 224 scope files) and the 2026-12-21 replay merge
     combined census re-pin (the release combined `245/242/771/483` at 216 scope files plus L293's
     two new fixtures `tests/chosen-worker-placement-contract.sh` contributing `1/0/0/25` adding
     M1 +1 and M3b +25 and `tests/rehomed-serve-contract.sh` contributing `0/0/0/1` adding M3b +1;

@@ -1368,6 +1368,7 @@ IODIRECTCALLERS
     scope_allow[tests/connected-stream-finish-contract.md]=1
     scope_allow[tests/connected-stream-finish-contract.sh]=1
     scope_allow[tests/stream-contract.md]=1
+    scope_allow[docs/releases/0.29.2.md]=1
     scope_allow[docs/releases/0.28.1.md]=1
     scope_allow[docs/releases/0.28.0.md]=1
     scope_allow[LeanIn/Runtime/VM.lean]=1
@@ -1417,6 +1418,9 @@ IODIRECTCALLERS
     scope_allow[docs/design/12-machine-spec.md]=1
     scope_allow[docs/interface.md]=1
     scope_allow[docs/design/02-sharing.md]=1
+    scope_allow[tests/pinned-client-streaming-contract.lean]=1
+    scope_allow[tests/pinned-client-streaming-contract.md]=1
+    scope_allow[tests/pinned-client-streaming-contract.sh]=1
     scope_allow[tests/direct-machine-fast-path-contract.md]=1
     scope_allow[tests/direct-machine-fast-path-contract.sh]=1
     scope_allow[tests/dogfood-census-contract.md]=1
