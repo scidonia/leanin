@@ -443,7 +443,7 @@ its own refusal of an unknown selector, and checks the existing controls in the 
   limits statement in the heading line itself counts) names a measured commit (hex ≥ 7 chars adjacent to
   `measured on`/`measured against` or equivalent) and limits. Existing §15–§20/P280/A255 presence and order
   are detected here; their prefix content pins remain with EA1/EVIDENCE/INJECT-EVIDENCE.
-- `docs/interface.md`'s awaitability table has exactly 10 class headings, 681 table lines and 661 parsed
+- `docs/interface.md`'s awaitability table has exactly 10 class headings, 686 table lines and 666 parsed
   `LeanIn.*` rows, with exactly one row each for `LeanIn.Runtime.Spawn.spawnOn` = `task-op`,
   `LeanIn.Runtime.serveRehomed` = `io`, `LeanIn.Runtime.Carriers.homeWakeCounts` = `io` and
   `LeanIn.Runtime.wakeCarrierLoopIfRegistered` = `plumbing`; no row exists for `Carriers.loopFor?` or the

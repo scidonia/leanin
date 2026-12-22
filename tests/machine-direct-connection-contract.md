@@ -536,7 +536,7 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (681 table rows after the sixteen
+- `docs/interface.md` keeps its awaitability table region pinned (686 table rows after the sixteen
   P305 per-worker ownership binding and chosen-worker stream-job rows:
   `LeanIn.Runtime.WorkerBinding.forWorker`, `.current`, `.ownsCurrent`, `.requireCurrent`, `.run`,
   `LeanIn.Runtime.OwnerSession.new`, `.step`, `.stepOnOwner`, `.close`, `.isClosed?`, and
@@ -548,12 +548,14 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   `LeanIn.Runtime.Pinned.liftIO`/`awaitTask`, `LeanIn.Net.Tcp.PinnedClient.openSession`,
   `LeanIn.Net.Tcp.ClientSession.openStream`/`close` and
   `LeanIn.Net.Tcp.StreamHandle.requestBody`/`responseBody`/`pumpRequest`/`finishRequest`/`cancel`/`close`,
-  the four owner-lane arms rows `LeanIn.Runtime.Submitted.start`/`LeanIn.Runtime.selectOwner`
-  `task-op` and `LeanIn.Runtime.Submitted.take?`/`waiterCount` `io`; L293's four rows
+  the seven owner-lane arms rows `LeanIn.Runtime.Submitted.start`/`cancel`/`drain`/`cancelAndDrain`/
+  `LeanIn.Runtime.selectOwner` `task-op` and `LeanIn.Runtime.Submitted.take?`/`waiterCount` `io`; L293's four rows
   `LeanIn.Runtime.Spawn.spawnOn` `task-op`, `LeanIn.Runtime.serveRehomed` `io`,
   `LeanIn.Runtime.Carriers.homeWakeCounts` `io` and `LeanIn.Runtime.wakeCarrierLoopIfRegistered`
   `plumbing`; and the 25 A294 async/executor primitive rows); 10 class headings, sha256
-  `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` after the P308 pollable descriptor source slice adds the eleven
+  `9b2d26408da8423f65d14146822ffdd7528a8450d574701469f52aa61f780f28` after the Submitted cancel/drain lifecycle
+  adds the three `LeanIn.Runtime.Submitted.cancel`/`.drain`/`.cancelAndDrain` `task-op` rows and the two Runtime plumbing rows
+  `LeanIn.Runtime.inCarrierTeardown` and `LeanIn.Runtime.ownerLanePush`, and the P308 pollable descriptor source slice adds the eleven
   `LeanIn.Runtime.Io.IoSource` awaitability rows (six `machine-op`: `adopt`, `close`, `read`, `register`,
   `waitReady`, `write`; three cps-only: `readWithdrawable`, `waitReadyWithdrawable`, `writeWithdrawable`;
   two `io`: `isClosed`, `rawFd?`) and moves from the withdrawn 670-row / `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559` value, the 21 machine-direct rows
