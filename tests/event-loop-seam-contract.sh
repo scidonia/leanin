@@ -99,6 +99,9 @@ readonly -a merged_collector_paths=(
   bench/results/profile-p280-head-async-w2.txt
   bench/results/profile-p280-head-async-w4.txt
   bench/results/profile-p280-head-async-w8.txt
+  # P300 paired measurement record and campaign sidecar paths.
+  bench/results/callgrind-p300-df0a20b.txt
+  bench/results/campaign-p300-df0a20b.md
   c/lane_handoff_spsc.c
   c/pinned_cell.c
   docs/PERFORMANCE.md

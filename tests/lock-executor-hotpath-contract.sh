@@ -27,7 +27,7 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 304-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 307-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 8 L293 placement/rehome paths, the 32 A294 async/executor-primitives
 # paths, the 16 merged release/0.26.0 and authorized integration paths, the 4 stop-drain-owned paths,
 # the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths already changed at base
@@ -40,9 +40,11 @@
 # base and the item base `494592a` (independent of P295), the 3 new P295 owner-lane eager-send
 # caller and measurement fixture paths (OWN9-caller.lean, OWN9-measure.lean and OWN10-caller.lean),
 # the v0.29.1 release-note path, the P297 owner-lane eager-read caller path (OWN12-caller.lean), the
-# v0.29.2 release-note path already changed at the item base f9f2456, and the P300 owner-lane
-# eager-receive contract caller and compiled-lowering probe paths (OWN13-caller.lean,
-# OWN13-compiled-probe.lean));
+# v0.29.2 release-note path already changed at the item base f9f2456, the P300 owner-lane
+# eager-receive contract caller, compiled-lowering probe and paired campaign record paths
+# (OWN13-caller.lean, OWN13-compiled-probe.lean, bench/results/callgrind-p300-df0a20b.txt,
+# bench/results/campaign-p300-df0a20b.md), and the P300 pinned-receive documentation contract
+# paths (tests/pinned-recv-contract.md, tests/pinned-recv-contract.sh));
 # without `.git`
 # metadata it runs the file
 # and symbol checks only.
@@ -1586,6 +1588,12 @@ IODIRECTCALLERS
     # P300 owner-lane eager-receive contract caller and compiled-lowering probe paths.
     scope_allow[tests/pinned-owner-lane/OWN13-caller.lean]=1
     scope_allow[tests/pinned-owner-lane/OWN13-compiled-probe.lean]=1
+    # P300 paired callgrind measurement record and campaign sidecar paths.
+    scope_allow[bench/results/callgrind-p300-df0a20b.txt]=1
+    scope_allow[bench/results/campaign-p300-df0a20b.md]=1
+    # P300 pinned-receive documentation contract paths.
+    scope_allow[tests/pinned-recv-contract.md]=1
+    scope_allow[tests/pinned-recv-contract.sh]=1
     # v0.29.0 base-diff paths already changed between the c4373a6 SCOPE base and item base 494592a.
     scope_allow[docs/releases/0.29.0.md]=1
     scope_allow[examples/handler-package/lake-manifest.json]=1
