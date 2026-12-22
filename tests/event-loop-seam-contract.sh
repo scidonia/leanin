@@ -335,6 +335,9 @@ readonly -a merged_collector_paths=(
   tests/stream-job-ownership-contract.lean
   tests/stream-job-ownership-contract.md
   tests/stream-job-ownership-contract.sh
+  tests/pinned-placement-entry-contract.md
+  tests/pinned-conn-contract.sh
+  tests/pinned-conn-contract.md
   docs/releases/0.30.0.md
   tests/visibility-modifier-contract.sh
   # P308 pollable descriptor source contract paths.
