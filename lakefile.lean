@@ -2,7 +2,7 @@ import Lake
 open System Lake DSL
 
 package leanin where
-  version := v!"0.29.3"
+  version := v!"0.30.0"
   description := "A concurrency runtime and work-stealing scheduler for Lean 4: Tokio's algorithms, an async that compiles to data rather than closures, and machine-checked proofs for the properties that matter."
   keywords := #["concurrency", "scheduler", "async", "runtime", "software-verification", "ffi"]
   license := "Apache-2.0"
@@ -19,7 +19,7 @@ run needs one `--load-dynlib` entry rather than a hand-maintained library list. 
 `extern_lib` adds its name here (downstream scripts do not change); the benchmark-only
 `pinned_cell_bench` archive is deliberately excluded. -/
 private def productionNativeLibs : Array String :=
-  #["netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc", "lane_handoff_spsc", "sync_core"]
+  #["netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc", "lane_handoff_spsc", "stream_job", "sync_core"]
 
 /-- The dependency package's exported Lean objects, linked directly into the root shared loader.
 The core library's shared facet builds these objects during `LeanIn:shared`; listing them rather than
@@ -106,6 +106,14 @@ extern_lib lane_handoff_spsc pkg := do
   let oJob ← buildO (pkg.buildDir / "c" / "lane_handoff_spsc.o") srcJob
     #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
   buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "lane_handoff_spsc") #[oJob]
+/-- The bounded stream-job queue coordinator: `c/stream_job.c` compiled and archived the same way, into
+`.lake/build/lib/libstream_job.a`. A Lake-built executable includes the package's extern archives itself; a
+manual `leanc` link adds `-lstream_job` before `-llane_handoff_common`. -/
+extern_lib stream_job pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "stream_job.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "stream_job.o") srcJob
+    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "stream_job") #[oJob]
 
 
 /-- The benchmark's variant object: the same C source compiled with the bench-only guard, so it carries a second

@@ -3366,6 +3366,640 @@ def connectedStream : ConnectedStream LeanIn.Net.Error PinnedClient where
 
 end PinnedClient
 
+/-! ## Pinned streaming exchange
+
+The session and stream tokens below sit on top of the owner-only pinned client: a session admits one active
+stream at a time over its connection and closes the session's client on an unclean teardown, while a stream
+exposes a pull-based request body and a pull-based response body. Every operation is a `Pinned` computation whose
+first step re-checks the pinned client's owner lane through the client's own refusal, and every state transition
+runs under its own mutex; a typed `LeanIn.Net.Error` refusal travels on the returned `Except` rather than thrown. -/
+
+/-- **A pull-based body source whose operations run on the owner lane.** `next` pulls the next chunk, with
+`.ok none` at end of stream, and `close` releases the source; both carry the source's own typed
+`LeanIn.Net.Error` failure on the `Except` channel. -/
+structure PinnedBodySource where
+  /-- Pull the next chunk; `.ok none` is end of stream. -/
+  next : LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option ByteArray))
+  /-- Release the source; best-effort callers ignore its outcome. -/
+  close : LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit)
+
+/-- The phase of one stream handle: open, cancelled, or closed. -/
+private inductive StreamPhase
+  | «open»
+  | cancelled
+  | closed
+
+/-- The session's lifecycle behind one lock: closed, one active stream id, and the next id to allocate. -/
+private structure SessionState where
+  closed : Bool := false
+  active : Option Nat := none
+  nextId : Nat := 0
+
+/-- One stream's lifecycle behind one lock: its phase, the request pump's busy and finished bits, and the
+response reader's reading and done bits. -/
+private structure StreamState where
+  phase : StreamPhase := .«open»
+  requestBusy : Bool := false
+  requestFinished : Bool := false
+  responseReading : Bool := false
+  responseDone : Bool := false
+  responseClosed : Bool := false
+
+private structure ClientSessionImpl where
+  client : PinnedClient
+  state : Std.Mutex SessionState
+
+private structure StreamImpl where
+  client : PinnedClient
+  session : ClientSessionImpl
+  id : Nat
+  request : PinnedBodySource
+  state : Std.Mutex StreamState
+
+namespace ClientSession
+private structure Spec where
+  ty : Type
+  ofImpl : ClientSessionImpl → ty
+  toImpl : ty → ClientSessionImpl
+
+private def specImpl : Spec where
+  ty := ClientSessionImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+end ClientSession
+
+/-- **A pinned client session.** A token over the private implementation: it owns the client handle and the
+session's one-active-stream lifecycle, and is held and handed back to `ClientSession`'s operations without exposing
+its representation. `PinnedClient.openSession` is its producer. -/
+def ClientSession : Type := (ClientSession.spec).ty
+
+namespace ClientSession
+
+private def ofImpl (i : ClientSessionImpl) : ClientSession := (ClientSession.spec).ofImpl i
+private def toImpl (s : ClientSession) : ClientSessionImpl := (ClientSession.spec).toImpl s
+
+end ClientSession
+
+namespace StreamHandle
+private structure Spec where
+  ty : Type
+  ofImpl : StreamImpl → ty
+  toImpl : ty → StreamImpl
+
+private def specImpl : Spec where
+  ty := StreamImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+end StreamHandle
+
+/-- **A pinned stream handle.** A token over the private implementation: one admitted stream id on a session,
+with its request body source and response/request state. `ClientSession.openStream` is its producer. -/
+def StreamHandle : Type := (StreamHandle.spec).ty
+
+namespace StreamHandle
+
+private def ofImpl (i : StreamImpl) : StreamHandle := (StreamHandle.spec).ofImpl i
+private def toImpl (h : StreamHandle) : StreamImpl := (StreamHandle.spec).toImpl h
+
+end StreamHandle
+
+/-- Await the pinned client's owner check as a pinned computation, keeping its typed refusal on the returned
+`Except`. -/
+private def requireOwnerP (pc : PinnedClient) (op : String) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) :=
+  LeanIn.Runtime.Pinned.awaitTask (PinnedClient.requireOwner pc op)
+
+namespace ClientSession
+
+/-- **Open one stream on the session.** Owner-only through the session's client. Under the session lock a closed
+session refuses `.closed`, a session with an active stream refuses `.busy`, and otherwise the next id is allocated
+and recorded as the active stream. The stream's request source is the supplied `PinnedBodySource`, pulled one
+chunk at a time by `StreamHandle.pumpRequest`.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def openStream (s : ClientSession) (request : PinnedBodySource) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error StreamHandle) := do
+  let impl := ClientSession.toImpl s
+  match ← requireOwnerP impl.client "ClientSession.openStream" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO (Except LeanIn.Net.Error Nat) :=
+        impl.state.atomically do
+          let st ← get
+          if st.closed then return .error .closed
+          else
+            match st.active with
+            | some _ => return .error .busy
+            | none =>
+                let id := st.nextId
+                set { st with nextId := id + 1, active := some id }
+                return .ok id
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .error e => pure (.error e)
+      | .ok id =>
+          let state ← LeanIn.Runtime.Pinned.liftIO (Std.Mutex.new ({} : StreamState))
+          pure (.ok (StreamHandle.ofImpl ⟨impl.client, impl, id, request, state⟩))
+
+/-- **Close the session.** Owner-only. Under the session lock a closed session returns `.ok ()` idempotently;
+otherwise the session is marked closed with no active stream, and the client is closed through
+`PinnedClient.close`, whose typed outcome is returned. A previously opened stream observes the session as closed
+and refuses further stream operations or tears down its socket on an unclean close.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def close (s : ClientSession) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
+  let impl := ClientSession.toImpl s
+  match ← requireOwnerP impl.client "ClientSession.close" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let alreadyClosed : IO Bool :=
+        impl.state.atomically do
+          let st ← get
+          if st.closed then return true
+          else
+            set { st with closed := true, active := none }
+            return false
+      if ← LeanIn.Runtime.Pinned.liftIO alreadyClosed then
+        pure (.ok ())
+      else
+        LeanIn.Runtime.Pinned.awaitTask (PinnedClient.close impl.client)
+
+end ClientSession
+
+namespace StreamHandle
+
+/-- Pull exactly the request source's next chunk, ignoring a raised `IO.Error` in favour of an inline empty
+cleanup. -/
+private def closeSourceBestEffort (impl : StreamImpl) : LeanIn.Runtime.Pinned Unit :=
+  LeanIn.Runtime.Pinned.handle
+    (do
+      let _ ← impl.request.close
+      pure ())
+    (fun _ => pure ())
+
+/-- Whether the stream's owning session has been marked closed. Read under the session lock and never while
+holding the stream lock, so the two locks are never nested. -/
+private def sessionClosed (impl : StreamImpl) : IO Bool :=
+  impl.session.state.atomically do
+    return (← get).closed
+
+/-- Pull one raw chunk from the request source, mapping a raised `IO.Error` to `.io (toString e)`. -/
+private def pullRequestRaw (impl : StreamImpl) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option ByteArray)) :=
+  LeanIn.Runtime.Pinned.handle
+    impl.request.next
+    (fun e => pure (.error (LeanIn.Net.Error.io (toString e))))
+
+/-- **Pull one request chunk without sending it.** Owner-only. A cancelled stream refuses `.cancelled`, a closed
+stream or a closed session refuses `.closed`, a concurrent request operation refuses `.busy`, a finished request
+returns `.ok none`, and otherwise the stream admits one pull and reads the next chunk from the request source
+directly (no send and no finish). The busy bit is cleared before returning the source's error or chunk.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+private def requestNextImpl (impl : StreamImpl) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option ByteArray)) := do
+  match ← requireOwnerP impl.client "StreamHandle.requestBody.next" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO (Except LeanIn.Net.Error Bool) :=
+        impl.state.atomically do
+          let st ← get
+          match st.phase with
+          | .cancelled => return .error .cancelled
+          | .closed => return .error .closed
+          | .«open» =>
+              if st.requestBusy then return .error .busy
+              else if st.requestFinished then return .ok false
+              else
+                set { st with requestBusy := true }
+                return .ok true
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .error e => pure (.error e)
+      | .ok admitted =>
+          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
+          if closed then
+            if admitted then
+              let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                modify fun st => { st with requestBusy := false })
+              pure (.error .closed)
+            else pure (.error .closed)
+          else if !admitted then pure (.ok none)
+          else
+            match ← pullRequestRaw impl with
+            | .error e =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                  modify fun st => { st with requestBusy := false })
+                pure (.error e)
+            | .ok none =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                  modify fun st => { st with requestBusy := false })
+                pure (.ok none)
+            | .ok (some chunk) =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                  modify fun st => { st with requestBusy := false })
+                pure (.ok (some chunk))
+
+/-- **Close the stream's request source.** Owner-only. A cancelled stream refuses `.cancelled`, a closed stream
+or a closed session refuses `.closed`, and a concurrent request operation refuses `.busy`; otherwise the request
+source is closed best-effort and `.ok ()` is returned.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+private def requestCloseImpl (impl : StreamImpl) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
+  match ← requireOwnerP impl.client "StreamHandle.requestBody.close" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO (Except LeanIn.Net.Error Unit) :=
+        impl.state.atomically do
+          let st ← get
+          match st.phase with
+          | .cancelled => return .error .cancelled
+          | .closed => return .error .closed
+          | .«open» =>
+              if st.requestBusy then return .error .busy
+              else return .ok ()
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .error e => pure (.error e)
+      | .ok () =>
+          if ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl) then
+            pure (.error .closed)
+          else
+            let _ ← closeSourceBestEffort impl
+            pure (.ok ())
+
+/-- **Take the stream's request body source.** Owner-only. A cancelled stream refuses `.cancelled`, a closed
+stream or a closed session refuses `.closed`, and an open stream returns a source whose `next` pulls a chunk from
+the request source directly without sending (`requestNextImpl`, concurrent request operations refused `.busy`)
+and whose `close` closes the request source best-effort (`requestCloseImpl`, concurrent request operations
+refused `.busy`).
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def requestBody (h : StreamHandle) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error PinnedBodySource) := do
+  let impl := StreamHandle.toImpl h
+  match ← requireOwnerP impl.client "StreamHandle.requestBody" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO (Except LeanIn.Net.Error Unit) :=
+        impl.state.atomically do
+          let st ← get
+          match st.phase with
+          | .cancelled => return .error .cancelled
+          | .closed => return .error .closed
+          | .«open» => return .ok ()
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .error e => pure (.error e)
+      | .ok () =>
+          if ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl) then
+            pure (.error .closed)
+          else
+            pure (.ok { next := requestNextImpl impl, close := requestCloseImpl impl })
+
+/-- **Cancel the stream.** Owner-only. A closed stream refuses `.closed`; a cancelled stream returns `.ok ()`
+idempotently without repeating teardown. An open stream on a closed session refuses `.closed`. Otherwise an open
+stream moves to the cancelled phase, marks its session closed with no active stream, closes the request source
+best-effort, and closes the underlying pinned client, returning that close's typed outcome. Cancellation
+therefore terminates the whole session's connection rather than only this stream.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def cancel (h : StreamHandle) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
+  let impl := StreamHandle.toImpl h
+  match ← requireOwnerP impl.client "StreamHandle.cancel" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO (Except LeanIn.Net.Error Bool) :=
+        impl.state.atomically do
+          let st ← get
+          match st.phase with
+          | .closed => return .error .closed
+          | .cancelled => return .ok false
+          | .«open» =>
+              set { st with phase := .cancelled }
+              return .ok true
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .error e => pure (.error e)
+      | .ok admitted =>
+          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
+          if closed && admitted then
+            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+              let st ← get
+              match st.phase with
+              | .cancelled => set { st with phase := .«open» }
+              | _ => pure ())
+            pure (.error .closed)
+          else if admitted then
+            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.session.state.atomically do
+              let ss ← get
+              set { ss with closed := true, active := none })
+            let _ ← closeSourceBestEffort impl
+            LeanIn.Runtime.Pinned.awaitTask (PinnedClient.close impl.client)
+          else pure (.ok ())
+
+/-- **Pull one response chunk directly from the pinned client.** Owner-only. A cancelled stream refuses
+`.cancelled`, a closed stream or a closed session refuses `.closed`, a completed response returns `.ok none`
+without another read, and a second concurrent read refuses `.busy`. Otherwise one read of up to 65536 bytes is
+awaited through `PinnedClient.recv`; a read error clears the in-flight bit and returns that error, end of stream
+marks the response done, and a chunk clears the in-flight bit and returns `.ok (some chunk)`. One chunk per call,
+with no background task.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+private def responseNext (impl : StreamImpl) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option ByteArray)) := do
+  match ← requireOwnerP impl.client "StreamHandle.responseBody.next" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO (Except LeanIn.Net.Error Bool) :=
+        impl.state.atomically do
+          let st ← get
+          match st.phase with
+          | .cancelled => return .error .cancelled
+          | .closed => return .error .closed
+          | .«open» =>
+              if st.responseClosed then return .error .closed
+              else if st.responseDone then return .ok false
+              else if st.responseReading then return .error .busy
+              else
+                set { st with responseReading := true }
+                return .ok true
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .error e => pure (.error e)
+      | .ok admitted =>
+          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
+          if closed then
+            if admitted then
+              let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                modify fun st => { st with responseReading := false })
+              pure (.error .closed)
+            else pure (.error .closed)
+          else if !admitted then pure (.ok none)
+          else
+            match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.recv impl.client 65536) with
+            | .error e =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                  modify fun st => { st with responseReading := false })
+                pure (.error e)
+            | .ok none =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                  let st ← get
+                  set { st with responseReading := false, responseDone := true })
+                pure (.ok none)
+            | .ok (some chunk) =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                  modify fun st => { st with responseReading := false })
+                pure (.ok (some chunk))
+
+/-- **Close the stream's response source.** Owner-only. A cancelled stream refuses `.cancelled`, a closed stream
+or a closed session refuses `.closed`, and a concurrent read refuses `.busy`; otherwise the response source is
+marked closed (returning `.ok ()` idempotently when already closed). `responseNext` then refuses `.closed`.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+private def responseCloseImpl (impl : StreamImpl) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
+  match ← requireOwnerP impl.client "StreamHandle.responseBody.close" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO (Except LeanIn.Net.Error Bool) :=
+        impl.state.atomically do
+          let st ← get
+          match st.phase with
+          | .cancelled => return .error .cancelled
+          | .closed => return .error .closed
+          | .«open» =>
+              if st.responseReading then return .error .busy
+              else if st.responseClosed then return .ok false
+              else
+                set { st with responseClosed := true }
+                return .ok true
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .error e => pure (.error e)
+      | .ok admitted =>
+          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
+          if closed then
+            if admitted then
+              let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                modify fun st => { st with responseClosed := false })
+              pure (.error .closed)
+            else pure (.error .closed)
+          else pure (.ok ())
+
+/-- **Take a pull-based response body source.** Owner-only. A cancelled stream refuses `.cancelled`, a closed
+stream or a closed session refuses `.closed`, and an open stream returns a source whose `next` is `responseNext`
+(one bounded chunk per call, concurrent reads refused `.busy`) and whose `close` is `responseCloseImpl` (marks
+only the response source closed, refusing `.busy` during an in-flight read).
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def responseBody (h : StreamHandle) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error PinnedBodySource) := do
+  let impl := StreamHandle.toImpl h
+  match ← requireOwnerP impl.client "StreamHandle.responseBody" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO (Except LeanIn.Net.Error Unit) :=
+        impl.state.atomically do
+          let st ← get
+          match st.phase with
+          | .cancelled => return .error .cancelled
+          | .closed => return .error .closed
+          | .«open» => return .ok ()
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .error e => pure (.error e)
+      | .ok () =>
+          if ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl) then
+            pure (.error .closed)
+          else
+            pure (.ok { next := responseNext impl, close := responseCloseImpl impl })
+
+/-- **Pull and send one request chunk.** Owner-only. A cancelled stream refuses `.cancelled`, a closed stream or
+a closed session refuses `.closed`, a concurrent pump refuses `.busy`, a finished request returns `.ok none`, and
+otherwise the stream admits one pump. The request source is pulled with a raised `IO.Error` mapped to
+`.io (toString e)`; a source error clears the busy bit, closes the source best-effort and returns the error;
+`.ok none` awaits the client's write-side finish, marks the request finished on success and closes the source
+best-effort; a chunk is sent through `PinnedClient.send` and returned on success. One chunk per call, with no
+background task.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def pumpRequest (h : StreamHandle) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option ByteArray)) := do
+  let impl := StreamHandle.toImpl h
+  match ← requireOwnerP impl.client "StreamHandle.pumpRequest" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO (Except LeanIn.Net.Error Bool) :=
+        impl.state.atomically do
+          let st ← get
+          match st.phase with
+          | .cancelled => return .error .cancelled
+          | .closed => return .error .closed
+          | .«open» =>
+              if st.requestBusy then return .error .busy
+              else if st.requestFinished then return .ok false
+              else
+                set { st with requestBusy := true }
+                return .ok true
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .error e => pure (.error e)
+      | .ok admitted =>
+          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
+          if closed then
+            if admitted then
+              let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                modify fun st => { st with requestBusy := false })
+              pure (.error .closed)
+            else pure (.error .closed)
+          else if !admitted then pure (.ok none)
+          else
+            match ← pullRequestRaw impl with
+            | .error e =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                  modify fun st => { st with requestBusy := false })
+                let _ ← closeSourceBestEffort impl
+                pure (.error e)
+            | .ok none =>
+                match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.finishPinnedClient impl.client) with
+                | .ok () =>
+                    let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                      modify fun st => { st with requestBusy := false, requestFinished := true })
+                    let _ ← closeSourceBestEffort impl
+                    pure (.ok none)
+                | .error e =>
+                    let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                      modify fun st => { st with requestBusy := false })
+                    pure (.error e)
+            | .ok (some chunk) =>
+                match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.send impl.client chunk) with
+                | .ok () =>
+                    let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                      modify fun st => { st with requestBusy := false })
+                    pure (.ok (some chunk))
+                | .error e =>
+                    let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                      modify fun st => { st with requestBusy := false })
+                    pure (.error e)
+
+/-- **Finish the request side.** Owner-only. A cancelled stream refuses `.cancelled`, a closed stream or a
+closed session refuses `.closed`, an in-flight pump refuses `.busy`, and an already finished request returns
+`.ok ()` idempotently. Otherwise the stream admits the finish, awaits the pinned client's write-side finish,
+marks the request finished and closes the source best-effort on success, and clears the busy bit on failure.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def finishRequest (h : StreamHandle) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
+  let impl := StreamHandle.toImpl h
+  match ← requireOwnerP impl.client "StreamHandle.finishRequest" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO (Except LeanIn.Net.Error Bool) :=
+        impl.state.atomically do
+          let st ← get
+          match st.phase with
+          | .cancelled => return .error .cancelled
+          | .closed => return .error .closed
+          | .«open» =>
+              if st.requestBusy then return .error .busy
+              else if st.requestFinished then return .ok false
+              else
+                set { st with requestBusy := true }
+                return .ok true
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .error e => pure (.error e)
+      | .ok admitted =>
+          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
+          if closed then
+            if admitted then
+              let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                modify fun st => { st with requestBusy := false })
+              pure (.error .closed)
+            else pure (.error .closed)
+          else if !admitted then pure (.ok ())
+          else
+            match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.finishPinnedClient impl.client) with
+            | .ok () =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                  modify fun st => { st with requestBusy := false, requestFinished := true })
+                let _ ← closeSourceBestEffort impl
+                pure (.ok ())
+            | .error e =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+                  modify fun st => { st with requestBusy := false })
+                pure (.error e)
+
+/-- What a stream close found under its lock. -/
+private inductive CloseGate where
+  | done
+  | clean
+  | dirty
+
+/-- **Close the stream.** Owner-only. A closed stream returns `.ok ()` idempotently; a cancelled stream moves to
+the closed phase and returns `.ok ()` without repeating teardown. An open stream on a closed session refuses
+`.closed`. Otherwise an open stream moves to the closed phase: if both the request is finished and the response is
+done its session's active slot is cleared when it still names this stream and the call returns `.ok ()`;
+otherwise the session is marked closed with no active stream, the request source is closed best-effort, and the
+pinned client is closed, returning that close's typed outcome.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def close (h : StreamHandle) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
+  let impl := StreamHandle.toImpl h
+  match ← requireOwnerP impl.client "StreamHandle.close" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let gate : IO CloseGate :=
+        impl.state.atomically do
+          let st ← get
+          match st.phase with
+          | .closed => return .done
+          | .cancelled =>
+              set { st with phase := .closed }
+              return .done
+          | .«open» =>
+              let clean := st.requestFinished && st.responseDone
+              set { st with phase := .closed }
+              if clean then return .clean else return .dirty
+      match ← LeanIn.Runtime.Pinned.liftIO gate with
+      | .done => pure (.ok ())
+      | .clean =>
+          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
+          if closed then
+            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+              let st ← get
+              match st.phase with
+              | .closed => set { st with phase := .«open» }
+              | _ => pure ())
+            pure (.error .closed)
+          else
+            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.session.state.atomically do
+              let ss ← get
+              match ss.active with
+              | some aid => if aid == impl.id then set { ss with active := none } else pure ()
+              | none => pure ())
+            pure (.ok ())
+      | .dirty =>
+          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
+          if closed then
+            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
+              let st ← get
+              match st.phase with
+              | .closed => set { st with phase := .«open» }
+              | _ => pure ())
+            pure (.error .closed)
+          else
+            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.session.state.atomically do
+              let ss ← get
+              set { ss with closed := true, active := none })
+            let _ ← closeSourceBestEffort impl
+            LeanIn.Runtime.Pinned.awaitTask (PinnedClient.close impl.client)
+
+end StreamHandle
+
+namespace PinnedClient
+
+/-- **Open a pinned client session.** Owner-only through the client's own owner check. The returned session owns
+the supplied client handle and its locked one-active-stream lifecycle; a fresh `SessionState` starts open with no
+active stream and id zero.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def openSession (pc : PinnedClient) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error ClientSession) := do
+  match ← requireOwnerP pc "PinnedClient.openSession" with
+  | .error e => pure (.error e)
+  | .ok () =>
+      let state ← LeanIn.Runtime.Pinned.liftIO (Std.Mutex.new ({} : SessionState))
+      pure (.ok (ClientSession.ofImpl ⟨pc, state⟩))
+
+end PinnedClient
+
 /-! ## The TCP capabilities
 
 `Tcp` itself is a transport with all three roles: a `ConnectedStream` over its `Client`, a `Connector` that

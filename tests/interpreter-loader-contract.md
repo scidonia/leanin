@@ -4,7 +4,7 @@
 library symbols. A LeanIn interpreter run loads one library, `.lake/build/lib/libleanin_LeanIn.so`; the
 package does not require a downstream script to name each native archive or to load them in a particular
 order. The shared library folds the root package's production native archives (`netuv`, `pinned_cell`,
-`lane_handoff_common`, `lane_handoff_mpsc`, `lane_handoff_spsc`) and the required `«leanin-core»` package's
+`lane_handoff_common`, `lane_handoff_mpsc`, `lane_handoff_spsc`, `stream_job`) and the required `«leanin-core»` package's
 `sync_core` archive (`leanin-core/.lake/build/lib/libsync_core.a`) into the Lean module objects, including
 the dependency `LeanInCore` objects, at link time. The benchmark-only `pinned_cell_bench` archive is not
 folded. Compiled executables keep their existing static-archive links; this change is the interpreter path
