@@ -1458,8 +1458,10 @@ deterministic callgrind observation over the public-API-only `OWN9-measure` exec
 consumer API, typed-outcome shape, `Awaitable` instance or machine-op form.
 
 **Focused commands.** After `nix develop -c lake build controls`, run
-`nix develop -c bash tests/pinned-owner-lane-contract.sh OWN9` and
-`nix develop -c bash tests/pinned-owner-lane-contract.sh OWN10`.
+`nix develop -c bash tests/pinned-owner-lane-contract.sh OWN9`,
+`nix develop -c bash tests/pinned-owner-lane-contract.sh OWN10` and
+`nix develop -c bash tests/pinned-owner-lane-contract.sh OWN12` (the OWN12 selector also exercises the new
+OWN9-measure receive modes below).
 
 ### Measurement executable, callgrind parser and symbol map
 
@@ -1468,12 +1470,20 @@ the existing `lake env lean --load-dynlib=... --stdin -c` and `lake env leanc` r
 tracked executable or Lake target is added. Its command is `OWN9-measure measure <N> <mode>` with modes
 `direct-byte` (`N` × `sendOnDeliverRoute` 64-byte `0x61` payload), `direct-vector` (`N` ×
 `sendAllOnDeliverRoute` chunks `[32 bytes 0x61, ByteArray.empty, 32 bytes 0x61]`), `pinned-byte` (`N` × `send`
-64-byte payload), `pinned-vector` (`N` × `sendAll` same chunks), and `fallback-control` (`PinnedConn.close`
-then `N` × `sendOnDeliverRoute` 64-byte payload on the closed connection). Each mode drives one
-`Runtime.connectPinned` body in `Runtime.runFresh` on a fresh one-worker metered executor over one
-`OWN1-peer.c` loopback listener, drains the peer after the body returns and prints one strict record line
+64-byte payload), `pinned-vector` (`N` × `sendAll` same chunks), `fallback-control` (`PinnedConn.close`
+then `N` × `sendOnDeliverRoute` 64-byte payload on the closed connection), and the receive modes
+`recv-fast` (`N` × `recvOnDeliverRoute` 8-byte 0x62 reads), `recv-with-fast` (`N` × default no-controls
+`recvWithPinned` 8-byte 0x62 reads), `recv-with-query-fast` (`N` × `recvWith?` through
+`PinnedConn.route.run` 8-byte 0x62 reads) and `recv-fallback` (`PinnedConn.close`, one warm-up
+`recvWithPinned` requiring `.error .io`, then `N` × `recvOnDeliverRoute` on the closed connection requiring a
+pinned error each time). Modes `direct-byte`, `direct-vector`, `pinned-byte`, `pinned-vector` and
+`fallback-control` drive one `Runtime.connectPinned` body in `Runtime.runFresh` on a fresh one-worker metered
+executor over one `OWN1-peer.c` loopback listener; the three receive-fast modes use one unbounded
+`Runtime.serveGroupCarriers` route (`count? = none`, one worker, `forceHandoff = true`, loopback port 0) and
+write one constant N-independent 8192-byte `0x62` peer payload before the handler's gated read loop;
+`recv-fallback` keeps the `connectPinned` listener harness. Each prints one strict record line
 `pinnedSendMeasure|n=<N>|mode=<mode>|sent=<okCount>|done=1` (`sent=N` for fast modes, `sent=0` for
-fallback-control) after verifying the peer received `N*64` bytes (fast modes) or `0` bytes (fallback-control).
+fallback-control and recv-fallback) after verifying the received bytes/count relations.
 A timeout, nonzero exit, missing or empty `.cg`, missing/repeated/extra/malformed measurement record or
 unresolved callgrind function id is a setup error (exit 2); a symbol or call arc absent from a well-formed
 `.cg` is the observed value `0`.
@@ -1683,6 +1693,181 @@ base evidence; no reconstructed cut is used.
    `AGENTS.md`, CIG4/DM6/MD7 or `tests/formal-impact-*`; documentation and pin updates remain separate
    selectors.
 
+## Owner-lane direct receive fast path (OWN12)
+
+`PinnedConn.recvOnDeliverRoute` and `PinnedConn.recv?` take the owner-lane direct raw read path through
+`Io.recvRaw` when the connection's owner delivery route is open. Default no-controls `recvWithPinned` /
+`recvWith?` take the matching owner-lane admission through `fastControlledRecv -> Io.recvWithdrawable`;
+`recvAsync` calls `Io.recvWithdrawable` directly with its own mutex/condvar arbiter and its underlying read
+can take the same owner-lane admission. A decline (foreign/closed/busy/stopped), a timed or stall receive,
+a direct view, or an awaited Join receive (`Conn.recv`/`PinnedConn.recv`) keeps the existing
+ticketed/general path; a stop-only no-deadline controlled receive uses `generalControlledRecv`, whose
+`deadline = none` arm calls `Io.recvWithdrawable` and may still take the owner-read fast path, and
+`recvAsync`'s own withdrawal uses `np_ctx_owner_read_take` for an admitted read. All surfaces keep the same
+ticket and error voices. OWN12 pins the caller-visible behavior and the eager-path callgrind evidence over
+the public-API-only `OWN9-measure` receive modes. No public API, signature, typed-outcome shape or semantic
+change is made.
+
+**Focused commands.** After `nix develop -c lake build controls`, run
+`nix develop -c bash tests/pinned-owner-lane-contract.sh OWN12`. The measurement modes can be invoked
+directly as `OWN9-measure measure <N> <mode>` with `mode` in `recv-fast | recv-with-fast |
+recv-with-query-fast | recv-fallback`.
+
+**Actor and boundary.** A downstream Lean server-engine consumer supplying a public
+`PinnedConn -> Pinned Unit` handler through `Runtime.serveGroupCarriers` (one worker, bounded `count? = some 1`
+per episode) and a same-host raw loopback TCP peer from `OWN1-peer.c`, plus for the foreign-refusal episode a
+second metered executor with a `Runtime.Pinned.start` body. Public surfaces only:
+`Runtime.serveGroupCarriers`, `PinnedConn.recvOnDeliverRoute`, `PinnedConn.recv?`, `PinnedConn.recvWith?`,
+`PinnedConn.recvWithPinned`, `PinnedConn.recvAsync`, `PinnedConn.close`, `PinnedConn.liftIO`, `PinnedConn.route`,
+`PinnedConn.awaitLeaf`, `Runtime.connectPinned`/`Pinned.start`/`PinnedEntry.await`, `Sched.Executor.stop`,
+`Task.Join`/`Task.Task`/`Task.Cancel`, `Runtime.HarnessClock` (never advanced or read for ordering),
+`Runtime.sharedPush`, and the peer's own observed state. No private field, queue, registry, flag, test hook or
+private source is read or called.
+
+**Mock/fake shape and no-clock/no-network.** One in-process loopback listener on `127.0.0.1` with an ephemeral
+port per episode; one `OWN1-peer.c` outbound client slot per episode (returned index, not assumed 0); one-shot
+`Std.Mutex`/`Std.Condvar` events and `Task.Join` cells for handshakes; `Runtime.HarnessClock` only as the public
+`Clock` parameter where a receive requires one; no live clock, external network, model or filesystem outside
+mktemp scratch. The watchdog bounds a hang as setup (exit 2), never as `Then`.
+
+**Episodes (Given / When / Then).**
+- **A — `recvOnDeliverRoute` exact/short/no-loss/EOF.** Peer writes `"OWN12-abcd-efgh"` (15 bytes), shuts down
+  its write side, signals the gate; the handler waits the gate and calls `recvOnDeliverRoute pc 8`, `pc 64`,
+  `pc 64`. Then: all four route TIDs present and equal; exact = `data`/hex(`OWN12-ab`)/len 8/size 8/count 1;
+  short = `data`/hex(`cd-efgh`)/len 7/size 64/count 1; eof = `eof`/count 1 (short read leaves the remainder,
+  no bytes lost).
+- **B — `recv?`.** Peer writes `"recv?-ok"` (8 bytes), shuts down, signals the gate; handler calls
+  `recv? pc 4`, `pc 64`, `pc 64`. Then: all four recvQ TIDs present and equal; data1
+  `data`/hex(`recv`)/len 4/size 4/count 1; data2 `data`/hex(`?-ok`)/len 4/size 64/count 1; eof `eof`/count 1.
+- **C — `recvWithPinned` default no-controls.** Peer writes `"withp-a"` (7 bytes), shuts down, signals gate;
+  handler creates a public stop handle, calls `recvWithPinned pc clock { size := 4, deadline := none, stop :=
+  some stop }`, cancels the handle through `Task.Task.cancel` and records token set/count after stop, then
+  calls size 64 `stop := none` for data and EOF. Then: all four withP TIDs present and equal; data1
+  `data`/hex(`with`)/len 4/size 4/count 1; late stop token set 1 and data1 count after stop 1; data2
+  `data`/hex(`p-a`)/len 3/size 64/count 1; eof `eof`/count 1.
+- **D — `recvWith?` through `PinnedConn.route.run`.** Peer writes `"withq"` (5 bytes), shuts down, signals
+  gate; handler awaits `recvWith? pc' clock { size := 4, deadline := none, stop := none }` through
+  `route.run`/`awaitEAsync`, then size 64 for data and EOF. Then: all four withQ TIDs present and equal;
+  data1 `data`/hex(`with`)/len 4/size 4/count 1; data2 `data`/hex(`q`)/len 1/size 64/count 1; eof `eof`/count 1.
+- **F — `recvAsync` through `route.run`.** Peer writes `"async-ok"` (8 bytes), shuts down, signals gate;
+  handler awaits `recvAsync pc' 4`, `pc' 64`, `pc' 64` through `route.run`/`awaitEAsync`. Then: all four async
+  TIDs present and equal; data1 `data`/hex(`asyn`)/len 4/size 4/count 1; data2 `data`/hex(`c-ok`)/len 4/size
+  64/count 1; eof `eof`/count 1.
+- **E1 — explicit close then receive.** Handler records `closeOwnerTid`, calls `PinnedConn.close pc`, then
+  `recvWithPinned pc clock { size := 64, deadline := none, stop := none }`. Then: `closeOwnerTid` present;
+  `closeClass = error`, `closeErrKind = io`, `closeDetailLen > 0`, `closeCount = 1`.
+- **E2 — parked receive settled by coordinator stop.** Peer connects and sends no data. Handler records
+  `stopOwnerTid` via `liftIO` and signals `recvStarted`, then parks in default no-controls
+  `recvWithPinned pc clock { size := 64, deadline := none, stop := none }`; after the receive settles it
+  throws a pure classification string (`OWN12-stop:ok` or
+  `OWN12-stop:err:<kind>:<detailLen>`), with no `liftIO`/`awaitLeaf` after the stop. Main waits `recvStarted`,
+  pushes the owner-lane fence `Sched.Executor.tryPushPinnedRaw e 0 (LeanIn.Task.Item.ofAction (Event.signal
+  fenceEv))` (requiring `.accepted`) and waits it, calls `Sched.Executor.stop e` from the coordinator thread,
+  awaits the route task and decodes its terminal `.error (.userError "OWN12-stop:err:closed:0")`, then closes
+  the peer slot. Then: `stopOwnerTid` present; `stopClass = error`, `stopErrKind = closed`,
+  `stopDetailLen = 0`, `stopCount = 1` (one terminal settlement; no hang).
+- **E3 — cancel ready first-wins, `recvWith?` cancel, no-loss after canceled consumer.** Handler creates and
+  fires a public stop handle, records token set, calls `recvWithPinned` and `recvWith?` with the same stop,
+  signals `cancelGate`, waits `afterWriteGate`; peer writes `"OWN12-keep"` (10 bytes); handler then calls
+  `recvOnDeliverRoute pc 64`. Then: `cancelOwnerTid` present; cancel `error`/`cancelled`/detailLen 0/count 1/
+  tokenSet 1; withQCancel `error`/`cancelled`/detailLen 0/count 1; keep `data`/hex(`OWN12-keep`)/len 10/size
+  64/count 1 and `keepTid = cancelOwnerTid`.
+- **E4 — foreign-lane refusal.** Handler on `e1` records `foreignOwnerTid`, publishes its `PinnedConn`, signals
+  `pcReady`, waits `foreignDone`; main runs `Runtime.runFresh e2` caller recording `foreignCallerTid` and a
+  `Runtime.Pinned.start e2` body recording `foreignBodyTid` and calling `recvWithPinned`; awaits
+  `PinnedEntry`. Then: all three TIDs present, `foreignBodyTid = foreignCallerTid`, `foreignOwnerTid !=
+  foreignBodyTid`, `foreignSettlement = completed`, `foreignClass = error`, `foreignErrKind = io`,
+  `foreignDetailLen > 0`, `foreignCount = 1`.
+
+**Then (callgrind evidence, after the behavior relations).** The three eager probes at N=1 each print their
+exact record line (`recv-fast`, `recv-with-fast`, `recv-with-query-fast`, `sent=1|done=1`), use
+`np_ctx_owner_read = 1`, `np_ctx_owner_read_take = 1`, `np_uv_ctx_take_t = 1`; the two controlled probes also
+show a positive total in at least one stop-registration symbol (`onStopItem`/`commitStopItemCore`/owner-stop
+registration are retained, not denied). `recv-fast` N=0 vs N=1000: `np_ctx_owner_read`,
+`np_ctx_owner_read_take`, `np_uv_ctx_take_t` increase by 1000; the Lean mutex family
+(`l_Std_Mutex_new___redArg`, `lean_io_basemutex_new`/`lock`/`unlock`) and `lean_io_condvar_new`, raw
+registry (`np_ctx_raw_register_t`, `np_ctx_raw_register`, `np_ctx_raw_take_t`, `np_raw_take_t`), direct
+read/take/register/write (`np_ctx_direct_read`, `np_ctx_direct_take`, `np_ctx_direct_register`,
+`np_uv_ctx_read_t`, `np_uv_ctx_write_t`, `np_uv_ctx_writev_t`, `np_ctx_direct_write`,
+`np_ctx_direct_writev`), stop/join families and fast write exports (`np_ctx_owner_try_write`,
+`np_ctx_owner_try_writev`, `uv_try_write`) are each exact `0`. `lean_io_condvar_wait` and
+`lean_io_condvar_notify_all` are asserted within the bounded setup-floor band `-1 <= increment <= 1`
+(observed startup-floor variance on the committed-bytes rerun: `lean_io_condvar_wait` N=0=4, N=1000=3,
+delta=-1; no per-read growth, and a per-read regression +1000 fails). The native carrier-loop
+`sub_lock` handshake remains, so `uv_mutex_lock`, `pthread_mutex_lock@@GLIBC_2.2.5` and
+`pthread_mutex_unlock@@GLIBC_2.2.5` are expected nonzero per read and are not asserted zero or within a
+setup-floor band; their observed N=0/N=1000 deltas are recorded in the P297 record as the remaining native-loop
+lock limit. `recv-with-fast` N=0 vs N=200: exact 200 increments for the three owner-read/take symbols, zero for
+raw (`CG_RAW_REG_SYMBOLS`) and direct read (`CG_RECV_DIRECT_SYMBOLS`) families, and a positive increment in the
+stop-registration family; Lean basemutex/condvar, pthread and `uv_mutex_lock` symbols are recorded, not
+asserted. `recv-fallback` N=0 vs N=1: `np_ctx_owner_read = 1` (one declined admission),
+`np_ctx_owner_read_take = 0`, `np_uv_ctx_take_t = 0`, `np_uv_ctx_read_t = 1`, and a positive increment in the
+raw-registry family (general path affirmative control); no mutex/pthread assertion is made for this path (any
+observed positive count is a recorded limit). No assertion uses elapsed time; all relations are exact count
+comparisons after same-side floor subtraction.
+
+**Record line (exact key order).**
+```
+record:pinnedOwnerLane|case=OWN12|routeOwnerTid=<n|none>|routeExactTid=<n|none>|routeShortTid=<n|none>|routeEofTid=<n|none>|routeExactClass=<data|eof|none|error>|routeExactHex=<hex>|routeExactLen=<n>|routeExactSize=<n>|routeExactCount=<n>|routeShortClass=<data|eof|none|error>|routeShortHex=<hex>|routeShortLen=<n>|routeShortSize=<n>|routeShortCount=<n>|routeEofClass=<data|eof|none|error>|routeEofCount=<n>|recvQOwnerTid=<n|none>|recvQData1Tid=<n|none>|recvQData2Tid=<n|none>|recvQEofTid=<n|none>|recvQData1Class=<data|eof|none|error>|recvQData1Hex=<hex>|recvQData1Len=<n>|recvQData1Size=<n>|recvQData1Count=<n>|recvQData2Class=<data|eof|none|error>|recvQData2Hex=<hex>|recvQData2Len=<n>|recvQData2Size=<n>|recvQData2Count=<n>|recvQEofClass=<data|eof|none|error>|recvQEofCount=<n>|withPOwnerTid=<n|none>|withPData1Tid=<n|none>|withPData2Tid=<n|none>|withPEofTid=<n|none>|withPData1Class=<data|eof|none|error>|withPData1Hex=<hex>|withPData1Len=<n>|withPData1Size=<n>|withPData1Count=<n>|withPLateStopTokenSet=<0|1>|withPData1CountAfterStop=<n>|withPData2Class=<data|eof|none|error>|withPData2Hex=<hex>|withPData2Len=<n>|withPData2Size=<n>|withPData2Count=<n>|withPEofClass=<data|eof|none|error>|withPEofCount=<n>|withQOwnerTid=<n|none>|withQData1Tid=<n|none>|withQData2Tid=<n|none>|withQEofTid=<n|none>|withQData1Class=<data|eof|none|error>|withQData1Hex=<hex>|withQData1Len=<n>|withQData1Size=<n>|withQData1Count=<n>|withQData2Class=<data|eof|none|error>|withQData2Hex=<hex>|withQData2Len=<n>|withQData2Size=<n>|withQData2Count=<n>|withQEofClass=<data|eof|none|error>|withQEofCount=<n>|asyncOwnerTid=<n|none>|asyncData1Tid=<n|none>|asyncData2Tid=<n|none>|asyncEofTid=<n|none>|asyncData1Class=<data|eof|none|error>|asyncData1Hex=<hex>|asyncData1Len=<n>|asyncData1Size=<n>|asyncData1Count=<n>|asyncData2Class=<data|eof|none|error>|asyncData2Hex=<hex>|asyncData2Len=<n>|asyncData2Size=<n>|asyncData2Count=<n>|asyncEofClass=<data|eof|none|error>|asyncEofCount=<n>|closeOwnerTid=<n|none>|closeClass=<data|eof|none|error>|closeErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|closeDetailLen=<n>|closeCount=<n>|stopOwnerTid=<n|none>|stopClass=<data|eof|none|error>|stopErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|stopDetailLen=<n>|stopCount=<n>|cancelOwnerTid=<n|none>|cancelClass=<data|eof|none|error>|cancelErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|cancelDetailLen=<n>|cancelCount=<n>|cancelTokenSet=<0|1>|keepClass=<data|eof|none|error>|keepHex=<hex>|keepLen=<n>|keepSize=<n>|keepCount=<n>|keepTid=<n|none>|withQCancelClass=<data|eof|none|error>|withQCancelErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|withQCancelDetailLen=<n>|withQCancelCount=<n>|foreignOwnerTid=<n|none>|foreignCallerTid=<n|none>|foreignBodyTid=<n|none>|foreignSettlement=<none|refused|completed|failed|cancelled|laneStopped>|foreignClass=<data|eof|none|error>|foreignErrKind=<none|connect|dns|deadline|cancelled|busy|closed|io>|foreignDetailLen=<n>|foreignCount=<n>|done=1
+```
+
+**Reachability / Base observation.** `red` at `1141cf43eb44188f6f35176e4cd71dced090b129`. The receive
+surfaces and their semantics already exist at base under the same public names, so the behavior record passes
+unchanged on the base tree; the valid assertion red is the eager-path evidence assertion inside OWN12's own
+Then: the base archive measurement prints `pinnedSendMeasure|n=1|mode=recv-fast|sent=1|done=1` and parses
+`np_ctx_owner_read`/`np_ctx_owner_read_take` as observed `0` because the owner-read exports are absent, while
+`np_uv_ctx_take_t` is present/nonzero as the detector-validity control on the same parser/detector, and the
+first failing OWN12 Then assertion is
+`pinned-owner-lane-contract: OWN12 assertion failed: OWN12 eager probe recv-fast ownerReadCalls (value 0, want 1)`.
+No staged cut is used. On the implemented tree the same command exits `0`, prints the one validated OWN12
+record line, and every probe and slope assertion passes. A behavior-record failure on base, a timeout, a
+missing build, malformed `.cg` or a missing probe record is not acceptable base evidence; no reconstructed cut
+is used.
+
+**OWN12 scenario limits.**
+1. **No live clock; deterministic handshakes.** All synchronization uses one-shot mutex/condvar events, gated
+   peer writes and `Task.Join` cells; `Runtime.HarnessClock` is supplied as the public `Clock` and never
+   advanced or read for ordering. A watchdog only bounds a hang as setup (exit 2), never as `Then`.
+2. **No-loss staging limit.** Episodes A/B/C/D/F stage deterministic short-read remainder/no-loss, and E3
+   stages canceled-without-submission bytes retained for the next read; a racy "native completion after
+   withdrawal" race is not staged without a deterministic public fence. That invariant is anchored in
+   `ownerReadDone`/`readDone` source and existing OWN3/OWN4 late-completion scenarios, not a fabricated cut.
+3. **Retained first-wins overhead and H1P residuals.** `onStopItem`/`commitStopItemCore` stop registration,
+   `Leaf.watchCancel`/context-cancel observer and `Task.Cancel.new` where applicable remain per call to preserve
+   close/stop/cancel first-wins. The native carrier-loop `sub_lock` handshake remains, so `uv_mutex_lock`,
+   `pthread_mutex_lock@@GLIBC_2.2.5` and `pthread_mutex_unlock@@GLIBC_2.2.5` are expected nonzero per read at
+   their loop-iteration count and are not asserted zero or within a setup-floor band; their observed N=0/N=1000
+   deltas are recorded in the P297 record as the remaining native-loop lock limit. H1P observed against 200
+   requests: `onStopItem`/`commitStopItemCore` 3.0/req, `Leaf.watchCancel`
+   8.0/req, `carrierLoopForCtx?` 1.0/req, `tryRegisterRawCtx` 2.0/req, `ProcessWaits.register` 4.07/req,
+   basemutex group 9.07/req, `pthread_mutex` group 15.18/req, mailbox basemutex 41.07/req, mailbox pthread
+   60.18/req, `Task.Cancel.new` inline 1/req mailbox 2/req, `pinnedTaken` steady 2/req group/inline 6.1/req
+   mailbox, broadcasts 0, `gettid` 1.19. These are not asserted zero and are recorded, not denied.
+4. **Out of scope / routed to #298.** Pinned scheduling, `ProcessWaits.register`, and mailbox
+   mutex/pthread residuals are outside the raw read/ticket fast path and are routed to #298; this contract does
+   not claim their elimination.
+5. **Eager-path scope and fallback.** The zero-slope `recv-fast` claim covers `recvOnDeliverRoute` (and
+   `recv?` through the same `Io.recvRaw` owner branch) over an open owner-lane route with no controls;
+   `recv-with-fast` covers default no-controls `recvWithPinned` (`fastControlledRecv ->
+   Io.recvWithdrawable`) with `recvWith?` sharing that path. Timed/stalled controlled receives
+   (`recvTimeoutWithdrawable`/`recvStallWithdrawable`), direct views, awaited Join receives
+   (`Conn.recv`/`PinnedConn.recv`), and any decline/foreign/closed/busy/occupied state retain the existing
+   ticketed/general path; a stop-only no-deadline controlled receive uses `generalControlledRecv`, whose
+   `deadline = none` arm calls `Io.recvWithdrawable` and may still admit the owner fast path; `recvAsync`
+   calls `Io.recvWithdrawable` directly with its own mutex/condvar arbiter and its underlying read can take
+   that admission, while its own withdrawal uses `np_ctx_owner_read_take` for an admitted read.
+   `recv-fallback` is the same-run general-path affirmative control.
+6. **No lossless-cancel promise, no semantic/API change.** A native read already accepted by libuv cannot be
+   recalled; a completion with no consumer leaves bytes in the shim buffer for a later read, and late
+   completions/stops are inert. No public API/signature/semantic change is made.
+7. **Callgrind count relations, not wall time.** Callgrind serializes execution and models no cache hierarchy;
+   the assertions are exact parsed symbol-call counts after same-side N=0 floor subtraction, with no wall-time,
+   ratio or cross-host threshold claim. The `recv-fast` condvar setup-floor band is the only bounded exception:
+   `lean_io_condvar_wait` and `lean_io_condvar_notify_all` are bounded to `-1 <= increment <= 1` (observed
+   `lean_io_condvar_wait` N=0=4, N=1000=3, delta=-1 on the committed-bytes rerun), while
+   `lean_io_condvar_new`, the Lean mutex family and every other forbidden symbol remain deterministic
+   per-read exact zero; a per-read regression (+1000) is rejected.
+
 ## OWN8 — reader-facing documentation detector
 
 **Scope and command.** The separate read-only documentation selector reads `docs/interface.md`,
@@ -1764,7 +1949,7 @@ The pre-existing `ctl*` control anchors were evaluated and passed before that re
 failed; no build command was run. The same selector exits `0` on the implemented tree with the single validated
 record line all fields `1`.
 
-### OWN11 — reader-facing documentation selector (final eager fast-path, README/AGENTS/Net doc comments and P295)
+### OWN11 — reader-facing documentation selector (final eager fast-path, README/AGENTS/Net doc comments, P295 and P297)
 
 **Actor.** A reader or consumer of the final documentation and source doc-comments: the repository's
 documentation pages, `AGENTS.md`, `README.md`, the `LeanIn/Runtime/Net.lean` public send doc-comments and the
@@ -1799,17 +1984,7 @@ the README group asserts the command range/index row with `OWN8`/`OWN9`/`OWN10`/
 single/vector fast-path summary; the Net.lean group asserts both borrowed `uv_try_write`/`uv_try_writev`
 no-copy limits, `no per-send stop registration/mutex/wake`, the `(WH7 unchanged)` fallback, `no general
 zero-copy or async-borrow promise`, the old stale phrase absent with a `def sendOnDeliverRoute` affirmative
-control and line count `8510`; and the P295 group asserts the exact heading once, the top-level order
-`## P280:` < `## P292:` < `## O290:` < `## P295:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last
-top-level heading, numbered headings `## 1.`..`## 22.` in order, the measured commit
-`02a6d90b0e4389238d728316c33d6890be3d507b`, base `494592a7937e45527a676d200f78b5e298e671c5`, provenance
-window `15:07:00Z–15:18:36Z`, load span `0.86–1.95`, clean-archive provenance, both callgrind and measure
-spellings, raw totals/slopes, P295.3 campaign variance and deterministic symbols with the bounded paired raw
-pthread `pthread_mutex_lock@@GLIBC_2.2.5`/`pthread_mutex_unlock@@GLIBC_2.2.5` setup-floor band and zero
-fast-export arcs, fallback-control positive
-increments, the wall-inconclusive text, `**Decision:** keep the owner-lane eager send fast path`, the P292
-supersession and retained P292 heading/commit/decision, the comment-only proof phrases, and the P295 limits and
-no-threshold statements. A missing required file, malformed record or failed self-control is a setup error
+control and line count `8510`; and the P295/P297 group asserts the exact P295 and P297 headings once each, the top-level order `## P280:` < `## P292:` < `## O290:` < `## P295:` < `## P297:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last top-level heading, numbered headings `## 1.`..`## 22.` in order, the measured commits `2ecbab4af5491b26519e597522b139350da65455` and `1141cf43eb44188f6f35176e4cd71dced090b129`, P297 provenance/date/host/load/commands/scratch, the P297 callgrind Ir table including `| recv-fast | 0/1000 | head `2ecbab4` | 171,331,824 | 195,707,581 | 24,375.757 |`, the P297 symbol increments and probe records, the base red observation `pinned-owner-lane-contract: OWN12 assertion failed: OWN12 eager probe recv-fast ownerReadCalls (value 0, want 1)`, the remaining locks/registry/H1P/#298/metered-executor/no-lossless-cancelable-receive/no-threshold limits, and `**Decision:** keep the owner-lane eager pinned receive fast path on the deterministic callgrind/lock/registry evidence and OWN12 contracts; no public API/signature/semantic change is made, no wall time was measured, and no throughput claim is made.`, plus the pinned `docs/pinned-conn.md` owner-lane direct raw receive fast-path subsection literals (`## The owner-lane direct raw receive fast path`, the `Io.recvRaw`/`fastControlledRecv -> Io.recvWithdrawable` path, fallback/ticket voices, remaining locks/direct-gate/drain, H1P stop/Leaf.watchCancel/Task.Cancel.new residuals and #298 routing, no-lossless/no-recall/original-data-loss limit and no-public-API/no-threshold/no-speedup statement). It also asserts the updated AGENTS range `OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12`, the receive-fast-path summary and the `OWN12` pin, and the updated README command/table ranges and receive-fast-path summaries, while all existing P295/P292/Net/AGENTS/README anchors and the `OWN8` range/controls remain intact. A missing required file, malformed record or failed self-control is a setup error
 (exit 2); any claim/order/absence mismatch is the scenario's own assertion failure (exit 1) naming the key and
 literal. The selector prints one `record:pinnedOwnerLane|case=OWN11|...|done=1` line on success.
 
@@ -1822,10 +1997,12 @@ scratch:
 - the strict record-loader self-test: a valid synthetic all-1 record is accepted, while a missing record file,
   empty record, repeated record, extra line, wrong prefix, wrong case id, missing/repeated/extra/out-of-order
   key, empty member, non-bit values, `done=0` and missing `done` each exit 2;
-- the PERFORMANCE order self-control: a valid synthetic file with `## 1.`..`## 22.`, `P280` < `P292` < `O290` <
-  `P295` < `A255` < exact `## 21.` < exact `## 22.` last and one exact P295 heading is accepted, while
-  mutations moving P295 after A255, A255 after `## 21.`, `## 22.` before `## 21.`, adding a heading after
-  `## 22.`, duplicating the P295 heading, and swapping numbered headings are each rejected with exit 1;
+- the PERFORMANCE order self-control: a valid synthetic file with `## 1.`..`## 22.`,
+  `P280` < `P292` < `O290` < `P295` < `P297` < `A255` < exact `## 21.` < exact `## 22.`
+  last and one exact P295 and one exact P297 heading is accepted, while mutations
+  moving P295 after A255, P297 after A255, A255 after `## 21.`, `## 22.` before
+  `## 21.`, adding a heading after `## 22.`, duplicating the P295 or P297 heading,
+  and swapping numbered headings are each rejected with exit 1;
 - the literal checker: two required phrases are accepted and a removed phrase is rejected with exit 1;
 - the stale-absence control: the old phrase absent with its affirmative control present is accepted and the
   injected old phrase is rejected with exit 1;
@@ -1847,18 +2024,24 @@ The exact keys in order are `ctlIfaceDirectSendsHeading`, `ctlPconnDirectSendsHe
 `ifaceEagerHeading`, `ifaceEagerGate`, `ifaceEagerNoPerSend`, `ifaceEagerBorrowFallbackLimit`,
 `ifaceEagerOwnRefs`, `ifaceStaleAbsent`, `pconnEagerHeading`, `pconnEagerGate`, `pconnEagerNoPerSend`,
 `pconnEagerBorrowFallbackBullet`, `pconnEagerBorrowFallbackLimit`, `pconnEagerFailureVoice`, `pconnStaleAbsent`,
-`asyncEagerHeading`, `asyncEagerGate`, `asyncEagerNoPerSend`, `asyncEagerBorrowFallbackLimit`,
-`asyncEagerOwnRefs`, `asyncStaleAbsent`, `specEagerHeading`, `specEagerGate`, `specEagerNoPerSend`,
-`specEagerLimits`, `specEagerOwnRefs`, `specStaleAbsent`, `design06EagerHeading`, `design06EagerGate`,
-`design06EagerNoPerSend`, `design06EagerBorrowFallbackLimit`, `agentsOwnRange`, `agentsOwn11Detector`,
-`agentsEagerSummary`, `agentsOwn9Pin`, `agentsOwn10Pin`, `agentsOwn11Pin`, `readmeOwnRange`,
-`readmeEagerSummary`, `readmeIndexOwnRange`, `readmeIndexEagerSummary`, `netSendLimitBorrowed`,
-`netSendAllLimitBorrowed`, `netEagerNoPerSend`, `netFallbackWh7`, `netNoZeroCopyAsyncBorrow`, `netStaleAbsent`,
-`netLineCount`, `perfP295Heading`, `perfP295HeadingUnique`, `perfP295Order`, `perfNumberedOrder`,
-`perfA255BeforeSec21`, `perfSec22Last`, `perfP295MeasuredCommit`, `perfP295BaseCommit`, `perfP295Provenance`,
-`perfP295Slopes`, `perfP295Symbols`, `perfP295FallbackControl`, `perfP295WallInconclusive`,
-`perfP295DecisionKeep`, `perfP295P292Historical`, `perfP295CommentOnlyProof`, `perfP295NoThreshold`,
-`perfP295Limits`, `perfP292Retained` and final `done=1`.
+`pconnRecvEagerHeading`, `pconnRecvEagerPath`, `pconnRecvEagerFallback`, `pconnRecvEagerRemaining`,
+`pconnRecvEagerH1P`, `pconnRecvEagerLimit`, `pconnRecvEagerNoApiChange`, `asyncEagerHeading`, `asyncEagerGate`,
+`asyncEagerNoPerSend`, `asyncEagerBorrowFallbackLimit`, `asyncEagerOwnRefs`, `asyncStaleAbsent`,
+`specEagerHeading`, `specEagerGate`, `specEagerNoPerSend`, `specEagerLimits`, `specEagerOwnRefs`,
+`specStaleAbsent`, `design06EagerHeading`, `design06EagerGate`, `design06EagerNoPerSend`,
+`design06EagerBorrowFallbackLimit`, `agentsOwnRange`, `agentsOwn11Detector`, `agentsEagerSummary`,
+`agentsOwn9Pin`, `agentsOwn10Pin`, `agentsOwn11Pin`, `agentsOwn12Pin`, `agentsRecvEagerSummary`,
+`readmeOwnRange`, `readmeEagerSummary`, `readmeRecvEagerSummary`, `readmeIndexOwnRange`,
+`readmeIndexEagerSummary`, `readmeIndexRecvEagerSummary`, `netSendLimitBorrowed`, `netSendAllLimitBorrowed`,
+`netEagerNoPerSend`, `netFallbackWh7`, `netNoZeroCopyAsyncBorrow`, `netStaleAbsent`, `netLineCount`,
+`perfP295Heading`, `perfP295HeadingUnique`, `perfP295Order`, `perfNumberedOrder`, `perfA255BeforeSec21`,
+`perfSec22Last`, `perfP295MeasuredCommit`, `perfP295BaseCommit`, `perfP295Provenance`, `perfP295Slopes`,
+`perfP295Symbols`, `perfP295FallbackControl`, `perfP295WallInconclusive`, `perfP295DecisionKeep`,
+`perfP295P292Historical`, `perfP295CommentOnlyProof`, `perfP295NoThreshold`, `perfP295Limits`,
+`perfP292Retained`, `perfP297MeasuredCommit`, `perfP297BaseCommit`, `perfP297Provenance`, `perfP297Slopes`,
+`perfP297Symbols`, `perfP297BaseRed`, `perfP297Probes`, `perfP297RemainingLocks`, `perfP297H1PResiduals`,
+`perfP297Metered`, `perfP297NoLossless`, `perfP297DecisionKeep`, `perfP297NoThreshold`, `perfP297Limits`
+and final `done=1`.
 
 **Reachability / Base observation.** `red` at the pre-docs nominated base
 `02a6d90b0e4389238d728316c33d6890be3d507b` with the updated `tests/pinned-owner-lane-contract.{md,sh}` copied

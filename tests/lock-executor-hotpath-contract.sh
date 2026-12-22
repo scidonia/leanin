@@ -27,7 +27,7 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 298-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 300-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 8 L293 placement/rehome paths, the 32 A294 async/executor-primitives
 # paths, the 16 merged release/0.26.0 and authorized integration paths, the 4 stop-drain-owned paths,
 # the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths already changed at base
@@ -37,8 +37,9 @@
 # harness and campaign-record paths, the leanin-core/leanin-core-proofs package split, the
 # 25 new P292 pinned owner-lane/owner-cell contract and measurement paths (LeanIn.lean is shared
 # with the A294 paths), the 8 v0.29.0 base-diff paths already changed between SCOPE's `c4373a6`
-# base and the item base `494592a` (independent of P295), and the 3 new P295 owner-lane eager-send
-# caller and measurement fixture paths (OWN9-caller.lean, OWN9-measure.lean and OWN10-caller.lean));
+# base and the item base `494592a` (independent of P295), the 3 new P295 owner-lane eager-send
+# caller and measurement fixture paths (OWN9-caller.lean, OWN9-measure.lean and OWN10-caller.lean),
+# the v0.29.1 release-note path, and the P297 owner-lane eager-read caller path (OWN12-caller.lean));
 # without `.git`
 # metadata it runs the file
 # and symbol checks only.
@@ -1177,12 +1178,12 @@ run_scope_pin() {
   done
   scope_expect_lineset "$scope_netuv" "uv_async_send" 3 \
     "f8087620f352933ba7e62cd343418b15e3e4e4a56212bd6d7e6d12cfa662b748" "submission wake uv_async_send"
-  scope_expect_lineset "$scope_netuv" "direct" 302 \
-    "e15d2f7f686704439e0113a1597fffda69ee065a670b44418c8b29e8baa5f6da" "D254 direct token"
-  scope_expect_lineset "$scope_io" "direct" 217 \
-    "cbb705c589fcd2167e18725157bf5b616de5ee470d23aeddbaef405b9d7fe5bb" "D254 direct token"
-  scope_expect_lineset "$scope_io" "setDelivery" 15 \
-    "bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed" "D254 setDelivery token"
+  scope_expect_lineset "$scope_netuv" "direct" 311 \
+    "12c0fc531003c53451800aaf43bc009ee20d3c8e802de7324cc9d4cd1d993fd5" "D254 direct token"
+  scope_expect_lineset "$scope_io" "direct" 225 \
+    "2c277fa1fe46aeb8a011220d97bd94b7607cff907be0b71aabc14714b04d08ee" "D254 direct token"
+  scope_expect_lineset "$scope_io" "setDelivery" 16 \
+    "2c8d2f0c584ee5e04361d0a79dae5b8fe2808c6f39f1d2e15c34e801cf2fd443" "D254 setDelivery token"
   scope_expect_lineset "$scope_netuv" "direct_entry_t" 12 \
     "a914c2d8a9fdb95430f66d17828603b73d7b3a50bdcf30abf18064a226166e44" "D254 direct_entry_t token"
   scope_expect_lineset "$scope_io" "npCtxDirectPoll" 2 \
@@ -1193,9 +1194,9 @@ run_scope_pin() {
     "D254 setDelivery absence"
   scope_function_block "$scope_netuv" push_submit
   push_submit_sha="$(printf '%s\n' "$SCOPE_BLOCK" | sha256sum | cut -d' ' -f1)"
-  if [ "$push_submit_sha" != "e9e1506b1c2ef1dae0ab57d7dde7a005ba576b7540946cb6e04bd6d702c89ff1" ]; then
+  if [ "$push_submit_sha" != "952664fe787a564730ec4e3233c9ac488b19839a943284e1ede104ec64e10715" ]; then
     assertion_failed "SCOPE: push_submit function block hash changed" \
-      "expected=e9e1506b1c2ef1dae0ab57d7dde7a005ba576b7540946cb6e04bd6d702c89ff1" \
+      "expected=952664fe787a564730ec4e3233c9ac488b19839a943284e1ede104ec64e10715" \
       "observed=$push_submit_sha"
   fi
   scope_function_block "$scope_netuv" np_uv_ctx_writev_t
@@ -1222,7 +1223,7 @@ directOpWrite|20676807d4ae2c64a59645a6bc39ce917e34c62961aaca14c39017fe12bb4471
 DirectPoll|624117db4803b1341ecc9cbea94d5e916cbc0ad383dc75f1377a0eab9b9fa964
 drainDirectOn|185bba4a0b4b6c039218ca0830904326299258a2cd5efe24662ef049f647a8a7
 connDirectView|c487beb6a54e96cb2a6d415a4b22836226bbe795c9c12b9d896f60fe61ac1e8c
-Conn.setDelivery|e2558487669dd9fd3abc32ada30f21800ee4c7b5054616a0bac1196e94fdcbe8
+Conn.setDelivery|c46b3206cd3abd83a076beedf0cebb09d4ca3660898777cab137bb98d3f7881f
 CarrierLoop.directOpCounts|0d1b06000d42bb3833552f8ed610cc7fd1914559f3904452b44783a269bff9a4
 DirectViewPlan|97008e4e4681029dd99ee31937898934c28da53cc232aee0980a3c79c99fbad0
 directViewPlan|3d7ccb7ac8e30f6def433dfbb9796d15428e09734e58e64493fe0bd2f599670b
@@ -1256,12 +1257,12 @@ direct_slot_check|5cd0ca576fa8984d3540beb09026ce61486377ad09aa9dcbee6eaf7db69d32
 direct_mint_stamp|a99c424d08faa8bc02e0235a35085acab0c90ca639bb7f540a8b306b8bd482ca
 direct_insert_checked_locked|eff38c9d9da5f683b21d04c59168f411af09e56f0013aed2f9f9d1c4258f08b5
 direct_remove_slot_dec|48f6987020f262eb222cc95db360ec731b3bbca1ac5dc1fb8e1ec7b0b63adfe2
-direct_drain|2c488c614a243f77521410f3caba1df352bb70783ffa7591306440d2ab803bcd
+direct_drain|a5bfc5945d90556378f13185ee7a6b11e503fc1ddf22d77ef1d3931533e19330
 np_ctx_direct_stamp|7aa4f00383bc9ed503374f23c47c6e68c588b471033ae4f6a14b6438a8499a31
 np_ctx_direct_register|124abc04b94e3eba71f2c7c9b74db69cac7b05c6ba8d11b07578e023ddb0e198
 np_ctx_direct_take|9821800754e4b155e9d9941eabe08ba0ba334c5a0d2d460c7f05376f9fd59f13
 np_ctx_direct_clear|0319bdbc998d6f222ae8fba9ea74626996b5ab2d85dba46ec19479c612ab3217
-np_ctx_direct_take_all|43de2ae7631907baf8040e810e4b02c15bd0469e103a5d07510e797940d4d79a
+np_ctx_direct_take_all|bf4927ee2e8781ef06806c07a7b5c13b38be1f64d75524803d4c1c3f52213bfc
 np_ctx_direct_live|16402575f97769a929b6cb73cdd35bdc5d8ed60e9c9dea1a959063b4b96b5084
 np_ctx_direct_next_deadline|64b28f0bab9bb092a94e8b876593a80233af911ba47a2d7d1ae7fd91803e3598
 np_ctx_direct_sweep|23030a23b869ce5db231ceb45e584b720a17a0edf748f0d81f8cdf89af5170a1
@@ -1295,10 +1296,10 @@ npCtxDirectPoll|0cb57f1e6da7da3d054ab938423d8cebcd4e014f5799fe0d7bb4a6968aa568da
 rawRegistrySelfTest|0b287ba7d5f23bd7ce6509d4c8ccf2e2ba6566f6b78e6514d778f15f597c2de4
 readDone|6fe9b0f80860bfa3a331ce7d13569f98e7855bf41289415fd4dc845de327d49e
 opDone|ea25f33ba26c1c9a20f81d1a3e141058f685a03de1b2ed27f2e28bf5c59c7c3d
-CarrierLoop.driveOnce|8b420f28ec6e22acc9aee2d6963296f9b963b85a321e4272872e81d943c85ccd
+CarrierLoop.driveOnce|67f4d0f3d9904d5ebe5d13a0fe14f44376072be34ddea915b25e3cb6859c4c54
 connectPipePinnedAttempt|3b7195beaefb264f96c3a0a185e4f1a4ccd0ad6f509381edaf5f6b41a711fb82
 connectPinnedAttempt|0c68acbb99888f094eb268bbd43081634989e7a0dad58be5674b75c72aa98978
-recvRaw|276da1f7949cd7d447b5da16262f6f03dffaa525cf9240370636af7f6fb00960
+recvRaw|8655044db8a747461b6106e4d393c1f84aa2b3af4f89cb98ba95ebcb21b5e728
 recvStallRaw|1175cb798bbc66a0f19c319438765354357f59bd1dda5fbf66b56cf37c8d9695
 sendRaw|374b454ac76544528f25349ab5073dc9c448f818dcc7e3d7d320b29327260586
 sendAllRaw|7546cd2e06892ed9093cce2acded12788544d3beeb13dc9a7eb07e6b99042629
@@ -1574,6 +1575,9 @@ IODIRECTCALLERS
     scope_allow[tests/pinned-owner-lane/OWN9-caller.lean]=1
     scope_allow[tests/pinned-owner-lane/OWN9-measure.lean]=1
     scope_allow[tests/pinned-owner-lane/OWN10-caller.lean]=1
+    # P297 owner-lane eager-read caller path and the v0.29.1 release note already changed at the item base.
+    scope_allow[tests/pinned-owner-lane/OWN12-caller.lean]=1
+    scope_allow[docs/releases/0.29.1.md]=1
     # v0.29.0 base-diff paths already changed between the c4373a6 SCOPE base and item base 494592a.
     scope_allow[docs/releases/0.29.0.md]=1
     scope_allow[examples/handler-package/lake-manifest.json]=1

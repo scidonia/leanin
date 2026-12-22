@@ -142,19 +142,19 @@ contract](lane-handoff-core-contract.md) and the [pinned receive contract](pinne
 
 Every production `LEAN_EXPORT` primitive extracted from the six C seam files and every
 Lean extern in the production seam files has exactly one row and one surface. The
-production extraction has 257 C primitives and 249 Lean externs in 257 registry rows.
+production extraction has 260 C primitives and 252 Lean externs in 260 registry rows.
 Guarded test and benchmark probe exports do not appear. The unguarded test-driver
 export `np_uv_pipe_test_configure_next_pair` in `c/netuv.c` is registered under
 `loop-ffi` with no Lean production source; the other C-only primitives
 `np_ctx_raw_count`, `np_ctx_raw_live_t`, `np_raw_count_t`, `np_raw_live_t`,
 `np_uv_ctx_free`, `np_uv_peer_family` and `np_uv_peer_ipv6` also carry `none`.
-`np_atomic_u64_increment_checked` is externed from both `LeanIn/Runtime/Io.lean` and
-`LeanIn/Task/Basic.lean`.
+`np_atomic_u64_increment_checked` is externed from `LeanIn/Task/Basic.lean`; its C export
+remains in `c/netuv.c`.
 
 | Primitive | C source | Lean source | Surface |
 | --- | --- | --- | --- |
 | `np_atomic_u64_fetch_add_relaxed` | `c/netuv.c` | `LeanIn/Runtime/AtomicUInt64.lean` | `ownership` |
-| `np_atomic_u64_increment_checked` | `c/netuv.c` | `LeanIn/Runtime/Io.lean`, `LeanIn/Task/Basic.lean` | `ownership` |
+| `np_atomic_u64_increment_checked` | `c/netuv.c` | `LeanIn/Task/Basic.lean` | `ownership` |
 | `np_atomic_u64_load_acquire` | `c/netuv.c` | `LeanIn/Runtime/AtomicUInt64.lean` | `ownership` |
 | `np_atomic_u64_new` | `c/netuv.c` | `LeanIn/Runtime/AtomicUInt64.lean` | `ownership` |
 | `np_atomic_u64_store_release` | `c/netuv.c` | `LeanIn/Runtime/AtomicUInt64.lean` | `ownership` |
@@ -172,6 +172,8 @@ export `np_uv_pipe_test_configure_next_pair` in `c/netuv.c` is registered under
 | `np_ctx_direct_take_all` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
 | `np_ctx_direct_write` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
 | `np_ctx_direct_writev` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_owner_read` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_owner_read_take` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
 | `np_ctx_owner_try_write` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
 | `np_ctx_owner_try_writev` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
 | `np_ctx_raw_count` | `c/netuv.c` | none | `raw-registry-withdraw` |
@@ -295,6 +297,7 @@ export `np_uv_pipe_test_configure_next_pair` in `c/netuv.c` is registered under
 | `np_sync_sem_try_acquire` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
 | `np_sync_sem_try_acquire_locked` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
 | `np_sync_sem_unlock` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_ticket_next` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `ownership` |
 | `np_uv_affinity_get` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
 | `np_uv_affinity_set` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
 | `np_uv_close` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
@@ -513,8 +516,8 @@ declarations and one or more resolving contract anchors; the union of mapped obl
 equals the eight declared `ObligationId` constructors and agrees with
 `obligationRegister`; every relative link resolves from this page; the registry has one
 row per primitive with exactly one surface id and its C source (or `none`), Lean source
-(or `none`) matching the extracted source sets; the guard-aware extraction yields 257
-production C primitives, 249 Lean externs and 257 registry rows and agrees exactly side
+(or `none`) matching the extracted source sets; the guard-aware extraction yields 260
+production C primitives, 252 Lean externs and 260 registry rows and agrees exactly side
 by side and as a union; the closure scan finds no extern outside the production seam
 files; the affirmative control holds; the test-guarded acceptance control is accepted
 without registering its export; each negative self-control is rejected by the same
