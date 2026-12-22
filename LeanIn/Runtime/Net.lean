@@ -414,6 +414,12 @@ timer never fired, and of a `PinnedConn.awaitLeaf` whose effect never completed.
 private def closedError : IO.Error :=
   .userError pinnedClosedMessage
 
+/-- Whether the calling thread is the runtime's registered lane for the given owner-stop capability. -/
+private def registeredOnOwnerLane (cap : Sched.Executor.OwnerStop Task.Item) : BaseIO Bool := do
+  match ← Sched.Executor.OwnerStop.firesOnRegisteredLane? cap with
+  | some true => pure true
+  | _ => pure false
+
 /-- The environment a pinned computation runs with: the executor identity and the worker that own the connection
 it serves. Private: ownership is a property of the connection's installed delivery route, so it is never a value a
 handler supplies for itself. -/
@@ -447,6 +453,10 @@ private structure PinnedEnv where
   that would land there answers an error instead of leaving a request nothing can settle. No default: a route
   is only live when the construction site says how that is read. -/
   routeLive : IO Bool
+  /-- Whether the calling thread is the runtime's registered lane for this connection's owner, consulted when a
+  finalizer's first step is refused by a closed owner lane so a stop-drain refusal can run that step inline on the
+  registered owner lane while an off-owner refusal keeps the typed accounting. -/
+  ownerLaneRegistered : BaseIO Bool
   /-- Whether this environment's connection has been explicitly closed. A connectionless environment — one built
   by `Pinned.start`/`Pinned.startOn` with no connection — has no connection close and reports `false`, leaving the
   owner-route check as its only close check. A connection-backed environment reads the once-allocated atomic
@@ -1382,6 +1392,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     (cleanupPush ownerPush : Task.Item → BaseIO Unit)
     (admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (pinnedPush : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission) (routeLive : IO Bool)
+    (ownerLaneRegistered : BaseIO Bool)
     (onStopItem onStopItemStrict : Task.Item → BaseIO (Option Nat))
     (commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
@@ -1400,6 +1411,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     admissionPush := admissionPush
     pinnedPush := pinnedPush
     routeLive := routeLive
+    ownerLaneRegistered := ownerLaneRegistered
     connClosed := atomicClosedRead closedFlag
     onStopItem := onStopItem
     onStopItemStrict := onStopItemStrict
@@ -1486,11 +1498,19 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
         match ← env.admissionPush item with
         | .accepted => pure ()
         | .refused  =>
-            -- The owner's lane is closed, so the finalizer's first step was not enqueued. The slot this start
-            -- claimed must still be accounted, or the cancellation's terminal publication — which requires
-            -- every claimed slot to be done — would wait forever: report the owner-unavailable failure
-            -- through the finalizer's own completion.
-            complete (.error (.userError pinnedFinallyRefusedMessage))
+            if ← env.ownerLaneRegistered then
+              -- The finalizer's first step was refused because the owner executor closed admission; when this
+              -- refusal is handled on the registered owner lane (the stop drain firing the closed settlement),
+              -- the finalizer's first step runs inline on that lane under the same cleanup item/token; its own
+              -- continuation steps use the connection owner push and the stop drain serves them before
+              -- destroying the lane. Off-owner refusal keeps the typed accounting below.
+              item.fireWith env.owner
+            else
+              -- The owner's lane is closed, so the finalizer's first step was not enqueued. The slot this start
+              -- claimed must still be accounted, or the cancellation's terminal publication — which requires
+              -- every claimed slot to be done — would wait forever: report the owner-unavailable failure
+              -- through the finalizer's own completion.
+              complete (.error (.userError pinnedFinallyRefusedMessage))
       let combine (r : Except IO.Error α) (cleanup : Except IO.Error Unit) : Except IO.Error α :=
         match cleanup with
         | .error e => .error e
@@ -5157,6 +5177,7 @@ private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Optio
       admissionPush := pinnedForeignAdmissionPush e target
       pinnedPush := pinnedForeignAdmissionPush e
       routeLive := routeLive
+      ownerLaneRegistered := registeredOnOwnerLane capTarget
       connClosed := noConnectionClosed
       onStopItem := Sched.Executor.OwnerStop.register capTarget
       onStopItemStrict := Sched.Executor.OwnerStop.registerStrict capTarget
@@ -5388,6 +5409,7 @@ private def pinnedInstallAccepted (e : Executor cap) (c : Conn) :
   let pc ← monadLift (PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker) (pinnedForeignAdmissionPush e worker)
     (pinnedForeignAdmissionPush e) routeLive
+    (registeredOnOwnerLane cap)
     (Sched.Executor.OwnerStop.register cap)
     (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
@@ -5401,6 +5423,7 @@ private def pinnedInstallAccepted (e : Executor cap) (c : Conn) :
       admissionPush := pinnedForeignAdmissionPush e worker
       pinnedPush := pinnedForeignAdmissionPush e
       routeLive := routeLive
+      ownerLaneRegistered := registeredOnOwnerLane cap
       connClosed := PinnedConn.isClosed pc
       onStopItem := Sched.Executor.OwnerStop.register cap
       onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
@@ -5604,6 +5627,7 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
   let pc ← liftConnectIO connectPipePinnedRefusal (PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
     (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
+    (registeredOnOwnerLane cap)
     (Sched.Executor.OwnerStop.register cap)
     (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
@@ -5712,6 +5736,7 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
   let pc ← liftConnectIO connectPinnedRefusal (PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
     (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
+    (registeredOnOwnerLane cap)
     (Sched.Executor.OwnerStop.register cap)
     (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
@@ -5725,6 +5750,7 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
       admissionPush := pinnedForeignAdmissionPush e worker
       pinnedPush := pinnedForeignAdmissionPush e
       routeLive := routeLive
+      ownerLaneRegistered := registeredOnOwnerLane cap
       connClosed := PinnedConn.isClosed pc
       onStopItem := Sched.Executor.OwnerStop.register cap
       onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
@@ -6429,6 +6455,7 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
       let pc ← monadLift (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
         (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
         (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
+        (registeredOnOwnerLane cap)
         (Sched.Executor.OwnerStop.register cap)
         (Sched.Executor.OwnerStop.registerStrict cap)
         (Sched.Executor.OwnerStop.commit cap)
@@ -6444,6 +6471,7 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
             admissionPush := pinnedForeignAdmissionPush e worker
             pinnedPush := pinnedForeignAdmissionPush e
             routeLive := routeLive
+            ownerLaneRegistered := registeredOnOwnerLane cap
             connClosed := PinnedConn.isClosed pc
             onStopItem := Sched.Executor.OwnerStop.register cap
             onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
