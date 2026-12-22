@@ -99,6 +99,9 @@ readonly -a merged_collector_paths=(
   bench/results/profile-p280-head-async-w2.txt
   bench/results/profile-p280-head-async-w4.txt
   bench/results/profile-p280-head-async-w8.txt
+  # P300 paired measurement record and campaign sidecar paths.
+  bench/results/callgrind-p300-df0a20b.txt
+  bench/results/campaign-p300-df0a20b.md
   c/lane_handoff_spsc.c
   c/pinned_cell.c
   docs/PERFORMANCE.md
@@ -234,6 +237,8 @@ readonly -a merged_collector_paths=(
   tests/pinned-owner-lane/OWN5-base-probe.lean
   tests/pinned-owner-lane/OWN5-caller.lean
   tests/pinned-owner-lane/OWN5-measure.lean
+  tests/pinned-owner-lane/OWN13-caller.lean
+  tests/pinned-owner-lane/OWN13-compiled-probe.lean
   tests/pinned-private-lane.sh
   # W291 wake-handshake contract and formal-impact paths.
   bench/results/w291-formal-impact.md
