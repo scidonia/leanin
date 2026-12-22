@@ -44,6 +44,12 @@
 # `PinnedConn.peerAddr` under the same typed-error capture. The continuation must run on the connection's
 # owner and its own call must report the same loopback peer address the owner control read.
 #
+# SC7: the handler wraps a body waiting on a public `PinnedConn.awaitLeaf` in the public `Pinned.finally`; an
+# off-lane dedicated task waits for the registration's armed signal and stops the executor through the public
+# `Sched.Executor.stop`. The stop drain settles the awaited leaf with `pinnedClosedMessage`, and the finalizer
+# must run exactly once on the connection owner, preserving that closed cause as the typed error the handler
+# catches. The route's outer completion is recorded as observed, not asserted.
+#
 # Exit: 0 when the selected scenario's record holds; 1 when the scenario's own Then fails; 2 on a setup
 # error (build, run, watchdog, connection, or an absent/repeated/malformed record).
 
@@ -60,9 +66,9 @@ readonly watchdog="${LEANIN_PINNED_CONN_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_PINNED_CONN_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  SC1 | SC2 | SC3 | SC4 | SC5 | SC6) ;;
+  SC1 | SC2 | SC3 | SC4 | SC5 | SC6 | SC7) ;;
   *)
-    printf 'setup error: usage: %s SC1|SC2|SC3|SC4|SC5|SC6\n' "$0" >&2
+    printf 'setup error: usage: %s SC1|SC2|SC3|SC4|SC5|SC6|SC7\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -507,6 +513,69 @@ private def runSC6 : IO UInt32 := do
   let _ ← IO.wait server
   return 0
 
+/-- SC7: a finalizer refused by a stopped owner lane runs inline on the registered owner lane during the stop
+drain, exactly once, and preserves the closed cause of the awaited body. The handler arms an awaited leaf, an
+off-lane dedicated task stops the executor, and the handler records the finalizer's count, thread and caught
+outcome. -/
+private def runSC7 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let armed ← Event.new
+  let ranCell ← Std.Mutex.new (false : Bool)
+  let ownerTidCell ← Std.Mutex.new (none : Option Nat)
+  let finalizerCount ← Std.Mutex.new (0 : Nat)
+  let finalizerTidCell ← Std.Mutex.new (none : Option Nat)
+  let kindCell ← Std.Mutex.new (none : Option String)
+  let messageCell ← Std.Mutex.new (none : Option String)
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let ownerTid ← ownerIO pc tidNow
+    ownerIO pc (do
+      ranCell.atomically do set true
+      setOptNat ownerTidCell (some ownerTid))
+    let attempt : Runtime.Pinned (Except IO.Error Unit) := do
+      Runtime.Pinned.finally
+        (do
+          let r ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+              Event.signal armed
+              pure ())
+          match r with
+          | .value _ => pure ()
+          | .error err => throw err
+          | .abort err => throw err)
+        (ownerIO pc (do
+          let tid ← tidNow
+          finalizerCount.atomically do modify (fun n => n + 1)
+          setOptNat finalizerTidCell (some tid)))
+      pure (.ok ())
+    let res ← Runtime.Pinned.handle attempt (fun err => pure (.error err))
+    match res with
+    | .ok () =>
+        ownerIO pc (kindCell.atomically do set (some "value"))
+    | .error err =>
+        ownerIO pc (do
+          kindCell.atomically do set (some (errorKind err))
+          messageCell.atomically do set (some (errorText err)))
+  let server ← startRoute 1 e body
+  let stopper ← IO.asTask (do
+      Event.wait armed
+      Sched.Executor.stop e) _root_.Task.Priority.dedicated
+  let _ ← IO.wait server
+  let _ ← IO.wait stopper
+  let ran ← ranCell.atomically do pure (← get)
+  let ownerTid ← ownerTidCell.atomically do pure (← get)
+  let count ← finalizerCount.atomically do pure (← get)
+  let finalizerTid ← finalizerTidCell.atomically do pure (← get)
+  let kind ← kindCell.atomically do pure (← get)
+  let message ← messageCell.atomically do pure (← get)
+  let kindText := kind.getD "none"
+  let messageText := message.getD "none"
+  let closedCausePreserved :=
+    if kindText == "userError" && messageText == Runtime.pinnedClosedMessage then "1" else "0"
+  say (s!"pc|scenario=SC7|handlerRan={if ran then "1" else "0"}" ++
+    s!"|finalizerCount={count}|finalizerTid={finalizerTid.getD 0}" ++
+    s!"|ownerTid={natText ownerTid}|finalizeResult={kindText}" ++
+    s!"|finalizeMessage={messageText}|closedCausePreserved={closedCausePreserved}|done=1")
+  return 0
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | "SC1" :: _ => runSC1
@@ -515,8 +584,9 @@ public def main (args : List String) : IO UInt32 := do
   | "SC4" :: _ => runSC4
   | "SC5" :: _ => runSC5
   | "SC6" :: _ => runSC6
+  | "SC7" :: _ => runSC7
   | _ =>
-      say "pc|usage=SC1|SC2|SC3|SC4|SC5|SC6"
+      say "pc|usage=SC1|SC2|SC3|SC4|SC5|SC6|SC7"
       return 2
 LEAN
 }
@@ -818,6 +888,34 @@ check_sc6() {
     "$(field "$line" continuationWorker)"
 }
 
+check_sc7() {
+  local log="$1" line
+  line="$(scenario_record "$log" SC7)"
+  require_fields "$line" SC7 finalizerCount finalizerTid ownerTid closedCausePreserved done
+  [ "$(field "$line" handlerRan)" = "1" ] ||
+    setup_error "the handler did not run before the route returned; the scenario was not staged" \
+      "record: $line"
+  # The handler's own Then, in order: the finalizer ran exactly once, on the connection owner, and the
+  # handler caught the typed error preserving the closed cause of the awaited body. The message is
+  # recorded as a diagnostic only; closedCausePreserved binds it to Runtime.pinnedClosedMessage.
+  [ "$(field "$line" finalizerCount)" = "1" ] ||
+    assertion_failed "the finalizer's marker ran $(field "$line" finalizerCount) time(s), not exactly once" \
+      "record: $line"
+  [ "$(field "$line" finalizerTid)" = "$(field "$line" ownerTid)" ] ||
+    assertion_failed "the finalizer ran on thread '$(field "$line" finalizerTid)', not the connection owner '$(field "$line" ownerTid)'" \
+      "record: $line"
+  [ "$(field "$line" finalizeResult)" = "userError" ] ||
+    assertion_failed "the handler's caught outcome was '$(field "$line" finalizeResult)', not the typed IO.Error.userError" \
+      "finalizeMessage=$(field "$line" finalizeMessage)" "record: $line"
+  [ "$(field "$line" closedCausePreserved)" = "1" ] ||
+    assertion_failed "closedCausePreserved=$(field "$line" closedCausePreserved), not 1" \
+      "record: $line"
+  printf 'pinned-conn-contract|SC7|handlerRan=1|finalizerCount=%s|finalizerTid=%s|ownerTid=%s|finalizeResult=%s|finalizeMessage=%s|closedCausePreserved=%s\n' \
+    "$(field "$line" finalizerCount)" "$(field "$line" finalizerTid)" \
+    "$(field "$line" ownerTid)" "$(field "$line" finalizeResult)" \
+    "$(field "$line" finalizeMessage)" "$(field "$line" closedCausePreserved)"
+}
+
 run_sc1() {
   local log="$tmp/sc1.log" port
   start_scenario SC1 "$log"
@@ -876,6 +974,15 @@ run_sc6() {
   check_sc6 "$log"
 }
 
+run_sc7() {
+  local log="$tmp/sc7.log" port
+  start_scenario SC7 "$log"
+  port="$(ready_port "$log")"
+  client_run "$port" hold "$tmp/sc7-client.log"
+  finish_scenario "$log"
+  check_sc7 "$log"
+}
+
 build_driver
 
 case "$scenario" in
@@ -885,4 +992,5 @@ case "$scenario" in
   SC4) run_sc4 ;;
   SC5) run_sc5 ;;
   SC6) run_sc6 ;;
+  SC7) run_sc7 ;;
 esac

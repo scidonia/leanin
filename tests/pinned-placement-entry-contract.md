@@ -463,11 +463,13 @@ not an OS-level file-descriptor audit.
 - **Post-stop delivery limit.** `Sched.Executor.stop` closes pinned-lane admission. After that close, a finalizer
   or continuation item enqueued for the owner lane is refused by the closed lane, so a body waiting on post-stop
   owner-lane delivery (for example a `Pinned.finally` finalizer scheduled after stop, or an awaited continuation
-  delivered through the pinned owner route) can remain parked and its finalizer need not run. PE11 therefore
-  releases via the stop drain and `HarnessClock.advance` — the drain closes its parked fake-clock sleep,
-  completing the body late, and the harness-clock advance releases the timer gate — and re-observes the
-  already-published `.laneStopped` after the drain rather than expecting post-stop finalizer or continuation
-  delivery.
+  delivered through the pinned owner route) can remain parked. A `Pinned.finally` finalizer refused on the
+  registered owner lane during the stop drain runs inline on that owner lane instead, preserving the body's
+  closed cause when cleanup succeeds; an off-owner refusal still reports `pinnedFinallyRefusedMessage`. The
+  broader post-stop delivery limit for continuations and other items still holds. PE11 therefore releases via
+  the stop drain and `HarnessClock.advance` — the drain closes its parked fake-clock sleep, completing the body
+  late, and the harness-clock advance releases the timer gate — and re-observes the already-published
+  `.laneStopped` after the drain rather than expecting post-stop continuation delivery.
 - **Caller await-cancel and drop.** Cancelling an awaiting caller removes only that waiter; dropping a handle
   neither cancels nor migrates the body, which runs to its own outcome on its owner lane with the settlement
   unobserved. `PinnedEntry.cancel`/`cancelShared` is the only explicit request.
