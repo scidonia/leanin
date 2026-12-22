@@ -31,7 +31,7 @@ nix develop -c lake env lean --load-dynlib=<LeanIn package>/.lake/build/lib/libl
 ```
 
 `libleanin_LeanIn.so` folds the root package's production native archives (`netuv`, `pinned_cell`,
-`lane_handoff_common`, `lane_handoff_mpsc`, `lane_handoff_spsc`), the dependency `«leanin-core»`
+`lane_handoff_common`, `lane_handoff_mpsc`, `lane_handoff_spsc`, `stream_job`), the dependency `«leanin-core»`
 package's `leanin-core/.lake/build/lib/libsync_core.a`, and the compiled `LeanInCore` Lean objects
 into one library, with no root native-library or dependency shared-library `NEEDED` entries. The
 root static archive stays flat; a manual static consumer adds

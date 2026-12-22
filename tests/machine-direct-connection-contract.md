@@ -536,7 +536,9 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (644 table rows after the four
+- `docs/interface.md` keeps its awaitability table region pinned (654 table rows after the ten
+  bounded stream-job queue rows—`LeanIn.Runtime.StreamJob.push`/`awaitOwner` `machine-op` and
+  `new`/`attachOwner`/`tryPush`/`takeBatch`/`settle`/`close`/`cancel`/`destroy` `io`—the four
   owner-lane arms rows `LeanIn.Runtime.Submitted.start`/`LeanIn.Runtime.selectOwner` `task-op` and
   `LeanIn.Runtime.Submitted.take?`/`waiterCount` `io`, L293's four rows
   `LeanIn.Runtime.Spawn.spawnOn` `task-op`, `LeanIn.Runtime.serveRehomed` `io`,
@@ -547,9 +549,12 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   `LeanIn.Net.Tcp.PinnedClient.openSession`, `LeanIn.Net.Tcp.ClientSession.openStream`/`close` and
   `LeanIn.Net.Tcp.StreamHandle.requestBody`/`responseBody`/`pumpRequest`/`finishRequest`/`cancel`/`close`;
   10 class headings, sha256
-  `9a209d2c718fa733ab86db38f5d241d5c92086580437bdbb9dd43ede9cd44ad0`, the 21 machine-direct rows
-  unchanged, re-pinned on 2026-12-22 from the withdrawn 633-row /
-  `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` P303 value (and the earlier
+  `60379389b77d111a712dfc10395fd5d12b8111202526d5b5d8434cf113f8a69e`, the 21 machine-direct rows
+  unchanged, re-pinned on 2026-12-22 from the withdrawn 631-row /
+  `eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2`, 633-row /
+  `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` P303 value, 641-row /
+  `47ca2365dd08dfc6cc43bd84681ead89c228648d0cd44a58aedae02dea3f7a94` and 644-row /
+  `9a209d2c718fa733ab86db38f5d241d5c92086580437bdbb9dd43ede9cd44ad0` values (and the earlier
   627-row / `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value, earlier 623-row /
   `637b6b9b9cb5e7ca9a4808d68982df35e78ae1e15c4fd99648e6929c99dfdb3f`, 602-row /
   `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8` and 598-row /

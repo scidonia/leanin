@@ -1592,7 +1592,7 @@ IODIRECTCALLERS
     # P297 owner-lane eager-read caller path and the v0.29.1 release note already changed at the item base.
     scope_allow[tests/pinned-owner-lane/OWN12-caller.lean]=1
     scope_allow[docs/releases/0.29.1.md]=1
-    # v0.29.2 release note added by af4672c before item base f9f2456.
+    # v0.29.2 release note already changed at the item base.
     scope_allow[docs/releases/0.29.2.md]=1
     scope_allow[docs/releases/0.29.3.md]=1
     # P300 owner-lane eager-receive contract caller and compiled-lowering probe paths.
@@ -1676,6 +1676,12 @@ IODIRECTCALLERS
     scope_allow[bench/results/owner-origin-paired-harness.sh]=1
     scope_allow[bench/results/owner-origin-paired-d86e73c.txt]=1
     scope_allow[bench/results/campaign-owner-origin-d86e73c.md]=1
+    # Bounded native stream-job queue coordinator and contract paths.
+    scope_allow[LeanIn/Runtime/StreamJob.lean]=1
+    scope_allow[c/stream_job.c]=1
+    scope_allow[tests/stream-job-queue-contract.md]=1
+    scope_allow[tests/stream-job-queue-contract.sh]=1
+    scope_allow[tests/stream-job-queue-contract.lean]=1
     # P303 proxy owner readiness contract paths.
     scope_allow[tests/proxy-owner-readiness-contract.md]=1
     scope_allow[tests/proxy-owner-readiness-contract.sh]=1
