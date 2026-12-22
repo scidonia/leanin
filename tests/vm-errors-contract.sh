@@ -684,7 +684,8 @@ build_loader() {
   local sync_core_lib="$repo_root/leanin-core/.lake/build/lib/libsync_core.a"
   local core_export_lib="$repo_root/leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export"
   local mpsc_handoff_lib="$repo_root/.lake/build/lib/liblane_handoff_mpsc.a"
-  timeout "$build_watchdog_seconds" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_spsc sync_core lane_handoff_mpsc @leanin-core/LeanInCore:static.export \
+  local stream_job_lib="$repo_root/.lake/build/lib/libstream_job.a"
+  timeout "$build_watchdog_seconds" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_spsc sync_core lane_handoff_mpsc stream_job @leanin-core/LeanInCore:static.export \
     >"$tmp/loader-build.log" 2>&1 || status=$?
   if [ "$status" -eq 124 ]; then
     setup_error "$label: the loader's native dependencies did not finish within ${build_watchdog_seconds}s"
@@ -709,10 +710,12 @@ build_loader() {
     setup_error "$label: missing core exported Lean archive: $core_export_lib" "run: lake build LeanIn:static"
   [ -f "$mpsc_handoff_lib" ] ||
     setup_error "$label: missing MPSC handoff shim archive: $mpsc_handoff_lib" "run: lake build lane_handoff_mpsc"
+  [ -f "$stream_job_lib" ] ||
+    setup_error "$label: missing stream-job shim archive: $stream_job_lib" "run: lake build stream_job"
   loader_so="$tmp/lp-loader.so"
   status=0
   timeout 300 "${CC:-cc}" -shared -fPIC -o "$loader_so" \
-    -Wl,--whole-archive "$leanin_lib" "$core_export_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" "$lane_handoff_lib" "$spsc_handoff_lib" "$sync_core_lib" "$mpsc_handoff_lib" -luv -pthread \
+    -Wl,--whole-archive "$leanin_lib" "$core_export_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" "$stream_job_lib" "$lane_handoff_lib" "$spsc_handoff_lib" "$sync_core_lib" "$mpsc_handoff_lib" -luv -pthread \
     >"$tmp/loader-cc.log" 2>&1 || status=$?
   if [ "$status" -ne 0 ]; then
     setup_error "$label: the interpreter loader did not build" \

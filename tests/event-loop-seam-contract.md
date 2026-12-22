@@ -487,7 +487,7 @@ implements no backend, changes no runtime behavior and claims no libuv/OS proof.
 **Actor.** A LeanIn maintainer/tooling check invoking the fixture from the repository root.
 
 **Boundary.** The sixteen owned repository paths plus the pinned collector path allowlist (including exact package-boundary documentation and `sync_core` package paths added after the package documentation update), the adjacent contract document's declarations,
-git object content at the pinned baseline hashes (the design/13 page re-pinned after the package-boundary documentation update), the working tree
+git object content at the pinned baseline hashes (the design/13 page re-pinned after the stream-job queue documentation update), the working tree
 and `mktemp -d` control copies; pure text and git, no build.
 
 **Given.** The event-loop seam package consists of `LeanIn/Model/EventLoopSeam.lean`,
@@ -498,7 +498,7 @@ and `mktemp -d` control copies; pure text and git, no build.
 `tests/formal-impact-contract.md`, `tests/formal-impact-contract.sh`,
 `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh`; the baseline files
 `leanin-core/LeanInCore/Model/RuntimeContract.lean` and `docs/design/13-runtime-contract.md` are tracked at the base
-revision. `docs/design/13-runtime-contract.md` carries a re-pinned baseline hash after the package-boundary documentation update, and the package-boundary documentation and `sync_core` package paths are exact-path allowlist entries; the hash comparator controls are unchanged. The exact path `docs/releases/0.28.0.md` is in the allowlist because it exists at
+revision. `docs/design/13-runtime-contract.md` carries a re-pinned baseline hash after the package-boundary documentation update and again after the stream-job queue documentation update (`cab9726088a18e7ca7df7991eec00c78394d561594f3df5713ea8c9b72ed37f5`), and the package-boundary documentation and `sync_core` package paths are exact-path allowlist entries; the hash comparator controls are unchanged. The exact path `docs/releases/0.28.0.md` is in the allowlist because it exists at
 the base revision `9c87618` and is absent at the EL8 `base_commit` `56fa140`, a pre-existing EL8
 changed-path difference; it is an exact-path entry, not a wildcard, and the EL8 hash and path
 controls are unchanged.
@@ -506,7 +506,7 @@ controls are unchanged.
 **When.** The fixture runs `EL8`: it checks the four event-loop seam package paths exist, parses the
 contract page's scenario selector headings and the fixture's dispatch selector set for exact
 equality, resolves the package links and checks the module namespace/import declaration, compares
-SHA-256 hashes of the two named baseline files against their pinned baseline hashes (the `RuntimeContract` baseline hash and the re-pinned design/13 hash), computes the
+SHA-256 hashes of the two named baseline files against their pinned baseline hashes (the `RuntimeContract` baseline hash and the re-pinned design/13 hash after the stream-job queue documentation update), computes the
 changed-path set as tracked differences from base plus non-ignored untracked paths filtered to the
 sixteen owned paths, and runs hash and path-filter controls in the same invocation.
 
@@ -514,7 +514,7 @@ sixteen owned paths, and runs hash and path-filter controls in the same invocati
 headings for EL1–EL8 and base matching the fixture's exact selector set; the contract page names the
 adjacent fixture and its links to the design page and model resolve; the design page's contract link
 resolves; the module declares its namespace and `public import LeanInCore.Model.RuntimeContract`; both
-named baseline files are byte-identical to their pinned baseline hashes (with design/13 re-pinned after the package-boundary documentation update); and no changed path outside the
+named baseline files are byte-identical to their pinned baseline hashes (with design/13 re-pinned after the package-boundary documentation update and again after the stream-job queue documentation update, `cab9726088a18e7ca7df7991eec00c78394d561594f3df5713ea8c9b72ed37f5`); and no changed path outside the
 sixteen owned paths or pinned collector allowlist remains (`foreign_changes=0`). The record is
 `el8|package=ok|baseline_preserved=ok|foreign_changes=0|done=1`. Baseline hashes are reported in
 stderr diagnostics.

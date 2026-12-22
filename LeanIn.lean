@@ -19,6 +19,7 @@ public import LeanIn.Runtime.Io
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.Net
 public import LeanIn.Runtime.OwnerLaneCell
+public import LeanIn.Runtime.StreamJob
 public import LeanIn.Runtime.StreamMailbox
 public import LeanIn.Runtime.Multi
 public import LeanIn.Runtime.Time

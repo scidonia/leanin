@@ -1578,6 +1578,8 @@ IODIRECTCALLERS
     # P297 owner-lane eager-read caller path and the v0.29.1 release note already changed at the item base.
     scope_allow[tests/pinned-owner-lane/OWN12-caller.lean]=1
     scope_allow[docs/releases/0.29.1.md]=1
+    # v0.29.2 release note already changed at the item base.
+    scope_allow[docs/releases/0.29.2.md]=1
     # v0.29.0 base-diff paths already changed between the c4373a6 SCOPE base and item base 494592a.
     scope_allow[docs/releases/0.29.0.md]=1
     scope_allow[examples/handler-package/lake-manifest.json]=1
@@ -1650,6 +1652,12 @@ IODIRECTCALLERS
     scope_allow[bench/results/owner-origin-paired-harness.sh]=1
     scope_allow[bench/results/owner-origin-paired-d86e73c.txt]=1
     scope_allow[bench/results/campaign-owner-origin-d86e73c.md]=1
+    # Bounded native stream-job queue coordinator and contract paths.
+    scope_allow[LeanIn/Runtime/StreamJob.lean]=1
+    scope_allow[c/stream_job.c]=1
+    scope_allow[tests/stream-job-queue-contract.md]=1
+    scope_allow[tests/stream-job-queue-contract.sh]=1
+    scope_allow[tests/stream-job-queue-contract.lean]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

@@ -542,7 +542,9 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
     existing cell+`RawCell.await` path under the immediate-only collapse rule, and
     `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
-  - `docs/interface.md` §4 awaitability table has 10 class headings and 627 table rows, including
+  - `docs/interface.md` §4 awaitability table has 10 class headings and 641 table rows, including
+    the ten bounded stream-job queue rows `LeanIn.Runtime.StreamJob.push`/`awaitOwner` (`machine-op`)
+    and `new`/`attachOwner`/`tryPush`/`takeBatch`/`settle`/`close`/`cancel`/`destroy` (`io`),
     the owner-lane arms rows `LeanIn.Runtime.Submitted.start` and `LeanIn.Runtime.selectOwner`
     (`task-op`) and `LeanIn.Runtime.Submitted.take?` and `LeanIn.Runtime.Submitted.waiterCount`
     (`io`), the worker and owner-lane observation `task-op` rows `LeanIn.Task.Async.currentOwnerLane?` and
@@ -570,7 +572,11 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     pool-submission additions, and the replay merge combines both additions, moving from the
     withdrawn 602-row / `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8` and 623-row /
     `637b6b9b9cb5e7ca9a4808d68982df35e78ae1e15c4fd99648e6929c99dfdb3f` values to the 627-row /
-    `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value; earlier re-pins remain
+    `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value; the bounded stream-job queue
+    addition adds the ten `LeanIn.Runtime.StreamJob.*` rows (`push`/`awaitOwner` `machine-op`;
+    `new`/`attachOwner`/`tryPush`/`takeBatch`/`settle`/`close`/`cancel`/`destroy` `io`), moving from the
+    withdrawn 631-row / `eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2` value to the
+    641-row / `47ca2365dd08dfc6cc43bd84681ead89c228648d0cd44a58aedae02dea3f7a94` value; earlier re-pins remain
     recorded from the withdrawn 591-row /
     `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1` value, the prior 582-row /
     `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8` value and the earlier
@@ -582,7 +588,7 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     the machine-awaitable pinned send `machine-op` rows `LeanIn.Runtime.PinnedConn.sendAsync` and
     `LeanIn.Runtime.PinnedConn.sendAllAsync` beside C224's `LeanIn.Runtime.PinnedConn.recvAsync` row
     and the retained classes and rows, including `machine-op`, `machine-direct`, `cps-only` and `io`;
-    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (627 rows, 10 headings, the same
+    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (641 rows, 10 headings, the same
     21 machine-direct rows and the 82-row refusal table/hash unchanged); the machine-direct rows are
     exactly the same 21 existing
     rows (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
@@ -615,9 +621,13 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D40.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 246`, `M2 = 242`, `M3a = 771`, `M3b = 509`, the page's pinned table and sum carry the
-    same four values and sum `1768` (218 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for the 2026-12-21 replay merge
+    `M1 = 248`, `M2 = 276`, `M3a = 776`, `M3b = 512`, the page's pinned table and sum carry the
+    same four values and sum `1812` (226 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-22 bounded
+    stream-job queue re-pin (new `tests/stream-job-queue-contract.lean` contributes `2/34/5/3`
+    adding M1 +2, M2 +34, M3a +5 and M3b +3 and new `tests/stream-job-queue-contract.sh`
+    contributes `0/0/0/0`, taking scope 224 -> 226 files; totals `246/242/771/509` ->
+    `248/276/776/512`, sum `1768` -> `1812`), the 2026-12-21 replay merge
     combined census re-pin (the release combined `245/242/771/483` at 216 scope files plus L293's
     two new fixtures `tests/chosen-worker-placement-contract.sh` contributing `1/0/0/25` adding
     M1 +1 and M3b +25 and `tests/rehomed-serve-contract.sh` contributing `0/0/0/1` adding M3b +1;

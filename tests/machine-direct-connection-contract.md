@@ -536,14 +536,18 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (627 table rows after the four
+- `docs/interface.md` keeps its awaitability table region pinned (641 table rows after the ten
+  bounded stream-job queue rows—`LeanIn.Runtime.StreamJob.push`/`awaitOwner` `machine-op` and
+  `new`/`attachOwner`/`tryPush`/`takeBatch`/`settle`/`close`/`cancel`/`destroy` `io`—the four
   owner-lane arms rows `LeanIn.Runtime.Submitted.start`/`LeanIn.Runtime.selectOwner` `task-op` and
   `LeanIn.Runtime.Submitted.take?`/`waiterCount` `io`, L293's four rows
   `LeanIn.Runtime.Spawn.spawnOn` `task-op`, `LeanIn.Runtime.serveRehomed` `io`,
   `LeanIn.Runtime.Carriers.homeWakeCounts` `io` and `LeanIn.Runtime.wakeCarrierLoopIfRegistered`
   `plumbing`, and the 25 A294 async/executor primitive rows; 10 class headings, sha256
-  `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9`, the 21 machine-direct rows
-  unchanged, re-pinned from the withdrawn 623-row /
+  `47ca2365dd08dfc6cc43bd84681ead89c228648d0cd44a58aedae02dea3f7a94`, the 21 machine-direct rows
+  unchanged, re-pinned from the withdrawn 631-row /
+  `eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2`, 627-row /
+  `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9`, 623-row /
   `637b6b9b9cb5e7ca9a4808d68982df35e78ae1e15c4fd99648e6929c99dfdb3f`, 602-row /
   `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8` and 598-row /
   `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9` values) and its 82-row MT refusal table unchanged (sha256
