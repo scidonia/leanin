@@ -542,7 +542,7 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
     existing cell+`RawCell.await` path under the immediate-only collapse rule, and
     `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
-  - `docs/interface.md` §4 awaitability table has 10 class headings and 627 table rows, including
+  - `docs/interface.md` §4 awaitability table has 10 class headings and 644 table rows, including
     the owner-lane arms rows `LeanIn.Runtime.Submitted.start` and `LeanIn.Runtime.selectOwner`
     (`task-op`) and `LeanIn.Runtime.Submitted.take?` and `LeanIn.Runtime.Submitted.waiterCount`
     (`io`), the worker and owner-lane observation `task-op` rows `LeanIn.Task.Async.currentOwnerLane?` and
@@ -554,8 +554,13 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `LeanIn.Runtime.Pinned.start`, `LeanIn.Runtime.Pinned.startOn`,
     `LeanIn.Runtime.Pinned.startShared`, `LeanIn.Runtime.Pinned.startOnShared`,
     `LeanIn.Runtime.PinnedEntry.await`, `LeanIn.Runtime.PinnedEntry.awaitShared`,
-    `LeanIn.Runtime.PinnedEntry.cancel` and `LeanIn.Runtime.PinnedEntry.cancelShared`
-    (re-pinned on 2026-12-21 with the CIG4/DM6 extraction
+    `LeanIn.Runtime.PinnedEntry.cancel` and `LeanIn.Runtime.PinnedEntry.cancelShared`, and the P303
+    owner-lane readiness `machine-op` row `LeanIn.Runtime.PinnedConn.readEvent` and `pinned` row
+    `LeanIn.Runtime.PinnedConn.state`, and the 11 P304 pinned client streaming rows
+    `LeanIn.Runtime.Pinned.liftIO`/`awaitTask`, `LeanIn.Net.Tcp.PinnedClient.openSession`,
+    `LeanIn.Net.Tcp.ClientSession.openStream`/`close` and
+    `LeanIn.Net.Tcp.StreamHandle.requestBody`/`responseBody`/`pumpRequest`/`finishRequest`/`cancel`/`close`
+    (re-pinned on 2026-12-22 with the CIG4/DM6 extraction
     `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
     from the withdrawn 598-row / `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9`
     value to the 602-row / `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8` value after
@@ -570,7 +575,14 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     pool-submission additions, and the replay merge combines both additions, moving from the
     withdrawn 602-row / `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8` and 623-row /
     `637b6b9b9cb5e7ca9a4808d68982df35e78ae1e15c4fd99648e6929c99dfdb3f` values to the 627-row /
-    `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value; earlier re-pins remain
+    `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value, then the P303
+    owner-lane readiness addition moves from that withdrawn 627-row /
+    `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value to the 633-row /
+    `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` value, and the P304 pinned
+    client streaming addition moves from that 633-row /
+    `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` value to the 644-row /
+    `9a209d2c718fa733ab86db38f5d241d5c92086580437bdbb9dd43ede9cd44ad0` value (10 class headings,
+    21 machine-direct rows and 82-row refusal table/hash unchanged); earlier re-pins remain
     recorded from the withdrawn 591-row /
     `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1` value, the prior 582-row /
     `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8` value and the earlier
@@ -582,7 +594,7 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     the machine-awaitable pinned send `machine-op` rows `LeanIn.Runtime.PinnedConn.sendAsync` and
     `LeanIn.Runtime.PinnedConn.sendAllAsync` beside C224's `LeanIn.Runtime.PinnedConn.recvAsync` row
     and the retained classes and rows, including `machine-op`, `machine-direct`, `cps-only` and `io`;
-    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (627 rows, 10 headings, the same
+    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (644 rows, 10 headings, the same
     21 machine-direct rows and the 82-row refusal table/hash unchanged); the machine-direct rows are
     exactly the same 21 existing
     rows (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
@@ -613,12 +625,21 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     load range, 60 records over 5 interleaved cycles, `--iterations 1000 --repeats 1`, no
     thresholds/ratios/fixed-worker claim and raw stream not committed under `bench/results/`. The
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
-    unrenumbered, and the register's last-entry sentence names D40.
+    unrenumbered, and the register's last-entry sentence names D41.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 247`, `M2 = 243`, `M3a = 771`, `M3b = 510`, the page's pinned table and sum carry the
-    same four values and sum `1771` (226 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for the 2026-12-22 P304 re-pin
-    (`tests/pinned-client-streaming-contract.lean` adding `1/1/0/1` over 224 scope files) and the 2026-12-21 replay merge
+    `M1 = 255`, `M2 = 249`, `M3a = 795`, `M3b = 521`, the page's pinned table and sum carry the
+    same four values and sum `1820` (228 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-22 P303 and
+    P304 re-pins (`tests/proxy-owner-readiness-contract.lean` contributes `8/6/24/11`
+    adding M1 +8, M2 +6, M3a +24 and M3b +11; `tests/proxy-owner-readiness-contract.sh` contributes
+    `0/0/0/0`; totals `246/242/771/509` -> `254/248/795/520`, sum `1768` -> `1817`, scope 224 ->
+    226 files; old -> new M1 `246 -> 254`, M2 `242 -> 248`, M3a `771 -> 795`, M3b `509 -> 520`;
+    the 2026-12-22 P304 pinned client streaming re-pin adds
+    `tests/pinned-client-streaming-contract.lean` contributing `1/1/0/1` and
+    `tests/pinned-client-streaming-contract.sh` contributing `0/0/0/0`, totals
+    `254/248/795/520` -> `255/249/795/521`, sum `1817` -> `1820`, scope 226 -> 228 files,
+    old -> new M1 `254 -> 255`, M2 `248 -> 249`, M3a `795 -> 795`, M3b `520 -> 521`),
+    the 2026-12-21 replay merge
     combined census re-pin (the release combined `245/242/771/483` at 216 scope files plus L293's
     two new fixtures `tests/chosen-worker-placement-contract.sh` contributing `1/0/0/25` adding
     M1 +1 and M3b +25 and `tests/rehomed-serve-contract.sh` contributing `0/0/0/1` adding M3b +1;

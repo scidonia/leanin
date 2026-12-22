@@ -428,7 +428,8 @@ its own refusal of an unknown selector, and checks the existing controls in the 
   connection, wake, stop or loop teardown, and limits).
 - `AGENTS.md` names `rehomed-serve-contract`, the RR selectors and the no-clock/loopback test decision.
 - `README.md` is unchanged: no `L293`, `serveRehomed`, `RehomedServeFailure`, `Spawn.spawnOn` or
-  `chosen-worker` headline.
+  `chosen-worker` headline outside the exact historical base `0.29.0` release-note line, which is excluded
+  before the forbidden-token regex runs.
 - `docs/PERFORMANCE.md` has exactly 22 `^## [0-9]+\. ` numbered headings in numeric order 1..22 with no
   numbered heading after §22; the exact `## A255:` heading occurs once before the exact
   `## 21. Async and executor primitives: paired measurements (measured on 0a295a9c66317cc1e21aa9dcf69091522dad7075)`
@@ -440,7 +441,7 @@ its own refusal of an unknown selector, and checks the existing controls in the 
   limits statement in the heading line itself counts) names a measured commit (hex ≥ 7 chars adjacent to
   `measured on`/`measured against` or equivalent) and limits. Existing §15–§20/P280/A255 presence and order
   are detected here; their prefix content pins remain with EA1/EVIDENCE/INJECT-EVIDENCE.
-- `docs/interface.md`'s awaitability table has exactly 10 class headings, 642 table lines and 622 parsed
+- `docs/interface.md`'s awaitability table has exactly 10 class headings, 644 table lines and 624 parsed
   `LeanIn.*` rows, with exactly one row each for `LeanIn.Runtime.Spawn.spawnOn` = `task-op`,
   `LeanIn.Runtime.serveRehomed` = `io`, `LeanIn.Runtime.Carriers.homeWakeCounts` = `io` and
   `LeanIn.Runtime.wakeCarrierLoopIfRegistered` = `plumbing`; no row exists for `Carriers.loopFor?` or the
@@ -450,6 +451,8 @@ its own refusal of an unknown selector, and checks the existing controls in the 
   `### Awaitability table`, `## 9. Refusal messages`, `## 20.`, `## P280:`, `## A255:`, `## 21.` (exact),
   `## 22.` (exact), the existing MD limits phrase, selectors `PE1`/`MD1` and the refusal hash; every
   absence regex is first matched against a fixture-owned positive line/document before asserting absence;
+  a history-only README fixture carrying the exact base `0.29.0` line passes after exclusion and a
+  history-plus-new-forbidden fixture still fails;
   the combined A255/§21/§22 detector accepts a fixture-owned properly placed document and rejects
   later-heading, A255-after-§21 and §22-before-§21 near-misses;
   selector mode exposes `RR1`–`RR9` and an unknown selector exits 2; no timing or throughput assertion is a

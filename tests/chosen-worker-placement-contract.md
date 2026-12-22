@@ -297,10 +297,11 @@ single-waiter `notifyAll` caveat, targeted per-worker wake with registry-guarded
 behavior, and `serveRehomed` multi-target round-robin by accepted ordinal with worker-0 acceptor reservation,
 inline `Conn → CompletionOf IO.Error Unit → IO Unit` body shape and async-handler limit, direct/fallback
 eligibility and MD limits, worker-0 owner-poll session reuse, and no throughput guarantee; the table region has
-10 class headings, 642 table lines and 622 parsed `LeanIn.*` rows (re-pinned for P304's 11 additive pinned rows; measured region sha256 `a5e2fc09b86619fbace79889233519553985190e1ba4628e2228f48e8e5f00c3`), and its region hash is reported;
+10 class headings, 644 table lines and 624 parsed `LeanIn.*` rows (combined P303/P304 extraction, region sha256 `9a209d2c718fa733ab86db38f5d241d5c92086580437bdbb9dd43ede9cd44ad0`), and its region hash is reported;
 `docs/design/04-pinning.md` carries the placement, wake, rehome and limit narrative; `docs/PERFORMANCE.md`
 keeps 22 numbered headings 1..22 with a unique `## A255:` heading and one unnumbered L293 heading with a measured commit and limits;
-`README.md` stays free of `L293`, `Spawn.spawnOn`, `serveRehomed` and `chosen-worker`; `AGENTS.md` names
+`README.md` stays free of `L293`, `Spawn.spawnOn`, `serveRehomed` and `chosen-worker` outside the exact
+historical base `0.29.0` release-note line (which is excluded before the forbidden-token regex runs); `AGENTS.md` names
 `chosen-worker-placement-contract`, `bench/placement.sh` and selector `CW1`; the fixture exposes `CW1`–`CW7`
 in its usage and exits 2 on an unknown selector; no timing or throughput assertion appears in the fixture as a
 pass condition.
@@ -310,8 +311,9 @@ pass condition.
 `### Awaitability table` and `## 9. Refusal messages`, the unchanged 82-row refusal table with exact identity
 hash `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`, and existing fixture selectors `PE1`
 and `MD1`. The absence detectors are likewise controlled in the same run: the README forbidden-token regex is
-shown matching a fixture-owned line carrying one of its tokens before `README.md` is checked; the
-timing/throughput token regex is shown matching a fixture-owned token line before the fixture source is
+shown matching a fixture-owned line carrying one of its tokens before `README.md` is checked, a history-only
+README fixture carrying the exact base `0.29.0` line passes after exclusion, and a history-plus-new-forbidden
+fixture still fails; the timing/throughput token regex is shown matching a fixture-owned token line before the fixture source is
 checked; and each awaitability-row absence query (`Carriers.loopFor?` and each `LeanIn.Sched.Executor` plumbing
 helper) is shown finding a fixture-owned row carrying that name before absence is asserted in
 `docs/interface.md`.

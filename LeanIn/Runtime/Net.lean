@@ -1210,6 +1210,15 @@ private structure PinnedConnImpl where
   such as the per-run owner-lane binding; only this file compares it to tell the carried connection from another
   one. -/
   identity : UInt64
+  /-- The sticky peer end-of-stream flag: allocated once with the connection, set release by
+  `PinnedConn.readEvent` after a read reports end of stream, and never cleared. -/
+  peerClosedFlag : AtomicUInt64
+  /-- The sticky peer-reset flag: allocated once with the connection, set release by `PinnedConn.readEvent`
+  after a read reports a reset-class failure, and never cleared. -/
+  peerResetFlag : AtomicUInt64
+  /-- The write-shutdown flag: allocated once with the connection, set release after `PinnedConn.shutdown`
+  succeeds, and never cleared. -/
+  writeShutdownFlag : AtomicUInt64
 
 namespace PinnedConn
 
@@ -1236,6 +1245,38 @@ end PinnedConn
 are the private spec's, so only this file constructs one, and a handler holds it and reads the socket through
 this file's operations. -/
 def PinnedConn : Type := (PinnedConn.spec).ty
+
+/-- A typed readiness event observed by one `PinnedConn.readEvent` read. -/
+inductive PinnedConnEvent where
+  /-- A read returned bytes, preserved as read with no copy or truncation. -/
+  | readable (bytes : ByteArray)
+  /-- The peer ended its write side, as observed by an end-of-stream read. -/
+  | peerClose
+  /-- The peer reset the connection, as classified from the read failure. -/
+  | peerReset
+deriving BEq, Inhabited
+
+/-- `Repr` for `PinnedConnEvent` is written out because this Lean version has no `Repr ByteArray`
+instance; the readable summary carries the byte count. -/
+instance : Repr PinnedConnEvent where
+  reprPrec ev prec :=
+    match ev with
+    | .readable bytes =>
+        Repr.reprPrec (s!"PinnedConnEvent.readable ({bytes.size} bytes)") prec
+    | .peerClose => Repr.reprPrec "PinnedConnEvent.peerClose" prec
+    | .peerReset => Repr.reprPrec "PinnedConnEvent.peerReset" prec
+
+/-- A monotonic snapshot of a pinned connection's observed state flags. -/
+structure PinnedConnState where
+  /-- Whether the connection was explicitly closed. -/
+  closed : Bool := false
+  /-- Whether `PinnedConn.shutdown` completed successfully. -/
+  writeShutdown : Bool := false
+  /-- Whether `PinnedConn.readEvent` observed peer end of stream. -/
+  peerClosed : Bool := false
+  /-- Whether `PinnedConn.readEvent` observed a peer reset. -/
+  peerReset : Bool := false
+deriving BEq, Repr, Inhabited
 
 /-- The representation of a pinned child task: its handle and executor/worker owner identity, plus the captured
 route used for another carrier's cancellation request. -/
@@ -1314,6 +1355,14 @@ namespace PinnedConn
 private def atomicClosedRead (flag : AtomicUInt64) : IO Bool := do
   return (← AtomicUInt64.loadAcquire flag) != 0
 
+/-- Read one monotonic connection flag with one acquire load. -/
+private def atomicFlagRead (flag : AtomicUInt64) : IO Bool := do
+  return (← AtomicUInt64.loadAcquire flag) != 0
+
+/-- Set one monotonic connection flag release, skipping the store when it is already set. -/
+private def markFlag (flag : AtomicUInt64) : IO Unit := do
+  if !(← atomicFlagRead flag) then
+    AtomicUInt64.storeRelease flag 1
 /-- Module-wide lock-free source of pinned-connection identity tokens, carried in an `Option` cell because
 `AtomicUInt64` has no `Inhabited` instance for an `initialize`-bound constant. -/
 private initialize connIdentityCounter : IO.Ref (Option AtomicUInt64) ← do
@@ -1339,6 +1388,9 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
   let wakeSlot ← WakeSlot.new
   let closedFlag ← AtomicUInt64.new 0
   let identity ← freshIdentity
+  let peerClosedFlag ← AtomicUInt64.new 0
+  let peerResetFlag ← AtomicUInt64.new 0
+  let writeShutdownFlag ← AtomicUInt64.new 0
   pure ((PinnedConn.spec).ofImpl ⟨c, {
     owner := owner
     executorToken := executorToken
@@ -1352,7 +1404,8 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     onStopItemStrict := onStopItemStrict
     commitStop := commitStop
     commitStopOwner := commitStopOwner
-    cancelStop := cancelStop }, none, wakeSlot, closedFlag, identity⟩)
+    cancelStop := cancelStop }, none, wakeSlot, closedFlag, identity, peerClosedFlag, peerResetFlag,
+    writeShutdownFlag⟩)
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -2717,6 +2770,13 @@ def recvWithPinned (pc : PinnedConn) (clock : Clock)
 /-- The result type of one plain machine-awaitable pinned receive. -/
 private abbrev RecvAsyncOutcome := Except LeanIn.Net.Error (Option ByteArray)
 
+/-- Whether a carrier error message names a connection reset. The transport error channel carries no errno
+constructor, so the libuv name and its platform message wording are matched as substrings. -/
+private def isConnectionResetMessage (msg : String) : Bool :=
+  (msg.splitOn "ECONNRESET").length > 1 ||
+  (msg.splitOn "connection reset").length > 1 ||
+  (msg.splitOn "Connection reset").length > 1
+
 /-- The cleanup actions taken once from an armed `PinnedConn.recvAsync`. -/
 private structure RecvAsyncCleanupRefs where
   /-- The read seam's withdrawal action. -/
@@ -2953,6 +3013,71 @@ def recvAsync (pc : PinnedConn) (size : UInt64 := 65536) :
               settlePending
               let pendingNow ← state.atomically do return (← get).pending.isSome
               if pendingNow then waitSettled⟩
+
+/-- **One typed readiness event over a pinned connection.** The owner-lane guard runs first, refusing an absent
+lane or another executor/worker before any socket read or flag mutation. A previously observed sticky peer reset
+answers `.ok .peerReset`, and otherwise a previously observed peer end of stream answers `.ok .peerClose`, both
+without submitting a socket read. Otherwise one read is delegated to `PinnedConn.recvAsync`: `.ok (some bytes)`
+answers `.ok (.readable bytes)` losslessly, `.ok none` marks the sticky peer-closed flag release and answers
+`.ok .peerClose`, `.error (.io msg)` whose message names `ECONNRESET` or "connection reset" marks the sticky
+peer-reset flag release and answers `.ok .peerReset`, every other `.error (.io msg)` is returned unchanged, and
+`.error .closed`/`.error .cancelled` are returned unchanged. Each call performs at most one read with no hidden
+retry or accumulation, and `recvAsync`'s cleanup, stop, cancellation and owner-lane settlement are preserved by
+delegation.
+
+**Limits:** the sticky peer-closed and peer-reset flags are set only by `PinnedConn.readEvent`; reset
+classification is by the libuv `ECONNRESET` message text; and one native read already accepted by a loop cannot
+be recalled.
+
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def readEvent (pc : PinnedConn) (size : UInt64 := 65536) :
+    Task.EAsync LeanIn.Net.Error PinnedConnEvent :=
+  ⟨fun k ctx => do
+    let env := PinnedConn.envOf pc
+    match ctx.currentOwnerLane? with
+    | none =>
+        k (.error (.io (toString (laneRefusal "PinnedConn.readEvent" none env.owner)))) ctx
+    | some lane =>
+        if !laneOwns (some lane) env.executorToken env.owner then
+          k (.error (.io (toString (laneRefusal "PinnedConn.readEvent" (some lane) env.owner)))) ctx
+        else
+          let impl := PinnedConn.toImpl pc
+          if ← atomicFlagRead impl.peerResetFlag then
+            k (.ok .peerReset) ctx
+          else if ← atomicFlagRead impl.peerClosedFlag then
+            k (.ok .peerClose) ctx
+          else
+            (recvAsync pc size).step (fun r ctx' => match r with
+              | .ok (some bytes) => k (.ok (.readable bytes)) ctx'
+              | .ok none => do
+                  markFlag impl.peerClosedFlag
+                  k (.ok .peerClose) ctx'
+              | .error (.io msg) =>
+                  if isConnectionResetMessage msg then do
+                    markFlag impl.peerResetFlag
+                    k (.ok .peerReset) ctx'
+                  else k (.error (.io msg)) ctx'
+              | .error e => k (.error e) ctx') ctx⟩
+
+/-- **A monotonic state snapshot of a pinned connection.** Requires the calling step's owner lane before reading
+any flag, then loads the explicit-close, write-shutdown, peer-closed and peer-reset flags with acquire loads and
+returns them as one snapshot. The flags never clear, so later observations are monotonic.
+
+**Limits:** the peer flags reflect only what `PinnedConn.readEvent` has recorded, the write-shutdown flag only
+what `PinnedConn.shutdown` has recorded, and the snapshot is a point-in-time read of separate flags rather than
+an atomic bundle across concurrent writers.
+
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def state (pc : PinnedConn) : Pinned PinnedConnState :=
+  Pinned.ofRun fun _ => do
+    PinnedConn.requireOwner pc "PinnedConn.state"
+    let impl := PinnedConn.toImpl pc
+    let closed ← monadLift (atomicClosedRead impl.closedFlag)
+    let writeShutdown ← monadLift (atomicFlagRead impl.writeShutdownFlag)
+    let peerClosed ← monadLift (atomicFlagRead impl.peerClosedFlag)
+    let peerReset ← monadLift (atomicFlagRead impl.peerResetFlag)
+    pure { closed := closed, writeShutdown := writeShutdown, peerClosed := peerClosed,
+           peerReset := peerReset }
 
 /-- The result type of one plain machine-awaitable pinned write. -/
 private abbrev SendAsyncOutcome := Except LeanIn.Net.Error Unit
@@ -3538,13 +3663,14 @@ def sendAll (pc : PinnedConn) (data : Array ByteArray) : Pinned Unit :=
 half-close inherited from `Io.shutdown`'s per-connection lifecycle: the first call submits the native shutdown
 and later calls join or report its retained outcome without a second submission, a connection closed through an
 accepted close submission refuses with the typed closed `IO.Error`, and `PinnedConn.recv`/`recv?`/`recvWith?`
-stay usable while `PinnedConn.send`/`sendAll` refuse writes through the write-phase check. A finish-incapable connection refuses with `connFinishUnsupportedError` before any lifecycle-state change or native submission, leaving the connection unchanged so ordinary I/O remains subject to that descriptor's direction; a TCP `PinnedConn` is finish-capable. `PinnedConn.close`
+stay usable while `PinnedConn.send`/`sendAll` refuse writes through the write-phase check. A finish-incapable connection refuses with `connFinishUnsupportedError` before any lifecycle-state change or native submission, leaving the connection unchanged so ordinary I/O remains subject to that descriptor's direction; a TCP `PinnedConn` is finish-capable. After `Io.shutdown` succeeds on the owner lane this records the connection's write-shutdown flag release; a failed or refused shutdown, including the finish-incapable refusal, leaves it false, while a repeated successful shutdown keeps it true. `PinnedConn.close`
 remains the full release.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def shutdown (pc : PinnedConn) : Pinned Unit :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.shutdown"
     Io.shutdown (PinnedConn.raw pc)
+    monadLift (markFlag (PinnedConn.toImpl pc).writeShutdownFlag)
 
 /-- Close the connection's socket, pinned. A handler usually leaves the close to the serving route, which
 closes the connection when the body is done; this is for a body that closes earlier.
