@@ -3763,53 +3763,56 @@ when the two name the same connection episode (equal private identity), the cont
 connection's gate is open does `run` settle buffered bytes or repeatable end of stream inline on the owner lane,
 calling `k` with `.ok (some (some bytes))` or `.ok (some none)`; an identity mismatch, declined take, non-default
 controls or closed gate runs the existing compiled `PinnedConnRoute.awaitOp` path through `carried` with the
-operation built on `pc` unchanged. The eager success creates no cancellation token, stop hook, cancel watch,
-join cell or pinned item. -/
+operation built on `pc` unchanged. The fallback route and operation are constructed only when a fallback branch
+is taken; an eager success evaluates only the gate, the buffered read and `k`. The eager success creates no
+cancellation token, stop hook, cancel watch, join cell or pinned item. -/
 def awaitEagerRecvWith? (carried : PinnedConn) (pc : PinnedConn) (clock : Clock)
     (controls : PinnedRecvControls)
     (push : Task.Item → BaseIO Unit)
     (k : Except LeanIn.Net.Error (Option (Option ByteArray)) → IO Unit)
     (fail : IO.Error → IO Unit) (abort : IO.Error → IO Unit) : PinnedConnEagerAwaitPlan :=
   ⟨do
-    let fallback : IO Unit :=
-      (PinnedConn.route carried).awaitOp push
-        (PinnedConn.recvWith? pc clock controls) k fail abort
     if PinnedConn.sameIdentity carried pc &&
         controls.deadline.isNone && controls.stop.isNone then
       if ← eagerAwaitGateOpen carried then
         match ← (Io.ownerBufferedRead (PinnedConn.raw pc) controls.size).run with
         | .data bytes => k (.ok (some (some bytes)))
         | .eof => k (.ok (some none))
-        | .declined => fallback
+        | .declined =>
+          (PinnedConn.route carried).awaitOp push
+            (PinnedConn.recvWith? pc clock controls) k fail abort
       else
-        fallback
+        (PinnedConn.route carried).awaitOp push
+          (PinnedConn.recvWith? pc clock controls) k fail abort
     else
-      fallback⟩
+      (PinnedConn.route carried).awaitOp push
+        (PinnedConn.recvWith? pc clock controls) k fail abort⟩
 
 /-- Internal compiler-lowering helper only, not a consumer API or awaitability surface: one pure-headed plan
 for an awaited `PinnedConn.recvAsync` on the evaluated connection `pc` in a pinned body holding `carried`. Only
 when the two name the same connection episode (equal private identity) and the carried connection's gate is
 open does `run` settle buffered bytes or repeatable end of stream inline on the owner lane, calling `k` with
 `.ok (some bytes)` or `.ok none`; an identity mismatch, declined take or closed gate runs the existing compiled
-`PinnedConnRoute.awaitOp` path through `carried` with the operation built on `pc` unchanged. The eager success
-creates no cancellation token, stop hook, cancel watch, mutex, condition variable, join cell or pinned item. -/
+`PinnedConnRoute.awaitOp` path through `carried` with the operation built on `pc` unchanged. The fallback route
+and operation are constructed only when a fallback branch is taken; an eager success evaluates only the gate,
+the buffered read and `k`. The eager success creates no cancellation token, stop hook, cancel watch, mutex,
+condition variable, join cell or pinned item. -/
 def awaitEagerRecvAsync (carried : PinnedConn) (pc : PinnedConn) (size : UInt64)
     (push : Task.Item → BaseIO Unit)
     (k : Except LeanIn.Net.Error (Option ByteArray) → IO Unit)
     (fail : IO.Error → IO Unit) (abort : IO.Error → IO Unit) : PinnedConnEagerAwaitPlan :=
   ⟨do
-    let fallback : IO Unit :=
-      (PinnedConn.route carried).awaitOp push (PinnedConn.recvAsync pc size) k fail abort
     if PinnedConn.sameIdentity carried pc then
       if ← eagerAwaitGateOpen carried then
         match ← (Io.ownerBufferedRead (PinnedConn.raw pc) size).run with
         | .data bytes => k (.ok (some bytes))
         | .eof => k (.ok none)
-        | .declined => fallback
+        | .declined =>
+          (PinnedConn.route carried).awaitOp push (PinnedConn.recvAsync pc size) k fail abort
       else
-        fallback
+        (PinnedConn.route carried).awaitOp push (PinnedConn.recvAsync pc size) k fail abort
     else
-      fallback⟩
+      (PinnedConn.route carried).awaitOp push (PinnedConn.recvAsync pc size) k fail abort⟩
 
 end PinnedConn
 

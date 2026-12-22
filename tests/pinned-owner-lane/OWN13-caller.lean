@@ -1,6 +1,7 @@
 module
 
 import LeanIn.Runtime.Net
+import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Io
 import LeanIn.Runtime.Clock
@@ -291,6 +292,403 @@ private def pinnedTakenSum (e : Sched.Executor LeanIn.Task.Item 256) : IO Nat :=
   let s ← Sched.Executor.snapshot e
   pure (s.pinnedTaken.foldl (fun a b => a + b) 0)
 
+private def asyncRecvClass : Except LeanIn.Net.Error (Option ByteArray) → String
+  | .ok (some _) => "data"
+  | .ok none     => "eof"
+  | .error _     => "error"
+
+private def putAsyncRecvFull (rec : Rec) (pfx : String) (size : Nat)
+    (r : Except LeanIn.Net.Error (Option ByteArray)) : IO Unit := do
+  let (cls, hex, len) :=
+    match r with
+    | .ok (some b) => ("data", hexBytes b, b.size)
+    | .ok none     => ("eof", "", 0)
+    | .error _     => ("error", "", 0)
+  Rec.put rec (pfx ++ "Class") cls
+  Rec.put rec (pfx ++ "Hex") hex
+  Rec.put rec (pfx ++ "Len") (toString len)
+  Rec.put rec (pfx ++ "Size") (toString size)
+
+private def setBefore (e : Sched.Executor LeanIn.Task.Item 256)
+    (cell : Std.Mutex (Option Nat)) : IO Unit := do
+  let b ← pinnedTakenSum e
+  cell.atomically do set (some b)
+
+private def putDelta (e : Sched.Executor LeanIn.Task.Item 256)
+    (cell : Std.Mutex (Option Nat)) (rec : Rec) (key : String) : IO Unit := do
+  let b? ← cell.atomically do pure (← get)
+  let a ← pinnedTakenSum e
+  match b? with
+  | some b => Rec.put rec key (toString (a - b))
+  | none   => Rec.put rec key "none"
+
+private async def compiledWithRun (c : Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (clock : Runtime.Clock)
+    (controls : Runtime.PinnedRecvControls) (total : Nat) (i : Nat)
+    (acc : ByteArray) : ByteArray := do
+  if i < total then
+    let r : Except LeanIn.Net.Error RecvShape :=
+      await (LeanIn.Async.awaitOp push (Runtime.PinnedConn.recvWith? c clock controls))
+    match r with
+    | .ok (some (some b)) =>
+        if b.size == 8 then
+          let i := i + 1
+          let acc := acc ++ b
+          recurse
+        else
+          throw (IO.userError "OWN13 compiledWith: read returned an unexpected byte count")
+    | .ok (some none) =>
+        throw (IO.userError "OWN13 compiledWith: read reached EOF early")
+    | .ok none =>
+        throw (IO.userError "OWN13 compiledWith: read returned none")
+    | .error _ =>
+        throw (IO.userError "OWN13 compiledWith: read failed")
+  else
+    return acc
+
+private async def compiledWithEpisode (c : Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (clock : Runtime.Clock)
+    (e : Sched.Executor LeanIn.Task.Item 256) (rec : Rec)
+    (beforeCell : Std.Mutex (Option Nat)) (pfx : String) (n : Nat) : Nat := do
+  let w : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      (Runtime.PinnedConn.recvWith? c clock { size := 1, deadline := none, stop := none }))
+  (do Rec.put rec (pfx ++ "WarmClass") (shapeClassOf w))
+  match w with
+  | .ok (some (some b)) =>
+      if b.size == 1 then
+        (do pure ())
+      else
+        throw (IO.userError "OWN13 compiledWith: warm-up returned an unexpected byte count")
+  | _ =>
+      throw (IO.userError "OWN13 compiledWith: warm-up did not return one byte")
+  (do setBefore e beforeCell)
+  let got : ByteArray :=
+    await (compiledWithRun.run c push clock
+      { size := 8, deadline := none, stop := none } n 0 ByteArray.empty)
+  (do
+    Rec.put rec (pfx ++ "Tid") (toString (← tidNow))
+    putDelta e beforeCell rec (pfx ++ "Delta")
+    Rec.put rec (pfx ++ "Class") "data"
+    Rec.put rec (pfx ++ "Hex") (hexBytes got)
+    Rec.put rec (pfx ++ "Len") (toString got.size)
+    Rec.put rec (pfx ++ "Size") "8")
+  (do setBefore e beforeCell)
+  let e1 : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      (Runtime.PinnedConn.recvWith? c clock { size := 8, deadline := none, stop := none }))
+  (do
+    Rec.put rec (pfx ++ "EofClass") (shapeClassOf e1)
+    putDelta e beforeCell rec (pfx ++ "EofDelta"))
+  (do setBefore e beforeCell)
+  let e2 : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      (Runtime.PinnedConn.recvWith? c clock { size := 8, deadline := none, stop := none }))
+  (do
+    Rec.put rec (pfx ++ "EofAgainClass") (shapeClassOf e2)
+    putDelta e beforeCell rec (pfx ++ "EofAgainDelta"))
+  return n
+
+private async def compiledAsyncRun (c : Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (total : Nat) (i : Nat)
+    (acc : ByteArray) : ByteArray := do
+  if i < total then
+    let r : Except LeanIn.Net.Error (Option ByteArray) :=
+      await (LeanIn.Async.awaitOp push (Runtime.PinnedConn.recvAsync c 8))
+    match r with
+    | .ok (some b) =>
+        if b.size == 8 then
+          let i := i + 1
+          let acc := acc ++ b
+          recurse
+        else
+          throw (IO.userError "OWN13 compiledAsync: read returned an unexpected byte count")
+    | .ok none =>
+        throw (IO.userError "OWN13 compiledAsync: read reached EOF early")
+    | .error _ =>
+        throw (IO.userError "OWN13 compiledAsync: read failed")
+  else
+    return acc
+
+private async def compiledAsyncEpisode (c : Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (e : Sched.Executor LeanIn.Task.Item 256) (rec : Rec)
+    (beforeCell : Std.Mutex (Option Nat)) (pfx : String) (n : Nat) : Nat := do
+  let w : Except LeanIn.Net.Error (Option ByteArray) :=
+    await (LeanIn.Async.awaitOp push (Runtime.PinnedConn.recvAsync c 1))
+  (do Rec.put rec (pfx ++ "WarmClass") (asyncRecvClass w))
+  match w with
+  | .ok (some b) =>
+      if b.size == 1 then
+        (do pure ())
+      else
+        throw (IO.userError "OWN13 compiledAsync: warm-up returned an unexpected byte count")
+  | _ =>
+      throw (IO.userError "OWN13 compiledAsync: warm-up did not return one byte")
+  (do setBefore e beforeCell)
+  let got : ByteArray := await (compiledAsyncRun.run c push n 0 ByteArray.empty)
+  (do
+    Rec.put rec (pfx ++ "Tid") (toString (← tidNow))
+    putDelta e beforeCell rec (pfx ++ "Delta")
+    Rec.put rec (pfx ++ "Class") "data"
+    Rec.put rec (pfx ++ "Hex") (hexBytes got)
+    Rec.put rec (pfx ++ "Len") (toString got.size)
+    Rec.put rec (pfx ++ "Size") "8")
+  (do setBefore e beforeCell)
+  let e1 : Except LeanIn.Net.Error (Option ByteArray) :=
+    await (LeanIn.Async.awaitOp push (Runtime.PinnedConn.recvAsync c 8))
+  (do
+    Rec.put rec (pfx ++ "EofClass") (asyncRecvClass e1)
+    putDelta e beforeCell rec (pfx ++ "EofDelta"))
+  (do setBefore e beforeCell)
+  let e2 : Except LeanIn.Net.Error (Option ByteArray) :=
+    await (LeanIn.Async.awaitOp push (Runtime.PinnedConn.recvAsync c 8))
+  (do
+    Rec.put rec (pfx ++ "EofAgainClass") (asyncRecvClass e2)
+    putDelta e beforeCell rec (pfx ++ "EofAgainDelta"))
+  return n
+
+private async def compiledCtrlEpisode (c : Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (clock : Runtime.Clock)
+    (e : Sched.Executor LeanIn.Task.Item 256) (rec : Rec)
+    (beforeCell : Std.Mutex (Option Nat)) (stop : LeanIn.Task.Task Unit) : Unit := do
+  let w : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      (Runtime.PinnedConn.recvWith? c clock { size := 1, deadline := none, stop := none }))
+  (do Rec.put rec "compiledCtrlWarmClass" (shapeClassOf w))
+  match w with
+  | .ok (some (some b)) =>
+      if b.size == 1 then
+        (do pure ())
+      else
+        throw (IO.userError "OWN13 compiledCtrl: warm-up returned an unexpected byte count")
+  | _ =>
+      throw (IO.userError "OWN13 compiledCtrl: warm-up did not return one byte")
+  (do setBefore e beforeCell)
+  let r1 : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      (Runtime.PinnedConn.recvWith? c clock { size := 64, deadline := none, stop := some stop }))
+  (do
+    recordNetErrorFields rec "compiledCtrl" r1
+    putDelta e beforeCell rec "compiledCtrlDelta")
+  (do setBefore e beforeCell)
+  let r2 : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      (Runtime.PinnedConn.recvWith? c clock { size := 64, deadline := none, stop := none }))
+  (do
+    Rec.put rec "compiledCtrlTid" (toString (← tidNow))
+    putRecvFull rec "compiledCtrlRetain" 64 r2
+    putDelta e beforeCell rec "compiledCtrlRetainDelta")
+  return ()
+
+private async def compiledFbEpisode (c : Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (clock : Runtime.Clock)
+    (e : Sched.Executor LeanIn.Task.Item 256) (rec : Rec)
+    (beforeCell : Std.Mutex (Option Nat)) : Unit := do
+  (do setBefore e beforeCell)
+  let r : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      (Runtime.PinnedConn.recvWith? c clock { size := 64, deadline := none, stop := none }))
+  (do
+    Rec.put rec "compiledFbTid" (toString (← tidNow))
+    putRecvFull rec "compiledFb" 64 r
+    putDelta e beforeCell rec "compiledFbDelta")
+  return ()
+
+private async def compiledLoweringControls (c : Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (clock : Runtime.Clock)
+    (e : Sched.Executor LeanIn.Task.Item 256) (rec : Rec)
+    (beforeCell : Std.Mutex (Option Nat)) (other : Runtime.PinnedConn) : Nat := do
+  let w : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      (Runtime.PinnedConn.recvWith? c clock { size := 1, deadline := none, stop := none }))
+  (do Rec.put rec "lowerWarmClass" (shapeClassOf w))
+  match w with
+  | .ok (some (some b)) =>
+      if b.size == 1 then
+        (do pure ())
+      else
+        throw (IO.userError "OWN13 lower: warm-up returned an unexpected byte count")
+  | _ =>
+      throw (IO.userError "OWN13 lower: warm-up did not return one byte")
+  let storedOp := Runtime.PinnedConn.recvWith? c clock
+    { size := 4, deadline := none, stop := none }
+  (do setBefore e beforeCell)
+  let r1 : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push storedOp)
+  (do
+    Rec.put rec "lowerStoredTid" (toString (← tidNow))
+    putRecvFull rec "lowerStored" 4 r1
+    putDelta e beforeCell rec "lowerStoredDelta")
+  let c2 := c
+  (do setBefore e beforeCell)
+  let r2 : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      (Runtime.PinnedConn.recvWith? c2 clock { size := 4, deadline := none, stop := none }))
+  (do
+    Rec.put rec "lowerAliasedTid" (toString (← tidNow))
+    putRecvFull rec "lowerAliased" 4 r2
+    putDelta e beforeCell rec "lowerAliasedDelta")
+  (do setBefore e beforeCell)
+  let r3 : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      ((Runtime.PinnedConn.recvWith? c clock { size := 4, deadline := none, stop := none } :
+        LeanIn.Task.EAsync LeanIn.Net.Error RecvShape)))
+  (do
+    Rec.put rec "lowerAscribedTid" (toString (← tidNow))
+    putRecvFull rec "lowerAscribed" 4 r3
+    putDelta e beforeCell rec "lowerAscribedDelta")
+  (do setBefore e beforeCell)
+  let r4 : Except LeanIn.Net.Error RecvShape :=
+    await (LeanIn.Async.awaitOp push
+      (Runtime.PinnedConn.recvWith? other clock { size := 4, deadline := none, stop := none }))
+  (do
+    Rec.put rec "lowerDiffPcTid" (toString (← tidNow))
+    putRecvFull rec "lowerDiffPc" 4 r4
+    putDelta e beforeCell rec "lowerDiffPcDelta")
+  return 4
+
+private def runCompiledWithCase (rec : Rec) (pfx : String) (n : Nat)
+    (payload : String) : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let gate ← Event.new
+  let done ← Event.new
+  let beforeCell ← Std.Mutex.new (none : Option Nat)
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+      Rec.put rec (pfx ++ "OwnerTid") (toString (← tidNow))
+      Event.wait gate
+      pure ())
+    let _ ← (Runtime.PinnedConn.route pc).run
+      (fun pc' => compiledWithEpisode pc' (Runtime.sharedPush e) clock e rec beforeCell pfx n)
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (Event.signal done)
+    pure ()
+  let route ← startRoute e body
+  let slot ← peerConnect route.port.toUInt32
+  if slot == 0xffffffff then throw (IO.userError s!"OWN13 {pfx}: peer connect failed")
+  checkWrite slot payload pfx
+  checkShutdown slot pfx
+  Event.signal gate
+  Event.wait done
+  finishEpisode e route slot
+
+private def runCompiledAsyncCase (rec : Rec) (pfx : String) (n : Nat)
+    (payload : String) : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let gate ← Event.new
+  let done ← Event.new
+  let beforeCell ← Std.Mutex.new (none : Option Nat)
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+      Rec.put rec (pfx ++ "OwnerTid") (toString (← tidNow))
+      Event.wait gate
+      pure ())
+    let _ ← (Runtime.PinnedConn.route pc).run
+      (fun pc' => compiledAsyncEpisode pc' (Runtime.sharedPush e) e rec beforeCell pfx n)
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (Event.signal done)
+    pure ()
+  let route ← startRoute e body
+  let slot ← peerConnect route.port.toUInt32
+  if slot == 0xffffffff then throw (IO.userError s!"OWN13 {pfx}: peer connect failed")
+  checkWrite slot payload pfx
+  checkShutdown slot pfx
+  Event.signal gate
+  Event.wait done
+  finishEpisode e route slot
+
+private def runCompiledCtrlCase (rec : Rec) (payload : String) : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let gate ← Event.new
+  let done ← Event.new
+  let beforeCell ← Std.Mutex.new (none : Option Nat)
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+      Rec.put rec "compiledCtrlOwnerTid" (toString (← tidNow))
+      Event.wait gate
+      pure ())
+    let stop ← Runtime.PinnedConn.liftIO (α := LeanIn.Task.Task Unit) (do
+      let cell ← LeanIn.Task.Join.new (α := Unit)
+      let tok ← LeanIn.Task.Cancel.new
+      pure (LeanIn.Task.Task.mk cell tok))
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+      LeanIn.Task.Task.cancel stop (Runtime.sharedPush e) ()
+      pure ())
+    let _ ← (Runtime.PinnedConn.route pc).run
+      (fun pc' => compiledCtrlEpisode pc' (Runtime.sharedPush e) clock e rec beforeCell stop)
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (Event.signal done)
+    pure ()
+  let route ← startRoute e body
+  let slot ← peerConnect route.port.toUInt32
+  if slot == 0xffffffff then throw (IO.userError "OWN13 compiledCtrl: peer connect failed")
+  checkWrite slot payload "OWN13 compiledCtrl"
+  checkShutdown slot "OWN13 compiledCtrl"
+  Event.signal gate
+  Event.wait done
+  finishEpisode e route slot
+
+private def runCompiledFbCase (rec : Rec) (payload : String) : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let fbReady ← Event.new
+  let fenceEv ← Event.new
+  let done ← Event.new
+  let beforeCell ← Std.Mutex.new (none : Option Nat)
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+      Rec.put rec "compiledFbOwnerTid" (toString (← tidNow))
+      Event.signal fbReady
+      pure ())
+    let _ ← (Runtime.PinnedConn.route pc).run
+      (fun pc' => compiledFbEpisode pc' (Runtime.sharedPush e) clock e rec beforeCell)
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (Event.signal done)
+    pure ()
+  let route ← startRoute e body
+  let slot ← peerConnect route.port.toUInt32
+  if slot == 0xffffffff then throw (IO.userError "OWN13 compiledFb: peer connect failed")
+  Event.wait fbReady
+  match ← Sched.Executor.tryPushPinnedRaw e 0
+      (LeanIn.Task.Item.ofAction (do
+        Rec.put rec "compiledFbFence" "1"
+        Event.signal fenceEv)) with
+  | .accepted => pure ()
+  | .refused => throw (IO.userError "OWN13 compiledFb: fence push refused")
+  Event.wait fenceEv
+  checkWrite slot payload "OWN13 compiledFb"
+  checkShutdown slot "OWN13 compiledFb"
+  Event.wait done
+  finishEpisode e route slot
+
+private def runLoweringCase (rec : Rec) (payload : String) : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let gate ← Event.new
+  let done ← Event.new
+  let beforeCell ← Std.Mutex.new (none : Option Nat)
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+      Rec.put rec "lowerOwnerTid" (toString (← tidNow))
+      Event.wait gate
+      pure ())
+    let _ ← (Runtime.PinnedConn.route pc).run
+      (fun pc' => compiledLoweringControls pc' (Runtime.sharedPush e) clock e rec beforeCell pc')
+    let _ ← Runtime.PinnedConn.liftIO (α := Unit) (Event.signal done)
+    pure ()
+  let route ← startRoute e body
+  let slot ← peerConnect route.port.toUInt32
+  if slot == 0xffffffff then throw (IO.userError "OWN13 lower: peer connect failed")
+  checkWrite slot payload "OWN13 lower"
+  checkShutdown slot "OWN13 lower"
+  Event.signal gate
+  Event.wait done
+  finishEpisode e route slot
+
+
 private def own13Keys : List String := [
   "routeOwnerTid", "routeWarmClass", "routeExactTid", "routeExactClass",
   "routeExactHex", "routeExactLen", "routeExactSize", "routeExactDelta",
@@ -325,6 +723,40 @@ private def own13Keys : List String := [
   "closedDelta",
   "foreignOwnerTid", "foreignCallerTid", "foreignBodyTid", "foreignSettlement",
   "foreignClass", "foreignErrKind", "foreignDetailLen",
+  "compiledWithN1OwnerTid", "compiledWithN1WarmClass", "compiledWithN1Tid",
+  "compiledWithN1Class", "compiledWithN1Hex", "compiledWithN1Len",
+  "compiledWithN1Size", "compiledWithN1Delta", "compiledWithN1EofClass",
+  "compiledWithN1EofDelta", "compiledWithN1EofAgainClass",
+  "compiledWithN1EofAgainDelta",
+  "compiledWithN4OwnerTid", "compiledWithN4WarmClass", "compiledWithN4Tid",
+  "compiledWithN4Class", "compiledWithN4Hex", "compiledWithN4Len",
+  "compiledWithN4Size", "compiledWithN4Delta", "compiledWithN4EofClass",
+  "compiledWithN4EofDelta", "compiledWithN4EofAgainClass",
+  "compiledWithN4EofAgainDelta",
+  "compiledAsyncN1OwnerTid", "compiledAsyncN1WarmClass", "compiledAsyncN1Tid",
+  "compiledAsyncN1Class", "compiledAsyncN1Hex", "compiledAsyncN1Len",
+  "compiledAsyncN1Size", "compiledAsyncN1Delta", "compiledAsyncN1EofClass",
+  "compiledAsyncN1EofDelta", "compiledAsyncN1EofAgainClass",
+  "compiledAsyncN1EofAgainDelta",
+  "compiledAsyncN4OwnerTid", "compiledAsyncN4WarmClass", "compiledAsyncN4Tid",
+  "compiledAsyncN4Class", "compiledAsyncN4Hex", "compiledAsyncN4Len",
+  "compiledAsyncN4Size", "compiledAsyncN4Delta", "compiledAsyncN4EofClass",
+  "compiledAsyncN4EofDelta", "compiledAsyncN4EofAgainClass",
+  "compiledAsyncN4EofAgainDelta",
+  "compiledCtrlOwnerTid", "compiledCtrlWarmClass", "compiledCtrlClass",
+  "compiledCtrlErrKind", "compiledCtrlDetailLen", "compiledCtrlDelta",
+  "compiledCtrlTid", "compiledCtrlRetainClass", "compiledCtrlRetainHex",
+  "compiledCtrlRetainLen", "compiledCtrlRetainSize", "compiledCtrlRetainDelta",
+  "compiledFbOwnerTid", "compiledFbTid", "compiledFbClass", "compiledFbHex",
+  "compiledFbLen", "compiledFbSize", "compiledFbDelta", "compiledFbFence",
+  "lowerOwnerTid", "lowerWarmClass", "lowerStoredTid", "lowerStoredClass",
+  "lowerStoredHex", "lowerStoredLen", "lowerStoredSize", "lowerStoredDelta",
+  "lowerAliasedTid", "lowerAliasedClass", "lowerAliasedHex", "lowerAliasedLen",
+  "lowerAliasedSize", "lowerAliasedDelta",
+  "lowerAscribedTid", "lowerAscribedClass", "lowerAscribedHex",
+  "lowerAscribedLen", "lowerAscribedSize", "lowerAscribedDelta",
+  "lowerDiffPcTid", "lowerDiffPcClass", "lowerDiffPcHex", "lowerDiffPcLen",
+  "lowerDiffPcSize", "lowerDiffPcDelta",
   "done"]
 
 private def runOWN13 : IO UInt32 := do
@@ -749,6 +1181,18 @@ private def runOWN13 : IO UInt32 := do
     Sched.Executor.stop e1
     let _ ← awaitRouteTask route
     let _ ← peerClose slot
+
+  -- Compiled pinned-body episodes: carried recvWith? N=1/N=4, recvAsync N=1/N=4.
+  runCompiledWithCase rec "compiledWithN1" 1 "wABCDEFGH"
+  runCompiledWithCase rec "compiledWithN4" 4 "wABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+  runCompiledAsyncCase rec "compiledAsyncN1" 1 "vabcdefgh"
+  runCompiledAsyncCase rec "compiledAsyncN4" 4 "vabcdefghijklmnopqrstuvwxyz012345"
+  -- Compiled controls-present ready-stop fallback and retained eager bytes.
+  runCompiledCtrlCase rec "sCOWN13-c13keep"
+  -- Compiled parked no-bytes fallback with owner-lane fence.
+  runCompiledFbCase rec "OWN13-cwf"
+  -- Stored/aliased/ascribed/different-pc compiled operand controls keep generic lowering.
+  runLoweringCase rec "lSTORALIAASCRDIFF"
 
   emitRecord rec "OWN13" own13Keys
   pure 0

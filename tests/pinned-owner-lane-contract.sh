@@ -34,15 +34,22 @@
 # `recvAsync`, `close`, `liftIO`, `route.run`, `Pinned.start`, `PinnedEntry.await`, `serveGroupCarriers` and
 # `connectPinned` from a temporary public-API-only caller linked with the same peer fixture (exact/short/no-loss
 # bytes, EOF, close/stop/cancel first-wins typed outcomes and foreign-lane refusal), and runs the
-# `OWN9-measure` receive modes (`recv-fast`, `recv-with-fast`, `recv-with-query-fast`, `recv-fallback`) under
-# Valgrind callgrind for deterministic eager-path symbol and slope evidence.
+# `OWN9-measure` receive modes (`recv-fast`, `recv-q-fast`, `recv-with-fast`, `recv-with-query-fast`,
+# `recv-async-fast`, `recv-compiled-with-fast`, `recv-compiled-async-fast`, `recv-fallback`) under Valgrind
+# callgrind for deterministic eager-path symbol and slope evidence.
 #
 # OWN13 drives the public `Runtime.PinnedConn.recvOnDeliverRoute`, `recv?`, `recvWithPinned` default controls,
 # `recvWith?`, `recvAsync`, `close`, `liftIO`, `route.run`, `PinnedConn.route`, `Pinned.start`,
 # `PinnedEntry.await`, `serveGroupCarriers`, `Sched.Executor.snapshot` and `Snapshot.pinnedTaken` from a
 # temporary public-API-only caller linked with the same peer fixture (eager buffered reads with zero pinned-lane
 # take delta, parked/controls/closed fallback controls with positive delta and retained bytes, and foreign-lane
-# refusal).
+# refusal), and compiles the `OWN13-compiled-probe.lean` lowering probe for carried and generic pinned receive
+# forms. Compiled pinned-body `recvWith?`/`recvAsync` episodes cover N=1/N=4 eager deltas, controls/parked
+# fallbacks and stored/aliased/ascribed/different-connection controls.
+#
+# OWN14 is the measurement-only callgrind/lock/registration/wake selector over the seven eager receive modes
+# and the recv-fallback control (N=0/N=1/N=1000 eager runs and N=0/N=1 fallback runs), validating record lines,
+# increments and slopes and printing the strict OWN14 record.
 #
 # OWN8 and OWN11 are pure-text reader-facing documentation detectors: OWN8 pins the existing direct
 # receive/send and P292 documentation claims, and OWN11 pins the final eager fast-path limits, README/AGENTS
@@ -978,13 +985,13 @@ if [ "$scenario" = "OWN11" ]; then
     own11_check_field "$stale" absent_control 'old stale phrase' 'control phrase present'
     own11_expect_rc "stale-absence control rejects a present stale phrase" 1 "$?"
 
-    lc="$dir/lines8678"
-    awk 'BEGIN { for (i = 1; i <= 8678; i++) print i }' >"$lc"
-    own11_check_field "$lc" linecount 8678
-    own11_expect_rc "line-count control accepts 8678 lines" 0 "$?"
-    awk 'BEGIN { for (i = 1; i <= 8677; i++) print i }' >"$dir/lines8677"
-    own11_check_field "$dir/lines8677" linecount 8678
-    own11_expect_rc "line-count control rejects 8677 lines" 1 "$?"
+    lc="$dir/lines8681"
+    awk 'BEGIN { for (i = 1; i <= 8681; i++) print i }' >"$lc"
+    own11_check_field "$lc" linecount 8681
+    own11_expect_rc "line-count control accepts 8681 lines" 0 "$?"
+    awk 'BEGIN { for (i = 1; i <= 8680; i++) print i }' >"$dir/lines8680"
+    own11_check_field "$dir/lines8680" linecount 8681
+    own11_expect_rc "line-count control rejects 8680 lines" 1 "$?"
 
     local netctl="$dir/netctl"
     printf 'def sendOnDeliverRoute\n' >"$netctl"
@@ -1097,7 +1104,7 @@ netEagerNoPerSend	LeanIn/Runtime/Net.lean	fq	no per-send stop registration/mutex
 netFallbackWh7	LeanIn/Runtime/Net.lean	fq	falls back to the existing shim-owned copy path (WH7 unchanged)
 netNoZeroCopyAsyncBorrow	LeanIn/Runtime/Net.lean	fq	no general zero-copy or async-borrow promise
 netStaleAbsent	LeanIn/Runtime/Net.lean	absent_control	no native zero-copy or borrowed-writev malloc avoidance in this change	def sendOnDeliverRoute
-netLineCount	LeanIn/Runtime/Net.lean	linecount	8678
+netLineCount	LeanIn/Runtime/Net.lean	linecount	8681
 perfP295Heading	docs/PERFORMANCE.md	fxq	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
 perfP295HeadingUnique	docs/PERFORMANCE.md	count1	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
 perfP295Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<P297<A255<sec21<sec22
@@ -1238,9 +1245,9 @@ readonly build_watchdog="${LEANIN_PINNED_OWNER_LANE_BUILD_WATCHDOG:-1800}"
 readonly measure_watchdog="${LEANIN_PINNED_OWNER_LANE_MEASURE_WATCHDOG:-600}"
 
 case "$scenario" in
-  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7 | OWN9 | OWN10 | OWN12 | OWN13) ;;
+  OWN1a | OWN1b | OWN1c | OWN1d | OWN1e | OWN1f | OWN2a | OWN2b | OWN2c | OWN3a | OWN3b | OWN3c | OWN4a | OWN4b | OWN5 | OWN6 | OWN7 | OWN9 | OWN10 | OWN12 | OWN13 | OWN14) ;;
   *)
-    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8|OWN9|OWN10|OWN11|OWN12|OWN13\n' "$0" >&2
+    printf 'setup error: usage: %s OWN1a|OWN1b|OWN1c|OWN1d|OWN1e|OWN1f|OWN2a|OWN2b|OWN2c|OWN3a|OWN3b|OWN3c|OWN4a|OWN4b|OWN5|OWN6|OWN7|OWN8|OWN9|OWN10|OWN11|OWN12|OWN13|OWN14\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -1487,7 +1494,38 @@ readonly -a OWN13_KEYS=(
   closedOwnerTid closedClass closedErrKind closedDetailLen closedDelta
   foreignOwnerTid foreignCallerTid foreignBodyTid foreignSettlement foreignClass foreignErrKind
   foreignDetailLen
+  compiledWithN1OwnerTid compiledWithN1WarmClass compiledWithN1Tid compiledWithN1Class
+  compiledWithN1Hex compiledWithN1Len compiledWithN1Size compiledWithN1Delta
+  compiledWithN1EofClass compiledWithN1EofDelta compiledWithN1EofAgainClass
+  compiledWithN1EofAgainDelta
+  compiledWithN4OwnerTid compiledWithN4WarmClass compiledWithN4Tid compiledWithN4Class
+  compiledWithN4Hex compiledWithN4Len compiledWithN4Size compiledWithN4Delta
+  compiledWithN4EofClass compiledWithN4EofDelta compiledWithN4EofAgainClass
+  compiledWithN4EofAgainDelta
+  compiledAsyncN1OwnerTid compiledAsyncN1WarmClass compiledAsyncN1Tid compiledAsyncN1Class
+  compiledAsyncN1Hex compiledAsyncN1Len compiledAsyncN1Size compiledAsyncN1Delta
+  compiledAsyncN1EofClass compiledAsyncN1EofDelta compiledAsyncN1EofAgainClass
+  compiledAsyncN1EofAgainDelta
+  compiledAsyncN4OwnerTid compiledAsyncN4WarmClass compiledAsyncN4Tid compiledAsyncN4Class
+  compiledAsyncN4Hex compiledAsyncN4Len compiledAsyncN4Size compiledAsyncN4Delta
+  compiledAsyncN4EofClass compiledAsyncN4EofDelta compiledAsyncN4EofAgainClass
+  compiledAsyncN4EofAgainDelta
+  compiledCtrlOwnerTid compiledCtrlWarmClass compiledCtrlClass compiledCtrlErrKind
+  compiledCtrlDetailLen compiledCtrlDelta compiledCtrlTid compiledCtrlRetainClass
+  compiledCtrlRetainHex compiledCtrlRetainLen compiledCtrlRetainSize compiledCtrlRetainDelta
+  compiledFbOwnerTid compiledFbTid compiledFbClass compiledFbHex compiledFbLen
+  compiledFbSize compiledFbDelta compiledFbFence
+  lowerOwnerTid lowerWarmClass lowerStoredTid lowerStoredClass lowerStoredHex
+  lowerStoredLen lowerStoredSize lowerStoredDelta lowerAliasedTid lowerAliasedClass
+  lowerAliasedHex lowerAliasedLen lowerAliasedSize lowerAliasedDelta lowerAscribedTid
+  lowerAscribedClass lowerAscribedHex lowerAscribedLen lowerAscribedSize lowerAscribedDelta
+  lowerDiffPcTid lowerDiffPcClass lowerDiffPcHex lowerDiffPcLen lowerDiffPcSize
+  lowerDiffPcDelta
   done
+)
+readonly -a OWN14_KEYS=(
+  eagerModes probeRecords slopePairs fallbackControls helperPositive ownerReadZero
+  forbiddenZero wrapperFloorRecorded done
 )
 
 case "$scenario" in
@@ -1512,6 +1550,7 @@ case "$scenario" in
   OWN10) scenario_keys=("${OWN10_KEYS[@]}") ;;
   OWN12) scenario_keys=("${OWN12_KEYS[@]}") ;;
   OWN13) scenario_keys=("${OWN13_KEYS[@]}") ;;
+  OWN14) scenario_keys=("${OWN14_KEYS[@]}") ;;
 esac
 
 check_nat() {
@@ -1979,7 +2018,11 @@ validate_fields() {
           withQOwnerTid withQData1Tid withQData2Tid withQEofTid \
           asyncOwnerTid asyncData1Tid asyncData2Tid asyncEofTid \
           fallbackOwnerTid controlsOwnerTid controlsRetainTid closedOwnerTid \
-          foreignOwnerTid foreignCallerTid foreignBodyTid; do
+          foreignOwnerTid foreignCallerTid foreignBodyTid \
+          compiledWithN1OwnerTid compiledWithN1Tid compiledWithN4OwnerTid compiledWithN4Tid \
+          compiledAsyncN1OwnerTid compiledAsyncN1Tid compiledAsyncN4OwnerTid compiledAsyncN4Tid \
+          compiledCtrlOwnerTid compiledCtrlTid compiledFbOwnerTid compiledFbTid \
+          lowerOwnerTid lowerStoredTid lowerAliasedTid lowerAscribedTid lowerDiffPcTid; do
         check_nat_or_none "$key"
       done
       for key in routeWarmClass routeExactClass routeShortClass routeEofClass \
@@ -1987,13 +2030,27 @@ validate_fields() {
           withPWarmClass withPData1Class withPData2Class withPEofClass withPEofAgainClass \
           withQData1Class withQData2Class withQEofClass \
           asyncData1Class asyncData2Class asyncEofClass \
-          fallbackClass controlsClass controlsRetainClass closedClass foreignClass; do
+          fallbackClass controlsClass controlsRetainClass closedClass foreignClass \
+          compiledWithN1WarmClass compiledWithN1Class compiledWithN1EofClass \
+          compiledWithN1EofAgainClass compiledWithN4WarmClass compiledWithN4Class \
+          compiledWithN4EofClass compiledWithN4EofAgainClass \
+          compiledAsyncN1WarmClass compiledAsyncN1Class compiledAsyncN1EofClass \
+          compiledAsyncN1EofAgainClass compiledAsyncN4WarmClass compiledAsyncN4Class \
+          compiledAsyncN4EofClass compiledAsyncN4EofAgainClass \
+          compiledCtrlWarmClass compiledCtrlClass compiledCtrlRetainClass compiledFbClass \
+          lowerWarmClass lowerStoredClass lowerAliasedClass lowerAscribedClass \
+          lowerDiffPcClass; do
         check_class "$key"
       done
-      for key in controlsErrKind closedErrKind foreignErrKind; do check_err_kind "$key"; done
+      for key in controlsErrKind closedErrKind foreignErrKind compiledCtrlErrKind; do
+        check_err_kind "$key"
+      done
       for key in routeExactHex routeShortHex recvQData1Hex recvQData2Hex \
           withPData1Hex withPData2Hex withQData1Hex withQData2Hex \
-          asyncData1Hex asyncData2Hex fallbackHex controlsRetainHex; do
+          asyncData1Hex asyncData2Hex fallbackHex controlsRetainHex \
+          compiledWithN1Hex compiledWithN4Hex compiledAsyncN1Hex compiledAsyncN4Hex \
+          compiledCtrlRetainHex compiledFbHex lowerStoredHex lowerAliasedHex \
+          lowerAscribedHex lowerDiffPcHex; do
         check_hex "$key"
       done
       for key in routeExactLen routeExactSize routeExactDelta \
@@ -2006,11 +2063,33 @@ validate_fields() {
           asyncData1Len asyncData1Size asyncData2Len asyncData2Size \
           fallbackLen fallbackSize fallbackDelta controlsDetailLen controlsDelta \
           controlsRetainLen controlsRetainSize controlsRetainDelta \
-          closedDetailLen closedDelta foreignDetailLen; do
+          closedDetailLen closedDelta foreignDetailLen \
+          compiledWithN1Len compiledWithN1Size compiledWithN1Delta compiledWithN1EofDelta \
+          compiledWithN1EofAgainDelta compiledWithN4Len compiledWithN4Size compiledWithN4Delta \
+          compiledWithN4EofDelta compiledWithN4EofAgainDelta \
+          compiledAsyncN1Len compiledAsyncN1Size compiledAsyncN1Delta \
+          compiledAsyncN1EofDelta compiledAsyncN1EofAgainDelta compiledAsyncN4Len \
+          compiledAsyncN4Size compiledAsyncN4Delta compiledAsyncN4EofDelta \
+          compiledAsyncN4EofAgainDelta compiledCtrlDetailLen compiledCtrlDelta \
+          compiledCtrlRetainLen compiledCtrlRetainSize compiledCtrlRetainDelta \
+          compiledFbLen compiledFbSize compiledFbDelta \
+          lowerStoredLen lowerStoredSize lowerStoredDelta lowerAliasedLen lowerAliasedSize \
+          lowerAliasedDelta lowerAscribedLen lowerAscribedSize lowerAscribedDelta \
+          lowerDiffPcLen lowerDiffPcSize lowerDiffPcDelta; do
         check_nat "$key"
       done
       check_bit fallbackFence
+      check_bit compiledFbFence
       check_settlement foreignSettlement
+      check_done
+      ;;
+    OWN14)
+      for key in eagerModes probeRecords slopePairs fallbackControls; do
+        check_nat "$key"
+      done
+      for key in helperPositive ownerReadZero forbiddenZero wrapperFloorRecorded; do
+        check_bit "$key"
+      done
       check_done
       ;;
     OWN7)
@@ -2200,6 +2279,7 @@ record_loader_selftest() {
       OWN10) keys=("${OWN10_KEYS[@]}") ;;
       OWN12) keys=("${OWN12_KEYS[@]}") ;;
       OWN13) keys=("${OWN13_KEYS[@]}") ;;
+      OWN14) keys=("${OWN14_KEYS[@]}") ;;
     esac
     ( load_record_file "$file" "$case_id" "${keys[@]}" ) >/dev/null 2>&1
     rc=$?
@@ -2256,9 +2336,9 @@ record_loader_selftest() {
   printf '%s\n' "${valid4/peerSlotClosed=1/peerSlotClosed=2}" >"$dir/new_bad_bit"
   selftest_new_case OWN2c "$dir/new_bad_bit" "an out-of-domain bit on a new case" reject
 
-  local nid newkeys valid5 valid6 valid7 valid9 valid10 valid12 valid13
+  local nid newkeys valid5 valid6 valid7 valid9 valid10 valid12 valid13 valid14
   local -a newkeys
-  for nid in OWN5 OWN6 OWN7 OWN9 OWN10 OWN12 OWN13; do
+  for nid in OWN5 OWN6 OWN7 OWN9 OWN10 OWN12 OWN13 OWN14; do
     case "$nid" in
       OWN5) newkeys=("${OWN5_KEYS[@]}") ;;
       OWN6) newkeys=("${OWN6_KEYS[@]}") ;;
@@ -2267,6 +2347,7 @@ record_loader_selftest() {
       OWN10) newkeys=("${OWN10_KEYS[@]}") ;;
       OWN12) newkeys=("${OWN12_KEYS[@]}") ;;
       OWN13) newkeys=("${OWN13_KEYS[@]}") ;;
+      OWN14) newkeys=("${OWN14_KEYS[@]}") ;;
     esac
     own2_mk_record "$nid" "${newkeys[@]}" >"$dir/valid_$nid"
     selftest_new_case "$nid" "$dir/valid_$nid" "a well-formed $nid record" accept
@@ -2278,6 +2359,7 @@ record_loader_selftest() {
   valid10="$(cat "$dir/valid_OWN10")"
   valid12="$(cat "$dir/valid_OWN12")"
   valid13="$(cat "$dir/valid_OWN13")"
+  valid14="$(cat "$dir/valid_OWN14")"
 
   printf '%s\n' "${valid5/emptyByteResult=ok/emptyByteResult=bogus}" >"$dir/own5_bad_result"
   selftest_new_case OWN5 "$dir/own5_bad_result" "a wrong Result on OWN5" reject
@@ -2411,6 +2493,33 @@ record_loader_selftest() {
   selftest_new_case OWN13 "$dir/own13_reordered_key" "out-of-order keys on OWN13" reject
   printf '%s\n' "${valid13/done=1/done=0}" >"$dir/own13_bad_done"
   selftest_new_case OWN13 "$dir/own13_bad_done" "done other than 1 on OWN13" reject
+  printf '%s\n' "${valid13/compiledWithN1Class=data/compiledWithN1Class=bogus}" >"$dir/own13_bad_compiled_class"
+  selftest_new_case OWN13 "$dir/own13_bad_compiled_class" "a wrong compiled Class on OWN13" reject
+  printf '%s\n' "${valid13/compiledFbHex=4142/compiledFbHex=41zz}" >"$dir/own13_bad_compiled_hex"
+  selftest_new_case OWN13 "$dir/own13_bad_compiled_hex" "a non-hex compiled hex on OWN13" reject
+  printf '%s\n' "${valid13/compiledWithN1Delta=1/compiledWithN1Delta=abc}" >"$dir/own13_bad_compiled_nat"
+  selftest_new_case OWN13 "$dir/own13_bad_compiled_nat" "a non-decimal compiled counter on OWN13" reject
+  printf '%s\n' "${valid13/compiledFbFence=1/compiledFbFence=2}" >"$dir/own13_bad_compiled_bit"
+  selftest_new_case OWN13 "$dir/own13_bad_compiled_bit" "an out-of-domain compiled bit on OWN13" reject
+  printf '%s\n' "${valid13/|compiledWithN1Delta=1/}" >"$dir/own13_missing_compiled_key"
+  selftest_new_case OWN13 "$dir/own13_missing_compiled_key" "a missing compiled key on OWN13" reject
+
+  printf '%s\n' "${valid14/helperPositive=1/helperPositive=2}" >"$dir/own14_bad_bit"
+  selftest_new_case OWN14 "$dir/own14_bad_bit" "an out-of-domain bit on OWN14" reject
+  printf '%s\n' "${valid14/eagerModes=1/eagerModes=abc}" >"$dir/own14_bad_nat"
+  selftest_new_case OWN14 "$dir/own14_bad_nat" "a non-decimal counter on OWN14" reject
+  printf '%s\n' "${valid14/case=OWN14/case=OWN13}" >"$dir/own14_wrong_case"
+  selftest_new_case OWN14 "$dir/own14_wrong_case" "a wrong case id on OWN14" reject
+  printf '%s\n' "$valid14|extra=1" >"$dir/own14_extra_key"
+  selftest_new_case OWN14 "$dir/own14_extra_key" "an extra key on OWN14" reject
+  printf '%s\n' "${valid14/|slopePairs=1/}" >"$dir/own14_missing_key"
+  selftest_new_case OWN14 "$dir/own14_missing_key" "a missing key on OWN14" reject
+  printf '%s\n' "${valid14/|probeRecords=1/|probeRecords=1|probeRecords=1}" >"$dir/own14_repeated_key"
+  selftest_new_case OWN14 "$dir/own14_repeated_key" "a repeated key on OWN14" reject
+  printf '%s\n' "${valid14/|eagerModes=1|probeRecords=1/|probeRecords=1|eagerModes=1}" >"$dir/own14_reordered_key"
+  selftest_new_case OWN14 "$dir/own14_reordered_key" "out-of-order keys on OWN14" reject
+  printf '%s\n' "${valid14/done=1/done=0}" >"$dir/own14_bad_done"
+  selftest_new_case OWN14 "$dir/own14_bad_done" "done other than 1 on OWN14" reject
 }
 
 assert_present() {
@@ -2557,7 +2666,53 @@ readonly -a CG_FAST_WRITE_EXPORTS=(
   np_ctx_owner_try_write np_ctx_owner_try_writev uv_try_write
 )
 readonly -a CG_FAST_READ_EXPORTS=(
-  np_ctx_owner_read np_ctx_owner_read_take np_uv_ctx_take_t
+  np_ctx_owner_read_buffered np_ctx_owner_read np_ctx_owner_read_take np_uv_ctx_take_t
+)
+readonly -a CG_STOP_EXTRA_SYMBOLS=(
+  lp_leanin_LeanIn_Sched_Executor_OwnerStop_register___redArg
+  lp_leanin_LeanIn_Sched_Executor_OwnerStop_commitOwner___redArg
+  lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_commitStopItemCore___redArg
+  lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_onStopItem___redArg
+)
+readonly -a CG_LEAF_SYMBOLS=(
+  lp_leanin_LeanIn_Runtime_Leaf_watchCancel
+  lp_leanin_LeanIn_Runtime_Leaf_unwatchCancel
+)
+readonly -a CG_CANCEL_SYMBOLS=(
+  lp_leanin_LeanIn_Task_Cancel_new
+  lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_Cancel_mint
+)
+readonly -a CG_JOIN_EXTRA_SYMBOLS=(
+  lp_leanin_LeanIn_Task_Join_onReady___redArg
+  lp_leanin_LeanIn_Task_Join_resolveFirst_x3f___redArg
+  lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_Join_deliver___redArg
+  lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_Join_retireEntries___redArg
+  lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_Join_takeWaiters___redArg
+)
+readonly -a CG_PINNED_CELL_SYMBOLS=(
+  np_pinned_cell_take
+  np_pinned_cell_push_owner
+  lp_leanin_LeanIn_Sched_Executor_pushPinnedOwnerRaw___redArg
+  lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_popPinnedRaw___redArg
+  lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg
+)
+readonly -a CG_ICF_MUTEX_SYMBOLS=(
+  lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg
+  "lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg'2"
+  lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___boxed
+)
+readonly -a CG_DIRECT_EXTRA_SYMBOLS=(
+  np_ctx_direct_take_all np_ctx_raw_take_all np_uv_ctx_events_ticketed
+  np_uv_ctx_run_once_timeout np_uv_ctx_poll_status
+)
+readonly -a CG_WRAPPER_FLOOR_SYMBOLS=(
+  lp_leanin_LeanIn_Runtime_PinnedConn_route
+  lp_leanin_LeanIn_Runtime_Pinned_placeOn___redArg___lam__3
+  lp_leanin___private_LeanIn_Runtime_Net_0__LeanIn_Runtime_PinnedConn_route___lam__6
+  lp_leanin_LeanIn_Sched_Executor_OwnerStop_register___boxed
+  lp_leanin_LeanIn_Sched_Executor_OwnerStop_commitOwner___boxed
+  lp_leanin_LeanIn_Task_Cancel_new
+  lp_leanin_LeanIn_Task_Join_new___redArg
 )
 
 cg_build_queries() {
@@ -2565,7 +2720,10 @@ cg_build_queries() {
   : >"$qfile" || setup_error "cannot create the callgrind query file: $qfile"
   for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}" \
       "${CG_LOCK_EXTRA_SYMBOLS[@]}" "${CG_RAW_REG_SYMBOLS[@]}" \
-      "${CG_DIRECT_SYMBOLS[@]}" "${CG_STOP_SYMBOLS[@]}" "${CG_JOIN_SYMBOLS[@]}" \
+      "${CG_DIRECT_SYMBOLS[@]}" "${CG_STOP_SYMBOLS[@]}" "${CG_STOP_EXTRA_SYMBOLS[@]}" \
+      "${CG_JOIN_SYMBOLS[@]}" "${CG_JOIN_EXTRA_SYMBOLS[@]}" "${CG_LEAF_SYMBOLS[@]}" \
+      "${CG_CANCEL_SYMBOLS[@]}" "${CG_PINNED_CELL_SYMBOLS[@]}" "${CG_ICF_MUTEX_SYMBOLS[@]}" \
+      "${CG_DIRECT_EXTRA_SYMBOLS[@]}" "${CG_WRAPPER_FLOOR_SYMBOLS[@]}" \
       "${CG_RECV_DIRECT_SYMBOLS[@]}" "${CG_FAST_READ_EXPORTS[@]}" \
       np_ctx_owner_try_write np_ctx_owner_try_writev uv_try_write; do
     printf 'total\t%s\n' "$sym" >>"$qfile"
@@ -2711,7 +2869,8 @@ measure_load_record() {
   is_nat "$measure_sent" || setup_error "measurement sent is not decimal: [$measure_sent]" "record=[$line]"
   case "$measure_mode" in
     direct-byte | direct-vector | pinned-byte | pinned-vector | fallback-control | \
-      recv-fast | recv-with-fast | recv-with-query-fast | recv-fallback) ;;
+      recv-fast | recv-q-fast | recv-with-fast | recv-with-query-fast | recv-async-fast | \
+      recv-compiled-with-fast | recv-compiled-async-fast | recv-fallback) ;;
     *) setup_error "measurement mode is not a known mode: [$measure_mode]" "record=[$line]" ;;
   esac
   measure_line="$line"
@@ -2784,7 +2943,8 @@ CGV_EOF
   [ "$rc" -eq 0 ] ||
     setup_error "measurement loader self-test: a well-formed record was rejected with exit $rc"
   local rmode
-  for rmode in recv-fast recv-with-fast recv-with-query-fast recv-fallback; do
+  for rmode in recv-fast recv-q-fast recv-with-fast recv-with-query-fast recv-async-fast \
+      recv-compiled-with-fast recv-compiled-async-fast recv-fallback; do
     printf 'pinnedSendMeasure|n=1|mode=%s|sent=1|done=1\n' "$rmode" >"$dir/m_valid_recv"
     ( measure_load_record "$dir/m_valid_recv" ) >/dev/null 2>&1
     rc=$?
@@ -3566,6 +3726,45 @@ assert_own10() {
   assert_eq cancelDone 1 "the cancel episode did not complete"
 }
 
+own13_probe_check() {
+  local out="$1" case_id="$2" ew="$3" ea="$4" ra="$5" rt="$6" ma="$7" aa="$8"
+  local file="$tmp/own13-probe.out" n line got
+  [ -f "$file" ] || assertion_failed "OWN13 lowering probe output is absent: $file"
+  n="$(grep -Ec "^own13probe\\|case=${case_id}\\|" "$file" || true)"
+  [ "$n" -eq 1 ] ||
+    assertion_failed "OWN13 lowering probe expected one record for $case_id, found $n" "file=$file"
+  line="$(grep -E "^own13probe\\|case=${case_id}\\|" "$file" | head -n 1)"
+  for pair in "eagerWith:$ew" "eagerAsync:$ea" "routeAwait:$ra" "route:$rt" \
+      "machineAwait:$ma" "asyncAwait:$aa"; do
+    key="${pair%%:*}"
+    want="${pair#*:}"
+    got="$(printf '%s\n' "$line" | tr '|' '\n' | sed -n "s/^${key}=//p" | head -n 1)"
+    [ "$got" = "$want" ] ||
+      assertion_failed "OWN13 lowering probe $case_id $key=$got, want $want" "record=[$line]"
+  done
+}
+
+assert_own13_lowering_probe() {
+  local file="$tmp/own13-probe.out" total
+  [ -f "$file" ] || assertion_failed "OWN13 lowering probe output is absent: $file"
+  total="$(grep -Ec '^own13probe\\|' "$file" || true)"
+  [ "$total" -eq 13 ] ||
+    assertion_failed "OWN13 lowering probe emitted $total case records, expected 13" "file=$file"
+  own13_probe_check "$file" carriedWith 1 0 0 0 0 0
+  own13_probe_check "$file" carriedAsync 0 1 0 0 0 0
+  own13_probe_check "$file" carriedWithMachine 1 0 0 0 0 0
+  own13_probe_check "$file" storedWith 0 0 1 1 0 0
+  own13_probe_check "$file" storedAsync 0 0 1 1 0 0
+  own13_probe_check "$file" aliasedWith 0 0 1 1 0 0
+  own13_probe_check "$file" aliasedAsync 0 0 1 1 0 0
+  own13_probe_check "$file" ascribedWith 0 0 1 1 0 0
+  own13_probe_check "$file" ascribedAsync 0 0 1 1 0 0
+  own13_probe_check "$file" differentPcWith 0 0 1 1 0 0
+  own13_probe_check "$file" differentPcAsync 0 0 1 1 0 0
+  own13_probe_check "$file" nonPinnedWith 0 0 0 0 1 0
+  own13_probe_check "$file" nonPinnedAsync 0 0 0 0 1 0
+}
+
 assert_own13() {
   local key expected_hex
   # Episode 1: eager recvOnDeliverRoute.
@@ -3731,6 +3930,134 @@ assert_own13() {
   assert_eq foreignClass error "OWN13 foreign receive did not fail"
   assert_eq foreignErrKind io "OWN13 foreign refusal is not io"
   assert_num_gt foreignDetailLen 0 "OWN13 foreign refusal detail is empty"
+
+  # Compiled pinned-body carried recvWith? and recvAsync episodes.
+  assert_present compiledWithN1OwnerTid "OWN13 compiledWithN1OwnerTid is absent"
+  assert_same_num compiledWithN1OwnerTid compiledWithN1Tid "OWN13 compiledWithN1Tid differs from owner"
+  assert_eq compiledWithN1WarmClass data "OWN13 compiledWithN1 warm-up did not return data"
+  assert_eq compiledWithN1Class data "OWN13 compiledWithN1 did not return data"
+  expected_hex="$(expected_hex_of 'ABCDEFGH')"
+  assert_eq compiledWithN1Hex "$expected_hex" "OWN13 compiledWithN1 hex differs"
+  assert_num_eq compiledWithN1Len 8 "OWN13 compiledWithN1 length is not 8"
+  assert_num_eq compiledWithN1Size 8 "OWN13 compiledWithN1 requested size is not 8"
+  assert_hex_len compiledWithN1Hex compiledWithN1Len "OWN13 compiledWithN1 hex length differs"
+  assert_num_eq compiledWithN1Delta 0 "OWN13 compiledWithN1 eager pinnedTaken delta is not zero"
+  assert_eq compiledWithN1EofClass eof "OWN13 compiledWithN1 first EOF class differs"
+  assert_num_gt compiledWithN1EofDelta 0 "OWN13 compiledWithN1 first EOF delta is not positive"
+  assert_eq compiledWithN1EofAgainClass eof "OWN13 compiledWithN1 repeated EOF class differs"
+  assert_num_eq compiledWithN1EofAgainDelta 0 "OWN13 compiledWithN1 repeated EOF delta is not zero"
+
+  assert_present compiledWithN4OwnerTid "OWN13 compiledWithN4OwnerTid is absent"
+  assert_same_num compiledWithN4OwnerTid compiledWithN4Tid "OWN13 compiledWithN4Tid differs from owner"
+  assert_eq compiledWithN4WarmClass data "OWN13 compiledWithN4 warm-up did not return data"
+  assert_eq compiledWithN4Class data "OWN13 compiledWithN4 did not return data"
+  expected_hex="$(expected_hex_of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ012345')"
+  assert_eq compiledWithN4Hex "$expected_hex" "OWN13 compiledWithN4 hex differs"
+  assert_num_eq compiledWithN4Len 32 "OWN13 compiledWithN4 length is not 32"
+  assert_num_eq compiledWithN4Size 8 "OWN13 compiledWithN4 requested size is not 8"
+  assert_hex_len compiledWithN4Hex compiledWithN4Len "OWN13 compiledWithN4 hex length differs"
+  assert_num_eq compiledWithN4Delta 0 "OWN13 compiledWithN4 eager pinnedTaken delta is not zero"
+  assert_same_num compiledWithN4Delta compiledWithN1Delta "OWN13 compiledWithN4 growth differs from N=1"
+  assert_eq compiledWithN4EofClass eof "OWN13 compiledWithN4 first EOF class differs"
+  assert_num_gt compiledWithN4EofDelta 0 "OWN13 compiledWithN4 first EOF delta is not positive"
+  assert_eq compiledWithN4EofAgainClass eof "OWN13 compiledWithN4 repeated EOF class differs"
+  assert_num_eq compiledWithN4EofAgainDelta 0 "OWN13 compiledWithN4 repeated EOF delta is not zero"
+
+  assert_present compiledAsyncN1OwnerTid "OWN13 compiledAsyncN1OwnerTid is absent"
+  assert_same_num compiledAsyncN1OwnerTid compiledAsyncN1Tid "OWN13 compiledAsyncN1Tid differs from owner"
+  assert_eq compiledAsyncN1WarmClass data "OWN13 compiledAsyncN1 warm-up did not return data"
+  assert_eq compiledAsyncN1Class data "OWN13 compiledAsyncN1 did not return data"
+  expected_hex="$(expected_hex_of 'abcdefgh')"
+  assert_eq compiledAsyncN1Hex "$expected_hex" "OWN13 compiledAsyncN1 hex differs"
+  assert_num_eq compiledAsyncN1Len 8 "OWN13 compiledAsyncN1 length is not 8"
+  assert_num_eq compiledAsyncN1Size 8 "OWN13 compiledAsyncN1 requested size is not 8"
+  assert_hex_len compiledAsyncN1Hex compiledAsyncN1Len "OWN13 compiledAsyncN1 hex length differs"
+  assert_num_eq compiledAsyncN1Delta 0 "OWN13 compiledAsyncN1 eager pinnedTaken delta is not zero"
+  assert_eq compiledAsyncN1EofClass eof "OWN13 compiledAsyncN1 first EOF class differs"
+  assert_num_gt compiledAsyncN1EofDelta 0 "OWN13 compiledAsyncN1 first EOF delta is not positive"
+  assert_eq compiledAsyncN1EofAgainClass eof "OWN13 compiledAsyncN1 repeated EOF class differs"
+  assert_num_eq compiledAsyncN1EofAgainDelta 0 "OWN13 compiledAsyncN1 repeated EOF delta is not zero"
+
+  assert_present compiledAsyncN4OwnerTid "OWN13 compiledAsyncN4OwnerTid is absent"
+  assert_same_num compiledAsyncN4OwnerTid compiledAsyncN4Tid "OWN13 compiledAsyncN4Tid differs from owner"
+  assert_eq compiledAsyncN4WarmClass data "OWN13 compiledAsyncN4 warm-up did not return data"
+  assert_eq compiledAsyncN4Class data "OWN13 compiledAsyncN4 did not return data"
+  expected_hex="$(expected_hex_of 'abcdefghijklmnopqrstuvwxyz012345')"
+  assert_eq compiledAsyncN4Hex "$expected_hex" "OWN13 compiledAsyncN4 hex differs"
+  assert_num_eq compiledAsyncN4Len 32 "OWN13 compiledAsyncN4 length is not 32"
+  assert_num_eq compiledAsyncN4Size 8 "OWN13 compiledAsyncN4 requested size is not 8"
+  assert_hex_len compiledAsyncN4Hex compiledAsyncN4Len "OWN13 compiledAsyncN4 hex length differs"
+  assert_num_eq compiledAsyncN4Delta 0 "OWN13 compiledAsyncN4 eager pinnedTaken delta is not zero"
+  assert_same_num compiledAsyncN4Delta compiledAsyncN1Delta "OWN13 compiledAsyncN4 growth differs from N=1"
+  assert_eq compiledAsyncN4EofClass eof "OWN13 compiledAsyncN4 first EOF class differs"
+  assert_num_gt compiledAsyncN4EofDelta 0 "OWN13 compiledAsyncN4 first EOF delta is not positive"
+  assert_eq compiledAsyncN4EofAgainClass eof "OWN13 compiledAsyncN4 repeated EOF class differs"
+  assert_num_eq compiledAsyncN4EofAgainDelta 0 "OWN13 compiledAsyncN4 repeated EOF delta is not zero"
+
+  # Compiled controls-present ready-stop fallback and retained eager bytes.
+  assert_present compiledCtrlOwnerTid "OWN13 compiledCtrlOwnerTid is absent"
+  assert_eq compiledCtrlWarmClass data "OWN13 compiledCtrl warm-up did not return data"
+  assert_eq compiledCtrlClass error "OWN13 compiledCtrl did not fail"
+  assert_eq compiledCtrlErrKind cancelled "OWN13 compiledCtrl error is not cancelled"
+  assert_num_eq compiledCtrlDetailLen 0 "OWN13 compiledCtrl cancellation carried a detail"
+  assert_num_gt compiledCtrlDelta 0 "OWN13 compiledCtrl pinnedTaken delta is not positive"
+  assert_same_num compiledCtrlOwnerTid compiledCtrlTid "OWN13 compiledCtrlTid differs from owner"
+  assert_eq compiledCtrlRetainClass data "OWN13 compiledCtrlRetain did not return data"
+  expected_hex="$(expected_hex_of 'COWN13-c13keep')"
+  assert_eq compiledCtrlRetainHex "$expected_hex" "OWN13 compiledCtrlRetain hex differs"
+  assert_num_eq compiledCtrlRetainLen 14 "OWN13 compiledCtrlRetain length is not 14"
+  assert_num_eq compiledCtrlRetainSize 64 "OWN13 compiledCtrlRetain requested size is not 64"
+  assert_hex_len compiledCtrlRetainHex compiledCtrlRetainLen "OWN13 compiledCtrlRetain hex length differs"
+  assert_num_eq compiledCtrlRetainDelta 0 "OWN13 compiledCtrlRetain eager delta is not zero"
+
+  # Compiled parked fallback with owner-lane fence.
+  assert_present compiledFbOwnerTid "OWN13 compiledFbOwnerTid is absent"
+  assert_same_num compiledFbOwnerTid compiledFbTid "OWN13 compiledFbTid differs from owner"
+  assert_eq compiledFbFence 1 "OWN13 compiledFb owner-lane fence did not run"
+  assert_eq compiledFbClass data "OWN13 compiledFb did not return data"
+  expected_hex="$(expected_hex_of 'OWN13-cwf')"
+  assert_eq compiledFbHex "$expected_hex" "OWN13 compiledFb hex differs"
+  assert_num_eq compiledFbLen 9 "OWN13 compiledFb length is not 9"
+  assert_num_eq compiledFbSize 64 "OWN13 compiledFb requested size is not 64"
+  assert_hex_len compiledFbHex compiledFbLen "OWN13 compiledFb hex length differs"
+  assert_num_gt compiledFbDelta 0 "OWN13 compiledFb pinnedTaken delta is not positive"
+
+  # Stored/aliased/ascribed/different-pc operand lowering controls.
+  assert_present lowerOwnerTid "OWN13 lowerOwnerTid is absent"
+  assert_eq lowerWarmClass data "OWN13 lower warm-up did not return data"
+  for key in lowerStoredTid lowerAliasedTid lowerAscribedTid lowerDiffPcTid; do
+    assert_same_num "$key" lowerOwnerTid "OWN13 $key differs from lowerOwnerTid"
+  done
+  expected_hex="$(expected_hex_of 'STOR')"
+  assert_eq lowerStoredClass data "OWN13 lowerStored did not return data"
+  assert_eq lowerStoredHex "$expected_hex" "OWN13 lowerStored hex differs"
+  assert_num_eq lowerStoredLen 4 "OWN13 lowerStored length is not 4"
+  assert_num_eq lowerStoredSize 4 "OWN13 lowerStored requested size is not 4"
+  assert_hex_len lowerStoredHex lowerStoredLen "OWN13 lowerStored hex length differs"
+  assert_num_gt lowerStoredDelta 0 "OWN13 lowerStored generic pinnedTaken delta is not positive"
+  expected_hex="$(expected_hex_of 'ALIA')"
+  assert_eq lowerAliasedClass data "OWN13 lowerAliased did not return data"
+  assert_eq lowerAliasedHex "$expected_hex" "OWN13 lowerAliased hex differs"
+  assert_num_eq lowerAliasedLen 4 "OWN13 lowerAliased length is not 4"
+  assert_num_eq lowerAliasedSize 4 "OWN13 lowerAliased requested size is not 4"
+  assert_hex_len lowerAliasedHex lowerAliasedLen "OWN13 lowerAliased hex length differs"
+  assert_num_gt lowerAliasedDelta 0 "OWN13 lowerAliased generic pinnedTaken delta is not positive"
+  expected_hex="$(expected_hex_of 'ASCR')"
+  assert_eq lowerAscribedClass data "OWN13 lowerAscribed did not return data"
+  assert_eq lowerAscribedHex "$expected_hex" "OWN13 lowerAscribed hex differs"
+  assert_num_eq lowerAscribedLen 4 "OWN13 lowerAscribed length is not 4"
+  assert_num_eq lowerAscribedSize 4 "OWN13 lowerAscribed requested size is not 4"
+  assert_hex_len lowerAscribedHex lowerAscribedLen "OWN13 lowerAscribed hex length differs"
+  assert_num_gt lowerAscribedDelta 0 "OWN13 lowerAscribed generic pinnedTaken delta is not positive"
+  expected_hex="$(expected_hex_of 'DIFF')"
+  assert_eq lowerDiffPcClass data "OWN13 lowerDiffPc did not return data"
+  assert_eq lowerDiffPcHex "$expected_hex" "OWN13 lowerDiffPc hex differs"
+  assert_num_eq lowerDiffPcLen 4 "OWN13 lowerDiffPc length is not 4"
+  assert_num_eq lowerDiffPcSize 4 "OWN13 lowerDiffPc requested size is not 4"
+  assert_hex_len lowerDiffPcHex lowerDiffPcLen "OWN13 lowerDiffPc hex length differs"
+  assert_num_gt lowerDiffPcDelta 0 "OWN13 lowerDiffPc generic pinnedTaken delta is not positive"
+
+  assert_own13_lowering_probe
 }
 
 assert_own12() {
@@ -3985,6 +4312,104 @@ assert_slope_between() {
     assertion_failed "$what per-send increment for $sym is outside bounded setup-floor band [$lo,$hi] (N=0=$v0, N=1000=$v1, delta=$inc)"
 }
 
+assert_count_delta_eq() {
+  local out0="$1" out1="$2" what="$3" sym="$4" want="$5" v0 v1 d
+  cg_get "$out0" total "$sym"; v0="$CG_VALUE"
+  cg_get "$out1" total "$sym"; v1="$CG_VALUE"
+  d=$((v1 - v0))
+  [ "$d" -eq "$want" ] ||
+    assertion_failed "$what increment for $sym is $d, want $want (base=$v0, target=$v1)"
+}
+
+assert_count_delta_between() {
+  local out0="$1" out1="$2" what="$3" sym="$4" lo="$5" hi="$6" v0 v1 d
+  cg_get "$out0" total "$sym"; v0="$CG_VALUE"
+  cg_get "$out1" total "$sym"; v1="$CG_VALUE"
+  d=$((v1 - v0))
+  [ "$d" -ge "$lo" ] && [ "$d" -le "$hi" ] ||
+    assertion_failed "$what increment for $sym is $d outside bounded setup-floor band [$lo,$hi] (base=$v0, target=$v1)"
+}
+
+assert_any_positive_total() {
+  local out="$1" what="$2"
+  shift 2
+  local sym v
+  for sym in "$@"; do
+    cg_get "$out" total "$sym"; v="$CG_VALUE"
+    if [ "$v" -gt 0 ]; then return 0; fi
+  done
+  assertion_failed "$what has no positive total on the same detector"
+}
+
+assert_symbol_positive_total() {
+  local out="$1" what="$2" sym="$3" v
+  cg_get "$out" total "$sym"; v="$CG_VALUE"
+  [ "$v" -gt 0 ] ||
+    assertion_failed "$what has zero total for $sym"
+}
+
+assert_owner_zero_delta() {
+  local out0="$1" out1="$2" what="$3" sym
+  for sym in np_ctx_owner_read np_ctx_owner_read_take np_uv_ctx_take_t; do
+    assert_count_delta_eq "$out0" "$out1" "$what owner-read zero" "$sym" 0
+  done
+}
+
+assert_forbidden_delta_zero() {
+  local out0="$1" out1="$2" what="$3" sym v0 v1 d
+  for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}" \
+      "${CG_LOCK_EXTRA_SYMBOLS[@]}" "${CG_RAW_REG_SYMBOLS[@]}" \
+      "${CG_DIRECT_SYMBOLS[@]}" "${CG_DIRECT_EXTRA_SYMBOLS[@]}" \
+      "${CG_RECV_DIRECT_SYMBOLS[@]}" "${CG_FAST_WRITE_EXPORTS[@]}" \
+      "${CG_STOP_SYMBOLS[@]}" "${CG_STOP_EXTRA_SYMBOLS[@]}" \
+      "${CG_LEAF_SYMBOLS[@]}" "${CG_CANCEL_SYMBOLS[@]}" \
+      "${CG_JOIN_SYMBOLS[@]}" "${CG_JOIN_EXTRA_SYMBOLS[@]}" \
+      "${CG_PINNED_CELL_SYMBOLS[@]}" "${CG_ICF_MUTEX_SYMBOLS[@]}"; do
+    cg_get "$out0" total "$sym"; v0="$CG_VALUE"
+    cg_get "$out1" total "$sym"; v1="$CG_VALUE"
+    d=$((v1 - v0))
+    case "$sym" in
+      pthread_mutex_lock@@GLIBC_2.2.5 | pthread_mutex_unlock@@GLIBC_2.2.5 | \
+        lean_io_condvar_wait | lean_io_condvar_notify_all)
+        [ "$d" -ge -1 ] && [ "$d" -le 1 ] ||
+          assertion_failed "$what setup-floor increment for $sym is $d outside [-1,1] (base=$v0, target=$v1)"
+        ;;
+      *)
+        [ "$d" -eq 0 ] ||
+          assertion_failed "$what forbidden increment for $sym is $d, want 0 (base=$v0, target=$v1)"
+        ;;
+    esac
+  done
+}
+
+assert_positive_family_controls() {
+  local out="$1" what="$2"
+  assert_any_positive_total "$out" "$what mutex family" "${CG_MUTEX_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what condvar family" "${CG_CONDVAR_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what lock-extra family" "${CG_LOCK_EXTRA_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what raw-registry family" "${CG_RAW_REG_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what direct/read/write/direct-slot family" \
+    "${CG_DIRECT_EXTRA_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what receive-read family" "${CG_RECV_DIRECT_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what stop family" "${CG_STOP_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what stop-extra family" "${CG_STOP_EXTRA_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what leaf-cancel family" "${CG_LEAF_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what task-cancel family" "${CG_CANCEL_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what join family" "${CG_JOIN_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what join-extra family" "${CG_JOIN_EXTRA_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what pinned-cell family" "${CG_PINNED_CELL_SYMBOLS[@]}"
+  assert_any_positive_total "$out" "$what ICF-mutex family" "${CG_ICF_MUTEX_SYMBOLS[@]}"
+}
+
+assert_wrapper_floor_positive() {
+  local out="$1" what="$2"
+  assert_any_positive_total "$out" "$what wrapper floor" "${CG_WRAPPER_FLOOR_SYMBOLS[@]}"
+  assert_symbol_positive_total "$out" "$what wrapper route" \
+    lp_leanin_LeanIn_Runtime_PinnedConn_route
+  assert_symbol_positive_total "$out" "$what wrapper placeOn" \
+    lp_leanin_LeanIn_Runtime_Pinned_placeOn___redArg___lam__3
+}
+
 assert_arcs_zero() {
   local out="$1" what="$2" fast="$3" callee v
   for callee in malloc calloc realloc memcpy __memcpy_chk uv_mutex_lock uv_async_send; do
@@ -4114,111 +4539,164 @@ cg_probe_positive() {
   assertion_failed "$what has no positive total"
 }
 
+collect_own14_measurements() {
+  cg_build_queries "$cg_queries"
+  local mode tag
+  for mode in recv-fast recv-q-fast recv-with-fast recv-with-query-fast recv-async-fast \
+      recv-compiled-with-fast recv-compiled-async-fast; do
+    case "$mode" in
+      recv-fast) tag=o14rf ;;
+      recv-q-fast) tag=o14rq ;;
+      recv-with-fast) tag=o14rwf ;;
+      recv-with-query-fast) tag=o14rwq ;;
+      recv-async-fast) tag=o14ra ;;
+      recv-compiled-with-fast) tag=o14rcw ;;
+      recv-compiled-async-fast) tag=o14rca ;;
+    esac
+    run_callgrind_measure "${tag}0" "$mode" 0
+    run_callgrind_measure "${tag}1" "$mode" 1
+    run_callgrind_measure "${tag}1000" "$mode" 1000
+  done
+  run_callgrind_measure o14rfb0 recv-fallback 0
+  run_callgrind_measure o14rfb1 recv-fallback 1
+}
+
 collect_own12_measurements() {
   cg_build_queries "$cg_queries"
-  run_callgrind_measure own12_probe recv-fast 1
-  run_callgrind_measure own12_probe_with recv-with-fast 1
-  run_callgrind_measure own12_probe_with_q recv-with-query-fast 1
-  run_callgrind_measure rf0 recv-fast 0
-  run_callgrind_measure rf1000 recv-fast 1000
-  run_callgrind_measure rwf0 recv-with-fast 0
-  run_callgrind_measure rwf200 recv-with-fast 200
-  run_callgrind_measure rfb0 recv-fallback 0
-  run_callgrind_measure rfb1 recv-fallback 1
+  run_callgrind_measure own12_rf0 recv-fast 0
+  run_callgrind_measure own12_rf1 recv-fast 1
+  run_callgrind_measure own12_rf1000 recv-fast 1000
+  run_callgrind_measure own12_rwf0 recv-with-fast 0
+  run_callgrind_measure own12_rwf1 recv-with-fast 1
+  run_callgrind_measure own12_rwf1000 recv-with-fast 1000
+  run_callgrind_measure own12_rwq0 recv-with-query-fast 0
+  run_callgrind_measure own12_rwq1 recv-with-query-fast 1
+  run_callgrind_measure own12_rwq1000 recv-with-query-fast 1000
+  run_callgrind_measure own12_rfb0 recv-fallback 0
+  run_callgrind_measure own12_rfb1 recv-fallback 1
+}
+
+assert_own12_eager_mode() {
+  local mode="$1" key="$2"
+  local tag="own12_${key}" out0 out1 outm probe_exact
+  assert_measure_record "${tag}1" "$mode" 1 1
+  probe_exact=0
+  if [ "${MEASURE_LINE[${tag}1]:-}" = "pinnedSendMeasure|n=1|mode=${mode}|sent=1|done=1" ]; then
+    probe_exact=1
+  fi
+  assert_num_val_eq "OWN12 eager probe $mode recordExact" "$probe_exact" 1
+  assert_measure_record "${tag}0" "$mode" 0 0
+  assert_measure_record "${tag}1000" "$mode" 1000 1000
+  out0="${CG_OUT[${tag}0]}"
+  out1="${CG_OUT[${tag}1]}"
+  outm="${CG_OUT[${tag}1000]}"
+  assert_count_delta_eq "$out0" "$out1" "OWN12 $mode N=0->N=1 fast export" \
+    np_ctx_owner_read_buffered 1
+  assert_count_delta_eq "$out0" "$outm" "OWN12 $mode N=0->N=1000 fast export" \
+    np_ctx_owner_read_buffered 1000
+  assert_owner_zero_delta "$out0" "$out1" "OWN12 $mode N=0->N=1"
+  assert_owner_zero_delta "$out0" "$outm" "OWN12 $mode N=0->N=1000"
+  assert_forbidden_delta_zero "$out0" "$out1" "OWN12 $mode N=0->N=1"
+  assert_forbidden_delta_zero "$out0" "$outm" "OWN12 $mode N=0->N=1000"
+  if [ "$mode" = "recv-with-query-fast" ]; then
+    assert_wrapper_floor_positive "$out0" "OWN12 $mode N=0"
+    assert_any_positive_total "$out0" "OWN12 $mode N=0 stop floor" "${CG_STOP_SYMBOLS[@]}"
+    assert_any_positive_total "$out0" "OWN12 $mode N=0 join floor" "${CG_JOIN_SYMBOLS[@]}"
+  fi
 }
 
 assert_own12_measurements() {
-  local out out0 out1 sym probe_exact
-  # Eager path probes first (base red): exact record line and owner-read admission/withdrawal/take counts.
-  assert_measure_record own12_probe recv-fast 1 1
-  probe_exact=0
-  if [ "${MEASURE_LINE[own12_probe]:-}" = "pinnedSendMeasure|n=1|mode=recv-fast|sent=1|done=1" ]; then
-    probe_exact=1
-  fi
-  assert_num_val_eq "OWN12 eager probe recv-fast recordExact" "$probe_exact" 1
-  out="${CG_OUT[own12_probe]}"
-  cg_get "$out" total np_ctx_owner_read
-  assert_num_val_eq "OWN12 eager probe recv-fast ownerReadCalls" "$CG_VALUE" 1
-  cg_get "$out" total np_ctx_owner_read_take
-  assert_num_val_eq "OWN12 eager probe recv-fast ownerReadTakeCalls" "$CG_VALUE" 1
-  cg_get "$out" total np_uv_ctx_take_t
-  assert_num_val_eq "OWN12 eager probe recv-fast ctxTakeBytes" "$CG_VALUE" 1
-
-  assert_measure_record own12_probe_with recv-with-fast 1 1
-  probe_exact=0
-  if [ "${MEASURE_LINE[own12_probe_with]:-}" = "pinnedSendMeasure|n=1|mode=recv-with-fast|sent=1|done=1" ]; then
-    probe_exact=1
-  fi
-  assert_num_val_eq "OWN12 eager probe recv-with-fast recordExact" "$probe_exact" 1
-  out="${CG_OUT[own12_probe_with]}"
-  cg_get "$out" total np_ctx_owner_read
-  assert_num_val_eq "OWN12 eager probe recv-with-fast ownerReadCalls" "$CG_VALUE" 1
-  cg_get "$out" total np_ctx_owner_read_take
-  assert_num_val_eq "OWN12 eager probe recv-with-fast ownerReadTakeCalls" "$CG_VALUE" 1
-  cg_get "$out" total np_uv_ctx_take_t
-  assert_num_val_eq "OWN12 eager probe recv-with-fast ctxTakeBytes" "$CG_VALUE" 1
-  cg_probe_positive "$out" "OWN12 eager probe recv-with-fast stopRegistration" "${CG_STOP_SYMBOLS[@]}"
-
-  assert_measure_record own12_probe_with_q recv-with-query-fast 1 1
-  probe_exact=0
-  if [ "${MEASURE_LINE[own12_probe_with_q]:-}" = "pinnedSendMeasure|n=1|mode=recv-with-query-fast|sent=1|done=1" ]; then
-    probe_exact=1
-  fi
-  assert_num_val_eq "OWN12 eager probe recv-with-query-fast recordExact" "$probe_exact" 1
-  out="${CG_OUT[own12_probe_with_q]}"
-  cg_get "$out" total np_ctx_owner_read
-  assert_num_val_eq "OWN12 eager probe recv-with-query-fast ownerReadCalls" "$CG_VALUE" 1
-  cg_get "$out" total np_ctx_owner_read_take
-  assert_num_val_eq "OWN12 eager probe recv-with-query-fast ownerReadTakeCalls" "$CG_VALUE" 1
-  cg_get "$out" total np_uv_ctx_take_t
-  assert_num_val_eq "OWN12 eager probe recv-with-query-fast ctxTakeBytes" "$CG_VALUE" 1
-  cg_probe_positive "$out" "OWN12 eager probe recv-with-query-fast stopRegistration" "${CG_STOP_SYMBOLS[@]}"
-
-  # recv-fast N=0 vs N=1000 eager slopes.
-  assert_measure_record rf0 recv-fast 0 0
-  assert_measure_record rf1000 recv-fast 1000 1000
-  out0="${CG_OUT[rf0]}"
-  out1="${CG_OUT[rf1000]}"
-  assert_slope_eq "$out0" "$out1" "recv-fast ownerReadCalls" np_ctx_owner_read 1000
-  assert_slope_eq "$out0" "$out1" "recv-fast ownerReadTakeCalls" np_ctx_owner_read_take 1000
-  assert_slope_eq "$out0" "$out1" "recv-fast ctxTakeBytes" np_uv_ctx_take_t 1000
-  for sym in "${CG_MUTEX_SYMBOLS[@]}" "${CG_CONDVAR_SYMBOLS[@]}"; do
-    if [ "$sym" = "lean_io_condvar_wait" ] || [ "$sym" = "lean_io_condvar_notify_all" ]; then
-      assert_slope_between "$out0" "$out1" "recv-fast condvar setup-floor band" "$sym" -1 1
-    else
-      assert_slope_zero "$out0" "$out1" "recv-fast forbidden lock/condvar" "$sym"
-    fi
-  done
-  for sym in "${CG_RAW_REG_SYMBOLS[@]}" "${CG_RECV_DIRECT_SYMBOLS[@]}" \
-      "${CG_STOP_SYMBOLS[@]}" "${CG_JOIN_SYMBOLS[@]}" "${CG_FAST_WRITE_EXPORTS[@]}"; do
-    assert_slope_zero "$out0" "$out1" "recv-fast forbidden raw/direct/stop/join/write" "$sym"
-  done
-
-  # recv-with-fast N=0 vs N=200 eager slopes (retained stop registration is visible).
-  assert_measure_record rwf0 recv-with-fast 0 0
-  assert_measure_record rwf200 recv-with-fast 200 200
-  out0="${CG_OUT[rwf0]}"
-  out1="${CG_OUT[rwf200]}"
-  assert_slope_eq "$out0" "$out1" "recv-with-fast ownerReadCalls" np_ctx_owner_read 200
-  assert_slope_eq "$out0" "$out1" "recv-with-fast ownerReadTakeCalls" np_ctx_owner_read_take 200
-  assert_slope_eq "$out0" "$out1" "recv-with-fast ctxTakeBytes" np_uv_ctx_take_t 200
-  for sym in "${CG_RAW_REG_SYMBOLS[@]}" "${CG_RECV_DIRECT_SYMBOLS[@]}"; do
-    assert_slope_zero "$out0" "$out1" "recv-with-fast forbidden raw/direct" "$sym"
-  done
-  cg_any_positive_increment "$out0" "$out1" \
-    "OWN12 recv-with-fast stop registration family" "${CG_STOP_SYMBOLS[@]}"
-
-  # recv-fallback N=0 vs N=1 general-path affirmative control.
-  assert_measure_record rfb0 recv-fallback 0 0
-  assert_measure_record rfb1 recv-fallback 1 0
-  out0="${CG_OUT[rfb0]}"
-  out1="${CG_OUT[rfb1]}"
-  assert_slope_eq "$out0" "$out1" "recv-fallback ownerReadCalls" np_ctx_owner_read 1
-  assert_slope_eq "$out0" "$out1" "recv-fallback ownerReadTakeCalls" np_ctx_owner_read_take 0
-  assert_slope_eq "$out0" "$out1" "recv-fallback ctxTakeBytes" np_uv_ctx_take_t 0
-  assert_slope_eq "$out0" "$out1" "recv-fallback general read submission" np_uv_ctx_read_t 1
+  local out0 out1
+  assert_own12_eager_mode recv-fast rf
+  assert_own12_eager_mode recv-with-fast rwf
+  assert_own12_eager_mode recv-with-query-fast rwq
+  # recv-fallback N=0 vs N=1 general-path affirmative control and zero fast-export slope.
+  assert_measure_record own12_rfb0 recv-fallback 0 0
+  assert_measure_record own12_rfb1 recv-fallback 1 0
+  out0="${CG_OUT[own12_rfb0]}"
+  out1="${CG_OUT[own12_rfb1]}"
+  assert_count_delta_eq "$out0" "$out1" "OWN12 recv-fallback fast export" \
+    np_ctx_owner_read_buffered 0
+  assert_count_delta_eq "$out0" "$out1" "OWN12 recv-fallback ownerReadCalls" \
+    np_ctx_owner_read 1
+  assert_count_delta_eq "$out0" "$out1" "OWN12 recv-fallback ownerReadTakeCalls" \
+    np_ctx_owner_read_take 0
+  assert_count_delta_eq "$out0" "$out1" "OWN12 recv-fallback ctxTakeBytes" \
+    np_uv_ctx_take_t 0
+  assert_count_delta_eq "$out0" "$out1" "OWN12 recv-fallback general read submission" \
+    np_uv_ctx_read_t 1
   cg_any_positive_increment "$out0" "$out1" \
     "OWN12 recv-fallback raw registry family" "${CG_RAW_REG_SYMBOLS[@]}"
+}
+
+assert_own14_eager_mode() {
+  local mode="$1" tag="$2"
+  local out0 out1 outm probe_exact
+  assert_measure_record "${tag}0" "$mode" 0 0
+  assert_measure_record "${tag}1" "$mode" 1 1
+  assert_measure_record "${tag}1000" "$mode" 1000 1000
+  probe_exact=0
+  if [ "${MEASURE_LINE[${tag}1]:-}" = "pinnedSendMeasure|n=1|mode=${mode}|sent=1|done=1" ]; then
+    probe_exact=1
+  fi
+  assert_num_val_eq "OWN14 eager probe $mode recordExact" "$probe_exact" 1
+  out0="${CG_OUT[${tag}0]}"
+  out1="${CG_OUT[${tag}1]}"
+  outm="${CG_OUT[${tag}1000]}"
+  assert_count_delta_eq "$out0" "$out1" "OWN14 $mode N=0->N=1 fast export" \
+    np_ctx_owner_read_buffered 1
+  assert_count_delta_eq "$out0" "$outm" "OWN14 $mode N=0->N=1000 fast export" \
+    np_ctx_owner_read_buffered 1000
+  assert_owner_zero_delta "$out0" "$out1" "OWN14 $mode N=0->N=1"
+  assert_owner_zero_delta "$out0" "$outm" "OWN14 $mode N=0->N=1000"
+  assert_count_delta_eq "$out0" "$out1" "OWN14 $mode N=0->N=1 route accessor" \
+    lp_leanin_LeanIn_Runtime_PinnedConn_route 0
+  assert_count_delta_eq "$out0" "$outm" "OWN14 $mode N=0->N=1000 route accessor" \
+    lp_leanin_LeanIn_Runtime_PinnedConn_route 0
+  assert_forbidden_delta_zero "$out0" "$out1" "OWN14 $mode N=0->N=1"
+  assert_forbidden_delta_zero "$out0" "$outm" "OWN14 $mode N=0->N=1000"
+  case "$mode" in
+    recv-with-query-fast | recv-async-fast | recv-compiled-with-fast | \
+      recv-compiled-async-fast)
+      assert_wrapper_floor_positive "$out0" "OWN14 $mode N=0"
+      assert_any_positive_total "$out0" "OWN14 $mode N=0 stop floor" "${CG_STOP_SYMBOLS[@]}"
+      ;;
+  esac
+}
+
+assert_own14_measurements() {
+  local out0 out1
+  assert_own14_eager_mode recv-fast o14rf
+  assert_own14_eager_mode recv-q-fast o14rq
+  assert_own14_eager_mode recv-with-fast o14rwf
+  assert_own14_eager_mode recv-with-query-fast o14rwq
+  assert_own14_eager_mode recv-async-fast o14ra
+  assert_own14_eager_mode recv-compiled-with-fast o14rcw
+  assert_own14_eager_mode recv-compiled-async-fast o14rca
+  assert_measure_record o14rfb0 recv-fallback 0 0
+  assert_measure_record o14rfb1 recv-fallback 1 0
+  out0="${CG_OUT[o14rfb0]}"
+  out1="${CG_OUT[o14rfb1]}"
+  assert_count_delta_eq "$out0" "$out1" "OWN14 recv-fallback fast export" \
+    np_ctx_owner_read_buffered 0
+  assert_count_delta_eq "$out0" "$out1" "OWN14 recv-fallback owner-read decline" \
+    np_ctx_owner_read 1
+  assert_count_delta_eq "$out0" "$out1" "OWN14 recv-fallback owner-read take" \
+    np_ctx_owner_read_take 0
+  assert_count_delta_eq "$out0" "$out1" "OWN14 recv-fallback ctx take" \
+    np_uv_ctx_take_t 0
+  assert_count_delta_eq "$out0" "$out1" "OWN14 recv-fallback general read submission" \
+    np_uv_ctx_read_t 1
+  cg_any_positive_increment "$out0" "$out1" \
+    "OWN14 recv-fallback raw registry family" "${CG_RAW_REG_SYMBOLS[@]}"
+  assert_positive_family_controls "$out0" "OWN14 recv-fallback N=0"
+}
+
+emit_own14_record() {
+  local rec="record:pinnedOwnerLane|case=OWN14|eagerModes=7|probeRecords=8|slopePairs=8|fallbackControls=1|helperPositive=1|ownerReadZero=1|forbiddenZero=1|wrapperFloorRecorded=1|done=1"
+  printf '%s\n' "$rec" >"$tmp/own14-record"
+  load_record_file "$tmp/own14-record" OWN14 "${OWN14_KEYS[@]}"
+  printf '%s\n' "$record"
 }
 
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
@@ -4241,7 +4719,7 @@ cg_queries="$tmp/cg-queries"
 
 record_loader_selftest
 case "$scenario" in
-  OWN9 | OWN10 | OWN12) cg_parser_selftest ;;
+  OWN9 | OWN10 | OWN12 | OWN14) cg_parser_selftest ;;
 esac
 
 readonly loader_so="$tmp/lp-atomic.so"
@@ -4439,6 +4917,14 @@ build_own12_driver() {
   [ -x "$tmp/caller" ] || setup_error "the OWN12 caller was not produced"
 }
 
+build_own13_probe() {
+  bounded_build lake env lean --stdin -c "$tmp/OWN13-compiled-probe.c" \
+    <tests/pinned-owner-lane/OWN13-compiled-probe.lean \
+    >"$tmp/own13-probe.out" 2>"$tmp/own13-probe.err" ||
+    setup_error "the OWN13 lowering probe did not elaborate" \
+      "$(tail -n 30 "$tmp/own13-probe.err")" "$(tail -n 10 "$tmp/own13-probe.out")"
+}
+
 build_own13_driver() {
   prepare_own9_common own13-caller
   bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/OWN13-caller.c" \
@@ -4470,8 +4956,16 @@ case "$scenario" in
   OWN9) build_own9_driver; build_own9_measure ;;
   OWN10) build_own10_driver; build_own9_measure ;;
   OWN12) build_own12_driver; build_own9_measure ;;
-  OWN13) build_own13_driver ;;
+  OWN13) build_own13_probe; build_own13_driver ;;
+  OWN14) build_own9_measure ;;
 esac
+
+if [ "$scenario" = "OWN14" ]; then
+  collect_own14_measurements
+  assert_own14_measurements
+  emit_own14_record
+  exit 0
+fi
 
 timeout "$watchdog" "$tmp/caller" "$scenario" >"$tmp/run.log" 2>"$tmp/run.err"
 rc=$?

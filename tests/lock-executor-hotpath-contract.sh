@@ -27,7 +27,7 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 303-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 304-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 8 L293 placement/rehome paths, the 32 A294 async/executor-primitives
 # paths, the 16 merged release/0.26.0 and authorized integration paths, the 4 stop-drain-owned paths,
 # the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths already changed at base
@@ -41,7 +41,8 @@
 # caller and measurement fixture paths (OWN9-caller.lean, OWN9-measure.lean and OWN10-caller.lean),
 # the v0.29.1 release-note path, the P297 owner-lane eager-read caller path (OWN12-caller.lean), the
 # v0.29.2 release-note path already changed at the item base f9f2456, and the P300 owner-lane
-# eager-receive contract caller path (OWN13-caller.lean));
+# eager-receive contract caller and compiled-lowering probe paths (OWN13-caller.lean,
+# OWN13-compiled-probe.lean));
 # without `.git`
 # metadata it runs the file
 # and symbol checks only.
@@ -1117,7 +1118,7 @@ run_scope_pin() {
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
     "37047948913661e4d2189b2ab06d395ab8268fd4cec11485db4378c252001c7e"
-    "83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660"
+    "ed0fe693e3b969e3f90ac4c9e5ba332d7d04a6adf431810de41504518167637b"
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
     "98d288e4078c983f2a0fc723fec13325d86eb317c608194fbd7128f34a1490b6"
@@ -1582,8 +1583,9 @@ IODIRECTCALLERS
     scope_allow[docs/releases/0.29.1.md]=1
     # v0.29.2 release note added by af4672c before item base f9f2456.
     scope_allow[docs/releases/0.29.2.md]=1
-    # P300 owner-lane eager-receive contract caller path.
+    # P300 owner-lane eager-receive contract caller and compiled-lowering probe paths.
     scope_allow[tests/pinned-owner-lane/OWN13-caller.lean]=1
+    scope_allow[tests/pinned-owner-lane/OWN13-compiled-probe.lean]=1
     # v0.29.0 base-diff paths already changed between the c4373a6 SCOPE base and item base 494592a.
     scope_allow[docs/releases/0.29.0.md]=1
     scope_allow[examples/handler-package/lake-manifest.json]=1
