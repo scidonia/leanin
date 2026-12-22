@@ -134,7 +134,7 @@ nix develop -c bash tests/mpsc-handoff-contract.sh MH1      # bounded MPSC data 
 nix develop -c bash tests/mpsc-control-contract.sh MH7      # MPSC control-priority layer (MH7, MC1–MC5)
 nix develop -c bash tests/pinned-recv-contract.sh PR-a      # pinned receives (PR-a–PR-i)
 nix develop -c bash tests/teardown-order-contract.sh TO1    # pinned-group teardown order (TO1)
-nix develop -c bash tests/pinned-conn-contract.sh SC1       # accepted connection contract (SC1–SC6)
+nix develop -c bash tests/pinned-conn-contract.sh SC1       # accepted connection contract (SC1–SC7)
 nix develop -c bash tests/pinned-placement-entry-contract.sh PE1  # public pinned-lane placement entry from unpinned steps (PE1–PE13)
 nix develop -c bash tests/pinned-owner-lane-contract.sh OWN1a  # pinned owner-lane IO lift, direct receive/send, eager single/vector send fast path, no-controls eager buffered receive fast path (direct and carried compiled awaits) and documentation/measurement checks (OWN1a–OWN1f, OWN2a–OWN2c, OWN3a–OWN3c, OWN4a–OWN4b, OWN5–OWN7, OWN8, OWN9, OWN10, OWN11, OWN12, OWN13, OWN14)
 nix develop -c bash tests/pinned-owner-cell-contract.sh OC1  # owner-lane non-multi-threaded mutable cell (OC1–OC3, base, OC4)
