@@ -603,14 +603,14 @@ run_rr8() {
     }' "$tmp/rr8.iface.table" >"$tmp/rr8.iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/rr8.iface.rows.tsv" | tr -d ' ')"
   checks=$((checks + 1))
-  [ "$region_rows" -eq 633 ] ||
-    rr8_fail "awaitability table region row count is $region_rows, expected 633"
+  [ "$region_rows" -eq 644 ] ||
+    rr8_fail "awaitability table region row count is $region_rows, expected 644"
   checks=$((checks + 1))
   [ "$headings" -eq 10 ] ||
     rr8_fail "awaitability table class heading count is $headings, expected 10"
   checks=$((checks + 1))
-  [ "$leanin_rows" -eq 613 ] ||
-    rr8_fail "awaitability table LeanIn data rows are $leanin_rows, expected 613"
+  [ "$leanin_rows" -eq 624 ] ||
+    rr8_fail "awaitability table LeanIn data rows are $leanin_rows, expected 624"
 
   rr8_row_class "$tmp/rr8.iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   rr8_row_class "$tmp/rr8.iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"

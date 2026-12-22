@@ -1827,6 +1827,133 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
                   let _ ← ctx.resumeShared bodyItem
                   pure ()⟩
 
+/-- Run one `IO` action as a task's failing step: a raised `IO.Error` travels on the error channel rather than
+escaping the step as a raw exception. -/
+private def liftIOError {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  ⟨fun k ctx => do
+    let r ← try pure (.ok (← act)) catch e => pure (.error e)
+    k r ctx⟩
+
+/-- **Lift a synchronous `IO` action on the connection's owner lane.** The action runs inline on the carrier
+executing the step, with no stop registration, timer, task item or await: its value is returned on the pinned
+channel, and a raised `IO.Error` fails that channel so `Pinned.handle` can catch it. Before the action runs, the
+step's opaque firing-lane identity must name the environment's owner lane (the executor token and normalized
+worker index together; an absent identity is foreign), or the lift is refused through the pinned error channel
+naming `Pinned.liftIO`. A stopped owner route refuses next with the pinned closed error, and an explicitly closed
+connection refuses next with `Io.connClosedError`; a connectionless environment checks only the owner route. The
+action cannot be cancelled or preempted while it runs, so a blocking action stalls its owner carrier.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def liftIO {α : Type} (act : IO α) : Pinned α :=
+  Pinned.ofRun fun env => do
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if !laneOwns lane? env.executorToken env.owner then
+      throw (laneRefusal "Pinned.liftIO" lane? env.owner)
+    let live ← monadLift env.routeLive
+    if !live then throw closedError
+    let closed ← monadLift env.connClosed
+    if closed then throw connClosedError
+    liftIOError act
+
+/-- **Run an arbitrary runtime task on the caller's owner lane.** The task is started with a fresh operation token
+on a context derived from the calling step: the operation's owner-lane routes are the connection's cleanup and
+admission pushes, its worker metadata names the owner lane, and the step's owner state, owner stop capability,
+executor token and local context are preserved. Before the task runs, the calling step's opaque firing-lane
+identity must name the environment's owner lane, a stopped owner route refuses with the pinned closed error, and
+an explicitly closed connection refuses with `Io.connClosedError`.
+
+The call registers a closed settlement with `env.onStopItem` before the task starts, so the owner executor's close
+places one settlement on the calling step's own continuation. If the registration is refused (the close already
+took its registrations), the step settles closed inline and the task never runs. The outer token's cancellation is
+observed through `Task.Cancel.watch` before the task starts: when the token is already cancelled the stop
+registration is retired and the step settles cancelled inline; when the token is cancelled later, the watcher
+cancels the operation token and settles cancelled through the same first-wins settlement path, committing its
+item through `env.commitStopOwner`. The settled outcome is first published in a shared slot so a close that takes
+the registration in the same transition delivers it rather than a spurious closed error; one first-wins claim
+ensures exactly one settlement invokes the continuation. A synchronous throw from the task's first step is caught
+and settles as that error rather than escaping the carrier. The settlement item is built from the calling step's
+context, so a cancellation that has already set the outer token may cause the executor to skip the item, in which
+case the enclosing cancellation terminal owns the step.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def awaitTask {α : Type} (a : Task.Async α) : Pinned α :=
+  Pinned.ofRun fun env => do
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if !laneOwns lane? env.executorToken env.owner then
+      throw (laneRefusal "Pinned.awaitTask" lane? env.owner)
+    let live ← monadLift env.routeLive
+    if !live then throw closedError
+    let closed ← monadLift env.connClosed
+    if closed then throw connClosedError
+    ⟨fun k ctx => do
+      let settled ← AtomicUInt64.new 0
+      let claim : IO Bool := do
+        return (← AtomicUInt64.fetchAddRelaxed settled 1) == 0
+      let produced ← Std.Mutex.new (none : Option (Except IO.Error α))
+      let publish (r : Except IO.Error α) : IO Unit :=
+        produced.atomically do
+          match ← get with
+          | none => set (some r)
+          | some _ => pure ()
+      let delivered : Except IO.Error α → Task.Ctx → IO Unit := fun r ctx' => do
+        if ← claim then k r ctx' else pure ()
+      let closedItem : Task.Item :=
+        Task.Item.ofDeferred ctx fun ctx' => do
+          let outcome ← produced.atomically do pure (← get)
+          match outcome with
+          | some r => delivered r ctx'
+          | none => delivered (.error closedError) ctx'
+      match ← env.onStopItem closedItem with
+      | none =>
+          if ← claim then k (.error closedError) ctx else pure ()
+      | some stopId =>
+          let opCancel ← Task.Cancel.new
+          let watchRef ← Std.Mutex.new (none : Option Nat)
+          let clearWatch : IO Unit := do
+            let id? : Option Nat ← watchRef.atomically do
+              let cur ← get
+              set (none : Option Nat)
+              return cur
+            match id? with
+            | some id => Task.Cancel.unwatch ctx.cancel id
+            | none => pure ()
+          let settle (r : Except IO.Error α) : IO Unit := do
+            publish r
+            clearWatch
+            let item : Task.Item :=
+              Task.Item.ofDeferred ctx fun ctx'' => delivered r ctx''
+            let _ ← env.commitStopOwner stopId item
+            pure ()
+          let cancelWatcher : IO Unit := do
+            try
+              Task.Cancel.cancel opCancel
+            catch _ => pure ()
+            settle (.error cancelledError)
+          match ← Task.Cancel.watch ctx.cancel cancelWatcher with
+          | none =>
+              -- The outer token was already cancelled; the watcher ran inline and may have committed the
+              -- cancellation item. Retire the stop registration and settle cancelled on this carrier, with
+              -- the first-wins claim deciding which path reaches the continuation.
+              env.cancelStop stopId
+              if ← claim then k (.error cancelledError) ctx else pure ()
+          | some id =>
+              watchRef.atomically do set (some id)
+              if ← Task.Cancel.isSet opCancel then
+                pure ()
+              else
+                let opCtx : Task.Ctx :=
+                  { ctx with
+                    cancel := opCancel
+                    resume := env.cleanupPush
+                    routeAt := fun _ => env.cleanupPush
+                    resumeShared := env.cleanupPush
+                    resumeSharedAdmission := some env.admissionPush
+                    ownerWake := some fun _ => env.admissionPush
+                    worker := env.owner
+                    workerKnown := true }
+                try
+                  a.step (fun v _ => settle (.ok v)) opCtx
+                catch e =>
+                  settle (.error e)⟩
+
 end Pinned
 
 /-- **The `ConnectedStream` shape for a pinned connection.** Same field names and outcome shapes as

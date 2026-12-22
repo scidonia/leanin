@@ -650,13 +650,13 @@ mutate temporary copies under a `mktemp -d` workspace removed on exit; no produc
     instead of `ctx.routeAt` when the connection is gated born-pinned with a published route cell carrying a stop
     capability and a step settlement target absent or naming the same lane, keeping the continuation on the
     connection's owner lane; the non-pinned, default-context, stop-capability-less and other-lane path keeps
-    `ctx.routeAt`; `PinnedConn.recv?` and `Pinned.sleep` still use `ctx.routeAt`. The `Shared route` row names the five
-    recorded-owner exceptions, the other four beside the gated born-pinned connection's awaited connection completion.
+    `ctx.routeAt`; `PinnedConn.recv?` and `Pinned.sleep` still use `ctx.routeAt`. The `Shared route` row names the six
+    recorded-owner exceptions, the other five beside the gated born-pinned connection's awaited connection completion.
     The design/12 M4 paragraph states the stop-capability/absent-or-same-lane condition inline with the six-operation
     owner-lane relation. Existing recorded-owner examples and the D22 fire-time route rule remain present. Where the
     documentation cites `tests/pinned-await-owner-contract.md` PA1–PA4, that citation is present. Negative near-miss
     controls on temporary copies reject (exit 1) routing the owner-lane completion through the shared route, dropping
-    one of the six operations (including from a glossary row), changing the five exceptions to four or dropping an
+    one of the six operations (including from a glossary row), changing the six exceptions to five or dropping an
     exception in the `Shared route` row, dropping the stop-capability/same-lane condition from a glossary row or the
     design/12 M4 paragraph, claiming `PinnedConn.recv?`/`Pinned.sleep` use `ownerPush`, dropping the non-pinned
     unchanged relation, removing the glossary exception note, and changing the contract citation.

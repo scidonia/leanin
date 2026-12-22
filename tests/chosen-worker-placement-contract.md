@@ -297,7 +297,7 @@ single-waiter `notifyAll` caveat, targeted per-worker wake with registry-guarded
 behavior, and `serveRehomed` multi-target round-robin by accepted ordinal with worker-0 acceptor reservation,
 inline `Conn → CompletionOf IO.Error Unit → IO Unit` body shape and async-handler limit, direct/fallback
 eligibility and MD limits, worker-0 owner-poll session reuse, and no throughput guarantee; the table region has
-10 class headings, 633 table lines and 613 parsed `LeanIn.*` rows, and its region hash is reported;
+10 class headings, 644 table lines and 624 parsed `LeanIn.*` rows (combined P303/P304 extraction, region sha256 `9a209d2c718fa733ab86db38f5d241d5c92086580437bdbb9dd43ede9cd44ad0`), and its region hash is reported;
 `docs/design/04-pinning.md` carries the placement, wake, rehome and limit narrative; `docs/PERFORMANCE.md`
 keeps 22 numbered headings 1..22 with a unique `## A255:` heading and one unnumbered L293 heading with a measured commit and limits;
 `README.md` stays free of `L293`, `Spawn.spawnOn`, `serveRehomed` and `chosen-worker` outside the exact

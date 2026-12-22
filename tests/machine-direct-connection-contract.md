@@ -536,17 +536,21 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (633 table rows after the four
+- `docs/interface.md` keeps its awaitability table region pinned (644 table rows after the four
   owner-lane arms rows `LeanIn.Runtime.Submitted.start`/`LeanIn.Runtime.selectOwner` `task-op` and
   `LeanIn.Runtime.Submitted.take?`/`waiterCount` `io`, L293's four rows
   `LeanIn.Runtime.Spawn.spawnOn` `task-op`, `LeanIn.Runtime.serveRehomed` `io`,
   `LeanIn.Runtime.Carriers.homeWakeCounts` `io` and `LeanIn.Runtime.wakeCarrierLoopIfRegistered`
-  `plumbing`, the 25 A294 async/executor primitive rows and the two P303 owner-lane readiness rows
+  `plumbing`, the 25 A294 async/executor primitive rows, the two P303 owner-lane readiness rows
   `LeanIn.Runtime.PinnedConn.readEvent` (`machine-op`) and `LeanIn.Runtime.PinnedConn.state`
-  (`pinned`); 10 class headings, sha256
-  `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a`, the 21 machine-direct rows
-  unchanged, re-pinned on 2026-12-22 from the withdrawn 627-row /
-  `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value (and earlier 623-row /
+  (`pinned`), and the 11 P304 pinned client streaming rows `LeanIn.Runtime.Pinned.liftIO`/`awaitTask`,
+  `LeanIn.Net.Tcp.PinnedClient.openSession`, `LeanIn.Net.Tcp.ClientSession.openStream`/`close` and
+  `LeanIn.Net.Tcp.StreamHandle.requestBody`/`responseBody`/`pumpRequest`/`finishRequest`/`cancel`/`close`;
+  10 class headings, sha256
+  `9a209d2c718fa733ab86db38f5d241d5c92086580437bdbb9dd43ede9cd44ad0`, the 21 machine-direct rows
+  unchanged, re-pinned on 2026-12-22 from the withdrawn 633-row /
+  `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` P303 value (and the earlier
+  627-row / `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value, earlier 623-row /
   `637b6b9b9cb5e7ca9a4808d68982df35e78ae1e15c4fd99648e6929c99dfdb3f`, 602-row /
   `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8` and 598-row /
   `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9` values), and its 82-row MT refusal table unchanged (sha256

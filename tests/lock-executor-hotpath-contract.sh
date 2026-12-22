@@ -27,7 +27,7 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 311-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 314-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 8 L293 placement/rehome paths, the 32 A294 async/executor-primitives
 # paths, the 16 merged release/0.26.0 and authorized integration paths, the 4 stop-drain-owned paths,
 # the 2 raw-vm multi-carrier contract paths, the 55 baseline branch paths already changed at base
@@ -45,8 +45,10 @@
 # eager-receive contract caller, compiled-lowering probe and paired campaign record paths
 # (OWN13-caller.lean, OWN13-compiled-probe.lean, bench/results/callgrind-p300-df0a20b.txt,
 # bench/results/campaign-p300-df0a20b.md), the P300 pinned-receive documentation contract
-# paths (tests/pinned-recv-contract.md, tests/pinned-recv-contract.sh), and the 3 P303 proxy
-# owner readiness contract paths (tests/proxy-owner-readiness-contract.md, .sh and .lean));
+# paths (tests/pinned-recv-contract.md, tests/pinned-recv-contract.sh), the 3 P303 proxy owner
+# readiness contract paths (tests/proxy-owner-readiness-contract.md, .sh and .lean), and the P304
+# pinned client streaming contract paths (tests/pinned-client-streaming-contract.lean/.md/.sh
+# and docs/transport.md));
 # without `.git`
 # metadata it runs the file
 # and symbol checks only.
@@ -1375,6 +1377,8 @@ IODIRECTCALLERS
     scope_allow[tests/connected-stream-finish-contract.md]=1
     scope_allow[tests/connected-stream-finish-contract.sh]=1
     scope_allow[tests/stream-contract.md]=1
+    scope_allow[docs/releases/0.29.2.md]=1
+    scope_allow[docs/releases/0.29.3.md]=1
     scope_allow[docs/releases/0.28.1.md]=1
     scope_allow[docs/releases/0.28.0.md]=1
     scope_allow[LeanIn/Runtime/VM.lean]=1
@@ -1424,6 +1428,9 @@ IODIRECTCALLERS
     scope_allow[docs/design/12-machine-spec.md]=1
     scope_allow[docs/interface.md]=1
     scope_allow[docs/design/02-sharing.md]=1
+    scope_allow[tests/pinned-client-streaming-contract.lean]=1
+    scope_allow[tests/pinned-client-streaming-contract.md]=1
+    scope_allow[tests/pinned-client-streaming-contract.sh]=1
     scope_allow[tests/direct-machine-fast-path-contract.md]=1
     scope_allow[tests/direct-machine-fast-path-contract.sh]=1
     scope_allow[tests/dogfood-census-contract.md]=1

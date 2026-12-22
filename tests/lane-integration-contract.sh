@@ -3051,7 +3051,7 @@ EOF
   li8_locate_block "$iface" '**The chain rule, and who may take the local route.**' "$block" "interface chain-rule paragraph"
   li8_expect_owner_lane_ops "interface chain-rule paragraph" "$block"
   li8_expect_literals "interface chain-rule paragraph" "$block" <<'EOF'
-Five deliveries are the owner-route exceptions
+Six deliveries are the owner-route exceptions
 `Channel` waiter
 `Pinned.awaitShared`
 `Pinned.await`
@@ -3071,12 +3071,13 @@ EOF
   li8_locate_block "$iface" 'Each operation that *delivers* a waiter takes the route it delivers on' "$block" "interface recorded-owner paragraph"
   li8_expect_owner_lane_ops "interface recorded-owner paragraph" "$block"
   li8_expect_literals "interface recorded-owner paragraph" "$block" <<'EOF'
-five recorded-owner exceptions
+six recorded-owner exceptions
 `Channel` waiter
 `Pinned.awaitShared`
 `Pinned.await`
 `Pinned.sleep` timer fire
 gated born-pinned connection
+`Pinned.awaitTask`
 connection's owner lane
 owner-pinned `ownerPush`
 rather than `ctx.routeAt`
@@ -3134,12 +3135,13 @@ Ctx.resumeShared
 sharedPush
 inject route for a delivery that records no owner
 recorded owner takes that owner's lane instead
-names the five exceptions
+names the six exceptions
 `Channel` waiter registered by a runtime step
 `Pinned.awaitShared`
 admitted `Pinned.await`
 `Pinned.sleep` timer fire
 gated born-pinned connection's awaited connection completion
+`Pinned.awaitTask`
 published route cell carries a stop capability
 step's settlement target is absent or names the same lane
 connection's owner lane
@@ -3544,8 +3546,8 @@ li8_run_negatives() {
   li8_neg_check "remove decisions D22 route paragraph" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n47"; li8_neg_prepare "$dest"
-  li8_replace_in_line_matching "$dest/docs/design/00-glossary.md" '| Shared route' 'names the five exceptions' 'names the four exceptions'
-  li8_neg_check "change five exceptions to four in glossary Shared route row" "$dest"; li8_neg_count=$((li8_neg_count + 1))
+  li8_replace_in_line_matching "$dest/docs/design/00-glossary.md" '| Shared route' 'names the six exceptions' 'names the five exceptions'
+  li8_neg_check "change six exceptions to five in glossary Shared route row" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n48"; li8_neg_prepare "$dest"
   li8_replace_in_line_matching "$dest/docs/design/00-glossary.md" '| Shared route' '`Pinned.awaitShared`, an admitted `Pinned.await`, ' 'an admitted `Pinned.await`, '
