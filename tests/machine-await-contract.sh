@@ -360,7 +360,7 @@ ma17_value() {
     ctlDesign04StreamNote) ma17_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' ;;
     ctlDesign06ControlledReceive) ma17_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' ;;
     ctlDecisionsD39) ma17_bit "$decisions" '### D39 —' ;;
-    ctlDecisionsLastEntry) ma17_bit "$decisions" "and D41 is this register's last entry" ;;
+    ctlDecisionsLastEntry) ma17_bit "$decisions" "and D42 is this register's last entry" ;;
     ctlOwnerCommitSample) ma17_text_bit "sample implemented wording: $ownerCommitState" "$ownerCommitState" ;;
     ctlRetainedRegistrationSample) ma17_text_bit "sample retained registration: $retainedRegistration" "$retainedRegistration" ;;
     ctlPostR228Sample) ma17_text_bit "sample post-R228 limits: $postR228Conditions" "$postR228Conditions" ;;
@@ -519,7 +519,7 @@ ma17_value() {
     retainedConnPlainSection) ma17_bit "$conn" '## The plain, machine-awaitable receive (PinnedConn.recvAsync)' ;;
     retainedDesign04StreamNote) ma17_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' ;;
     retainedDesign06Controlled) ma17_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' ;;
-    retainedDecisionsLastEntry) ma17_bit "$decisions" "and D41 is this register's last entry" ;;
+    retainedDecisionsLastEntry) ma17_bit "$decisions" "and D42 is this register's last entry" ;;
     ifaceRecvWithEager) ma17_in_note_bit "$iface" '**A pinned connection exposes a controlled machine-awaitable receive.**' 'On the no-controls owner-lane direct path and the carried compiled pinned-body awaited shape, already-buffered bytes or observed EOF settle inline through the internal `np_ctx_owner_read_buffered` export with no per-request `OwnerStop` registration/commit, `Leaf.watchCancel`, `Task.Cancel.new`, `Task.Join`/pinned-lane item, or native read registration' ;;
     ifaceRecvWithHelper) ma17_in_note_bit "$iface" '**A pinned connection exposes a controlled machine-awaitable receive.**' 'The internal compiler-lowering helper for the carried no-controls awaited shape falls back to `(PinnedConn.route c).awaitOp`; no existing public API, signature, awaitability row, typed outcome, field or consumer semantics changes, while the additive internal non-consumer plumbing (`OwnerBufferedRead`, `OwnerBufferedReadPlan`, `ownerBufferedRead`, `PinnedConnEagerAwaitPlan`, `PinnedConn.awaitEagerRecvWith?`, `PinnedConn.awaitEagerRecvAsync`) carries no awaitability row or effect verb and is excluded by EN1, with classifier groups and awaitability rows unchanged' ;;
     ifaceRecvAsyncEager) ma17_in_note_bit "$iface" '**A pinned connection exposes a plain machine-awaitable receive.**' 'On the no-controls owner-lane direct path and the carried compiled pinned-body awaited shape, already-buffered bytes or observed EOF settle inline through the internal `np_ctx_owner_read_buffered` export with no per-request `OwnerStop` registration/commit, `Leaf.watchCancel`, `Task.Cancel.new`, `Task.Join`/pinned-lane item, or native read registration' ;;
@@ -615,7 +615,7 @@ run_ma17() {
   ma17_assert ctlDesign04StreamNote 1 "docs/design/04-pinning.md does not contain the existing pinned stream record note"
   ma17_assert ctlDesign06ControlledReceive 1 "docs/design/06-io-and-timers.md does not contain the existing controlled pinned receive note"
   ma17_assert ctlDecisionsD39 1 "docs/decisions.md does not contain the retained D39 heading"
-  ma17_assert ctlDecisionsLastEntry 1 "docs/decisions.md does not retain the D41 last-entry sentence"
+  ma17_assert ctlDecisionsLastEntry 1 "docs/decisions.md does not retain the D42 last-entry sentence"
   ma17_assert ctlOwnerCommitSample 1 "the owner-origin commit literal detector did not find its present sample"
   ma17_assert ctlRetainedRegistrationSample 1 "the retained-registration literal detector did not find its present sample"
   ma17_assert ctlPostR228Sample 1 "the post-R228 literal detector did not find its present sample"
@@ -767,7 +767,7 @@ run_ma17() {
   ma17_assert specRecvWithStatusEager 1 "docs/design/12-machine-spec.md controlled receive status does not record the internal compiler-lowering helper and eager receive"
   ma17_assert specRecvAsyncStatusEager 1 "docs/design/12-machine-spec.md plain receive status does not record the internal compiler-lowering helper and eager receive"
   ma17_assert specRecvOldLoweringAbsent 1 "docs/design/12-machine-spec.md controlled receive row/status still claim route.awaitOp lowering with no compiler or classifier change"
-  ma17_assert decisionsP300Note 1 "docs/decisions.md does not record the P300 pinned receive eager/fallback lowering exception while preserving D41 last"
+  ma17_assert decisionsP300Note 1 "docs/decisions.md does not record the P300 pinned receive eager/fallback lowering exception while preserving D42 last"
   ma17_assert oldDeferralPresent 0 "an old owner-origin commit deferral statement remains in a reader page"
   ma17_assert oldNoFastPathPresent 0 "an old no-no-controls fast-path statement remains in a reader page"
   ma17_assert readmeContractRange 1 "README.md contract command does not name MA1–MA17"
@@ -802,7 +802,7 @@ run_ma17() {
   ma17_assert retainedConnPlainSection 1 "docs/pinned-conn.md lost the retained plain pinned receive section"
   ma17_assert retainedDesign04StreamNote 1 "docs/design/04-pinning.md lost the retained pinned stream record note"
   ma17_assert retainedDesign06Controlled 1 "docs/design/06-io-and-timers.md lost the retained controlled pinned receive note"
-  ma17_assert retainedDecisionsLastEntry 1 "docs/decisions.md lost the retained D41 last-entry sentence"
+  ma17_assert retainedDecisionsLastEntry 1 "docs/decisions.md lost the retained D42 last-entry sentence"
   ma17_assert done 1 "the MA17 detector record did not complete"
   printf 'machine-await-contract|MA17|ok=1\n'
 }

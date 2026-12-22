@@ -2594,12 +2594,14 @@ li8_check_decisions() {
   [ -n "$d40_line" ] || assertion_failed "docs-surface: decisions missing D40 heading"
   d41_line="$(awk '/^### D41 / { print NR; exit }' "$doc")"
   [ -n "$d41_line" ] || assertion_failed "docs-surface: decisions missing D41 heading"
-  [ "$settled_line" -lt "$d36_line" ] && [ "$d36_line" -lt "$d37_line" ] && [ "$d37_line" -lt "$d38_line" ] && [ "$d38_line" -lt "$d39_line" ] && [ "$d39_line" -lt "$d40_line" ] && [ "$d40_line" -lt "$d41_line" ] && [ "$d41_line" -lt "$open_line" ] ||
-    assertion_failed "docs-surface: D37/D38/D39/D40/D41 headings are not structurally in order before Open under Settled" \
-      "settled=$settled_line d36=$d36_line d37=$d37_line d38=$d38_line d39=$d39_line d40=$d40_line d41=$d41_line open=$open_line"
+  d42_line="$(awk '/^### D42 / { print NR; exit }' "$doc")"
+  [ -n "$d42_line" ] || assertion_failed "docs-surface: decisions missing D42 heading"
+  [ "$settled_line" -lt "$d36_line" ] && [ "$d36_line" -lt "$d37_line" ] && [ "$d37_line" -lt "$d38_line" ] && [ "$d38_line" -lt "$d39_line" ] && [ "$d39_line" -lt "$d40_line" ] && [ "$d40_line" -lt "$d41_line" ] && [ "$d41_line" -lt "$d42_line" ] && [ "$d42_line" -lt "$open_line" ] ||
+    assertion_failed "docs-surface: D37/D38/D39/D40/D41/D42 headings are not structurally in order before Open under Settled" \
+      "settled=$settled_line d36=$d36_line d37=$d37_line d38=$d38_line d39=$d39_line d40=$d40_line d41=$d41_line d42=$d42_line open=$open_line"
   last_dxx="$(awk -v open="$open_line" '/^### D[0-9]+ / { if (NR < open) last=NR } END { print last+0 }' "$doc")"
-  [ "$last_dxx" -eq "$d41_line" ] ||
-    assertion_failed "docs-surface: D41 is not the last Dxx heading before Open" "last=$last_dxx d41=$d41_line"
+  [ "$last_dxx" -eq "$d42_line" ] ||
+    assertion_failed "docs-surface: D42 is not the last Dxx heading before Open" "last=$last_dxx d42=$d42_line"
   li8_section "$doc" 3 "$title" "$sec" "decisions D37 section"
   li8_expect_paragraph "$sec" '**What it decides.**' "decisions D37 What it decides" <<'EOF'
 `LeanIn/Runtime/LaneHandoff` keeps the queue-neutral vocabulary in `Core.lean`
@@ -2758,7 +2760,7 @@ EOF
   li8_section "$doc" 2 "Open" "$open_sec" "decisions Open section"
   li8_locate_block "$open_sec" 'The register has no open design decision' "$open_block" "decisions Open paragraph"
   li8_expect_literals "decisions Open paragraph" "$open_block" <<'EOF'
-D41 is this register's last entry
+D42 is this register's last entry
 D37's limits remain recorded in D37 above
 native lane-handoff and adapter state machines are trusted, tested evidence rather than proved or refined
 SPSC has no blocking external consumer (explicit `deliverWake` pump only)
@@ -3450,8 +3452,8 @@ li8_run_negatives() {
   li8_neg_check "remove decisions D37 heading" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n23"; li8_neg_prepare "$dest"
-  li8_replace_literal "$dest/docs/decisions.md" 'D41 is this register' 'D36 is this register'
-  li8_neg_check "change Open last-entry reference from D41 to D36" "$dest"; li8_neg_count=$((li8_neg_count + 1))
+  li8_replace_literal "$dest/docs/decisions.md" 'D42 is this register' 'D36 is this register'
+  li8_neg_check "change Open last-entry reference from D42 to D36" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n24"; li8_neg_prepare "$dest"
   li8_replace_literal "$dest/docs/decisions.md" 'no latency, fairness, throughput or sub-microsecond end-to-end dispatch claim is made (measurements belong to the benchmark records, not this decision)' 'a throughput claim is made'
@@ -3568,14 +3570,14 @@ li8_run_negatives() {
   dest="$base/n52"; li8_neg_prepare "$dest"
   awk '
     $0 == "## Open" && !done {
-      print "### D42 — Synthetic"
+      print "### D43 — Synthetic"
       print ""
       done=1
     }
     { print }
-  ' "$dest/docs/decisions.md" >"$dest/docs/decisions.md.tmp" || setup_error "docs-surface: could not insert synthetic D42 heading"
+  ' "$dest/docs/decisions.md" >"$dest/docs/decisions.md.tmp" || setup_error "docs-surface: could not insert synthetic D43 heading"
   mv "$dest/docs/decisions.md.tmp" "$dest/docs/decisions.md" || setup_error "docs-surface: could not replace decisions copy"
-  li8_neg_check "insert later D42 heading before Open" "$dest"; li8_neg_count=$((li8_neg_count + 1))
+  li8_neg_check "insert later D43 heading before Open" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 }
 
 run_li8() {

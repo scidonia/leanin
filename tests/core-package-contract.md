@@ -812,7 +812,7 @@ same-invocation synthetic-doc controls under `mktemp -d`.
    Lake dependencies beyond `Std`/`Init`, no reverse or proof-to-runtime dependency, no Sealean
    dependency added now, core/proof contents, `LeanIn` keeping `LeanIn.Task.Sync`, `WaitGroup`,
    scheduler/task/net/pinned/serve policy and `LeanIn.Model.EventLoopSeam`, build separation,
-   loader/closure, limits and route target, and `### D41` is the last `### D*` register entry. Equivalent bound placement/direction statements are
+   loader/closure, limits and route target, and `### D42` is the last `### D*` register entry. Equivalent bound placement/direction statements are
    checked in the owning blocks/rows of `docs/design/00-glossary.md` (Lake packages),
    `docs/design/13-runtime-contract.md`, `docs/proof-strategy.md`, `docs/design/19-runtime-boundary.md`,
    `docs/design/20-event-loop-seam.md`, `docs/interface.md`, `docs/channels.md`,
