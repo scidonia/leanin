@@ -4351,14 +4351,14 @@ run_md7() {
   if_sha="$(sha256sum "$md7dir/interface.table.region" | awk '{print $1}')"
   if_headings="$(grep -c '^#### ' "$md7dir/interface.table.region" || true)"
   if_rows="$(grep -c '^| ' "$md7dir/interface.table.region" || true)"
-  [ "$if_sha" = '1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1' ] ||
+  [ "$if_sha" = '0759e8a7c31ea6237844785002edb855615ea8b62f927bac73e0723c3afd9e16' ] ||
     then_failed "MD7 Then: interface awaitability table class/row region changed" \
-      "sha256=$if_sha" "expected_sha256=1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1"
+      "sha256=$if_sha" "expected_sha256=0759e8a7c31ea6237844785002edb855615ea8b62f927bac73e0723c3afd9e16"
   [ "$if_headings" -eq 10 ] ||
     then_failed "MD7 Then: interface awaitability table must have 10 class headings" \
       "heading_count=$if_headings"
-  [ "$if_rows" -eq 681 ] ||
-    then_failed "MD7 Then: interface awaitability table must have 681 table rows" \
+  [ "$if_rows" -eq 683 ] ||
+    then_failed "MD7 Then: interface awaitability table must have 683 table rows" \
       "row_count=$if_rows"
   awk '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }

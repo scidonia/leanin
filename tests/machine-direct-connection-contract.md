@@ -536,7 +536,7 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (681 table rows after the sixteen
+- `docs/interface.md` keeps its awaitability table region pinned (683 table rows after the sixteen
   P305 per-worker ownership binding and chosen-worker stream-job rows:
   `LeanIn.Runtime.WorkerBinding.forWorker`, `.current`, `.ownsCurrent`, `.requireCurrent`, `.run`,
   `LeanIn.Runtime.OwnerSession.new`, `.step`, `.stepOnOwner`, `.close`, `.isClosed?`, and
@@ -553,7 +553,7 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   `LeanIn.Runtime.Spawn.spawnOn` `task-op`, `LeanIn.Runtime.serveRehomed` `io`,
   `LeanIn.Runtime.Carriers.homeWakeCounts` `io` and `LeanIn.Runtime.wakeCarrierLoopIfRegistered`
   `plumbing`; and the 25 A294 async/executor primitive rows); 10 class headings, sha256
-  `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` after the P308 pollable descriptor source slice adds the eleven
+  `0759e8a7c31ea6237844785002edb855615ea8b62f927bac73e0723c3afd9e16` after the P308 pollable descriptor source slice adds the eleven
   `LeanIn.Runtime.Io.IoSource` awaitability rows (six `machine-op`: `adopt`, `close`, `read`, `register`,
   `waitReady`, `write`; three cps-only: `readWithdrawable`, `waitReadyWithdrawable`, `writeWithdrawable`;
   two `io`: `isClosed`, `rawFd?`) and moves from the withdrawn 670-row / `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559` value, the 21 machine-direct rows
@@ -568,7 +568,10 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   earlier 623-row /
   `637b6b9b9cb5e7ca9a4808d68982df35e78ae1e15c4fd99648e6929c99dfdb3f`, 602-row /
   `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8` and 598-row /
-  `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9` values), and its 82-row MT refusal table unchanged (sha256
+  `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9` values); a later 0.32.0 issue #317 re-pin adds the two
+  `LeanIn.Runtime.PinnedConn.readinessAsync` (`machine-op`) and `LeanIn.Runtime.PinnedConn.observeReadiness` (`pinned`) rows,
+  moving from the withdrawn 681-row / `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` value to the 683-row /
+  `0759e8a7c31ea6237844785002edb855615ea8b62f927bac73e0723c3afd9e16` value, the 10 class headings and 21 machine-direct rows unchanged, and its 82-row MT refusal table unchanged (sha256
   `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), and has the two F246 `io`
   rows `LeanIn.Runtime.serveSingleOwner` and `LeanIn.Runtime.Io.CarrierLoop.directOpCounts`. The
   caller-owned `serveShared` passage pins automatic direct-view delivery on the qualified

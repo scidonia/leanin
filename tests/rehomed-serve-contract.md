@@ -443,11 +443,11 @@ its own refusal of an unknown selector, and checks the existing controls in the 
   limits statement in the heading line itself counts) names a measured commit (hex ≥ 7 chars adjacent to
   `measured on`/`measured against` or equivalent) and limits. Existing §15–§20/P280/A255 presence and order
   are detected here; their prefix content pins remain with EA1/EVIDENCE/INJECT-EVIDENCE.
-- `docs/interface.md`'s awaitability table has exactly 10 class headings, 681 table lines and 661 parsed
+- `docs/interface.md`'s awaitability table has exactly 10 class headings, 683 table lines and 663 parsed
   `LeanIn.*` rows, with exactly one row each for `LeanIn.Runtime.Spawn.spawnOn` = `task-op`,
   `LeanIn.Runtime.serveRehomed` = `io`, `LeanIn.Runtime.Carriers.homeWakeCounts` = `io` and
   `LeanIn.Runtime.wakeCarrierLoopIfRegistered` = `plumbing`; no row exists for `Carriers.loopFor?` or the
-  internal `LeanIn.Sched.Executor` helpers. The refusal table stays 82 rows with sha256
+  internal `LeanIn.Sched.Executor` helpers. The 0.32.0 issue #317 re-pin adds the two `LeanIn.Runtime.PinnedConn.readinessAsync` (`machine-op`) and `LeanIn.Runtime.PinnedConn.observeReadiness` (`pinned`) rows, moving from the withdrawn 681-line / 661-row / `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` value to the 683-line / 663-row / `0759e8a7c31ea6237844785002edb855615ea8b62f927bac73e0723c3afd9e16` value. The refusal table stays 82 rows with sha256
   `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`.
 - Same-run affirmative controls: the same detectors find `LeanIn.Runtime.serveSingleOwner`,
   `### Awaitability table`, `## 9. Refusal messages`, `## 20.`, `## P280:`, `## A255:`, `## 21.` (exact),

@@ -29,12 +29,28 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 260 |
-| M2 | 292 |
-| M3a | 809 |
-| M3b | 547 |
+| M1 | 272 |
+| M2 | 300 |
+| M3a | 839 |
+| M3b | 561 |
 
-Sum of the four marker-line counts: 1908.
+Sum of the four marker-line counts: 1972.
+
+### Re-pin (2026-12-22) — issue #317 owner-lane readiness contract fixtures census
+
+The issue #317 owner-lane non-consuming readiness contract adds the two scope files
+`tests/owner-lane-readiness-contract.lean` and `tests/owner-lane-readiness-contract.sh` to the unchanged detector
+scope `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C` (scope files
+`234 -> 236`, 236 scope files). `tests/owner-lane-readiness-contract.lean` contributes `12/8/30/14` (M1 +12
+continuation lambdas, M2 +8 direct continuation invocations, M3a +30 typed `Task.EAsync` declarations,
+M3b +14 typed `Task.Async` declarations) and `tests/owner-lane-readiness-contract.sh` contributes `0/0/0/0`.
+Old -> new pinned values from the P308 totals: M1 `260 -> 272`, M2 `292 -> 300`, M3a `809 -> 839`,
+M3b `547 -> 561`, sum `1908 -> 1972`, scope files `234 -> 236`. The unchanged detector over the scope
+reports `236 272 300 839 561`: M1 `272`, M2 `300`, M3a `839`, M3b `561`. Current fixture totals:
+`M1 = 272`, `M2 = 300`, `M3a = 839`, `M3b = 561`. The earlier P308 entry at `260/292/809/547` over 234 scope
+files and all earlier re-pin entries remain recorded as history; the detector, affirmative needles, ported
+files and migrated-surface arms are unchanged and still hold. Measured on 2026-12-22; `DC1` exits 0 with
+`M1=272 M2=300 M3a=839 M3b=561`.
 
 ### Re-pin (2026-12-22) — P308 pollable descriptor source contract fixtures census
 
