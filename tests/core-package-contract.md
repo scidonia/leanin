@@ -807,12 +807,12 @@ same-invocation synthetic-doc controls under `mktemp -d`.
    separate `«leanin-core-proofs»` package (`leanin-core-proofs/`) requires `«leanin-core»` and
    holds `LeanInCoreProofs.Model.SyncCoreConcrete` and `leanin-core-proofs/C/`. The AGENTS.md
    package bullet binds the same root/proof direction and normal-build exclusion. `docs/decisions.md`
-   has `### D40` as the last `### D*` register entry with paragraphs binding three packages,
+   has `### D40` with paragraphs binding three packages,
    direction `leanin` -> `«leanin-core»` only and `«leanin-core-proofs»` -> `«leanin-core»`, core no
    Lake dependencies beyond `Std`/`Init`, no reverse or proof-to-runtime dependency, no Sealean
    dependency added now, core/proof contents, `LeanIn` keeping `LeanIn.Task.Sync`, `WaitGroup`,
    scheduler/task/net/pinned/serve policy and `LeanIn.Model.EventLoopSeam`, build separation,
-   loader/closure, limits and route target. Equivalent bound placement/direction statements are
+   loader/closure, limits and route target, and `### D42` is the last `### D*` register entry. Equivalent bound placement/direction statements are
    checked in the owning blocks/rows of `docs/design/00-glossary.md` (Lake packages),
    `docs/design/13-runtime-contract.md`, `docs/proof-strategy.md`, `docs/design/19-runtime-boundary.md`,
    `docs/design/20-event-loop-seam.md`, `docs/interface.md`, `docs/channels.md`,

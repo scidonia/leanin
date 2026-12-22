@@ -297,7 +297,7 @@ single-waiter `notifyAll` caveat, targeted per-worker wake with registry-guarded
 behavior, and `serveRehomed` multi-target round-robin by accepted ordinal with worker-0 acceptor reservation,
 inline `Conn → CompletionOf IO.Error Unit → IO Unit` body shape and async-handler limit, direct/fallback
 eligibility and MD limits, worker-0 owner-poll session reuse, and no throughput guarantee; the table region has
-10 class headings, 647 table lines and 627 parsed `LeanIn.*` rows, and its region hash is reported;
+10 class headings, 660 table lines and 640 parsed `LeanIn.*` rows (combined P303/P304/P305 extraction, region sha256 `b19ce1eb9830d437eeb2e53ac029117f3c05ce3e1e957f07b15e410a6f43ea58`), and its region hash is reported;
 `docs/design/04-pinning.md` carries the placement, wake, rehome and limit narrative; `docs/PERFORMANCE.md`
 keeps 22 numbered headings 1..22 with a unique `## A255:` heading and one unnumbered L293 heading with a measured commit and limits;
 `README.md` stays free of `L293`, `Spawn.spawnOn`, `serveRehomed` and `chosen-worker` outside the single exact historical 0.29.0 changelog bullet line (excluded by exact full-line equality; the forbidden-token regex is unchanged); `AGENTS.md` names
@@ -312,7 +312,8 @@ hash `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`, and exi
 and `MD1`. The absence detectors are likewise controlled in the same run: the README forbidden-token regex is
 shown matching a fixture-owned line carrying one of its tokens before `README.md` is checked, the exact
 historical 0.29.0 changelog line is excluded only by full-line equality while a one-character near-miss
-version and an accompanying forbidden line remain flagged; the
+version, a history-plus-new-forbidden fixture and an accompanying forbidden line remain flagged, and a
+history-only README fixture carrying the exact base `0.29.0` line passes after exclusion; the
 timing/throughput token regex is shown matching a fixture-owned token line before the fixture source is
 checked; and each awaitability-row absence query (`Carriers.loopFor?` and each `LeanIn.Sched.Executor` plumbing
 helper) is shown finding a fixture-owned row carrying that name before absence is asserted in

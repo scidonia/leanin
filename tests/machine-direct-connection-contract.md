@@ -536,22 +536,32 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (647 table rows after the sixteen
-  per-worker ownership binding and chosen-worker stream-job rows:
+- `docs/interface.md` keeps its awaitability table region pinned (660 table rows after the sixteen
+  P305 per-worker ownership binding and chosen-worker stream-job rows:
   `LeanIn.Runtime.WorkerBinding.forWorker`, `.current`, `.ownsCurrent`, `.requireCurrent`, `.run`,
   `LeanIn.Runtime.OwnerSession.new`, `.step`, `.stepOnOwner`, `.close`, `.isClosed?`, and
-  `LeanIn.Runtime.StreamJobOwner.start`, `.submit`, `.trySubmit`, `.awaitDone`, `.close`, `.cancel`;
+  `LeanIn.Runtime.StreamJobOwner.start`, `.submit`, `.trySubmit`, `.awaitDone`, `.close`, `.cancel`,
+  the two P303 owner-lane readiness rows `LeanIn.Runtime.PinnedConn.readEvent` (`machine-op`) and
+  `LeanIn.Runtime.PinnedConn.state` (`pinned`), the 11 P304 pinned client streaming rows
+  `LeanIn.Runtime.Pinned.liftIO`/`awaitTask`, `LeanIn.Net.Tcp.PinnedClient.openSession`,
+  `LeanIn.Net.Tcp.ClientSession.openStream`/`close` and
+  `LeanIn.Net.Tcp.StreamHandle.requestBody`/`responseBody`/`pumpRequest`/`finishRequest`/`cancel`/`close`,
   the four owner-lane arms rows `LeanIn.Runtime.Submitted.start`/`LeanIn.Runtime.selectOwner`
   `task-op` and `LeanIn.Runtime.Submitted.take?`/`waiterCount` `io`; L293's four rows
   `LeanIn.Runtime.Spawn.spawnOn` `task-op`, `LeanIn.Runtime.serveRehomed` `io`,
   `LeanIn.Runtime.Carriers.homeWakeCounts` `io` and `LeanIn.Runtime.wakeCarrierLoopIfRegistered`
   `plumbing`; and the 25 A294 async/executor primitive rows); 10 class headings, sha256
-  `388d11d3fe6d24bdfc61e2d83ef4cecbfe169b636a81732d56bdc1f5baffc24f`, the 21 machine-direct rows
-  unchanged, re-pinned from the withdrawn 631-row /
-  `eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2` value and the earlier 623-row /
+  `b19ce1eb9830d437eeb2e53ac029117f3c05ce3e1e957f07b15e410a6f43ea58`, the 21 machine-direct rows
+  unchanged, re-pinned on 2026-12-22 from the P305 branch 647-row /
+  `388d11d3fe6d24bdfc61e2d83ef4cecbfe169b636a81732d56bdc1f5baffc24f` value (withdrawn from its
+  631-row / `eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2` branch history),
+  the P304 644-row / `9a209d2c718fa733ab86db38f5d241d5c92086580437bdbb9dd43ede9cd44ad0` value,
+  the P303 633-row / `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` value, and
+  the earlier 627-row / `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value,
+  earlier 623-row /
   `637b6b9b9cb5e7ca9a4808d68982df35e78ae1e15c4fd99648e6929c99dfdb3f`, 602-row /
   `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8` and 598-row /
-  `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9` values) and its 82-row MT refusal table unchanged (sha256
+  `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9` values), and its 82-row MT refusal table unchanged (sha256
   `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), and has the two F246 `io`
   rows `LeanIn.Runtime.serveSingleOwner` and `LeanIn.Runtime.Io.CarrierLoop.directOpCounts`. The
   caller-owned `serveShared` passage pins automatic direct-view delivery on the qualified
@@ -653,7 +663,9 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   (21,706,889/792,360 = 217,068.89 Ir/round, 108,534.44 Ir/await, 7,923.6 lock-sum/round), symbol
   self-Ir table (38,400/13,400/18,400/14,800/14,600, sum 99,600 = 996/round = 498/await ~0.46%),
   non-material disposition (#232 S2 deferred/closed, no second fast path, `Async.lean`/
-  `DefuncEcho.lean` unchanged), limits, and the 7 exact `MEASURE` command lines with scratch out
+  `DefuncEcho.lean` unchanged, which records the historical §18.5 measured state; a later internal
+  pinned-receive lowering update changes `LeanIn/Async.lean` and is superseded by its own performance
+  record without altering the §18.5 numbers), limits, and the 7 exact `MEASURE` command lines with scratch out
   directories outside the repository and head
   `--commit 8b87d0446c545754fee124801a657053519d0288`. It also keeps the exact L256
   `## 19. Lock/executor hot-path owner-direct and fallback fast paths (measured on 14a0ea4)`

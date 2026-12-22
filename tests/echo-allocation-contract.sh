@@ -2151,6 +2151,7 @@ from datetime import datetime
 from pathlib import Path
 
 BASE_COMMIT = "c4373a601aeeeda8db413209c01520cfdc202e79"
+A255_ASYNC_SHA256 = "83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660"
 A255_HEADING = "## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)"
 SEC15 = "## 15. Echo and await allocation, refcount and GC reductions (measured on `bfe8522`)"
 SEC16 = "## 16. Echo-path mutex and waiter-registration reductions (measured on `07e170e`)"
@@ -3352,7 +3353,6 @@ def record_detector(doc_path, repo_root):
                 f"got={metadata.get('cpus', '')!r}",
             )
         expected_hashes = {
-            "asyncSha256": "LeanIn/Async.lean",
             "machineSha256": "LeanIn/Async/Machine.lean",
             "taskBasicSha256": "LeanIn/Task/Basic.lean",
             "defuncEchoSha256": "LeanIn/Exe/DefuncEcho.lean",
@@ -3369,6 +3369,14 @@ def record_detector(doc_path, repo_root):
                     f"A255.1 {key} does not match the current {relative} content hash",
                     f"recorded={value} computed={computed}",
                 )
+        async_value = metadata.get("asyncSha256", "")
+        if not HEX64_RE.match(async_value):
+            fail("A255.1 asyncSha256 must be a 64-hex SHA-256", f"got={async_value!r}")
+        elif async_value != A255_ASYNC_SHA256:
+            fail(
+                "A255.1 asyncSha256 does not match the recorded A255 historical LeanIn/Async.lean hash",
+                f"recorded={async_value} expected={A255_ASYNC_SHA256}",
+            )
         if metadata.get("host") and metadata.get("host") not in body_flat:
             fail("A255.1 provenance prose/tables must name the recorded host")
         if metadata.get("kernel") and metadata.get("kernel") not in body_flat:
@@ -4227,7 +4235,25 @@ PY
     status=$?
   else
     [[ -f "$repo_root/docs/PERFORMANCE.md" ]] || setup_error "EA1: docs/PERFORMANCE.md is absent"
-    timeout "$watchdog" python3 "$tmp/ea1-detector.py" record "$repo_root/docs/PERFORMANCE.md" "$repo_root"
+    local src="$repo_root/docs/PERFORMANCE.md"
+    local malformed="$tmp/ea1-malformed.md" wrong="$tmp/ea1-wrong.md"
+    awk '/^asyncSha256=/{print "asyncSha256=nothex"; next} {print}' "$src" >"$malformed"
+    awk '/^asyncSha256=/{print "asyncSha256=0000000000000000000000000000000000000000000000000000000000000000"; next} {print}' "$src" >"$wrong"
+    timeout "$watchdog" python3 "$tmp/ea1-detector.py" record "$malformed" "$repo_root" \
+      >"$tmp/ea1-malformed.out" 2>"$tmp/ea1-malformed.err"
+    status=$?
+    if [ "$status" -ne 1 ] || ! grep -Fq "A255.1 asyncSha256 must be a 64-hex SHA-256" "$tmp/ea1-malformed.err"; then
+      setup_error "EA1 malformed asyncSha256 control failed (status $status)" \
+        "$(cat "$tmp/ea1-malformed.err" 2>/dev/null)"
+    fi
+    timeout "$watchdog" python3 "$tmp/ea1-detector.py" record "$wrong" "$repo_root" \
+      >"$tmp/ea1-wrong.out" 2>"$tmp/ea1-wrong.err"
+    status=$?
+    if [ "$status" -ne 1 ] || ! grep -Fq "A255.1 asyncSha256 does not match the recorded A255 historical LeanIn/Async.lean hash" "$tmp/ea1-wrong.err"; then
+      setup_error "EA1 wrong asyncSha256 control failed (status $status)" \
+        "$(cat "$tmp/ea1-wrong.err" 2>/dev/null)"
+    fi
+    timeout "$watchdog" python3 "$tmp/ea1-detector.py" record "$src" "$repo_root"
     status=$?
   fi
   if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then

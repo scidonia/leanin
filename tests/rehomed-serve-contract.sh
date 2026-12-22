@@ -603,14 +603,14 @@ run_rr8() {
     }' "$tmp/rr8.iface.table" >"$tmp/rr8.iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/rr8.iface.rows.tsv" | tr -d ' ')"
   checks=$((checks + 1))
-  [ "$region_rows" -eq 647 ] ||
-    rr8_fail "awaitability table region row count is $region_rows, expected 647"
+  [ "$region_rows" -eq 660 ] ||
+    rr8_fail "awaitability table region row count is $region_rows, expected 660"
   checks=$((checks + 1))
   [ "$headings" -eq 10 ] ||
     rr8_fail "awaitability table class heading count is $headings, expected 10"
   checks=$((checks + 1))
-  [ "$leanin_rows" -eq 627 ] ||
-    rr8_fail "awaitability table LeanIn data rows are $leanin_rows, expected 627"
+  [ "$leanin_rows" -eq 640 ] ||
+    rr8_fail "awaitability table LeanIn data rows are $leanin_rows, expected 640"
 
   rr8_row_class "$tmp/rr8.iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   rr8_row_class "$tmp/rr8.iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -717,6 +717,16 @@ run_rr8() {
   controls=$((controls + 1))
   grep -Eq -- "$readme_forbidden" "$tmp/rr8.readme.probe" ||
     rr8_fail "control: README forbidden-token detector did not match a fixture-owned token line"
+  controls=$((controls + 1))
+  printf '%s\n' "$readme_historical_line" >"$tmp/rr8.readme.history"
+  if grep -Fvx -- "$readme_historical_line" "$tmp/rr8.readme.history" | grep -Eq -- "$readme_forbidden"; then
+    rr8_fail "control: historical-only README control did not pass"
+  fi
+  controls=$((controls + 1))
+  { printf '%s\n' "$readme_historical_line"; printf '%s\n' 'chosen-worker headline'; } >"$tmp/rr8.readme.history.plus"
+  if ! grep -Fvx -- "$readme_historical_line" "$tmp/rr8.readme.history.plus" | grep -Eq -- "$readme_forbidden"; then
+    rr8_fail "control: history-plus-new-forbidden README control did not fail"
+  fi
   printf '%s' "$readme_historical_line" | sed 's/#293/#294/' >"$tmp/rr8.readme.nearmiss"
   controls=$((controls + 1))
   if [ "$(cat "$tmp/rr8.readme.nearmiss")" = "$readme_historical_line" ] ||

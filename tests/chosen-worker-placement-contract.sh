@@ -245,12 +245,12 @@ run_cw7() {
       if (name ~ /^LeanIn\./) print name "\t" cls
     }' "$tmp/iface.table" >"$tmp/iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/iface.rows.tsv" | tr -d ' ')"
-  [ "$region_rows" -eq 647 ] ||
-    cw7_append "awaitability table region row count is $region_rows, expected 647 (sha256=$region_sha)"
+  [ "$region_rows" -eq 660 ] ||
+    cw7_append "awaitability table region row count is $region_rows, expected 660 (sha256=$region_sha)"
   [ "$headings" -eq 10 ] ||
     cw7_append "awaitability table class heading count is $headings, expected 10"
-  [ "$leanin_rows" -eq 627 ] ||
-    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 627"
+  [ "$leanin_rows" -eq 640 ] ||
+    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 640"
 
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -352,6 +352,14 @@ run_cw7() {
   printf '%s\n' 'chosen-worker' >"$tmp/cw7.readme.probe"
   grep -Eq -- "$readme_forbidden" "$tmp/cw7.readme.probe" ||
     setup_error "CW7 detector self-control: README forbidden-token regex did not match a fixture-owned token line"
+  printf '%s\n' "$readme_historical_line" >"$tmp/cw7.readme.history"
+  if grep -Fvx -- "$readme_historical_line" "$tmp/cw7.readme.history" | grep -Eq -- "$readme_forbidden"; then
+    setup_error "CW7 detector self-control: historical-only README control did not pass"
+  fi
+  { printf '%s\n' "$readme_historical_line"; printf '%s\n' 'chosen-worker headline'; } >"$tmp/cw7.readme.history.plus"
+  if ! grep -Fvx -- "$readme_historical_line" "$tmp/cw7.readme.history.plus" | grep -Eq -- "$readme_forbidden"; then
+    setup_error "CW7 detector self-control: history-plus-new-forbidden README control did not fail"
+  fi
   printf '%s' "$readme_historical_line" | sed 's/#293/#294/' >"$tmp/cw7.readme.nearmiss"
   [ "$(cat "$tmp/cw7.readme.nearmiss")" != "$readme_historical_line" ] ||
     setup_error "CW7 detector self-control: README near-miss line equals the historical exclusion line"

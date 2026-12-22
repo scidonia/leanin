@@ -558,7 +558,7 @@ involved.
 **Boundary.** The public prose surface of exactly those seven documents: the awaitability table rows and
 `### Lane handoffs and wake adapters` section of `docs/interface.md`; the `### Lane handoffs and wake adapters` section of
 `docs/async-guide.md`; the `**Lane handoffs and wake adapters add no compiler form.**` paragraph of
-`docs/design/12-machine-spec.md`; the eight added rows of `docs/design/00-glossary.md`; decisions `D37`, `D38`, `D39`, `D40` and the
+`docs/design/12-machine-spec.md`; the eight added rows of `docs/design/00-glossary.md`; decisions `D37`, `D38`, `D39`, `D40`, `D41`, `D42` and the
 modified `## Open` paragraph of `docs/decisions.md`; the atomics bullet and `## Lane-handoff native cores and wake
 adapters` section of `docs/primitive-theory.md`; the added trusted-base row, `(D37)` paragraph and not-proved bullet of
 `docs/proof-strategy.md`. Other docs are outside this scenario; a relative link from an added passage to another existing
@@ -608,17 +608,17 @@ mutate temporary copies under a `mktemp -d` workspace removed on exit; no produc
    symbol and summary relations: `Lane handoff`, `Wake target`, `Wake registration`, `Slot table`, `SPSC ring`,
    `MPSC queue and control priority`, `Shared wake` and `External worker`. Every link in these rows resolves from
    `docs/design/`, with declaration anchors within ±20 lines.
-6. **`docs/decisions.md` `D37`, `D38`, `D39`, `D40` and `Open`.** The exact level-3 `D37 — Lane-handoff cores are native
+6. **`docs/decisions.md` `D37`, `D38`, `D39`, `D40`, `D41`, `D42` and `Open`.** The exact level-3 `D37 — Lane-handoff cores are native
    trusted state machines behind private externs, with public adapters and controls exposing SPSC/MPSC without
-   changing ParkedLane or Channel.` heading exists once after `D36` and before `D38`; the `D38`, `D39` and `D40` headings
-   exist in order after `D37` and before `## Open`, with `D40` the last `Dxx` heading before `## Open` (`D37` and
+   changing ParkedLane or Channel.` heading exists once after `D36` and before `D38`; the `D38`, `D39`, `D40`, `D41` and `D42` headings
+   exist in order after `D37` and before `## Open`, with `D42` the last `Dxx` heading before `## Open` (`D37` and
    `D38` remain historical entries). Its `**What it decides.**`, `**HCORE common core (C1–C5).**`, `**SPSC lock-free
    hot path and explicit slow paths (H1–H11).**`, `**MPSC bounded queue, independent control, strict owner target
    and control turn (MH1–MH6/MHB1, MH7/MC1–MC5).**`, `**Public adapters and controls (LI1–LI5).**`, `**Trusted
    native rows (C11 atomics, eventfd, pthread mutex, external class/refcount/mark_mt).**` and `**Limits.**`
    paragraphs bind their stated semantics, evidence and limits. The `## Open` paragraph contains
-   `D40 is this register's last entry`, records D37's limits, and retains the D30 follow-up and D36 limits text.
-   Missing, duplicated or misordered `D37`/`D38`/`D39`/`D40` headings, a later `Dxx` heading before `## Open`, or a
+   `D42 is this register's last entry`, records D37's limits, and retains the D30 follow-up and D36 limits text.
+   Missing, duplicated or misordered `D37`/`D38`/`D39`/`D40`/`D41`/`D42` headings, a later `Dxx` heading before `## Open`, or a
    changed Open last-entry or limit literal exits 1.
 7. **`docs/primitive-theory.md` atomics bullet and section.** In section 6 the `- **Atomics.**` bullet carries
    `**Current exceptions (D36, D37):**` and records the sync core's generic bindings in `LeanInCore.Native.SyncCore` with the lane-handoff bindings private to their Lean adapters and neither part of the public `Task.Sync` API, with no Lean atomics
@@ -650,13 +650,13 @@ mutate temporary copies under a `mktemp -d` workspace removed on exit; no produc
     instead of `ctx.routeAt` when the connection is gated born-pinned with a published route cell carrying a stop
     capability and a step settlement target absent or naming the same lane, keeping the continuation on the
     connection's owner lane; the non-pinned, default-context, stop-capability-less and other-lane path keeps
-    `ctx.routeAt`; `PinnedConn.recv?` and `Pinned.sleep` still use `ctx.routeAt`. The `Shared route` row names the five
-    recorded-owner exceptions, the other four beside the gated born-pinned connection's awaited connection completion.
+    `ctx.routeAt`; `PinnedConn.recv?` and `Pinned.sleep` still use `ctx.routeAt`. The `Shared route` row names the six
+    recorded-owner exceptions, the other five beside the gated born-pinned connection's awaited connection completion.
     The design/12 M4 paragraph states the stop-capability/absent-or-same-lane condition inline with the six-operation
     owner-lane relation. Existing recorded-owner examples and the D22 fire-time route rule remain present. Where the
     documentation cites `tests/pinned-await-owner-contract.md` PA1–PA4, that citation is present. Negative near-miss
     controls on temporary copies reject (exit 1) routing the owner-lane completion through the shared route, dropping
-    one of the six operations (including from a glossary row), changing the five exceptions to four or dropping an
+    one of the six operations (including from a glossary row), changing the six exceptions to five or dropping an
     exception in the `Shared route` row, dropping the stop-capability/same-lane condition from a glossary row or the
     design/12 M4 paragraph, claiming `PinnedConn.recv?`/`Pinned.sleep` use `ownerPush`, dropping the non-pinned
     unchanged relation, removing the glossary exception note, and changing the contract citation.

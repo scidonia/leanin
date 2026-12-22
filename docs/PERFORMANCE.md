@@ -6777,6 +6777,108 @@ No lossless-cancelable receive promise: withdrawing the Lean registration clears
 
 **Decision:** keep the owner-lane eager pinned receive fast path on the deterministic callgrind/lock/registry evidence and OWN12 contracts; no public API/signature/semantic change is made, no wall time was measured, and no throughput claim is made.
 
+## P300: owner-lane no-controls eager receive/settlement fast path (measured on df0a20b against f9f2456)
+
+### P300.1 Provenance, sources, commands and record
+
+The measured runtime commit is `df0a20b826bbed3242a86c0f5bbd783fe651447f` (`df0a20b`), on the measured head tree; the measured base commit is `f9f2456d9c563628c08cf2b2bd275c703e232d55` (`f9f2456`), on an isolated base tree. Measurements were taken on 2026-12-22 UTC on shared host `guanyin`, Linux `6.18.68` x86_64, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs, Lean 4.35.0 and valgrind 3.27.1 (`--tool=callgrind`, summary `events: Ir`). Recorded 1/5/15-minute load averages were base before `3.24/3.48/3.34` and after `3.45/3.31/3.29`; head before `3.45/3.31/3.29` and after `3.15/3.19/3.24`.
+
+The committed raw paired record is [`bench/results/callgrind-p300-df0a20b.txt`](../bench/results/callgrind-p300-df0a20b.txt); the sidecar campaign record with the complete staging, compile command and limits is [`bench/results/campaign-p300-df0a20b.md`](../bench/results/campaign-p300-df0a20b.md). Both sides compiled the same byte-identical `tests/pinned-owner-lane/OWN9-measure.lean` (`sha256 1b5b386b64e7829defb5b4d182c384bfb30f47c8697003ed7f4b86d48be4b72b58`); `LeanIn/Runtime/Net.lean` has `8681` lines at the runtime commit. Source-hash provenance is `baseAsyncSha256=83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660` and `runtimeAsyncSha256=ed0fe693e3b969e3f90ac4c9e5ba332d7d04a6adf431810de41504518167637b`.
+
+The two sides were built and measured serially, one build or measurement process at a time, with external scratch under `<scratch>` outside the repository (`<repo>` stands for the checkout under measurement). Build and compile command shape, using the runtime tree (the isolated base tree substitutes its own relative sources and `.lake` directory):
+
+```text
+cd <repo>
+nix develop -c lake build controls
+nix develop -c bash -euo pipefail -c '
+  repo="<repo>"; tmp="<scratch>"; measure="$repo/tests/pinned-owner-lane/OWN9-measure.lean"
+  rsp="$repo/.lake/build/bin/controls.rsp"
+  link="$tmp/link.rsp"
+  grep -v "LeanIn/Exe/Controls\.c\.o\.export" "$rsp" > "$link"
+  for name in Runtime/Basic Runtime/Io Runtime/Multi Runtime/VM Runtime/Leaf Runtime/Clock \
+      Runtime/Time Runtime/Net Task/Basic Task/Send Task/Error Sched/Basic Sched/Executor; do
+    if ! grep -q "LeanIn/$name\.c\.o\.export" "$link"; then
+      printf "\"%s\"\n" "$repo/.lake/build/ir/LeanIn/$name.c.o.export" >> "$link"
+    fi
+  done
+  cc -shared -fPIC -o "$tmp/lp-atomic.so" \
+    "$repo/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export" \
+    "$repo/.lake/build/lib/libnetuv.a" -luv
+  cc -c -O2 -I"$(lean --print-prefix)/include" -o "$tmp/peer.o" \
+    "$repo/tests/pinned-owner-lane/OWN1-peer.c"
+  lake env lean --load-dynlib="$tmp/lp-atomic.so" --stdin -c "$tmp/OWN9-measure.c" < "$measure"
+  lake env leanc -o "$tmp/OWN9-measure" "$tmp/OWN9-measure.c" "$tmp/peer.o" "@$link"
+'
+```
+
+Each of the 46 measurements ran in a fresh process:
+
+```text
+timeout 600 valgrind --tool=callgrind --quiet \
+  --callgrind-out-file="<scratch>/<side>/cg/<mode>-<n>.cg" \
+  <scratch>/<side>/OWN9-measure measure <n> <mode> \
+  >"<scratch>/<side>/log/<mode>-<n>.out" 2>"<scratch>/<side>/log/<mode>-<n>.err"
+```
+
+Seven eager modes (`recv-fast`, `recv-q-fast`, `recv-with-fast`, `recv-with-query-fast`, `recv-async-fast`, `recv-compiled-with-fast`, `recv-compiled-async-fast`) ran at `N=0`, `N=1` and `N=1000`; the closed-connection `recv-fallback` control ran at `N=0` and `N=1`, on both sides. In each receive mode the loopback peer writes a constant 8192-byte payload and shuts down before a gate releases the pinned body. Each mode performs one unmeasured size-1 warm-up read that arms read-ahead and leaves the remainder buffered, then `N` measured size-8 reads. The query and async wrapper modes run warm-up plus `N` reads in one wrapper body, so their wrapper entry floor is constant in `N`. Every run exited `0` and wrote one exact `pinnedSendMeasure|n=<n>|mode=<mode>|sent=<sent>|done=1` line; the head `N=1` probe records are `pinnedSendMeasure|n=1|mode=recv-fast|sent=1|done=1`, `pinnedSendMeasure|n=1|mode=recv-q-fast|sent=1|done=1`, `pinnedSendMeasure|n=1|mode=recv-with-fast|sent=1|done=1`, `pinnedSendMeasure|n=1|mode=recv-with-query-fast|sent=1|done=1`, `pinnedSendMeasure|n=1|mode=recv-async-fast|sent=1|done=1`, `pinnedSendMeasure|n=1|mode=recv-compiled-with-fast|sent=1|done=1`, `pinnedSendMeasure|n=1|mode=recv-compiled-async-fast|sent=1|done=1`, and `pinnedSendMeasure|n=1|mode=recv-fallback|sent=0|done=1` (all 46 exact records are carried inside the raw record's `P300-RUN` rows).
+
+### P300.2 Paired callgrind Ir, symbol slopes, probe increments and wrapper floors
+
+Paired total `Ir` from the committed record:
+
+| Mode | base N=0 | base N=1 | base N=1000 | head N=0 | head N=1 | head N=1000 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `recv-fast` | 171198474 | 171220169 | 196326803 | 171265508 | 171282351 | 186285177 |
+| `recv-q-fast` | 171220976 | 171265655 | 218662606 | 171225777 | 171241808 | 187129923 |
+| `recv-with-fast` | 171280304 | 171328921 | 217066171 | 171224815 | 171237322 | 187081822 |
+| `recv-with-query-fast` | 171241682 | 171279955 | 209945569 | 171247539 | 171262379 | 185744249 |
+| `recv-async-fast` | 171258394 | 171319533 | 228378770 | 171263493 | 171282466 | 184844849 |
+| `recv-compiled-with-fast` | 171271705 | 171325654 | 224494337 | 171343335 | 171361127 | 185484913 |
+| `recv-compiled-async-fast` | 171284979 | 171426546 | 243060886 | 171299784 | 171310624 | 183994882 |
+| `recv-fallback` | 169999806 | 169968869 | — | 169935971 | 169969204 | — |
+
+All symbol relations below are call-count deltas (`calls`) from the raw `P300-DELTA` rows over `N=0→N=1` and `N=0→N=1000` (the `N=0` floor absorbs the warm-up):
+
+| Symbol family | Base `N=0→N=1` / `N=0→N=1000` | Head `N=0→N=1` / `N=0→N=1000` |
+| --- | --- | --- |
+| `np_ctx_owner_read_buffered` | `0/0` on every eager mode | `1/1000` on every eager mode |
+| `np_ctx_owner_read` and `np_ctx_owner_read_take` | `1/1000` on every eager mode | `0/0` on every eager mode |
+| `np_uv_ctx_take_t` | `1/1000` on every eager mode | `0/0` on every eager mode |
+| `OwnerStop.register` boxed | `0/0` on `recv-fast`; `1/1000` on `recv-q-fast`/`recv-with-fast`/`recv-with-query-fast`/`recv-async-fast`; `2/2000` on compiled modes | `0/0` on every eager mode |
+| `Leaf.watchCancel` | `0/0` on base `recv-fast`, `recv-q-fast`, `recv-with-query-fast` and `recv-compiled-with-fast`; `1/1000` on base `recv-with-fast`, `recv-async-fast` and `recv-compiled-async-fast` | `0/0` on every eager mode |
+| `Leaf.unwatchCancel` | `1/1000` on base `recv-with-fast` only; `0/0` on every other base eager mode | `0/0` on every eager mode |
+| `Task.Cancel.new` | `0/0` on direct/query/async modes; `1/1000` on base compiled modes | `0/0` on every eager mode |
+| `pinnedTaken` family (`np_pinned_cell_take`, push/pop/attempt) | positive per-read slopes on base eager modes (for example `np_pinned_cell_take` `2/2000` on `recv-fast`, `4/4000` on compiled modes) | `0/0` on every eager mode |
+| `PinnedConn.route` accessor | `0/0` on direct/query/async modes; `1/1000` on base compiled modes | `0/0` on every eager mode |
+| folded ICF generic `ProcessWaits.register` `Std_Mutex.atomically` family | constant positive startup/fallback floor, no per-read slope asserted | `0/0` on every eager mode |
+
+Head absolute `np_ctx_owner_read_buffered` calls are `1→2→1001` for the direct eager modes and `2→3→1002` for the compiled eager modes (the extra compiled floor call is the second warm-up entry); the slope from `N=0` is exactly `N` on every eager mode. Base has zero `np_ctx_owner_read_buffered` calls in every run. The target families mapped to measured slopes are `OwnerStop.register`/`OwnerStop.commitOwner`/private `commitStopItemCore`/`onStopItem`, `Leaf.watchCancel`/`unwatchCancel`, `Task.Cancel.new`/`Task.Cancel.mint`, `Task.Join.new`/join completion, `pinnedTaken`/`PinnedCell` take/push (`np_pinned_cell_take`, `np_pinned_cell_push_owner`, `pushPinnedOwnerRaw`, `popPinnedRaw`, `attemptPinned`), and the folded ICF generic `ProcessWaits.register` mutex symbols: all have zero per-read slope on direct and compiled eager modes, with positive `N`-independent wrapper floors at `N=0` only.
+
+Constant head wrapper floors at `N=0` (zero `N` slope; routed to #298 option 2+1 as outer-wrapper costs, not per-eager-read costs):
+
+| Head mode | `PinnedConn.route` | `Pinned.placeOn` lam | `OwnerStop.register` boxed | `Task.Join.new` | `np_pinned_cell_take` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `recv-with-query-fast` | 1 | 1 | 2 | 2 | 7 |
+| `recv-async-fast` | 1 | 1 | 2 | 2 | 7 |
+| `recv-compiled-with-fast` | 2 | 1 | 3 | 2 | 8 |
+| `recv-compiled-async-fast` | 2 | 1 | 3 | 2 | 8 |
+
+For `recv-q-fast` and `recv-with-fast`, the `OwnerStop.register` boxed floor is `1` at `N=0`, constant in `N`; `recv-fast` has none. Compiled eager modes carry constant positive `OwnerStop`/`Task.Cancel.new`/`Task.Join.new`/pinned-cell take floors at `N=0` with zero per-read slope; `recv-compiled-async-fast` additionally records one constant `Leaf.watchCancel` call at `N=0` (zero per-read slope), while `recv-compiled-with-fast` records no `Leaf.watchCancel`/`Leaf.unwatchCancel` calls at `N=0` (`Leaf.unwatchCancel` is `0` at `N=0` for both compiled modes).
+
+Fallback control `recv-fallback` (closed connection, `N=0→N=1`): both sides record positive general declined-read increments — `np_ctx_owner_read` delta `1`, `np_uv_ctx_read_t` delta `1`, raw registry (`np_ctx_raw_register_t`/`np_ctx_raw_take_t`) delta `1`/`1`, `np_pinned_cell_take` delta `2`, `lean_io_basemutex_lock` delta `7`, and positive `OwnerStop.register`/`Leaf.watchCancel`/`Task.Cancel.new` counts at `N=0` and `N=1` — while `np_ctx_owner_read_buffered`, `np_ctx_owner_read_take` and `np_uv_ctx_take_t` have delta `0`. This is an affirmative same-detector control on the general path, not a performance threshold.
+
+Base observation: at `f9f2456` the public receive APIs existed and the same 46 runs completed with exact `pinnedSendMeasure` lines; the fast export was absent (`np_ctx_owner_read_buffered` calls `0` everywhere), owner-read/take/ctx-take slopes were `N`, stop/leaf/cancel/pinned-take/route families sloped with `N` on the modes that used them, and compiled modes showed positive route/stop/cancel/token slopes. No reconstructed cut was staged.
+
+### P300.3 Per-request mapping, limits, supersession and decision
+
+Per-request mapping: on the no-controls owner-lane eager buffered path of the existing pinned receive/await APIs (`PinnedConn.recvOnDeliverRoute`, `recv?`, `recvWithPinned` default controls, `recvWith?` default controls, `recvAsync`) and the compiled pinned-body awaited `recvWith?`/`recvAsync` shape on the carried connection, already-buffered bytes or observed EOF settle inline on the owner lane through the internal `np_ctx_owner_read_buffered` export (`OwnerBufferedRead`/pure-headed `OwnerBufferedReadPlan`/`ownerBufferedRead` bridge) with no per-request `OwnerStop` registration/commit, `Leaf.watchCancel`, `Task.Cancel.new`, `Task.Join`/pinned-lane item, or native read registration. A decline, controls-present (deadline or stop), parked/empty buffer, closed/cancelled/error state, first EOF before the native EOF flag is observed, direct-view connection, or aliased/stored/ascribed/different-`PinnedConn` awaited operand keeps the existing typed controlled fallback and generic `PinnedConnRoute.awaitOp` lowering. Eager inline continuation is bounded by buffered volume and `MAX_BUF`; no fairness or stack-depth guarantee is claimed. No existing public API/signature/awaitability row/typed-outcome/field or consumer semantic change is made; the additive internal non-consumer plumbing (`OwnerBufferedRead`, `OwnerBufferedReadPlan`, `ownerBufferedRead`, `PinnedConnEagerAwaitPlan`, `PinnedConn.awaitEagerRecvWith?`, `PinnedConn.awaitEagerRecvAsync`) carries no awaitability row or effect verb and is excluded by EN1, with classifier groups and awaitability rows unchanged; `sendAsync` and the awaited/parked/fallback send paths retain their per-await stop registration.
+
+Limits: no wall-time, throughput, ratio, threshold or direct downstream H1P measurement was run or claimed; callgrind serializes execution and models no cache hierarchy on a shared host with the loads recorded above; the raw record carries `noWallTimeClaim=1` and `noThresholdRatio=1`. There is no lossless-cancelable receive promise; stop/deadline/cancel/close/first-wins and no-loss behavior remain owned by the existing fallback and behavior contracts, and an accepted native read cannot be recalled. Mailbox handoff/locks, `Task.Join`/`Drain`, and native owner-read `sub_lock`/TLS/direct-gate costs are untouched and routed to #298 option 2+1. Constant `route.run`/`Pinned.placeOn`/compiled-entry wrapper floors at `N=0` are recorded separately and routed to #298 option 2+1.
+
+Provenance and supersession: `baseAsyncSha256=83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660` and `runtimeAsyncSha256=ed0fe693e3b969e3f90ac4c9e5ba332d7d04a6adf431810de41504518167637b`. The P297 current-tree `recv-fast`/`recv-with-fast`/`recv-with-query-fast` readings and the §18.5 statement that `LeanIn/Async.lean` is unchanged are retained as historical measured records only; P300 supersedes the current-tree receive readings and changes `LeanIn/Async.lean` through the authorized internal lowering exception while A255 metadata `asyncSha256` remains the historical base hash `83940...`. The EL8 baseline check reports the same pre-existing changed-path list on the isolated base tree and the head tree (no P300, `bench/results/`, or `tests/` path appears in that list); it is a pre-existing base failure recorded for handoff, neither green nor waived.
+
+**Decision:** keep the owner-lane no-controls eager receive/settlement fast path on the deterministic callgrind and OWN13/OWN14 contract evidence; no existing public API/signature/semantic change is made, no wall time was measured, and no throughput, ratio or threshold claim is made.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method
@@ -7311,7 +7413,7 @@ All values are `nsPerOp`, in repeat order 1–3 (ranges are min–max, medians a
   evaluated and deferred (existing event batching is unchanged); cross-call TLS `gettid` caching is
   deferred (TLS lane binding is not changed); existing `spawnShared`, `Async.spawn`,
   `spawnBlockingE`, `ParkedLane.Home` and `Task.Sync.Channel` are unchanged; the new primitives are
-  not wired into routes. No new `docs/decisions.md` Dxx entry is added for this work (D41 later records the
+  not wired into routes. No new `docs/decisions.md` Dxx entry is added for this work (D42 later records the
   per-worker ownership binding and chosen-worker stream-job additions).
 - **Re-measurement trigger:** re-run `bench/async-primitives.sh` under the global lock when any
   changed wait path, `Drain`/`BlockingPool` storage, `Task.Slot`/`AwaitSlot`/`InlineStart`/

@@ -2573,7 +2573,7 @@ li8_check_decisions() {
   local root="$1"
   local doc="$root/docs/decisions.md"
   local title='D37 — Lane-handoff cores are native trusted state machines behind private externs, with public adapters and controls exposing SPSC/MPSC without changing ParkedLane or Channel.'
-  local settled_line open_line d37_line d36_line d39_line d40_line last_dxx rc=0
+  local settled_line open_line d37_line d36_line d39_line d40_line d41_line last_dxx rc=0
   local sec="$tmp/li8-d37-section.md" open_sec="$tmp/li8-open-section.md" open_block="$tmp/li8-open-block.txt"
   settled_line="$(li8_find_heading "$doc" 2 "Settled")" ||
     assertion_failed "docs-surface: decisions missing heading [## Settled]"
@@ -2592,12 +2592,16 @@ li8_check_decisions() {
   [ -n "$d39_line" ] || assertion_failed "docs-surface: decisions missing D39 heading"
   d40_line="$(awk '/^### D40 / { print NR; exit }' "$doc")"
   [ -n "$d40_line" ] || assertion_failed "docs-surface: decisions missing D40 heading"
-  [ "$settled_line" -lt "$d36_line" ] && [ "$d36_line" -lt "$d37_line" ] && [ "$d37_line" -lt "$d38_line" ] && [ "$d38_line" -lt "$d39_line" ] && [ "$d39_line" -lt "$d40_line" ] && [ "$d40_line" -lt "$open_line" ] ||
-    assertion_failed "docs-surface: D37/D38/D39/D40 headings are not structurally in order before Open under Settled" \
-      "settled=$settled_line d36=$d36_line d37=$d37_line d38=$d38_line d39=$d39_line d40=$d40_line open=$open_line"
+  d41_line="$(awk '/^### D41 / { print NR; exit }' "$doc")"
+  [ -n "$d41_line" ] || assertion_failed "docs-surface: decisions missing D41 heading"
+  d42_line="$(awk '/^### D42 / { print NR; exit }' "$doc")"
+  [ -n "$d42_line" ] || assertion_failed "docs-surface: decisions missing D42 heading"
+  [ "$settled_line" -lt "$d36_line" ] && [ "$d36_line" -lt "$d37_line" ] && [ "$d37_line" -lt "$d38_line" ] && [ "$d38_line" -lt "$d39_line" ] && [ "$d39_line" -lt "$d40_line" ] && [ "$d40_line" -lt "$d41_line" ] && [ "$d41_line" -lt "$d42_line" ] && [ "$d42_line" -lt "$open_line" ] ||
+    assertion_failed "docs-surface: D37/D38/D39/D40/D41/D42 headings are not structurally in order before Open under Settled" \
+      "settled=$settled_line d36=$d36_line d37=$d37_line d38=$d38_line d39=$d39_line d40=$d40_line d41=$d41_line d42=$d42_line open=$open_line"
   last_dxx="$(awk -v open="$open_line" '/^### D[0-9]+ / { if (NR < open) last=NR } END { print last+0 }' "$doc")"
-  [ "$last_dxx" -eq "$d40_line" ] ||
-    assertion_failed "docs-surface: D40 is not the last Dxx heading before Open" "last=$last_dxx d40=$d40_line"
+  [ "$last_dxx" -eq "$d42_line" ] ||
+    assertion_failed "docs-surface: D42 is not the last Dxx heading before Open" "last=$last_dxx d42=$d42_line"
   li8_section "$doc" 3 "$title" "$sec" "decisions D37 section"
   li8_expect_paragraph "$sec" '**What it decides.**' "decisions D37 What it decides" <<'EOF'
 `LeanIn/Runtime/LaneHandoff` keeps the queue-neutral vocabulary in `Core.lean`
@@ -2756,7 +2760,7 @@ EOF
   li8_section "$doc" 2 "Open" "$open_sec" "decisions Open section"
   li8_locate_block "$open_sec" 'The register has no open design decision' "$open_block" "decisions Open paragraph"
   li8_expect_literals "decisions Open paragraph" "$open_block" <<'EOF'
-D40 is this register's last entry
+D42 is this register's last entry
 D37's limits remain recorded in D37 above
 native lane-handoff and adapter state machines are trusted, tested evidence rather than proved or refined
 SPSC has no blocking external consumer (explicit `deliverWake` pump only)
@@ -3049,7 +3053,7 @@ EOF
   li8_locate_block "$iface" '**The chain rule, and who may take the local route.**' "$block" "interface chain-rule paragraph"
   li8_expect_owner_lane_ops "interface chain-rule paragraph" "$block"
   li8_expect_literals "interface chain-rule paragraph" "$block" <<'EOF'
-Five deliveries are the owner-route exceptions
+Six deliveries are the owner-route exceptions
 `Channel` waiter
 `Pinned.awaitShared`
 `Pinned.await`
@@ -3069,12 +3073,13 @@ EOF
   li8_locate_block "$iface" 'Each operation that *delivers* a waiter takes the route it delivers on' "$block" "interface recorded-owner paragraph"
   li8_expect_owner_lane_ops "interface recorded-owner paragraph" "$block"
   li8_expect_literals "interface recorded-owner paragraph" "$block" <<'EOF'
-five recorded-owner exceptions
+six recorded-owner exceptions
 `Channel` waiter
 `Pinned.awaitShared`
 `Pinned.await`
 `Pinned.sleep` timer fire
 gated born-pinned connection
+`Pinned.awaitTask`
 connection's owner lane
 owner-pinned `ownerPush`
 rather than `ctx.routeAt`
@@ -3132,12 +3137,13 @@ Ctx.resumeShared
 sharedPush
 inject route for a delivery that records no owner
 recorded owner takes that owner's lane instead
-names the five exceptions
+names the six exceptions
 `Channel` waiter registered by a runtime step
 `Pinned.awaitShared`
 admitted `Pinned.await`
 `Pinned.sleep` timer fire
 gated born-pinned connection's awaited connection completion
+`Pinned.awaitTask`
 published route cell carries a stop capability
 step's settlement target is absent or names the same lane
 connection's owner lane
@@ -3446,8 +3452,8 @@ li8_run_negatives() {
   li8_neg_check "remove decisions D37 heading" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n23"; li8_neg_prepare "$dest"
-  li8_replace_literal "$dest/docs/decisions.md" 'D40 is this register' 'D36 is this register'
-  li8_neg_check "change Open last-entry reference from D40 to D36" "$dest"; li8_neg_count=$((li8_neg_count + 1))
+  li8_replace_literal "$dest/docs/decisions.md" 'D42 is this register' 'D36 is this register'
+  li8_neg_check "change Open last-entry reference from D42 to D36" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n24"; li8_neg_prepare "$dest"
   li8_replace_literal "$dest/docs/decisions.md" 'no latency, fairness, throughput or sub-microsecond end-to-end dispatch claim is made (measurements belong to the benchmark records, not this decision)' 'a throughput claim is made'
@@ -3542,8 +3548,8 @@ li8_run_negatives() {
   li8_neg_check "remove decisions D22 route paragraph" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n47"; li8_neg_prepare "$dest"
-  li8_replace_in_line_matching "$dest/docs/design/00-glossary.md" '| Shared route' 'names the five exceptions' 'names the four exceptions'
-  li8_neg_check "change five exceptions to four in glossary Shared route row" "$dest"; li8_neg_count=$((li8_neg_count + 1))
+  li8_replace_in_line_matching "$dest/docs/design/00-glossary.md" '| Shared route' 'names the six exceptions' 'names the five exceptions'
+  li8_neg_check "change six exceptions to five in glossary Shared route row" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n48"; li8_neg_prepare "$dest"
   li8_replace_in_line_matching "$dest/docs/design/00-glossary.md" '| Shared route' '`Pinned.awaitShared`, an admitted `Pinned.await`, ' 'an admitted `Pinned.await`, '
@@ -3564,14 +3570,14 @@ li8_run_negatives() {
   dest="$base/n52"; li8_neg_prepare "$dest"
   awk '
     $0 == "## Open" && !done {
-      print "### D41 — Synthetic"
+      print "### D43 — Synthetic"
       print ""
       done=1
     }
     { print }
-  ' "$dest/docs/decisions.md" >"$dest/docs/decisions.md.tmp" || setup_error "docs-surface: could not insert synthetic D41 heading"
+  ' "$dest/docs/decisions.md" >"$dest/docs/decisions.md.tmp" || setup_error "docs-surface: could not insert synthetic D43 heading"
   mv "$dest/docs/decisions.md.tmp" "$dest/docs/decisions.md" || setup_error "docs-surface: could not replace decisions copy"
-  li8_neg_check "insert later D41 heading before Open" "$dest"; li8_neg_count=$((li8_neg_count + 1))
+  li8_neg_check "insert later D43 heading before Open" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 }
 
 run_li8() {

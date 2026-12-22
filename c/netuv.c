@@ -103,7 +103,11 @@
  * backpressure, and a later `np_uv_take` that frees capacity re-arms it. The read path copies nothing on
  * arrival: `alloc_cb` hands libuv the tail of the connection's own buffer, so the kernel reads straight into it
  * and `on_read` only advances a length. `np_uv_take` is called from the loop thread alone, so the bytes a
- * completion names are still that connection's bytes when they are copied into Lean.
+ * completion names are still that connection's bytes when they are copied into Lean. On the owning loop thread,
+ * `np_ctx_owner_read_buffered` takes buffered bytes (or reports repeatable end of stream) synchronously from the
+ * same buffer without a submission, callback, ticket or wake, and declines without consuming anything whenever a
+ * queued read-order record, pending/ticketed/delivered read, close, shutdown, rehome, stop or read error is
+ * present.
  *
  * Slot reuse, and the order that makes it safe. A connection's index is its slot in `ctx->conns`, and a slot is
  * marked free only in `on_close`, after its handle is closed. libuv delivers a pending read callback (with
@@ -311,8 +315,9 @@ struct conn {
   uint64_t write_guard;
   /* Atomic owner-lane read-order guard, the read-side mirror of `write_guard`: high 32 bits are the full
      identity, low 31 bits count queued read/shutdown/close/rehome submissions for that identity, and bit 31
-     is the owner-thread eager claim. `np_ctx_owner_read` claims it only on the exact live identity with no
-     queued read-order record, so a queued read or close cannot be overtaken by the eager admission. */
+     is the owner-thread eager claim. `np_ctx_owner_read` and `np_ctx_owner_read_buffered` claim it only on the
+     exact live identity with no queued read-order record, so a queued read or close cannot be overtaken by the
+     eager admission. */
   uint64_t read_guard;
   /* The private ticket of the read admitted through the owner-read slot array, if any; it lets the read event
      be routed to `EV_OWNER_READ` so dispatch takes the callback from the slot array instead of the raw registry. */
@@ -7109,6 +7114,71 @@ LEAN_EXPORT lean_object *np_ctx_owner_read_take(uint64_t handle, uint32_t full_i
   if (k != NULL) { r = lean_alloc_ctor(1, 1, 0); lean_ctor_set(r, 0, k); }
   else           { r = lean_alloc_ctor(0, 0, 0); }
   return lean_io_result_mk_ok(r);
+}
+
+/* **Owner-thread synchronous buffered take.** On the connection's own live carrier context and owner thread,
+   copy up to `min(c->len, clamp(size, 0 -> MAX_READ))` buffered bytes in order (shifting the remainder down),
+   or report end of stream without clearing `eof` so the end-of-stream result is repeatable. Returns a tagged
+   result: constructor 0 = declined (nothing consumed or mutated), constructor 1 = end of stream, constructor 2
+   = data carrying the copied ByteArray. Any guard failure declines without consuming bytes or touching the
+   connection: a foreign thread, zero/default context or non-owner context; a zero or stale identity, unused
+   slot or slot owned by another context; rehoming, shutting, a closing handle or `CONN_IO_CLOSE`; a stopped
+   loop; a failed `conn_read_claim` (an earlier queued read-order record); `pending`, nonzero `want`, a live
+   `read_ticket` or an unconsumed delivered record; a failed read (`rerr != 0`, left to the existing typed
+   close/error path); or neither buffered bytes nor end of stream. Taking bytes sets `CONN_IO_READ` and re-arms
+   the read like `np_uv_ctx_take_t` when backpressure had stopped it. */
+LEAN_EXPORT lean_object *np_ctx_owner_read_buffered(uint64_t handle, uint32_t full_id, uint64_t size) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ctx_ref))
+    return lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
+  lean_object *result = NULL;
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  conn_t *c = NULL;
+  if (full_id != 0 && idx < MAX_CONN && ctx->loop != NULL &&
+      !__atomic_load_n(&ctx->stopping_mirror, __ATOMIC_ACQUIRE)) {
+    c = &ctx->conns[idx];
+    if (c->used && c->id == full_id && c->owner == ctx &&
+        !conn_rehoming(c) && !c->shutting &&
+        !uv_is_closing(conn_handle(c)) && (c->io & CONN_IO_CLOSE) == 0 &&
+        !c->pending && c->want == 0 && c->read_ticket == 0 && !c->delivered_valid &&
+        c->rerr == 0 && (c->len > 0 || c->eof) &&
+        conn_read_claim(c, full_id)) {
+      /* Recompute the connection checks under the claim: the claim excludes any earlier queued read-order
+         record, and the slot fields are owner-thread state with this thread still their only writer. A record
+         admitted after the claim is ordered after this synchronous take. */
+      if (c->used && c->id == full_id && c->owner == ctx &&
+          !conn_rehoming(c) && !c->shutting &&
+          !uv_is_closing(conn_handle(c)) && (c->io & CONN_IO_CLOSE) == 0 &&
+          !c->pending && c->want == 0 && c->read_ticket == 0 && !c->delivered_valid &&
+          c->rerr == 0 && ctx->loop != NULL &&
+          !__atomic_load_n(&ctx->stopping_mirror, __ATOMIC_ACQUIRE)) {
+        if (c->len > 0) {
+          size_t n = c->len;
+          size_t want = (size_t)size;
+          if (want == 0 || want > MAX_READ) want = MAX_READ;
+          if (n > want) n = want;
+          lean_object *arr = lean_alloc_sarray(1, n, n);
+          memcpy(lean_sarray_cptr(arr), c->buf, n);
+          if (n < c->len) memmove(c->buf, c->buf + n, c->len - n);
+          c->len -= n;
+          c->io |= CONN_IO_READ;
+          if (!c->reading && !c->eof && !c->rerr) {
+            if (uv_read_start(conn_stream(c), alloc_cb, on_read) == 0) c->reading = 1;
+          }
+          lean_object *r = lean_alloc_ctor(2, 1, 0);
+          lean_ctor_set(r, 0, arr);
+          result = lean_io_result_mk_ok(r);
+        } else if (c->eof) {
+          result = lean_io_result_mk_ok(lean_alloc_ctor(1, 0, 0));
+        }
+      }
+      conn_read_unclaim(c);
+    }
+  }
+  if (result == NULL) result = lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
+  direct_admit_release(ctx, ctx_ref);
+  return result;
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_shutdown_t(uint64_t handle, uint32_t full_id, uint64_t ticket) {

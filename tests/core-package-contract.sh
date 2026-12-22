@@ -4917,20 +4917,20 @@ def cp9_check(root):
             d40_detail = f"missing {miss}"
     record("decisionsD40", d40_ok, d40_detail)
 
-    d40_last_ok = False
-    d40_last_detail = "missing decisions register"
+    d41_last_ok = False
+    d41_last_detail = "missing decisions register"
     if blocks_decisions is not None:
         d_headings = [
             b for b in blocks_decisions
             if b["kind"] == "heading" and b["level"] == 3 and re.match(r"D[0-9]+\b", b["title"])
         ]
         if not d_headings:
-            d40_last_detail = "no ### D headings found"
+            d41_last_detail = "no ### D headings found"
         else:
             last = d_headings[-1]
-            d40_last_ok = last["title"].startswith("D40")
-            d40_last_detail = f"last register heading is {last['title'][:40]!r}, expected D40"
-    record("decisionsD40LastEntry", d40_last_ok, d40_last_detail)
+            d41_last_ok = last["title"].startswith("D42")
+            d41_last_detail = f"last register heading is {last['title'][:40]!r}, expected D42"
+    record("decisionsD42LastEntry", d41_last_ok, d41_last_detail)
 
     d36_ok = False
     d36_detail = "missing docs/decisions.md"

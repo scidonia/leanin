@@ -2281,7 +2281,9 @@ one registered for another lane or another executor — takes the foreign `commi
 ready, a parked carrier is woken, and the installed owner wake runs. A caller-supplied capability therefore
 cannot turn a direct call into a no-wake owner delivery; the returned admission and the one-shot arbitration
 are unchanged, so a caller that already holds the registration sees `accepted`/`refused` exactly as before.
-Each awaited operation still registers and retires its own stop hook; no no-controls fast path is taken. -/
+Awaited, parked and general controlled operations still register and retire their own stop hook through this
+transition; a no-controls owner-lane receive may settle buffered bytes or end of stream inline without a stop
+registration or owner commit. -/
 def commitOwner (c : Executor.OwnerStop α) (id : Nat) (x : α) : BaseIO Executor.PinnedAdmission :=
   c.commitOwnerImpl c.who id x
 

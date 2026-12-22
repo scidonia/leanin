@@ -797,7 +797,8 @@ working tree/index and untracked nonignored files.
   `LeanIn/Runtime/Io.lean` (absent in `c/netuv.c`), plus full-function block hashes for all direct-route
   helper declarations (including the direct teardown-gate helpers) and their caller/dispatch/completion blocks.
   `A255` codegen/allocation and owner-origin/targeted-wake: the protected
-  hashes of `LeanIn/Async.lean` (the merged release/0.28.0 W283 value),
+  hashes of `LeanIn/Async.lean` (the L256 `release/0.28.0` W283 value as history; P300 internal
+  lowering re-pins the current file bytes),
   `LeanIn/Task/Sync.lean` (the `sync_core` migration digest),
   `LeanIn/Runtime/Basic.lean` (the current combined replay digest
   `e621dcba6e090fe09e9567cf72411f5b29b31b9390def880eea0863472c47ef2`, superseding the withdrawn
@@ -811,15 +812,18 @@ working tree/index and untracked nonignored files.
 * **Token line-set invariants.** Sorted (`LC_ALL=C sort`) matching-line SHA-256 and exact line counts:
   - `c/netuv.c` `uv_async_send`: 3 lines, `f8087620f352933ba7e62cd343418b15e3e4e4a56212bd6d7e6d12cfa662b748`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
-  - `c/netuv.c` `direct`: 311 lines, `12c0fc531003c53451800aaf43bc009ee20d3c8e802de7324cc9d4cd1d993fd5`;
-    `LeanIn/Runtime/Io.lean` `direct`: 225 lines, `2c277fa1fe46aeb8a011220d97bd94b7607cff907be0b71aabc14714b04d08ee`
+  - `c/netuv.c` `direct`: 313 lines, `0bfb0fa802f684246a6880572826ecea644bbd96cd83c284411684992b0aac14`;
+    `LeanIn/Runtime/Io.lean` `direct`: 230 lines, `afeb29bb7059423b31095d3ca01a07b1be597387468477d3f74a7068aa012a20`
     (includes the merged D254 doc-comment lines plus the #287 direct teardown-gate comments and helpers,
     including the direct drain-done publication in `c/netuv.c`, the #286 teardown-aggregation lines in
     `LeanIn/Runtime/Io.lean`, the A294 loop-decision `DirectDue`/`NextDue` lines and updated
     `CarrierLoop.driveOnce` combined-poll call, the P295 owner-lane eager-write admission comments and
-    helpers referencing `direct_admit_ctx`/`direct_admit_release` in `c/netuv.c`, and the P297 owner-lane
+    helpers referencing `direct_admit_ctx`/`direct_admit_release` in `c/netuv.c`, the P297 owner-lane
     eager-read comments, helpers, the `np_ctx_owner_read`/`np_ctx_owner_read_take` exports and the
-    owner-read slot references in both files; the #287 gate edits, #286 `drainDirectOn` edit, P295
+    owner-read slot references in both files, and the P300 owner-lane buffered-receive additions: the
+    `np_ctx_owner_read_buffered` export calling `direct_admit_ctx`/`direct_admit_release` in `c/netuv.c`
+    and the `OwnerBufferedRead`/`OwnerBufferedReadPlan`/`ownerBufferedRead` comments and plan bridge in
+    `LeanIn/Runtime/Io.lean`; the #287 gate edits, #286 `drainDirectOn` edit, P295
     `write_guard` edits and P297 owner-read drain edits (including the guarded `owner_read_live_dec`
     helper and the retained owner-read array) changed those direct-route bodies, and their final
     bytes are pinned below while the untouched bodies stay byte-identical).
@@ -909,9 +913,10 @@ working tree/index and untracked nonignored files.
     branch.
 * **Protected file hashes.** The SHA-256 digest of each file equals its pinned digest (four equal the
   `c4373a6` base digest; `LeanIn/Task/Sync.lean` is pinned at the `sync_core` package-migration digest
-  `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`; `LeanIn/Async.lean` is pinned at the
-  merged `release/0.28.0` W283 digest
-  `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`, and L256 does not modify it;
+  `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`; `LeanIn/Async.lean` was pinned
+  by L256 at the merged `release/0.28.0` W283 digest
+  `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660` (historical L256 value; P300's
+  authorized internal lowering update re-pins the current bytes);
   `LeanIn/Runtime/Basic.lean` is pinned at the current combined replay digest
   `e621dcba6e090fe09e9567cf72411f5b29b31b9390def880eea0863472c47ef2` and
   `LeanIn/Runtime/Driver.lean` is pinned at the release combined digest
@@ -923,7 +928,8 @@ working tree/index and untracked nonignored files.
   `LeanIn/Sched/OwnerCell.lean` `cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5`;
   `LeanIn/Sched/Pool.lean` `739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804`;
   `LeanIn/Runtime/Driver.lean` `37047948913661e4d2189b2ab06d395ab8268fd4cec11485db4378c252001c7e`;
-  `LeanIn/Async.lean` `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`;
+  `LeanIn/Async.lean` `ed0fe693e3b969e3f90ac4c9e5ba332d7d04a6adf431810de41504518167637b` (the P300
+  internal pinned-receive lowering update; the historical L256 value above is unchanged history);
   `LeanIn/Task/Basic.lean` `b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388`;
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;
   `c/pinned_cell.c` `3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60`;
@@ -938,7 +944,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 305-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the 32 A294 async/executor-primitives paths, the `raw-vm-multi-carrier` release paths, the 8 L293 chosen-worker placement, rehomed-serve and placement-measurement paths, the owner-origin commit, targeted-wake and paired evidence paths, the 11 wake-handshake contract and formal-impact paths, the 4 wake-handshake benchmark, harness and campaign-record paths, the `leanin-core`/`sync_core` migration paths, the 25 P292 pinned owner-lane/owner-cell contract and measurement paths, the 3 P305 per-worker ownership binding and chosen-worker stream-job contract paths (`tests/stream-job-ownership-contract.lean`/`.md`/`.sh`), the 8 v0.29.0 base-diff paths already changed between SCOPE's `c4373a6` base and the item base `494592a` (`docs/releases/0.29.0.md`, `examples/handler-package/lake-manifest.json`, `examples/handler-package/lakefile.lean`, `tests/async-diagnostics.sh`, `tests/handler-package.sh`, `tests/native-abort-contract.sh`, `tests/pinned-api-contract.sh`, `tests/visibility-modifier-contract.sh`; unrelated to P295), the 3 P295 owner-lane eager-send caller and measurement fixture paths `tests/pinned-owner-lane/OWN9-caller.lean`, `tests/pinned-owner-lane/OWN9-measure.lean` and `tests/pinned-owner-lane/OWN10-caller.lean`, the v0.29.1 release note `docs/releases/0.29.1.md`, the P297 owner-lane eager-read caller path `tests/pinned-owner-lane/OWN12-caller.lean`, and the v0.29.2 release note `docs/releases/0.29.2.md` already changed at the item base). Any path outside it fails the Then (`exit 1`).
+  the script's exact 317-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths, the 32 A294 async/executor-primitives paths, the `raw-vm-multi-carrier` release paths, the 8 L293 chosen-worker placement, rehomed-serve and placement-measurement paths, the owner-origin commit, targeted-wake and paired evidence paths, the 11 wake-handshake contract and formal-impact paths, the 4 wake-handshake benchmark, harness and campaign-record paths, the `leanin-core`/`sync_core` migration paths, the 25 P292 pinned owner-lane/owner-cell contract and measurement paths, the 8 v0.29.0 base-diff paths already changed between SCOPE's `c4373a6` base and the item base `494592a` (`docs/releases/0.29.0.md`, `examples/handler-package/lake-manifest.json`, `examples/handler-package/lakefile.lean`, `tests/async-diagnostics.sh`, `tests/handler-package.sh`, `tests/native-abort-contract.sh`, `tests/pinned-api-contract.sh`, `tests/visibility-modifier-contract.sh`; unrelated to P295), the 3 P295 owner-lane eager-send caller and measurement fixture paths `tests/pinned-owner-lane/OWN9-caller.lean`, `tests/pinned-owner-lane/OWN9-measure.lean` and `tests/pinned-owner-lane/OWN10-caller.lean`, the v0.29.1 release note `docs/releases/0.29.1.md`, the P297 owner-lane eager-read caller path `tests/pinned-owner-lane/OWN12-caller.lean`, the v0.29.2 release note `docs/releases/0.29.2.md`, the v0.29.3 release note `docs/releases/0.29.3.md`, the P300 owner-lane eager-receive contract caller, compiled-lowering probe and paired campaign record paths `tests/pinned-owner-lane/OWN13-caller.lean`, `tests/pinned-owner-lane/OWN13-compiled-probe.lean`, `bench/results/callgrind-p300-df0a20b.txt` and `bench/results/campaign-p300-df0a20b.md`, the P300 pinned-receive documentation contract paths `tests/pinned-recv-contract.md` and `tests/pinned-recv-contract.sh`, the 3 P303 proxy owner readiness contract paths `tests/proxy-owner-readiness-contract.md`, `tests/proxy-owner-readiness-contract.sh` and `tests/proxy-owner-readiness-contract.lean`, the P304 pinned client streaming contract paths `tests/pinned-client-streaming-contract.lean`, `tests/pinned-client-streaming-contract.md`, `tests/pinned-client-streaming-contract.sh` and `docs/transport.md`, and the 3 P305 per-worker ownership binding and chosen-worker stream-job contract paths `tests/stream-job-ownership-contract.lean`, `tests/stream-job-ownership-contract.md` and `tests/stream-job-ownership-contract.sh`). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-3 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git
