@@ -1269,8 +1269,10 @@ the unguarded hand-written `Async.finallyWith` body and raw IO-lift step-`throw`
 EOF
 }
 
+# The embedded table predates the Submitted cancel/drain task-op rows; insert them after Submitted.start so
+# the canonical fixture matches the current docs/interface.md extraction.
 cig4_decode_awaitability_table() {
- base64 -d <<'EOF' | gzip -dc
+ base64 -d <<'EOF' | gzip -dc | awk '{ print } index($0, "| `LeanIn.Runtime.Submitted.start` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |") == 1 { print "| `LeanIn.Runtime.Submitted.cancel` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |"; print "| `LeanIn.Runtime.Submitted.drain` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |"; print "| `LeanIn.Runtime.Submitted.cancelAndDrain` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |" }'
 H4sIAAAAAAAC/82dzXLbuLKA9+cpWJXNzMKaB8jC5Sj2xDNx5LKceBuIBC1cUwAPANrW1Fnch7hP
 eJ7kogHwR6QyPwm6qapULEtyfwAINBqNRuPNmzdvsh3Lt0LyM1X/6z/ZJ7bj2X+yZcWMcT/vVGPd
 7+6Ds7Oz7OB/997Xj5zJa7n4xO3iXVPecVZwvdDux1f3rV6u+4W9MGGzZ8Gym/D2wr+zqrO6Mdu3
@@ -1504,12 +1506,12 @@ cig4_detect() { # <root> <scratch> <log>; returns 0 held, 1 own-Then failure, 2 
       "$iface" >"$scratch/cig4.awaitability.table" || return 2
     if_rows="$(grep -c '^| ' "$scratch/cig4.awaitability.table" || true)"
     if_sha="$(sha256sum "$scratch/cig4.awaitability.table" | awk '{print $1}')" || return 2
-    if [ "$if_rows" -ne 681 ]; then
-      printf 'docs/interface.md: awaitability table has %s rows, expected 681\n' "$if_rows" >>"$log"
+    if [ "$if_rows" -ne 684 ]; then
+      printf 'docs/interface.md: awaitability table has %s rows, expected 684\n' "$if_rows" >>"$log"
       missing=1
     fi
-    if [ "$if_sha" != "1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1" ]; then
-      printf 'docs/interface.md: awaitability table sha256 %s, expected 1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1\n' \
+    if [ "$if_sha" != "bd9f3e283634d86989a45014a4a4ce632f49353e2fbdabff979a759278ac16e0" ]; then
+      printf 'docs/interface.md: awaitability table sha256 %s, expected bd9f3e283634d86989a45014a4a4ce632f49353e2fbdabff979a759278ac16e0\n' \
         "$if_sha" >>"$log"
       missing=1
     fi

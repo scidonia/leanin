@@ -213,8 +213,8 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   bracket guarantee, the unchanged limits, and the `withSpawnPinned` unguarded hand-written
   `Async.finallyWith` / raw IO-lift step-`throw` boundary.
 - The `docs/interface.md` awaitability table block (same extraction as `direct-machine-fast-path-contract.sh`
-  `DM6`) has exactly `681` table rows and sha256
-  `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1`; its refusal table has exactly `82`
+  `DM6`) has exactly `684` table rows and sha256
+  `bd9f3e283634d86989a45014a4a4ce632f49353e2fbdabff979a759278ac16e0`; its refusal table has exactly `82`
   rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`. The combined release
   tree adds the ten bounded stream-job queue rows (`LeanIn.Runtime.StreamJob.push`/`awaitOwner` `machine-op`;
   `new`, `attachOwner`, `tryPush`, `takeBatch`, `settle`, `close`, `cancel` and `destroy` `io`) plus the §4
@@ -290,10 +290,13 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   (six `machine-op`: `adopt`, `close`, `read`, `register`, `waitReady`, `write`; three cps-only:
   `readWithdrawable`, `waitReadyWithdrawable`, `writeWithdrawable`; two `io`: `isClosed`, `rawFd?`), moving the
   extraction from the withdrawn 670-row / `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559` value to the 681-row /
-  `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` value; the 10 class headings,
+  `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` value, and the Submitted cancel/drain lifecycle
+  adds the three `LeanIn.Runtime.Submitted.cancel`/`.drain`/`.cancelAndDrain` `task-op` rows, moving the
+  extraction to the 684-row /
+  `bd9f3e283634d86989a45014a4a4ce632f49353e2fbdabff979a759278ac16e0` value; the 10 class headings,
   21 machine-direct rows and 82-row refusal table/hash remain unchanged. CIG4 asserts only
-  the awaitability table count/hash (681 rows,
-  `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1`) and the unchanged refusal table
+  the awaitability table count/hash (684 rows,
+  `bd9f3e283634d86989a45014a4a4ce632f49353e2fbdabff979a759278ac16e0`) and the unchanged refusal table
   (82 rows, `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), measured on 2026-12-22 with
   the unchanged extraction command
   `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
@@ -368,7 +371,7 @@ setup error, timeout or hang. The external watchdog bounds only unintended hangs
 `git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
 accept the canonical set and reject every near miss, and the retained PR-g row prefix together with the
 interface refusal (`82` rows) table control hold. The interface awaitability table control now pins the
-  current 681-row table (`1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1`), while that
+  current 684-row table (`bd9f3e283634d86989a45014a4a4ce632f49353e2fbdabff979a759278ac16e0`), while that
   pre-C224 base carries the historical 573-row table
 (`92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`), so that control also fails there.
   The prior 633-row P303 pin `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` remains

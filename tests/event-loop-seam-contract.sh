@@ -143,6 +143,9 @@ readonly -a merged_collector_paths=(
   tests/owner-lane-arms-contract.lean
   tests/owner-lane-arms-contract.md
   tests/owner-lane-arms-contract.sh
+  tests/submitted-cancel-contract.lean
+  tests/submitted-cancel-contract.md
+  tests/submitted-cancel-contract.sh
   tests/pinned-cell-core-refinement-contract.md
   tests/pinned-cell-core-refinement-contract.sh
   tests/pinned-cell-core-refinement-driver.c
@@ -3241,8 +3244,8 @@ run_el8() {
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
-  # docs/design/13-runtime-contract.md is re-pinned after the P308 pollable descriptor source documentation update; hash comparator controls are unchanged.
-  d13_base="7e9f1d3933882468e993166ac38d4334cf34913e4433dd38e85f3de43d32463c"
+  # docs/design/13-runtime-contract.md is re-pinned after the S316 submitted cancel/drain lifecycle documentation update; hash comparator controls are unchanged.
+  d13_base="32e70705e2a078778fb06bb00821d082d57791d6910c8bf896dd052e0da91f67"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2
