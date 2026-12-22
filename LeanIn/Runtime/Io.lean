@@ -2943,10 +2943,13 @@ def CarrierLoop.signalWaiterObservation (l : CarrierLoop) : IO (Option SignalWai
 
 /-- Count one completed poll-and-dispatch pass of the owner: the increment happens after the native poll
 and the dispatch of the events it recorded, so the completed count the foreign-stopper retirement
-window reads cannot precede that dispatch. -/
+window reads cannot precede that dispatch. The loop owner is the single writer of `polls`, and the
+acquire-load/release-store pair publishes the completed poll/dispatch state to the acquire readers
+(the foreign-stopper retirement window and `pollCount`); that pair is valid only under this
+single-writer invariant. -/
 private def CarrierLoop.notePoll (l : CarrierLoop) : IO Unit := do
-  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed l.polls 1
-  pure ()
+  let cur ← LeanIn.Runtime.AtomicUInt64.loadAcquire l.polls
+  LeanIn.Runtime.AtomicUInt64.storeRelease l.polls (cur + 1)
 
 /-- The carrier-loop registry, in two views kept under one lock. `byThread` holds each carrier thread's current
 loop: a step that schedules a timer or watches a signal looks its own loop up there, and a thread with no entry

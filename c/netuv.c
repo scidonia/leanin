@@ -1111,7 +1111,10 @@ struct loop_ctx {
   /* The lazily allocated owner-lane direct raw read slot array, one entry per connection slot. The owner
      thread stores a callback under the entry's tiny spin lock; a foreign withdrawal takes it under the same
      lock by exact identity and ticket. `owner_read_live_mirror` is an atomic live count whose nonzero value
-     `np_uv_ctx_poll_status` exposes as bit 34 so the driver keeps polling while a read is outstanding. */
+     `np_uv_ctx_poll_status` exposes as bit 34 so the driver keeps polling while a read is outstanding. Slots
+     are cleared by `direct_drain` and `np_ctx_direct_take_all` but the array itself is retained until final
+     context storage release in `ctx_free_impl`, so an already-admitted foreign take never observes a freed
+     array. */
   owner_read_entry_t *owner_reads;
   uint64_t owner_read_live_mirror;
   /* The lazy owner-only direct slot table and its compact list of armed read slots. `direct_live_count` is
@@ -1665,6 +1668,18 @@ static owner_read_entry_t *owner_reads_ensure(loop_ctx *ctx) {
   memset(arr, 0, (size_t)MAX_CONN * sizeof(*arr));
   __atomic_store_n(&ctx->owner_reads, arr, __ATOMIC_RELEASE);
   return arr;
+}
+
+/* Drop one live owner-read count. Every caller holds the entry lock for the slot whose callback it just
+   cleared, and admission raises the count under that same slot lock before publishing the callback. The
+   guarded compare-exchange keeps a teardown/foreign race from underflowing the aggregate mirror. */
+static void owner_read_live_dec(loop_ctx *ctx) {
+  uint64_t cur = __atomic_load_n(&ctx->owner_read_live_mirror, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if (cur == 0) return;
+    if (__atomic_compare_exchange_n(&ctx->owner_read_live_mirror, &cur, cur - 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+  }
 }
 
 static void ensure_ctx_locks(loop_ctx *ctx) {
@@ -2329,8 +2344,10 @@ static void direct_remove_slot_dec(loop_ctx *ctx, size_t slot) {
   if (k != NULL) lean_dec(k);
 }
 
-/* Drop every residual direct callback and free the lazily allocated table. Teardown only: the Lean owner
-   drains live callbacks through `np_ctx_direct_take_all` first, so this normally finds an empty table. */
+/* Drop every residual direct callback, free the lazily allocated direct table, and clear every owner-read
+   slot under its entry lock. The owner-read array itself is retained until final context storage release in
+   `ctx_free_impl`, so an already-admitted foreign take never observes a freed array. Teardown only: the Lean
+   owner drains live callbacks through `np_ctx_direct_take_all` first, so this normally finds an empty table. */
 static void direct_drain(loop_ctx *ctx) {
   if (ctx->direct != NULL) {
     for (size_t i = 0; i < MAX_DIRECT; i++) {
@@ -2351,21 +2368,23 @@ static void direct_drain(loop_ctx *ctx) {
   }
   ctx->direct_deadline_n = 0;
   ctx->direct_live_count = 0;
-  owner_read_entry_t *reads = __atomic_exchange_n(&ctx->owner_reads, NULL, __ATOMIC_ACQ_REL);
+  owner_read_entry_t *reads = __atomic_load_n(&ctx->owner_reads, __ATOMIC_ACQUIRE);
   if (reads != NULL) {
     for (size_t i = 0; i < MAX_CONN; i++) {
       owner_read_entry_t *e = &reads[i];
+      lean_object *k;
       owner_read_lock(e);
-      lean_object *k = e->k;
-      e->k = NULL;
-      e->id = 0;
-      e->ticket = 0;
+      k = e->k;
+      if (k != NULL) {
+        e->k = NULL;
+        e->id = 0;
+        e->ticket = 0;
+        owner_read_live_dec(ctx);
+      }
       owner_read_unlock(e);
       if (k != NULL) lean_dec(k);
     }
-    free(reads);
   }
-  __atomic_store_n(&ctx->owner_read_live_mirror, 0, __ATOMIC_RELEASE);
 }
 
 /* Mint one high-bit direct stamp from the loop's owner-only monotone counter, or 0 when the context cannot be
@@ -2559,11 +2578,11 @@ LEAN_EXPORT lean_object *np_ctx_direct_take_all(uint64_t handle) {
         e->k = NULL;
         e->id = 0;
         e->ticket = 0;
+        owner_read_live_dec(ctx);
       }
       owner_read_unlock(e);
     }
   }
-  __atomic_store_n(&ctx->owner_read_live_mirror, 0, __ATOMIC_RELEASE);
   direct_validate(ctx);
   __atomic_store_n(&ctx->direct_drain_done, 1, __ATOMIC_RELEASE);
   ctx_release(ctx_ref);
@@ -7026,11 +7045,11 @@ LEAN_EXPORT lean_object *np_ctx_owner_read(uint64_t handle, uint32_t full_id, ui
             e->k = k;
             e->ticket = ticket;
             e->id = full_id;
+            __atomic_fetch_add(&ctx->owner_read_live_mirror, 1, __ATOMIC_ACQ_REL);
             stored = 1;
           }
           owner_read_unlock(e);
           if (stored) {
-            __atomic_fetch_add(&ctx->owner_read_live_mirror, 1, __ATOMIC_ACQ_REL);
             c->owner_read_ticket = ticket;
             ctx->cnt[CNT_READ]++;
             c->io |= CONN_IO_READ;
@@ -7080,11 +7099,9 @@ LEAN_EXPORT lean_object *np_ctx_owner_read_take(uint64_t handle, uint32_t full_i
         e->k = NULL;
         e->id = 0;
         e->ticket = 0;
+        owner_read_live_dec(ctx);
       }
       owner_read_unlock(e);
-    }
-    if (k != NULL) {
-      __atomic_fetch_sub(&ctx->owner_read_live_mirror, 1, __ATOMIC_ACQ_REL);
     }
     ctx_release(ctx_ref);
   }
@@ -8139,6 +8156,9 @@ static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t
   if (ctx->raw_up) uv_mutex_destroy(&ctx->raw_lock);
   if (ctx->res_lock_up) uv_mutex_destroy(&ctx->res_lock);
   if (ctx->resint_up) uv_mutex_destroy(&ctx->resint_lock);
+  owner_read_entry_t *owner_reads = __atomic_load_n(&ctx->owner_reads, __ATOMIC_ACQUIRE);
+  __atomic_store_n(&ctx->owner_reads, NULL, __ATOMIC_RELEASE);
+  free(owner_reads);
   free(ctx);
   free(owner);
   free(removed);

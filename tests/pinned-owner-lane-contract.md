@@ -1696,10 +1696,14 @@ base evidence; no reconstructed cut is used.
 ## Owner-lane direct receive fast path (OWN12)
 
 `PinnedConn.recvOnDeliverRoute` and `PinnedConn.recv?` take the owner-lane direct raw read path through
-`Io.recvRaw` when the connection's owner delivery route is open, and default no-controls `recvWithPinned` /
-`recvWith?` take the matching owner-lane admission through `fastControlledRecv -> Io.recvWithdrawable`; a
-decline (foreign/closed/busy/stopped), timed or stop/strict-control receive, direct view, or awaited Join
-receive other than `recvAsync`'s own withdrawal keeps the existing ticketed/general path with the same
+`Io.recvRaw` when the connection's owner delivery route is open. Default no-controls `recvWithPinned` /
+`recvWith?` take the matching owner-lane admission through `fastControlledRecv -> Io.recvWithdrawable`;
+`recvAsync` calls `Io.recvWithdrawable` directly with its own mutex/condvar arbiter and its underlying read
+can take the same owner-lane admission. A decline (foreign/closed/busy/stopped), a timed or stall receive,
+a direct view, or an awaited Join receive (`Conn.recv`/`PinnedConn.recv`) keeps the existing
+ticketed/general path; a stop-only no-deadline controlled receive uses `generalControlledRecv`, whose
+`deadline = none` arm calls `Io.recvWithdrawable` and may still take the owner-read fast path, and
+`recvAsync`'s own withdrawal uses `np_ctx_owner_read_take` for an admitted read. All surfaces keep the same
 ticket and error voices. OWN12 pins the caller-visible behavior and the eager-path callgrind evidence over
 the public-API-only `OWN9-measure` receive modes. No public API, signature, typed-outcome shape or semantic
 change is made.
@@ -1844,10 +1848,15 @@ is used.
    not claim their elimination.
 5. **Eager-path scope and fallback.** The zero-slope `recv-fast` claim covers `recvOnDeliverRoute` (and
    `recv?` through the same `Io.recvRaw` owner branch) over an open owner-lane route with no controls;
-   `recv-with-fast` covers default no-controls `recvWithPinned` (`fastControlledRecv -> Io.recvWithdrawable`)
-   with `recvWith?` sharing that path. Timed/stall/stop/strict-control receives, direct views, other awaited
-   `Join` receives, and any decline/foreign/closed/busy/occupied state retain the existing ticketed/general
-   path; `recv-fallback` is the same-run general-path affirmative control.
+   `recv-with-fast` covers default no-controls `recvWithPinned` (`fastControlledRecv ->
+   Io.recvWithdrawable`) with `recvWith?` sharing that path. Timed/stalled controlled receives
+   (`recvTimeoutWithdrawable`/`recvStallWithdrawable`), direct views, awaited Join receives
+   (`Conn.recv`/`PinnedConn.recv`), and any decline/foreign/closed/busy/occupied state retain the existing
+   ticketed/general path; a stop-only no-deadline controlled receive uses `generalControlledRecv`, whose
+   `deadline = none` arm calls `Io.recvWithdrawable` and may still admit the owner fast path; `recvAsync`
+   calls `Io.recvWithdrawable` directly with its own mutex/condvar arbiter and its underlying read can take
+   that admission, while its own withdrawal uses `np_ctx_owner_read_take` for an admitted read.
+   `recv-fallback` is the same-run general-path affirmative control.
 6. **No lossless-cancel promise, no semantic/API change.** A native read already accepted by libuv cannot be
    recalled; a completion with no consumer leaves bytes in the shim buffer for a later read, and late
    completions/stops are inert. No public API/signature/semantic change is made.

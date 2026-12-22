@@ -811,7 +811,7 @@ working tree/index and untracked nonignored files.
 * **Token line-set invariants.** Sorted (`LC_ALL=C sort`) matching-line SHA-256 and exact line counts:
   - `c/netuv.c` `uv_async_send`: 3 lines, `f8087620f352933ba7e62cd343418b15e3e4e4a56212bd6d7e6d12cfa662b748`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
-  - `c/netuv.c` `direct`: 310 lines, `9ca30013b85c17651dda42f50a542b6e9336d629d879ea1b28a7f7ae8dce22da`;
+  - `c/netuv.c` `direct`: 311 lines, `12c0fc531003c53451800aaf43bc009ee20d3c8e802de7324cc9d4cd1d993fd5`;
     `LeanIn/Runtime/Io.lean` `direct`: 225 lines, `2c277fa1fe46aeb8a011220d97bd94b7607cff907be0b71aabc14714b04d08ee`
     (includes the merged D254 doc-comment lines plus the #287 direct teardown-gate comments and helpers,
     including the direct drain-done publication in `c/netuv.c`, the #286 teardown-aggregation lines in
@@ -820,7 +820,8 @@ working tree/index and untracked nonignored files.
     helpers referencing `direct_admit_ctx`/`direct_admit_release` in `c/netuv.c`, and the P297 owner-lane
     eager-read comments, helpers, the `np_ctx_owner_read`/`np_ctx_owner_read_take` exports and the
     owner-read slot references in both files; the #287 gate edits, #286 `drainDirectOn` edit, P295
-    `write_guard` edits and P297 owner-read drain edits changed those direct-route bodies, and their final
+    `write_guard` edits and P297 owner-read drain edits (including the guarded `owner_read_live_dec`
+    helper and the retained owner-read array) changed those direct-route bodies, and their final
     bytes are pinned below while the untouched bodies stay byte-identical).
   - `LeanIn/Runtime/Io.lean` `setDelivery`: 16 lines,
     `2c8d2f0c584ee5e04361d0a79dae5b8fe2808c6f39f1d2e15c34e801cf2fd443`; `c/netuv.c` `setDelivery`: 0 lines.
@@ -868,9 +869,12 @@ working tree/index and untracked nonignored files.
     its queued record (`09d2825d...` re-pinned to `bfdb85a0...`) and added the `write_guard` guard/claim
     helpers and owner eager-write exports; `direct_push_writev` is pinned to its P295 final bytes. The P297
     owner-lane eager-read work changed `direct_drain` and `np_ctx_direct_take_all` to drain the owner-read
-    slot array (`2c488c61...` re-pinned to `5cb543af...` and `43de2ae7...` re-pinned to `63652baf...`) and
-    added the `np_ctx_owner_read`/`np_ctx_owner_read_take` exports and `direct_admit_ctx`/`direct_admit_release`
-    callers; both re-pinned blocks are pinned to their P297 final bytes. Every other
+    slot array (`2c488c61...` re-pinned to `5cb543af...` and `43de2ae7...` re-pinned to `63652baf...`,
+    then re-pinned by the P297 lifetime/counter revision to `a5bfc594...` and `bf4927ee...`), retained the
+    owner-read array until final context storage release in `ctx_free_impl`, and added the guarded
+    `owner_read_live_dec` helper plus the `np_ctx_owner_read`/`np_ctx_owner_read_take` exports and
+    `direct_admit_ctx`/`direct_admit_release` callers; both re-pinned blocks are pinned to their P297 final
+    bytes. Every other
     C block in this list stays at its previously pinned bytes (`c4373a6` or #287/#295/#297 final) and pinned to
     its exact raw SHA-256, and the Lean `drainDirectOn` block is pinned to its #286 teardown-aggregation
     final bytes while the remaining Lean blocks stay byte-identical except `Conn.setDelivery`, re-pinned by
