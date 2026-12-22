@@ -49,7 +49,8 @@ a4_pinned_lib="$repo_root/.lake/build/lib/libpinned_cell.a"
 a4_lane_common_lib="$repo_root/.lake/build/lib/liblane_handoff_common.a"
 a4_lane_mpsc_lib="$repo_root/.lake/build/lib/liblane_handoff_mpsc.a"
 a4_lane_spsc_lib="$repo_root/.lake/build/lib/liblane_handoff_spsc.a"
-if ! timeout 1800 lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core @leanin-core/LeanInCore:static.export >"$repo_root/.lake/a4-loader-pinned-api.build.log" 2>&1; then
+a4_stream_job_lib="$repo_root/.lake/build/lib/libstream_job.a"
+if ! timeout 1800 lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc stream_job sync_core @leanin-core/LeanInCore:static.export >"$repo_root/.lake/a4-loader-pinned-api.build.log" 2>&1; then
   setup_error "the loader's native dependencies did not build" \
     "$(tail -n 20 "$repo_root/.lake/a4-loader-pinned-api.build.log")"
 fi
@@ -63,6 +64,8 @@ fi
   setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
 [ -f "$a4_pinned_lib" ] ||
   setup_error "missing pinned-cell shim archive: $a4_pinned_lib" "run: lake build pinned_cell"
+[ -f "$a4_stream_job_lib" ] ||
+  setup_error "missing stream-job shim archive: $a4_stream_job_lib" "run: lake build stream_job"
 [ -f "$a4_lane_common_lib" ] ||
   setup_error "missing lane handoff archive: $a4_lane_common_lib" "run: lake build lane_handoff_common"
 [ -f "$a4_lane_mpsc_lib" ] ||
@@ -70,7 +73,7 @@ fi
 [ -f "$a4_lane_spsc_lib" ] ||
   setup_error "missing lane handoff archive: $a4_lane_spsc_lib" "run: lake build lane_handoff_spsc"
 if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" \
-    -Wl,--whole-archive "$a4_leanin_lib" "$a4_core_lib" -Wl,--no-whole-archive "$a4_netuv_lib" "$a4_pinned_lib" "$a4_lane_common_lib" "$a4_lane_mpsc_lib" "$a4_lane_spsc_lib" "$a4_sync_lib" -luv \
+    -Wl,--whole-archive "$a4_leanin_lib" "$a4_core_lib" -Wl,--no-whole-archive "$a4_netuv_lib" "$a4_pinned_lib" "$a4_stream_job_lib" "$a4_lane_common_lib" "$a4_lane_mpsc_lib" "$a4_lane_spsc_lib" "$a4_sync_lib" -luv \
     >"$repo_root/.lake/a4-loader-pinned-api.log" 2>&1; then
   setup_error "the fixture's interpreter library did not build" \
     "$(tail -n 20 "$repo_root/.lake/a4-loader-pinned-api.log")"
@@ -846,7 +849,7 @@ prepare_link() {
   [ -f "$rsp" ] || setup_error "missing link response: .lake/build/bin/controls.rsp"
   rewrite_link "$rsp" "$tmp/link.base"
   if ! check_link_paths "$tmp/link.base" >/dev/null 2>&1; then
-    timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core @leanin-core/LeanInCore:static.export >"$tmp/net.build" 2>&1 ||
+    timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc stream_job sync_core @leanin-core/LeanInCore:static.export >"$tmp/net.build" 2>&1 ||
       setup_error "the runtime fixture's objects did not build" "$(tail -n 30 "$tmp/net.build")"
     rewrite_link "$rsp" "$tmp/link.base"
     check_link_paths "$tmp/link.base" >/dev/null ||

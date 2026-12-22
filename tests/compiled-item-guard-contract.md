@@ -213,9 +213,13 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   bracket guarantee, the unchanged limits, and the `withSpawnPinned` unguarded hand-written
   `Async.finallyWith` / raw IO-lift step-`throw` boundary.
 - The `docs/interface.md` awaitability table block (same extraction as `direct-machine-fast-path-contract.sh`
-  `DM6`) has exactly `660` table rows and sha256
-  `b19ce1eb9830d437eeb2e53ac029117f3c05ce3e1e957f07b15e410a6f43ea58`; its refusal table has exactly `82`
-  rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`. The machine-awaitable
+  `DM6`) has exactly `670` table rows and sha256
+  `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559`; its refusal table has exactly `82`
+  rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`. The combined release
+  tree adds the ten bounded stream-job queue rows (`LeanIn.Runtime.StreamJob.push`/`awaitOwner` `machine-op`;
+  `new`, `attachOwner`, `tryPush`, `takeBatch`, `settle`, `close`, `cancel` and `destroy` `io`) plus the §4
+  stream-job narrative paragraph, and the P305 per-worker ownership binding and chosen-worker stream-job
+  rows plus the §4 ownership/session/refusal/lifecycle prose. The machine-awaitable
   pinned send addition added the two `LeanIn.Runtime.PinnedConn.sendAsync`/`sendAllAsync` `machine-op` rows
   beside the retained `recvAsync`/`recvWith?` rows and the C225 `LeanIn.Task.Async.finallyWith` row note,
   while the 10 class headings, 21 machine-direct rows and 82-row refusal table/hash are unchanged. The
@@ -267,25 +271,30 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   (`pinned`), the P304 pinned client streaming exchange addition's 11 `Pinned` rows
   (`Pinned.liftIO`/`awaitTask`, `PinnedClient.openSession`,
   `ClientSession.openStream`/`close`, `StreamHandle.requestBody`/`responseBody`/`pumpRequest`/
-  `finishRequest`/`cancel`/`close`), and the P305 per-worker ownership binding and chosen-worker
+  `finishRequest`/`cancel`/`close`), the P305 per-worker ownership binding and chosen-worker
   stream-job addition's sixteen awaitability rows `LeanIn.Runtime.WorkerBinding.forWorker`,
   `.current`, `.ownsCurrent`, `.requireCurrent`, `.run`, `LeanIn.Runtime.OwnerSession.new`, `.step`,
   `.stepOnOwner`, `.close`, `.isClosed?` and `LeanIn.Runtime.StreamJobOwner.start`, `.submit`,
   `.trySubmit`, `.awaitDone`, `.close`, `.cancel`, plus the §4 ownership/session/refusal/lifecycle
-  prose. The extraction moves from the withdrawn 627-row /
-  `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value through the
+  prose, and the bounded stream-job queue addition's ten `LeanIn.Runtime.StreamJob.*` rows
+  (`push`/`awaitOwner` `machine-op`; `new`/`attachOwner`/`tryPush`/`takeBatch`/`settle`/`close`/
+  `cancel`/`destroy` `io`) plus the §4 narrative paragraph. The extraction moves from the withdrawn
+  627-row / `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value through the
   P303 633-row / `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` value,
-  the P304 644-row / `9a209d2c718fa733ab86db38f5d241d5c92086580437bdbb9dd43ede9cd44ad0` value
-  and the P305 branch 647-row / `388d11d3fe6d24bdfc61e2d83ef4cecbfe169b636a81732d56bdc1f5baffc24f`
-  value to the combined 660-row /
-  `b19ce1eb9830d437eeb2e53ac029117f3c05ce3e1e957f07b15e410a6f43ea58` value; the 10 class headings,
+  the P304 644-row / `9a209d2c718fa733ab86db38f5d241d5c92086580437bdbb9dd43ede9cd44ad0` value,
+  the P305 branch 647-row / `388d11d3fe6d24bdfc61e2d83ef4cecbfe169b636a81732d56bdc1f5baffc24f` value,
+  the bounded stream-job queue 654-row / `60379389b77d111a712dfc10395fd5d12b8111202526d5b5d8434cf113f8a69e` value
+  to the combined 670-row /
+  `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559` value; the 10 class headings,
   21 machine-direct rows and 82-row refusal table/hash remain unchanged. CIG4 asserts only
-  the awaitability table count/hash (660 rows,
-  `b19ce1eb9830d437eeb2e53ac029117f3c05ce3e1e957f07b15e410a6f43ea58`) and the unchanged refusal table
+  the awaitability table count/hash (670 rows,
+  `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559`) and the unchanged refusal table
   (82 rows, `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), measured on 2026-12-22 with
   the unchanged extraction command
   `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
-  after the withdrawn 623-row / `637b6b9b9cb5e7ca9a4808d68982df35e78ae1e15c4fd99648e6929c99dfdb3f`,
+  after the withdrawn 631-row / `eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2`,
+  627-row / `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9`,
+  623-row / `637b6b9b9cb5e7ca9a4808d68982df35e78ae1e15c4fd99648e6929c99dfdb3f`,
   602-row / `c6cdf4d1e3947a5ec4ddf8b4b068537a231d937a2197072957f14df42d6b48c8`,
   598-row / `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9`,
   591-row / `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`,
@@ -354,7 +363,7 @@ setup error, timeout or hang. The external watchdog bounds only unintended hangs
 `git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
 accept the canonical set and reject every near miss, and the retained PR-g row prefix together with the
 interface refusal (`82` rows) table control hold. The interface awaitability table control now pins the
-  current 660-row table (`b19ce1eb9830d437eeb2e53ac029117f3c05ce3e1e957f07b15e410a6f43ea58`), while that
+  current 670-row table (`a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559`), while that
   pre-C224 base carries the historical 573-row table
 (`92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`), so that control also fails there.
   The prior 633-row P303 pin `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` remains

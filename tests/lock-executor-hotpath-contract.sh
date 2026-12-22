@@ -1677,6 +1677,12 @@ IODIRECTCALLERS
     scope_allow[bench/results/owner-origin-paired-harness.sh]=1
     scope_allow[bench/results/owner-origin-paired-d86e73c.txt]=1
     scope_allow[bench/results/campaign-owner-origin-d86e73c.md]=1
+    # Bounded native stream-job queue coordinator and contract paths.
+    scope_allow[LeanIn/Runtime/StreamJob.lean]=1
+    scope_allow[c/stream_job.c]=1
+    scope_allow[tests/stream-job-queue-contract.md]=1
+    scope_allow[tests/stream-job-queue-contract.sh]=1
+    scope_allow[tests/stream-job-queue-contract.lean]=1
     # P303 proxy owner readiness contract paths.
     scope_allow[tests/proxy-owner-readiness-contract.md]=1
     scope_allow[tests/proxy-owner-readiness-contract.sh]=1

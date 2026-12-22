@@ -536,11 +536,13 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (660 table rows after the sixteen
+- `docs/interface.md` keeps its awaitability table region pinned (670 table rows after the sixteen
   P305 per-worker ownership binding and chosen-worker stream-job rows:
   `LeanIn.Runtime.WorkerBinding.forWorker`, `.current`, `.ownsCurrent`, `.requireCurrent`, `.run`,
   `LeanIn.Runtime.OwnerSession.new`, `.step`, `.stepOnOwner`, `.close`, `.isClosed?`, and
   `LeanIn.Runtime.StreamJobOwner.start`, `.submit`, `.trySubmit`, `.awaitDone`, `.close`, `.cancel`,
+  the ten bounded stream-job queue rows `LeanIn.Runtime.StreamJob.push`/`awaitOwner` (`machine-op`) and
+  `new`/`attachOwner`/`tryPush`/`takeBatch`/`settle`/`close`/`cancel`/`destroy` (`io`),
   the two P303 owner-lane readiness rows `LeanIn.Runtime.PinnedConn.readEvent` (`machine-op`) and
   `LeanIn.Runtime.PinnedConn.state` (`pinned`), the 11 P304 pinned client streaming rows
   `LeanIn.Runtime.Pinned.liftIO`/`awaitTask`, `LeanIn.Net.Tcp.PinnedClient.openSession`,
@@ -551,10 +553,12 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   `LeanIn.Runtime.Spawn.spawnOn` `task-op`, `LeanIn.Runtime.serveRehomed` `io`,
   `LeanIn.Runtime.Carriers.homeWakeCounts` `io` and `LeanIn.Runtime.wakeCarrierLoopIfRegistered`
   `plumbing`; and the 25 A294 async/executor primitive rows); 10 class headings, sha256
-  `b19ce1eb9830d437eeb2e53ac029117f3c05ce3e1e957f07b15e410a6f43ea58`, the 21 machine-direct rows
+  `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559`, the 21 machine-direct rows
   unchanged, re-pinned on 2026-12-22 from the P305 branch 647-row /
   `388d11d3fe6d24bdfc61e2d83ef4cecbfe169b636a81732d56bdc1f5baffc24f` value (withdrawn from its
   631-row / `eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2` branch history),
+  the bounded stream-job queue 654-row / `60379389b77d111a712dfc10395fd5d12b8111202526d5b5d8434cf113f8a69e` value
+  (and its 641-row / `47ca2365dd08dfc6cc43bd84681ead89c228648d0cd44a58aedae02dea3f7a94` history),
   the P304 644-row / `9a209d2c718fa733ab86db38f5d241d5c92086580437bdbb9dd43ede9cd44ad0` value,
   the P303 633-row / `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` value, and
   the earlier 627-row / `896ca1fa4b215c974cd11fbdf3e2795a720e65553b1e1835ee2065e4bc7c80a9` value,
