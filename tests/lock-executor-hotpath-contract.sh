@@ -1688,6 +1688,35 @@ scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[tests/proxy-owner-readiness-contract.md]=1
     scope_allow[tests/proxy-owner-readiness-contract.sh]=1
     scope_allow[tests/proxy-owner-readiness-contract.lean]=1
+    # P308 pollable descriptor source contract, documentation and pin-fixture paths.
+    scope_allow[tests/pollable-fd-contract.lean]=1
+    scope_allow[tests/pollable-fd-contract.md]=1
+    scope_allow[tests/pollable-fd-contract.sh]=1
+    scope_allow[docs/design/00-glossary.md]=1
+    scope_allow[docs/design/06-io-and-timers.md]=1
+    scope_allow[docs/design/13-runtime-contract.md]=1
+    scope_allow[docs/transport.md]=1
+    scope_allow[docs/decisions.md]=1
+    scope_allow[AGENTS.md]=1
+    scope_allow[README.md]=1
+    scope_allow[docs/interface.md]=1
+    scope_allow[docs/async-guide.md]=1
+    scope_allow[tests/compiled-item-guard-contract.md]=1
+    scope_allow[tests/compiled-item-guard-contract.sh]=1
+    scope_allow[tests/direct-machine-fast-path-contract.md]=1
+    scope_allow[tests/direct-machine-fast-path-contract.sh]=1
+    scope_allow[tests/machine-direct-connection-contract.md]=1
+    scope_allow[tests/machine-direct-connection-contract.sh]=1
+    scope_allow[tests/chosen-worker-placement-contract.md]=1
+    scope_allow[tests/chosen-worker-placement-contract.sh]=1
+    scope_allow[tests/rehomed-serve-contract.md]=1
+    scope_allow[tests/rehomed-serve-contract.sh]=1
+    scope_allow[tests/lock-executor-hotpath-contract.md]=1
+    scope_allow[tests/lock-executor-hotpath-contract.sh]=1
+    scope_allow[tests/event-loop-seam-contract.md]=1
+    scope_allow[tests/event-loop-seam-contract.sh]=1
+    scope_allow[tests/dogfood-census-contract.md]=1
+    scope_allow[tests/dogfood-census-contract.sh]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

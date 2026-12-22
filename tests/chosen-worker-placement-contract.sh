@@ -245,12 +245,12 @@ run_cw7() {
       if (name ~ /^LeanIn\./) print name "\t" cls
     }' "$tmp/iface.table" >"$tmp/iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/iface.rows.tsv" | tr -d ' ')"
-  [ "$region_rows" -eq 670 ] ||
-    cw7_append "awaitability table region row count is $region_rows, expected 670 (sha256=$region_sha)"
+  [ "$region_rows" -eq 681 ] ||
+    cw7_append "awaitability table region row count is $region_rows, expected 681 (sha256=$region_sha)"
   [ "$headings" -eq 10 ] ||
     cw7_append "awaitability table class heading count is $headings, expected 10"
-  [ "$leanin_rows" -eq 650 ] ||
-    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 650"
+  [ "$leanin_rows" -eq 661 ] ||
+    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 661"
 
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -349,6 +349,7 @@ run_cw7() {
   # line and a near-miss historical line, and the exact-line filter removes only an exact historical line.
   local readme_forbidden='L293|Spawn\.spawnOn|serveRehomed|chosen-worker'
   local readme_history_line='- **0.29.0** — downstream performance follow-ups: netuv event-ready/parked wake handshake (#291), owner-origin commit/TLS lane/targeted wake (#290), pinned owner-lane primitives (#292), chosen-worker placement/rehome/direct-slot lanes (#293), async/executor primitives (#294), plus the `leanin-core`/`leanin-core-proofs` package split (#285) and carried 0.28.1 patch; #278 formalization deferred. Released as `v0.29.0` ([`docs/releases/0.29.0.md`](docs/releases/0.29.0.md)).'
+  local readme_history_0300_line='- **0.30.0** — proxy and streaming primitives: owner-lane non-blocking readiness/select over socket events and stream queues (#303), public Pinned owner-lane client streaming exchange (#304), per-carrier client actor/session ownership and chosen-worker stream jobs (#305), bounded native stream-job queue (#298), plus the v0.29.3 eager receive/settlement patch (#300). Released as `v0.30.0` ([`docs/releases/0.30.0.md`](docs/releases/0.30.0.md)).'
   printf '%s\n' 'chosen-worker' >"$tmp/cw7.readme.probe"
   grep -Eq -- "$readme_forbidden" "$tmp/cw7.readme.probe" ||
     setup_error "CW7 detector self-control: README forbidden-token regex did not match a fixture-owned token line"
@@ -356,6 +357,10 @@ run_cw7() {
   readme_history_count="$(grep -Fxc -- "$readme_history_line" README.md || true)"
   [ "$readme_history_count" -eq 1 ] ||
     cw7_append "README.md historical 0.29.0 release-note line appears $readme_history_count time(s), expected exactly 1"
+  local readme_history_0300_count
+  readme_history_0300_count="$(grep -Fxc -- "$readme_history_0300_line" README.md || true)"
+  [ "$readme_history_0300_count" -eq 1 ] ||
+    cw7_append "README.md historical 0.30.0 release-note line appears $readme_history_0300_count time(s), expected exactly 1"
   printf '%s\n' "$readme_history_line" >"$tmp/cw7.readme.history"
   if grep -Fvx -- "$readme_history_line" "$tmp/cw7.readme.history" | grep -Eq -- "$readme_forbidden"; then
     setup_error "CW7 detector self-control: historical-only README control did not pass"
@@ -374,7 +379,7 @@ run_cw7() {
     setup_error "CW7 detector self-control: exact historical line exclusion dropped the accompanying forbidden line"
   [ "$(grep -Fxc -- "$readme_history_line" "$tmp/cw7.readme.mixed" || true)" -eq 1 ] ||
     setup_error "CW7 detector self-control: exact historical line count did not find the seeded line once"
-  if grep -Fxv -- "$readme_history_line" README.md | grep -Eq -- "$readme_forbidden"; then
+  if grep -Fxv -e "$readme_history_line" -e "$readme_history_0300_line" README.md | grep -Eq -- "$readme_forbidden"; then
     cw7_append "README.md carries a new chosen-worker headline or ratio"
   fi
 

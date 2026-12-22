@@ -536,7 +536,7 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (670 table rows after the sixteen
+- `docs/interface.md` keeps its awaitability table region pinned (681 table rows after the sixteen
   P305 per-worker ownership binding and chosen-worker stream-job rows:
   `LeanIn.Runtime.WorkerBinding.forWorker`, `.current`, `.ownsCurrent`, `.requireCurrent`, `.run`,
   `LeanIn.Runtime.OwnerSession.new`, `.step`, `.stepOnOwner`, `.close`, `.isClosed?`, and
@@ -553,7 +553,10 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   `LeanIn.Runtime.Spawn.spawnOn` `task-op`, `LeanIn.Runtime.serveRehomed` `io`,
   `LeanIn.Runtime.Carriers.homeWakeCounts` `io` and `LeanIn.Runtime.wakeCarrierLoopIfRegistered`
   `plumbing`; and the 25 A294 async/executor primitive rows); 10 class headings, sha256
-  `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559`, the 21 machine-direct rows
+  `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` after the P308 pollable descriptor source slice adds the eleven
+  `LeanIn.Runtime.Io.IoSource` awaitability rows (six `machine-op`: `adopt`, `close`, `read`, `register`,
+  `waitReady`, `write`; three cps-only: `readWithdrawable`, `waitReadyWithdrawable`, `writeWithdrawable`;
+  two `io`: `isClosed`, `rawFd?`) and moves from the withdrawn 670-row / `a8167d5a36a3440927c0cfd948e62e4fac7f901166d5368759c316f7e75b5559` value, the 21 machine-direct rows
   unchanged, re-pinned on 2026-12-22 from the P305 branch 647-row /
   `388d11d3fe6d24bdfc61e2d83ef4cecbfe169b636a81732d56bdc1f5baffc24f` value (withdrawn from its
   631-row / `eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2` branch history),

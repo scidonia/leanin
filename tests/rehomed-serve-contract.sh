@@ -603,14 +603,14 @@ run_rr8() {
     }' "$tmp/rr8.iface.table" >"$tmp/rr8.iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/rr8.iface.rows.tsv" | tr -d ' ')"
   checks=$((checks + 1))
-  [ "$region_rows" -eq 670 ] ||
-    rr8_fail "awaitability table region row count is $region_rows, expected 670"
+  [ "$region_rows" -eq 681 ] ||
+    rr8_fail "awaitability table region row count is $region_rows, expected 681"
   checks=$((checks + 1))
   [ "$headings" -eq 10 ] ||
     rr8_fail "awaitability table class heading count is $headings, expected 10"
   checks=$((checks + 1))
-  [ "$leanin_rows" -eq 650 ] ||
-    rr8_fail "awaitability table LeanIn data rows are $leanin_rows, expected 650"
+  [ "$leanin_rows" -eq 661 ] ||
+    rr8_fail "awaitability table LeanIn data rows are $leanin_rows, expected 661"
 
   rr8_row_class "$tmp/rr8.iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   rr8_row_class "$tmp/rr8.iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -717,6 +717,7 @@ run_rr8() {
   # one-character near-miss historical line and a mixed fixture remain flagged.
   local readme_forbidden='L293|serveRehomed|RehomedServeFailure|Spawn\.spawnOn|chosen-worker'
   local readme_history_line='- **0.29.0** — downstream performance follow-ups: netuv event-ready/parked wake handshake (#291), owner-origin commit/TLS lane/targeted wake (#290), pinned owner-lane primitives (#292), chosen-worker placement/rehome/direct-slot lanes (#293), async/executor primitives (#294), plus the `leanin-core`/`leanin-core-proofs` package split (#285) and carried 0.28.1 patch; #278 formalization deferred. Released as `v0.29.0` ([`docs/releases/0.29.0.md`](docs/releases/0.29.0.md)).'
+  local readme_history_0300_line='- **0.30.0** — proxy and streaming primitives: owner-lane non-blocking readiness/select over socket events and stream queues (#303), public Pinned owner-lane client streaming exchange (#304), per-carrier client actor/session ownership and chosen-worker stream jobs (#305), bounded native stream-job queue (#298), plus the v0.29.3 eager receive/settlement patch (#300). Released as `v0.30.0` ([`docs/releases/0.30.0.md`](docs/releases/0.30.0.md)).'
   printf '%s\n' 'serveRehomed' >"$tmp/rr8.readme.probe"
   controls=$((controls + 1))
   grep -Eq -- "$readme_forbidden" "$tmp/rr8.readme.probe" ||
@@ -726,6 +727,11 @@ run_rr8() {
   readme_history_count="$(grep -Fxc -- "$readme_history_line" README.md || true)"
   [ "$readme_history_count" -eq 1 ] ||
     rr8_fail "README.md historical 0.29.0 release-note line appears $readme_history_count time(s), expected exactly 1"
+  local readme_history_0300_count
+  checks=$((checks + 1))
+  readme_history_0300_count="$(grep -Fxc -- "$readme_history_0300_line" README.md || true)"
+  [ "$readme_history_0300_count" -eq 1 ] ||
+    rr8_fail "README.md historical 0.30.0 release-note line appears $readme_history_0300_count time(s), expected exactly 1"
   printf '%s\n' "$readme_history_line" >"$tmp/rr8.readme.history"
   printf '%s\n%s\n' "$readme_history_line" 'serveRehomed' >"$tmp/rr8.readme.history-plus"
   controls=$((controls + 1))
@@ -751,7 +757,7 @@ run_rr8() {
   [ "$(grep -Fxc -- "$readme_history_line" "$tmp/rr8.readme.mixed" || true)" -eq 1 ] ||
     rr8_fail "control: exact historical line count did not find the seeded line once"
   checks=$((checks + 1))
-  if grep -Fxv -- "$readme_history_line" README.md | grep -Eq -- "$readme_forbidden"; then
+  if grep -Fxv -e "$readme_history_line" -e "$readme_history_0300_line" README.md | grep -Eq -- "$readme_forbidden"; then
     rr8_fail "README.md carries a new L293/serveRehomed/Spawn.spawnOn/chosen-worker headline"
   fi
 

@@ -92,6 +92,32 @@ the callers'.
 
 namespace LeanIn.Runtime
 
+namespace Io
+
+/-- **How a pollable descriptor source treats the descriptor it was given.** `owned` transfers the descriptor to
+the runtime, which closes it exactly once on explicit close or loop teardown; `borrowed` leaves it with the
+caller, and the runtime never closes it. -/
+inductive FdOwnership where
+  /-- The runtime closes the descriptor exactly once on close or loop teardown. -/
+  | owned
+  /-- The runtime never closes the descriptor; the caller keeps it open until close completes. -/
+  | borrowed
+  deriving DecidableEq, Repr
+
+/-- **One observed readiness snapshot** from a one-shot poll wait. Each field mirrors one observed poll flag. -/
+structure IoReady where
+  /-- The descriptor is readable. -/
+  readable : Bool := false
+  /-- The descriptor is writable. -/
+  writable : Bool := false
+  /-- The peer disconnected or the descriptor reported a hang-up. -/
+  disconnect : Bool := false
+  /-- The descriptor reported priority input. -/
+  prioritized : Bool := false
+  deriving Repr, DecidableEq
+
+end Io
+
 /-- Begin one read on connection `idx`, held to at most `size` bytes. Returns 1 when the read was submitted and 0
 when the loop is gone or its submission queue is full, in which case no completion will come. -/
 @[extern "np_uv_read"] opaque npUvRead (idx : UInt32) (size : UInt64) : IO UInt32
@@ -590,6 +616,16 @@ inductive Op where
   | udpRecv
   /-- A datagram close submission is being acknowledged; `Parked.conn` carries the datagram handle id. -/
   | udpClose
+  /-- A descriptor source is being registered; `Parked.conn` carries the open token. -/
+  | ioOpen
+  /-- A descriptor source readiness wait is outstanding; `Parked.conn` carries the source id. -/
+  | ioWait
+  /-- A descriptor source read is outstanding; `Parked.conn` carries the source id. -/
+  | ioRead
+  /-- A descriptor source write is outstanding; `Parked.conn` carries the source id. -/
+  | ioWrite
+  /-- A descriptor source close is being acknowledged; `Parked.conn` carries the source id. -/
+  | ioClose
   deriving DecidableEq, BEq, Hashable
 
 /-- **How a child process ended.** A normal exit and a signal termination are distinct variants so a caller
@@ -645,6 +681,16 @@ inductive Result where
   | recvClosed
   /-- A datagram operation failed at the libuv or shim layer; the status is the native negated error code. -/
   | udpFailure (status : Int)
+  /-- A descriptor source was registered: its generation-bearing public id. -/
+  | sourceOpened (id : UInt32)
+  /-- A one-shot readiness wait completed with the observed flags. -/
+  | sourceReady (ready : Io.IoReady)
+  /-- A one-shot read returned bytes, or `none` at end of stream. -/
+  | sourceRead (data : Option ByteArray)
+  /-- A one-shot write was accepted with the reported count. -/
+  | sourceWrote (count : Nat)
+  /-- A descriptor source close was acknowledged. -/
+  | sourceClosed
 
 /-- Take every ticketed raw registration a context still holds, so teardown can settle the operations behind
 them; the legacy key-only registry is separate. -/
@@ -4044,6 +4090,11 @@ private def opIdx : Op → UInt32
   | .udpSend      => 0xFF
   | .udpRecv      => 0xFF
   | .udpClose     => 0xFF
+  | .ioOpen       => 0xFF
+  | .ioWait       => 0xFF
+  | .ioRead       => 0xFF
+  | .ioWrite      => 0xFF
+  | .ioClose      => 0xFF
 
 /-- **Park a raw completion** for the loop to run on completion (the original key-only registry). -/
 @[extern "np_raw_register"] opaque npRawRegister (conn : UInt32) (op : UInt32)
@@ -5332,6 +5383,71 @@ An absent result is the empty array. -/
 @[extern "np_uv_udp_recv_result"] private opaque npUvUdpRecvResult (ctx : UInt64) (id : UInt32)
   (ticket : UInt64) : IO ByteArray
 
+/-- **The stable message a closed descriptor source reports.** Operations on a source after close refuse with
+this voice. -/
+def ioSourceClosedMessage : String := "IoSource: the source is closed"
+
+/-- **The stable closed-source refusal.** A `userError` carrying `ioSourceClosedMessage`. -/
+def ioSourceClosedError : IO.Error := .userError ioSourceClosedMessage
+
+/-- Whether `error` is the stable closed-source refusal reported by `ioSourceClosedError`. -/
+def isIoSourceClosed (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => message == ioSourceClosedMessage
+  | _ => false
+
+/-- **The stable message a busy descriptor source reports.** A second outstanding wait, read or write refuses
+with this voice. -/
+def ioSourceBusyMessage : String := "IoSource: an operation is already outstanding"
+
+/-- **The stable busy-source refusal.** A `userError` carrying `ioSourceBusyMessage`. -/
+def ioSourceBusyError : IO.Error := .userError ioSourceBusyMessage
+
+/-- Whether `error` is the stable busy-source refusal reported by `ioSourceBusyError`. -/
+def isIoSourceBusy (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => message == ioSourceBusyMessage
+  | _ => false
+
+/-- **The stable message for an operation settled by a close before it executed.** -/
+def ioSourceClosedBeforeCompletionMessage : String :=
+  "IoSource: the source was closed before the operation completed"
+
+/-- **The closed-before-completion refusal.** A `userError` carrying
+`ioSourceClosedBeforeCompletionMessage`. -/
+def ioSourceClosedBeforeCompletionError : IO.Error :=
+  .userError ioSourceClosedBeforeCompletionMessage
+
+/-- Whether `error` is the closed-before-completion refusal reported by
+`ioSourceClosedBeforeCompletionError`. -/
+def isIoSourceClosedBeforeCompletion (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => message == ioSourceClosedBeforeCompletionMessage
+  | _ => false
+
+@[extern "np_uv_ctx_io_open"] private opaque npUvCtxIoOpen (ctx : UInt64) (fd : UInt32)
+  (owned : UInt32) (token : UInt32) (ticket : UInt64) : IO UInt32
+
+@[extern "np_uv_ctx_io_wait"] private opaque npUvCtxIoWait (ctx : UInt64) (id : UInt32)
+  (mask : UInt32) (ticket : UInt64) : IO UInt32
+
+@[extern "np_uv_ctx_io_read"] private opaque npUvCtxIoRead (ctx : UInt64) (id : UInt32)
+  (size : UInt64) (ticket : UInt64) : IO UInt32
+
+@[extern "np_uv_ctx_io_write"] private opaque npUvCtxIoWrite (ctx : UInt64) (id : UInt32)
+  (bytes : @& ByteArray) (ticket : UInt64) : IO UInt32
+
+@[extern "np_uv_ctx_io_cancel"] private opaque npUvCtxIoCancel (ctx : UInt64) (id : UInt32)
+  (ticket : UInt64) : IO UInt32
+
+@[extern "np_uv_ctx_io_close"] private opaque npUvCtxIoClose (ctx : UInt64) (id : UInt32)
+  (ticket : UInt64) : IO UInt32
+
+@[extern "np_uv_ctx_io_take"] private opaque npUvCtxIOTake (ctx : UInt64) (id : UInt32)
+  (ticket : UInt64) : IO ByteArray
+
+@[extern "np_uv_ctx_io_fd"] private opaque npUvCtxIoFd (ctx : UInt64) (id : UInt32) : IO UInt32
+
 /-- The loop context a new datagram handle's submission belongs on: the calling carrier's own context when it
 has one, and the default context otherwise. -/
 private def udpRouteCtx : IO UInt64 := do
@@ -5448,6 +5564,93 @@ private def udpCloseDone (loop : TableRef) (id : UInt32) (ticket : UInt64) : IO 
   | some p => p.settle (.ok .done)
   | none => pure ()
 
+/-- Take the parked descriptor source operation matching `(op, conn, ticket)` out of its loop's table. -/
+private def sourceTakeParked (loop : TableRef) (op : Op) (conn : UInt32) (ticket : UInt64) :
+    IO (Option Parked) :=
+  loop.atomically do
+    let (found, t') := (← get).takeWhere
+      (fun p => p.op == op && p.conn == conn && p.ticket == ticket)
+    set t'
+    return found
+
+private def sourceOpenDone (loop : TableRef) (id token : UInt32) (ticket : UInt64) : IO Unit := do
+  match ← sourceTakeParked loop .ioOpen token ticket with
+  | some p => p.settle (.ok (.sourceOpened id))
+  | none => pure ()
+
+private def sourceOpenFailed (loop : TableRef) (token : UInt32) (status : Int)
+    (ticket : UInt64) : IO Unit := do
+  let e ← libuvError "IoSource.adopt/register: registering the source failed" status
+  match ← sourceTakeParked loop .ioOpen token ticket with
+  | some p => p.settle (.error e)
+  | none => pure ()
+
+private def sourceReadyDone (loop : TableRef) (id : UInt32) (flags : UInt32)
+    (ticket : UInt64) : IO Unit := do
+  let ready : IoReady :=
+    { readable := (flags &&& 1) != 0
+      writable := (flags &&& 2) != 0
+      disconnect := (flags &&& 4) != 0
+      prioritized := (flags &&& 8) != 0 }
+  match ← sourceTakeParked loop .ioWait id ticket with
+  | some p => p.settle (.ok (.sourceReady ready))
+  | none => pure ()
+
+private def sourceReadDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (arg : UInt32)
+    (ticket : UInt64) : IO Unit := do
+  let taken? ← sourceTakeParked loop .ioRead id ticket
+  if arg == 0xFFFFFFFF then
+    match taken? with
+    | some p => p.settle (.ok (.sourceRead none))
+    | none => pure ()
+  else
+    let bytes ← npUvCtxIOTake ctx id ticket
+    match taken? with
+    | some p => p.settle (.ok (.sourceRead (some bytes)))
+    | none => pure ()
+
+private def sourceWriteDone (loop : TableRef) (id : UInt32) (count : UInt32)
+    (ticket : UInt64) : IO Unit := do
+  match ← sourceTakeParked loop .ioWrite id ticket with
+  | some p => p.settle (.ok (.sourceWrote count.toNat))
+  | none => pure ()
+
+private def sourceOpName : Op → String
+  | .ioOpen => "IoSource.adopt/register: registering the source failed"
+  | .ioWait => "IoSource.waitReady: waiting for readiness failed"
+  | .ioRead => "IoSource.read: a read failed"
+  | .ioWrite => "IoSource.write: a write failed"
+  | _ => "IoSource: an operation failed"
+
+private def sourceFailDone (loop : TableRef) (id : UInt32) (status : Int)
+    (ticket : UInt64) : IO Unit := do
+  let taken? ← loop.atomically do
+    let (found, t') := (← get).takeWhere
+      (fun p => p.conn == id && p.ticket == ticket &&
+        (p.op == .ioOpen || p.op == .ioWait || p.op == .ioRead || p.op == .ioWrite))
+    set t'
+    return found
+  match taken? with
+  | none => pure ()
+  | some p =>
+      if status == -16 then
+        p.settle (.error ioSourceBusyError)
+      else if status == -4096 then
+        p.settle (.error ioSourceClosedBeforeCompletionError)
+      else do
+        let e ← libuvError (sourceOpName p.op) status
+        p.settle (.error e)
+
+private def sourceCloseDone (loop : TableRef) (id : UInt32) (status : Int)
+    (ticket : UInt64) : IO Unit := do
+  if ticket == 0 then pure ()
+  else
+    match ← sourceTakeParked loop .ioClose id ticket with
+    | some p =>
+        if status == 0 then p.settle (.ok .sourceClosed)
+        else p.settle (.error (← libuvError "IoSource.close: closing the source failed" status))
+    | none => pure ()
+
 /-- **Deliver one batch of shim events**, in the order the shim recorded them. Each record is the established
 `(kind, conn, arg)` prefix followed by a fifth 64-bit word, low then high: the private registration ticket, or
 the child's exit status on a process-exit record. An unrecognised kind, or an overflowed queue, is a defect in
@@ -5495,6 +5698,13 @@ private def dispatch (ctx : UInt64) (loop : TableRef)
     | 27 => udpRecvClosed loop conn ticket                              -- an armed receive settled as none by close
     | 28 => udpCloseDone loop conn ticket                               -- a datagram close was acknowledged
     | 29 => ownerReadDone ctx loop conn ticket (signed arg)             -- an owner-lane direct read completed
+    | 30 => sourceOpenDone loop conn arg ticket                         -- a source was registered (id in conn, token in arg)
+    | 31 => sourceOpenFailed loop arg (signed conn) ticket              -- a source registration failed (token in arg, status in conn)
+    | 32 => sourceReadyDone loop conn arg ticket                        -- a source readiness wait completed (id in conn, flags in arg)
+    | 33 => sourceReadDone ctx loop conn arg ticket                     -- a source read completed (id in conn, count or EOF sentinel in arg)
+    | 34 => sourceWriteDone loop conn arg ticket                        -- a source write completed (id in conn, accepted count in arg)
+    | 35 => sourceFailDone loop conn (signed arg) ticket                -- a source operation failed (id in conn, status in arg)
+    | 36 => sourceCloseDone loop conn (signed arg) ticket               -- a source close was acknowledged (id in conn, status in arg)
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
 /-- A due pop: the remaining wheel with no due entry, or the remaining wheel with the due timers removed. -/
@@ -11002,6 +11212,497 @@ def UdpSocket.close (s : UdpSocket) : Task.EAsync IO.Error Unit :=
                   k (.error (.userError
                     "Io.UdpSocket.close: the loop delivered a mismatched completion")) ctx'
               | .error e => k (.error e) ctx') ctx⟩
+
+/-! ## Generic pollable descriptor sources (`IoSource`)
+
+An opaque source names a generic pollable descriptor registered on one runtime loop. `IoSource.adopt` transfers
+ownership of the descriptor to the runtime and `IoSource.register` borrows it; both bind to the calling thread's
+loop (or the default context), set the descriptor nonblocking on its shared open-file-description, and carry at
+most one outstanding wait, read or write. A one-shot readiness wait, read or write is parked in the owning loop's
+table and settled by the ticketed source completion events dispatched above. -/
+
+private structure IoSourceImpl where
+  /-- The shim's generation-bearing source id. -/
+  id : UInt32
+  /-- The native shim context that owns the source. -/
+  ctx : UInt64
+  /-- The loop table the source's operations park in. -/
+  table : TableRef
+  /-- How the descriptor is owned. -/
+  ownership : FdOwnership
+  /-- The descriptor number the source was opened from. -/
+  fd : Nat
+  /-- 0 open, 1 closing, 2 closed. -/
+  state : Std.Mutex Nat
+
+namespace IoSource
+
+/-- The private spec pattern: the public type has no eliminator, so a caller cannot forge or read a source. -/
+private structure Spec where
+  ty : Type
+  ofImpl : IoSourceImpl → ty
+  toImpl : ty → IoSourceImpl
+
+private def specImpl : Spec where
+  ty := IoSourceImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end IoSource
+
+/-- **A pollable descriptor source** owned by a runtime loop. Its representation is private; the operations
+below are the only way to use it. -/
+def IoSource : Type := (IoSource.spec).ty
+
+private def IoSource.ofImpl (s : IoSourceImpl) : IoSource := (IoSource.spec).ofImpl s
+private def IoSource.toImpl (s : IoSource) : IoSourceImpl := (IoSource.spec).toImpl s
+
+/-- **The largest single read request**, 4 MiB (4194304 bytes). A read size of zero or above this bound is refused
+locally before any submission. -/
+def IoSource.maxReadSize : Nat := 4194304
+
+private def IoSourceImpl.phase (impl : IoSourceImpl) : IO Nat :=
+  impl.state.atomically do pure (← get)
+
+private def validateSourceFd (what : String) (fd : Nat) : Except IO.Error UInt32 :=
+  if fd >= 2 ^ 31 then
+    .error (.userError s!"{what}: invalid file descriptor")
+  else
+    .ok fd.toUInt32
+
+/-- Park a descriptor source operation in the table of the loop that owns it, refusing with the loop-gone
+error when a carrier loop that owns the source has been released. -/
+private def sourceRegister (table : TableRef) (ctx : UInt64) (conn : UInt32) (op : Op)
+    (ticket : UInt64) (cell : Task.Join (Except IO.Error Result))
+    (push : Task.Item → BaseIO Unit) : IO (Except IO.Error Unit) := do
+  if ctx == 0 then
+    register table conn op ticket cell push
+  else
+    match ← carrierLoopForCtx? ctx with
+    | none => pure (.error loopGoneError)
+    | some _ => parkUnlessStopped loopGoneError table conn op ticket cell push
+
+private def sourceOpen (ownership : FdOwnership) (fd : Nat) :
+    Task.EAsync IO.Error IoSource :=
+  ⟨fun k ctx => do
+    let what :=
+      match ownership with
+      | .owned => "IoSource.adopt"
+      | .borrowed => "IoSource.register"
+    match validateSourceFd what fd with
+    | .error e =>
+        k (.error e) ctx
+        return
+    | .ok fd32 =>
+        let (table, loopCtx) ← clientLoopForCaller
+        let token ← connectNext.modifyGet fun n => (n, n + 1)
+        if token == 0 then
+          k (.error (.userError s!"{what}: the registration-token space is exhausted")) ctx
+          return
+        let ticket ← match ← freshTicket with
+          | some t => pure t
+          | none =>
+              k (.error (.userError s!"{what}: the registration-ticket space is exhausted")) ctx
+              return
+        let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+        match ← sourceRegister table loopCtx token .ioOpen ticket cell ctx.resumeShared with
+        | .error e => k (.error e) ctx
+        | .ok () =>
+            let owned : UInt32 := match ownership with | .owned => 1 | .borrowed => 0
+            let submitted ← npUvCtxIoOpen loopCtx fd32 owned token ticket
+            if submitted == 0 then
+              withdraw table token .ioOpen ticket
+              k (.error (.userError s!"{what}: the loop refused a source registration submission")) ctx
+            else
+              (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+                (fun r ctx' => do
+                  let out ← match r with
+                    | .ok (.sourceOpened id) => do
+                        let state ← Std.Mutex.new (0 : Nat)
+                        pure (.ok (IoSource.ofImpl
+                          { id := id, ctx := loopCtx, table := table, ownership := ownership,
+                            fd := fd, state := state }))
+                    | .ok _ =>
+                        pure (.error (.userError
+                          s!"{what}: the loop delivered a mismatched completion"))
+                    | .error e => pure (.error e)
+                  k out ctx') ctx⟩
+
+/-- **Adopt a pollable descriptor**: transfer ownership to the runtime and register it on the calling thread's
+loop (or the default context). The descriptor is set nonblocking on its shared open-file-description, and an
+owned descriptor is closed exactly once on explicit close or loop teardown. A failed registration closes an owned
+descriptor once and leaves a borrowed descriptor untouched.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def IoSource.adopt (fd : Nat) : Task.EAsync IO.Error IoSource := sourceOpen .owned fd
+
+/-- **Register a pollable descriptor without taking ownership**: borrow the descriptor on the calling thread's
+loop (or the default context). The descriptor is set nonblocking on its shared open-file-description; the runtime
+never closes it, and the caller must keep it open until close completes.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def IoSource.register (fd : Nat) : Task.EAsync IO.Error IoSource := sourceOpen .borrowed fd
+
+/-- **Wait once for readiness** on at least one of readable or writable interest. The wait completes with the
+observed flags and stops polling until the next operation; a second outstanding operation refuses busy.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def IoSource.waitReady (s : IoSource) (readable writable : Bool := false) :
+    Task.EAsync IO.Error IoReady :=
+  let impl := IoSource.toImpl s
+  ⟨fun k ctx => do
+    if !readable && !writable then
+      k (.error (.userError "IoSource.waitReady: at least one of readable or writable must be true")) ctx
+      return
+    if (← impl.state.atomically do pure (← get)) != 0 then
+      k (.error ioSourceClosedError) ctx
+      return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "IoSource.waitReady: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← sourceRegister impl.table impl.ctx impl.id .ioWait ticket cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+        let mask : UInt32 :=
+          (if readable then (1 : UInt32) else 0) ||| (if writable then (2 : UInt32) else 0)
+        let submitted ← npUvCtxIoWait impl.ctx impl.id mask ticket
+        if submitted == 0 then
+          withdraw impl.table impl.id .ioWait ticket
+          k (.error (.userError "IoSource.waitReady: the loop refused a readiness wait submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => do
+              let out ← match r with
+                | .ok (.sourceReady ready) => pure (.ok ready)
+                | .ok _ =>
+                    pure (.error (.userError
+                      "IoSource.waitReady: the loop delivered a mismatched completion"))
+                | .error e => pure (.error e)
+              k out ctx') ctx⟩
+
+/-- **Read once** up to `size` bytes from the source. `size` must be between 1 and `IoSource.maxReadSize`; the
+result carries the bytes returned, or `none` at end of stream. One nonblocking read executes per completion and
+the source never buffers across calls.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def IoSource.read (s : IoSource) (size : Nat) :
+    Task.EAsync IO.Error (Option ByteArray) :=
+  let impl := IoSource.toImpl s
+  ⟨fun k ctx => do
+    if size == 0 || size > IoSource.maxReadSize then
+      k (.error (.userError "IoSource.read: size must be between 1 and 4194304")) ctx
+      return
+    if (← impl.state.atomically do pure (← get)) != 0 then
+      k (.error ioSourceClosedError) ctx
+      return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "IoSource.read: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← sourceRegister impl.table impl.ctx impl.id .ioRead ticket cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+        let submitted ← npUvCtxIoRead impl.ctx impl.id size.toUInt64 ticket
+        if submitted == 0 then
+          withdraw impl.table impl.id .ioRead ticket
+          k (.error (.userError "IoSource.read: the loop refused a read submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => do
+              let out ← match r with
+                | .ok (.sourceRead data) => pure (.ok data)
+                | .ok _ =>
+                    pure (.error (.userError
+                      "IoSource.read: the loop delivered a mismatched completion"))
+                | .error e => pure (.error e)
+              k out ctx') ctx⟩
+
+/-- **Write once** from a copy of `bytes` taken before the submission returns. A zero-length write completes as
+0 without a syscall; a short accepted count is returned as-is; one nonblocking write executes per completion.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def IoSource.write (s : IoSource) (bytes : ByteArray) :
+    Task.EAsync IO.Error Nat :=
+  let impl := IoSource.toImpl s
+  ⟨fun k ctx => do
+    if (← impl.state.atomically do pure (← get)) != 0 then
+      k (.error ioSourceClosedError) ctx
+      return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "IoSource.write: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← sourceRegister impl.table impl.ctx impl.id .ioWrite ticket cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+        let submitted ← npUvCtxIoWrite impl.ctx impl.id bytes ticket
+        if submitted == 0 then
+          withdraw impl.table impl.id .ioWrite ticket
+          k (.error (.userError "IoSource.write: the loop refused a write submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => do
+              let out ← match r with
+                | .ok (.sourceWrote count) => pure (.ok count)
+                | .ok _ =>
+                    pure (.error (.userError
+                      "IoSource.write: the loop delivered a mismatched completion"))
+                | .error e => pure (.error e)
+              k out ctx') ctx⟩
+
+/-- **Close the source**, awaiting the native close acknowledgement. Close is idempotent: a source already closed
+completes immediately; concurrent closers each submit their own close ticket and share the native acknowledgement.
+An owned descriptor is closed exactly once by the runtime; a borrowed descriptor is never closed.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def IoSource.close (s : IoSource) : Task.EAsync IO.Error Unit :=
+  let impl := IoSource.toImpl s
+  ⟨fun k ctx => do
+    let proceed ← impl.state.atomically do
+      let st ← get
+      if st == 2 then pure false
+      else
+        if st == 0 then set 1
+        pure true
+    if !proceed then
+      k (.ok ()) ctx
+      return
+    let ticket ← match ← freshTicket with
+      | some t => pure t
+      | none =>
+          k (.error (.userError "IoSource.close: the registration-ticket space is exhausted")) ctx
+          return
+    let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+    match ← sourceRegister impl.table impl.ctx impl.id .ioClose ticket cell ctx.resumeShared with
+    | .error e => k (.error e) ctx
+    | .ok () =>
+        let submitted ← npUvCtxIoClose impl.ctx impl.id ticket
+        if submitted == 0 then
+          withdraw impl.table impl.id .ioClose ticket
+          k (.error (.userError "IoSource.close: the loop refused a close submission")) ctx
+        else
+          (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
+            (fun r ctx' => do
+              let out ← match r with
+                | .ok .sourceClosed => do
+                    impl.state.atomically do set 2
+                    pure (.ok ())
+                | .ok _ => do
+                    impl.state.atomically do set 2
+                    pure (.error (.userError
+                      "IoSource.close: the loop delivered a mismatched completion"))
+                | .error e => do
+                    impl.state.atomically do set 2
+                    pure (.error e)
+              k out ctx') ctx⟩
+
+/-- Whether the source is closed, closing, or its owning carrier loop has been released.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def IoSource.isClosed (s : IoSource) : IO Bool := do
+  let impl := IoSource.toImpl s
+  if (← impl.state.atomically do pure (← get)) != 0 then
+    return true
+  if impl.ctx != 0 then
+    match ← carrierLoopForCtx? impl.ctx with
+    | none => return true
+    | some _ => return false
+  else
+    return false
+
+/-- The live descriptor number while the source is open and not closing, or `none` otherwise. The accessor
+performs no I/O, changes no flags and closes nothing.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def IoSource.rawFd? (s : IoSource) : IO (Option Nat) := do
+  let impl := IoSource.toImpl s
+  if (← impl.state.atomically do pure (← get)) != 0 then
+    return none
+  let fd ← npUvCtxIoFd impl.ctx impl.id
+  if fd == 0xFFFFFFFF then
+    return none
+  else
+    return some fd.toNat
+
+private def sourceAwaitWithdrawable {α : Type}
+    (cancel : Task.Cancel)
+    (cell : Task.Join (Except IO.Error Result))
+    (push : Task.Item → BaseIO Unit)
+    (map : Except IO.Error Result → Except IO.Error α)
+    (settled : LeanIn.Runtime.AtomicUInt64)
+    (resume : Except IO.Error α → IO Unit) : IO Unit := do
+  let waiterCtx := Task.Ctx.unbound cancel push
+  Task.Join.onReady cell waiterCtx (fun r _ => do
+    if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed settled 1) == 0 then
+      resume (map r))
+
+/-- **Wait for readiness with withdrawal**: like `IoSource.waitReady`, but returns the idempotent action that
+removes this wait's Lean registration and cancels a not-yet-executed native operation without completing it. The
+action never invokes `resume` after withdrawal; a completion that already won the first-wins guard still delivers
+once, and a late completion after withdrawal is dropped.
+**Awaitability:** cps-only — completion-callback form; not classifier-recognized — bridge it yourself. -/
+def IoSource.waitReadyWithdrawable (s : IoSource) (readable writable : Bool)
+    (resume : Except IO.Error IoReady → IO Unit) : IO (IO Unit) := do
+  let impl := IoSource.toImpl s
+  let noop : IO Unit := pure ()
+  if !readable && !writable then
+    resume (.error (.userError "IoSource.waitReady: at least one of readable or writable must be true"))
+    return noop
+  if (← impl.state.atomically do pure (← get)) != 0 then
+    resume (.error ioSourceClosedError)
+    return noop
+  match ← freshTicket with
+  | none =>
+      resume (.error (.userError "IoSource.waitReady: the registration-ticket space is exhausted"))
+      return noop
+  | some ticket =>
+      let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+      let settled ← LeanIn.Runtime.AtomicUInt64.new 0
+      let cancel ← Task.Cancel.new
+      let push : Task.Item → BaseIO Unit := fun it => do
+        let _ ← EIO.toBaseIO (it.fire : IO Unit)
+        pure ()
+      sourceAwaitWithdrawable cancel cell push
+        (fun r => match r with
+          | .ok (.sourceReady ready) => .ok ready
+          | .ok _ => .error (.userError
+              "IoSource.waitReadyWithdrawable: the loop delivered a mismatched completion")
+          | .error e => .error e)
+        settled resume
+      match ← sourceRegister impl.table impl.ctx impl.id .ioWait ticket cell push with
+      | .error e =>
+          LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+          Task.Cancel.cancel cancel
+          resume (.error e)
+          return noop
+      | .ok () =>
+          let mask : UInt32 :=
+            (if readable then (1 : UInt32) else 0) ||| (if writable then (2 : UInt32) else 0)
+          let submitted ← npUvCtxIoWait impl.ctx impl.id mask ticket
+          if submitted == 0 then
+            withdraw impl.table impl.id .ioWait ticket
+            LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+            Task.Cancel.cancel cancel
+            resume (.error (.userError
+              "IoSource.waitReadyWithdrawable: the loop refused a readiness wait submission"))
+            return noop
+          return (do
+            if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed settled 1) == 0 then
+              Task.Cancel.cancel cancel
+              withdraw impl.table impl.id .ioWait ticket
+              let _ ← npUvCtxIoCancel impl.ctx impl.id ticket
+              pure ()
+            else pure ())
+
+/-- **Read with withdrawal**: like `IoSource.read`, but returns the idempotent action that removes this read's
+Lean registration and cancels a not-yet-executed native operation without completing it. The action never invokes
+`resume` after withdrawal; a completion that already won the first-wins guard still delivers once, and an
+executed read result arriving after withdrawal is consumed and discarded by dispatch without resuming the
+callback.
+**Awaitability:** cps-only — completion-callback form; not classifier-recognized — bridge it yourself. -/
+def IoSource.readWithdrawable (s : IoSource) (size : Nat)
+    (resume : Except IO.Error (Option ByteArray) → IO Unit) : IO (IO Unit) := do
+  let impl := IoSource.toImpl s
+  let noop : IO Unit := pure ()
+  if size == 0 || size > IoSource.maxReadSize then
+    resume (.error (.userError "IoSource.read: size must be between 1 and 4194304"))
+    return noop
+  if (← impl.state.atomically do pure (← get)) != 0 then
+    resume (.error ioSourceClosedError)
+    return noop
+  match ← freshTicket with
+  | none =>
+      resume (.error (.userError "IoSource.readWithdrawable: the registration-ticket space is exhausted"))
+      return noop
+  | some ticket =>
+      let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+      let settled ← LeanIn.Runtime.AtomicUInt64.new 0
+      let cancel ← Task.Cancel.new
+      let push : Task.Item → BaseIO Unit := fun it => do
+        let _ ← EIO.toBaseIO (it.fire : IO Unit)
+        pure ()
+      sourceAwaitWithdrawable cancel cell push
+        (fun r => match r with
+          | .ok (.sourceRead data) => .ok data
+          | .ok _ => .error (.userError
+              "IoSource.readWithdrawable: the loop delivered a mismatched completion")
+          | .error e => .error e)
+        settled resume
+      match ← sourceRegister impl.table impl.ctx impl.id .ioRead ticket cell push with
+      | .error e =>
+          LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+          Task.Cancel.cancel cancel
+          resume (.error e)
+          return noop
+      | .ok () =>
+          let submitted ← npUvCtxIoRead impl.ctx impl.id size.toUInt64 ticket
+          if submitted == 0 then
+            withdraw impl.table impl.id .ioRead ticket
+            LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+            Task.Cancel.cancel cancel
+            resume (.error (.userError "IoSource.readWithdrawable: the loop refused a read submission"))
+            return noop
+          return (do
+            if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed settled 1) == 0 then
+              Task.Cancel.cancel cancel
+              withdraw impl.table impl.id .ioRead ticket
+              let _ ← npUvCtxIoCancel impl.ctx impl.id ticket
+              pure ()
+            else pure ())
+
+/-- **Write with withdrawal**: like `IoSource.write`, but returns the idempotent action that removes this write's
+Lean registration and cancels a not-yet-executed native operation without completing it. The action never invokes
+`resume` after withdrawal; a completion that already won the first-wins guard still delivers once, and an
+executed write result arriving after withdrawal is dropped without resuming the callback; bytes of an executed
+write may already have reached the descriptor.
+**Awaitability:** cps-only — completion-callback form; not classifier-recognized — bridge it yourself. -/
+def IoSource.writeWithdrawable (s : IoSource) (bytes : ByteArray)
+    (resume : Except IO.Error Nat → IO Unit) : IO (IO Unit) := do
+  let impl := IoSource.toImpl s
+  let noop : IO Unit := pure ()
+  if (← impl.state.atomically do pure (← get)) != 0 then
+    resume (.error ioSourceClosedError)
+    return noop
+  match ← freshTicket with
+  | none =>
+      resume (.error (.userError "IoSource.writeWithdrawable: the registration-ticket space is exhausted"))
+      return noop
+  | some ticket =>
+      let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
+      let settled ← LeanIn.Runtime.AtomicUInt64.new 0
+      let cancel ← Task.Cancel.new
+      let push : Task.Item → BaseIO Unit := fun it => do
+        let _ ← EIO.toBaseIO (it.fire : IO Unit)
+        pure ()
+      sourceAwaitWithdrawable cancel cell push
+        (fun r => match r with
+          | .ok (.sourceWrote count) => .ok count
+          | .ok _ => .error (.userError
+              "IoSource.writeWithdrawable: the loop delivered a mismatched completion")
+          | .error e => .error e)
+        settled resume
+      match ← sourceRegister impl.table impl.ctx impl.id .ioWrite ticket cell push with
+      | .error e =>
+          LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+          Task.Cancel.cancel cancel
+          resume (.error e)
+          return noop
+      | .ok () =>
+          let submitted ← npUvCtxIoWrite impl.ctx impl.id bytes ticket
+          if submitted == 0 then
+            withdraw impl.table impl.id .ioWrite ticket
+            LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+            Task.Cancel.cancel cancel
+            resume (.error (.userError "IoSource.writeWithdrawable: the loop refused a write submission"))
+            return noop
+          return (do
+            if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed settled 1) == 0 then
+              Task.Cancel.cancel cancel
+              withdraw impl.table impl.id .ioWrite ticket
+              let _ ← npUvCtxIoCancel impl.ctx impl.id ticket
+              pure ()
+            else pure ())
 
 end Io
 
