@@ -9309,6 +9309,45 @@ def ownerWritePlan (c : Conn) : OwnerWritePlan :=
       let word ← npCtxOwnerTryWritev ci.ctx ci.id chunks
       ownerWriteOutcomeOf ci word⟩
 
+/-- The unambiguous outcome of one owner-lane buffered take. A decline means nothing was consumed and the
+caller runs the existing queued or ticketed read path; end of stream is repeatable without clearing the native
+end-of-stream state; data carries the bytes copied out of the shim's buffer in order, up to the clamped
+requested size. -/
+inductive OwnerBufferedRead where
+  /-- The native guard declined the take without consuming any byte or mutating the connection. -/
+  | declined
+  /-- The connection's end of stream was already observed; repeatable and consumes nothing. -/
+  | eof
+  /-- Buffered bytes copied out in order. -/
+  | data (bytes : ByteArray)
+
+/-- Owner-lane synchronous buffered take on connection `id` of `ctx`, copying up to `size` buffered bytes (zero
+or beyond the shim limit means the shim limit) or reporting repeatable end of stream. It performs no
+submission, callback, read ticket or wake and declines without consuming anything on any guard failure: a
+foreign thread, zero or non-owner context, stale identity, rehoming, shutdown, close, stop, a queued read-order
+record, a pending, wanted, ticketed or delivered read, a failed read, or no buffered bytes and no end of
+stream. -/
+@[extern "np_ctx_owner_read_buffered"] private opaque npCtxOwnerReadBuffered (ctx : UInt64)
+  (id : UInt32) (size : UInt64) : IO OwnerBufferedRead
+
+/-- Internal runtime bridge for the owner-lane buffered take on connection `c`. A plan is a pure value whose
+`run` action attempts one synchronous read of up to `size` already-buffered bytes, or repeatable end of stream,
+on the connection's owner thread. A direct single-owner view declines before the native call, because it shares
+its source's context and identity while the native export cannot observe the view's direct flag; the caller runs
+its existing direct path. Internal plumbing only: the plan exposes no connection representation, native handle,
+token or mutable capability, and is not a consumer effect verb. -/
+structure OwnerBufferedReadPlan where
+  /-- Attempt one synchronous buffered take. -/
+  run : IO OwnerBufferedRead
+
+/-- Build the owner-lane buffered-take plan for connection `c`: apply `run` to attempt one synchronous take of up
+to `size` already-buffered bytes or repeatable end of stream, with a direct view declining before the native
+call. Internal plumbing only. -/
+def ownerBufferedRead (c : Conn) (size : UInt64) : OwnerBufferedReadPlan :=
+  ⟨do
+    let ci := c.toImpl
+    if ci.direct then pure .declined else npCtxOwnerReadBuffered ci.ctx ci.id size⟩
+
 /-- Whether a raw read on this connection may take the owner-lane direct fast path: a nonzero carrier context,
 not a direct view, with an installed owner delivery route carrying a stop capability. -/
 private def ownerReadRouteOpen (ci : ConnImpl) : IO Bool := do
