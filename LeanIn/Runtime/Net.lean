@@ -467,8 +467,9 @@ private structure PinnedEnv where
   lane-only push with no readiness word, broadcast or wake. Any other caller — an unregistered thread, another
   worker, or another executor's same-numbered lane — falls back to `commitStop`'s foreign transition with
   readiness, broadcast and installed wake. The settlement target capability/id and one-shot arbitration are the
-  same in both spellings. Each awaited operation still registers and retires its own stop hook; no no-controls
-  fast path is taken. -/
+  same in both spellings. The awaited, parked and general controlled paths still register and retire their own
+  stop hook; a no-controls owner-lane receive may instead settle buffered bytes or end of stream inline without
+  registering, committing or waking. -/
   commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
   /-- Retire one registration whose settlement will never be delivered — a sleep cancelled before its timer
   armed never parks, so its pre-registered closed item must not wait for the close. -/
@@ -1205,6 +1206,19 @@ private structure PinnedConnImpl where
   /-- The connection's explicit-close flag: allocated once with the connection, set after a close succeeds, and
   read by the environment's connection-closed check with one acquire load. -/
   closedFlag : AtomicUInt64
+  /-- This connection episode's private identity token, allocated once by `ofConn` and copied by record updates
+  such as the per-run owner-lane binding; only this file compares it to tell the carried connection from another
+  one. -/
+  identity : UInt64
+  /-- The sticky peer end-of-stream flag: allocated once with the connection, set release by
+  `PinnedConn.readEvent` after a read reports end of stream, and never cleared. -/
+  peerClosedFlag : AtomicUInt64
+  /-- The sticky peer-reset flag: allocated once with the connection, set release by `PinnedConn.readEvent`
+  after a read reports a reset-class failure, and never cleared. -/
+  peerResetFlag : AtomicUInt64
+  /-- The write-shutdown flag: allocated once with the connection, set release after `PinnedConn.shutdown`
+  succeeds, and never cleared. -/
+  writeShutdownFlag : AtomicUInt64
 
 namespace PinnedConn
 
@@ -1231,6 +1245,38 @@ end PinnedConn
 are the private spec's, so only this file constructs one, and a handler holds it and reads the socket through
 this file's operations. -/
 def PinnedConn : Type := (PinnedConn.spec).ty
+
+/-- A typed readiness event observed by one `PinnedConn.readEvent` read. -/
+inductive PinnedConnEvent where
+  /-- A read returned bytes, preserved as read with no copy or truncation. -/
+  | readable (bytes : ByteArray)
+  /-- The peer ended its write side, as observed by an end-of-stream read. -/
+  | peerClose
+  /-- The peer reset the connection, as classified from the read failure. -/
+  | peerReset
+deriving BEq, Inhabited
+
+/-- `Repr` for `PinnedConnEvent` is written out because this Lean version has no `Repr ByteArray`
+instance; the readable summary carries the byte count. -/
+instance : Repr PinnedConnEvent where
+  reprPrec ev prec :=
+    match ev with
+    | .readable bytes =>
+        Repr.reprPrec (s!"PinnedConnEvent.readable ({bytes.size} bytes)") prec
+    | .peerClose => Repr.reprPrec "PinnedConnEvent.peerClose" prec
+    | .peerReset => Repr.reprPrec "PinnedConnEvent.peerReset" prec
+
+/-- A monotonic snapshot of a pinned connection's observed state flags. -/
+structure PinnedConnState where
+  /-- Whether the connection was explicitly closed. -/
+  closed : Bool := false
+  /-- Whether `PinnedConn.shutdown` completed successfully. -/
+  writeShutdown : Bool := false
+  /-- Whether `PinnedConn.readEvent` observed peer end of stream. -/
+  peerClosed : Bool := false
+  /-- Whether `PinnedConn.readEvent` observed a peer reset. -/
+  peerReset : Bool := false
+deriving BEq, Repr, Inhabited
 
 /-- The representation of a pinned child task: its handle and executor/worker owner identity, plus the captured
 route used for another carrier's cancellation request. -/
@@ -1309,6 +1355,26 @@ namespace PinnedConn
 private def atomicClosedRead (flag : AtomicUInt64) : IO Bool := do
   return (← AtomicUInt64.loadAcquire flag) != 0
 
+/-- Read one monotonic connection flag with one acquire load. -/
+private def atomicFlagRead (flag : AtomicUInt64) : IO Bool := do
+  return (← AtomicUInt64.loadAcquire flag) != 0
+
+/-- Set one monotonic connection flag release, skipping the store when it is already set. -/
+private def markFlag (flag : AtomicUInt64) : IO Unit := do
+  if !(← atomicFlagRead flag) then
+    AtomicUInt64.storeRelease flag 1
+/-- Module-wide lock-free source of pinned-connection identity tokens, carried in an `Option` cell because
+`AtomicUInt64` has no `Inhabited` instance for an `initialize`-bound constant. -/
+private initialize connIdentityCounter : IO.Ref (Option AtomicUInt64) ← do
+  let cell ← AtomicUInt64.new 0
+  IO.mkRef (some cell)
+
+/-- Allocate the next nonzero pinned-connection identity token. -/
+private def freshIdentity : IO UInt64 := do
+  match ← connIdentityCounter.get with
+  | some cell => pure ((← AtomicUInt64.fetchAddRelaxed cell 1) + 1)
+  | none => throw (IO.userError "PinnedConn: the connection identity counter is unavailable")
+
 /-- Build a pinned connection from the socket, the executor identity and the worker that owns it. Private: a route
 in this file constructs one only after installing that worker's delivery route on the connection. -/
 private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.OwnerToken)
@@ -1321,6 +1387,10 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     (cancelStop : Nat → IO Unit) : IO PinnedConn := do
   let wakeSlot ← WakeSlot.new
   let closedFlag ← AtomicUInt64.new 0
+  let identity ← freshIdentity
+  let peerClosedFlag ← AtomicUInt64.new 0
+  let peerResetFlag ← AtomicUInt64.new 0
+  let writeShutdownFlag ← AtomicUInt64.new 0
   pure ((PinnedConn.spec).ofImpl ⟨c, {
     owner := owner
     executorToken := executorToken
@@ -1334,7 +1404,8 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     onStopItemStrict := onStopItemStrict
     commitStop := commitStop
     commitStopOwner := commitStopOwner
-    cancelStop := cancelStop }, none, wakeSlot, closedFlag⟩)
+    cancelStop := cancelStop }, none, wakeSlot, closedFlag, identity, peerClosedFlag, peerResetFlag,
+    writeShutdownFlag⟩)
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -1756,6 +1827,133 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
                   let _ ← ctx.resumeShared bodyItem
                   pure ()⟩
 
+/-- Run one `IO` action as a task's failing step: a raised `IO.Error` travels on the error channel rather than
+escaping the step as a raw exception. -/
+private def liftIOError {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  ⟨fun k ctx => do
+    let r ← try pure (.ok (← act)) catch e => pure (.error e)
+    k r ctx⟩
+
+/-- **Lift a synchronous `IO` action on the connection's owner lane.** The action runs inline on the carrier
+executing the step, with no stop registration, timer, task item or await: its value is returned on the pinned
+channel, and a raised `IO.Error` fails that channel so `Pinned.handle` can catch it. Before the action runs, the
+step's opaque firing-lane identity must name the environment's owner lane (the executor token and normalized
+worker index together; an absent identity is foreign), or the lift is refused through the pinned error channel
+naming `Pinned.liftIO`. A stopped owner route refuses next with the pinned closed error, and an explicitly closed
+connection refuses next with `Io.connClosedError`; a connectionless environment checks only the owner route. The
+action cannot be cancelled or preempted while it runs, so a blocking action stalls its owner carrier.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def liftIO {α : Type} (act : IO α) : Pinned α :=
+  Pinned.ofRun fun env => do
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if !laneOwns lane? env.executorToken env.owner then
+      throw (laneRefusal "Pinned.liftIO" lane? env.owner)
+    let live ← monadLift env.routeLive
+    if !live then throw closedError
+    let closed ← monadLift env.connClosed
+    if closed then throw connClosedError
+    liftIOError act
+
+/-- **Run an arbitrary runtime task on the caller's owner lane.** The task is started with a fresh operation token
+on a context derived from the calling step: the operation's owner-lane routes are the connection's cleanup and
+admission pushes, its worker metadata names the owner lane, and the step's owner state, owner stop capability,
+executor token and local context are preserved. Before the task runs, the calling step's opaque firing-lane
+identity must name the environment's owner lane, a stopped owner route refuses with the pinned closed error, and
+an explicitly closed connection refuses with `Io.connClosedError`.
+
+The call registers a closed settlement with `env.onStopItem` before the task starts, so the owner executor's close
+places one settlement on the calling step's own continuation. If the registration is refused (the close already
+took its registrations), the step settles closed inline and the task never runs. The outer token's cancellation is
+observed through `Task.Cancel.watch` before the task starts: when the token is already cancelled the stop
+registration is retired and the step settles cancelled inline; when the token is cancelled later, the watcher
+cancels the operation token and settles cancelled through the same first-wins settlement path, committing its
+item through `env.commitStopOwner`. The settled outcome is first published in a shared slot so a close that takes
+the registration in the same transition delivers it rather than a spurious closed error; one first-wins claim
+ensures exactly one settlement invokes the continuation. A synchronous throw from the task's first step is caught
+and settles as that error rather than escaping the carrier. The settlement item is built from the calling step's
+context, so a cancellation that has already set the outer token may cause the executor to skip the item, in which
+case the enclosing cancellation terminal owns the step.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def awaitTask {α : Type} (a : Task.Async α) : Pinned α :=
+  Pinned.ofRun fun env => do
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if !laneOwns lane? env.executorToken env.owner then
+      throw (laneRefusal "Pinned.awaitTask" lane? env.owner)
+    let live ← monadLift env.routeLive
+    if !live then throw closedError
+    let closed ← monadLift env.connClosed
+    if closed then throw connClosedError
+    ⟨fun k ctx => do
+      let settled ← AtomicUInt64.new 0
+      let claim : IO Bool := do
+        return (← AtomicUInt64.fetchAddRelaxed settled 1) == 0
+      let produced ← Std.Mutex.new (none : Option (Except IO.Error α))
+      let publish (r : Except IO.Error α) : IO Unit :=
+        produced.atomically do
+          match ← get with
+          | none => set (some r)
+          | some _ => pure ()
+      let delivered : Except IO.Error α → Task.Ctx → IO Unit := fun r ctx' => do
+        if ← claim then k r ctx' else pure ()
+      let closedItem : Task.Item :=
+        Task.Item.ofDeferred ctx fun ctx' => do
+          let outcome ← produced.atomically do pure (← get)
+          match outcome with
+          | some r => delivered r ctx'
+          | none => delivered (.error closedError) ctx'
+      match ← env.onStopItem closedItem with
+      | none =>
+          if ← claim then k (.error closedError) ctx else pure ()
+      | some stopId =>
+          let opCancel ← Task.Cancel.new
+          let watchRef ← Std.Mutex.new (none : Option Nat)
+          let clearWatch : IO Unit := do
+            let id? : Option Nat ← watchRef.atomically do
+              let cur ← get
+              set (none : Option Nat)
+              return cur
+            match id? with
+            | some id => Task.Cancel.unwatch ctx.cancel id
+            | none => pure ()
+          let settle (r : Except IO.Error α) : IO Unit := do
+            publish r
+            clearWatch
+            let item : Task.Item :=
+              Task.Item.ofDeferred ctx fun ctx'' => delivered r ctx''
+            let _ ← env.commitStopOwner stopId item
+            pure ()
+          let cancelWatcher : IO Unit := do
+            try
+              Task.Cancel.cancel opCancel
+            catch _ => pure ()
+            settle (.error cancelledError)
+          match ← Task.Cancel.watch ctx.cancel cancelWatcher with
+          | none =>
+              -- The outer token was already cancelled; the watcher ran inline and may have committed the
+              -- cancellation item. Retire the stop registration and settle cancelled on this carrier, with
+              -- the first-wins claim deciding which path reaches the continuation.
+              env.cancelStop stopId
+              if ← claim then k (.error cancelledError) ctx else pure ()
+          | some id =>
+              watchRef.atomically do set (some id)
+              if ← Task.Cancel.isSet opCancel then
+                pure ()
+              else
+                let opCtx : Task.Ctx :=
+                  { ctx with
+                    cancel := opCancel
+                    resume := env.cleanupPush
+                    routeAt := fun _ => env.cleanupPush
+                    resumeShared := env.cleanupPush
+                    resumeSharedAdmission := some env.admissionPush
+                    ownerWake := some fun _ => env.admissionPush
+                    worker := env.owner
+                    workerKnown := true }
+                try
+                  a.step (fun v _ => settle (.ok v)) opCtx
+                catch e =>
+                  settle (.error e)⟩
+
 end Pinned
 
 /-- **The `ConnectedStream` shape for a pinned connection.** Same field names and outcome shapes as
@@ -1843,6 +2041,11 @@ private def envOf (pc : PinnedConn) : PinnedEnv := (PinnedConn.toImpl pc).env
 
 /-- The fired owner-lane context bound for the body of one pinned-body route run, when present. -/
 private def boundCtx? (pc : PinnedConn) : Option Task.Ctx := (PinnedConn.toImpl pc).boundCtx
+
+/-- Whether two pinned connections name the same connection episode: equal private identity tokens, regardless
+of which per-run owner-lane context binding each carries. -/
+private def sameIdentity (a b : PinnedConn) : Bool :=
+  (PinnedConn.toImpl a).identity == (PinnedConn.toImpl b).identity
 
 /-- The same pinned connection with a per-run owner-lane context bound, or its binding cleared. Private: only
 the pinned-body route binds one, for the `PinnedConn` it hands its body at its first step. -/
@@ -1942,6 +2145,18 @@ def recv (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) 
     PinnedConn.requireOwner pc "PinnedConn.recv"
     Io.recv (PinnedConn.raw pc) size
 
+/-- The strictly lock-free eager-receive gate: the owner route is live and the connection's explicit close flag
+is unset; when a calling context is observed (`ctx?`), its cancellation token must be unset too. It reads only
+atomic values and never touches a lock, registry or the connection's read state. -/
+private def eagerRecvGateOpen (pc : PinnedConn) (env : PinnedEnv) (ctx? : Option Task.Ctx) : IO Bool := do
+  if !(← env.routeLive) then return false
+  if ← PinnedConn.isClosed pc then return false
+  match ctx? with
+  | some ctx =>
+      if ← Task.Cancel.isSet ctx.cancel then return false
+  | none => pure ()
+  return true
+
 /-- **The stop-raced receive, pinned.** One read submitted through `Io.recvRaw`, raced against the owner
 executor's close on the ordinary admitted-lane `PinnedEnv.onStopItem`/`commitStopOwner` registration this operation
 shares with `PinnedConn.awaitLeaf` and `Pinned.placeOn` (retaining an admitted-lane post-stop registration),
@@ -1950,6 +2165,13 @@ rather than the strict post-close registration (`onStopItemStrict`/`registerStri
 `Conn.recv?`: outer `none`
 is the stop winner (here the owner executor's close), `some none` is end of stream, `some (some bytes)` is data,
 and the read's `IO.Error` travels the pinned error channel, catchable with `Pinned.handle`.
+
+When the owner route is live, the explicit close flag is unset and the calling context's cancellation token is
+unset, the owner-lane path first attempts one synchronous take of already-buffered bytes or repeatable end of
+stream: `.ok (some (some bytes))` data and `.ok (some none)` end of stream settle inline in this step with no
+`Join` cell, stop registration, read submission or pinned-lane item. A declined take (no buffered bytes and no
+end of stream, a queued, pending, ticketed or delivered read, a failed read, or any guard), a closed or
+cancelled gate, and a stop winner run the existing `Join`/`onStopItem`/`Io.recvRaw` path below unchanged.
 
 The closed settlement item is registered before the read is submitted and before the step can park, so there is
 no window in which a close can fire without taking the registration; a refused registration means the close
@@ -1979,6 +2201,12 @@ def recv? (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option (Option By
   Pinned.ofRun fun env => do
     PinnedConn.requireOwner pc "PinnedConn.recv?"
     ⟨fun k ctx => do
+      if ← eagerRecvGateOpen pc env (some ctx) then
+        match ← (Io.ownerBufferedRead (PinnedConn.raw pc) size).run with
+        | .data bytes => return (← k (.ok (some (some bytes))) ctx)
+        | .eof => return (← k (.ok (some none)) ctx)
+        | .declined => pure ()
+      else pure ()
       let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Option (Option ByteArray)))))
       -- The closed settlement is registered before the read is submitted and before this step can park: the
       -- stop section places the closed item on the owner's lane, which publishes the stop outcome and enqueues
@@ -2443,7 +2671,14 @@ private def controlledRecv (pc : PinnedConn) (clock : Clock) (controls : PinnedR
       if !laneOwns (some lane) env.executorToken env.owner then
         deliver (.error (.io (toString (laneRefusal what (some lane) env.owner)))) ctx
       else if controls.deadline.isNone && controls.stop.isNone then
-        fastControlledRecv pc controls watchContextCancel ctx deliver
+        let ctx? := if watchContextCancel then some ctx else none
+        if ← eagerRecvGateOpen pc env ctx? then
+          match ← (Io.ownerBufferedRead (PinnedConn.raw pc) controls.size).run with
+          | .data bytes => deliver (.ok (some (some bytes))) ctx
+          | .eof => deliver (.ok (some none)) ctx
+          | .declined => fastControlledRecv pc controls watchContextCancel ctx deliver
+        else
+          fastControlledRecv pc controls watchContextCancel ctx deliver
       else
         generalControlledRecv pc clock controls watchContextCancel ctx deliver
 
@@ -2466,11 +2701,17 @@ owner close: a locally claimed read, deadline or stop winner always cleans up an
 already queued the closed settlement, which runs the same idempotent
 cleanup and publishes `.error .closed` on the owner lane.
 
-When `controls.deadline = none` and `controls.stop = none`, the operation takes the lightweight owner-lane fast
-path: one owner-close registration and one one-shot read/close winner with no fresh mutex, condition variable,
-timer or stop observer, preserving the outcomes, cleanup and late-completion inertness above. The calling task's
-operation-context cancellation token (`ctx.cancel`) is not observed by `recvWith?`; `PinnedConn.recvWithPinned`
-observes it.
+When `controls.deadline = none` and `controls.stop = none` and the owner route is live with the explicit close
+flag unset (and, for `PinnedConn.recvWithPinned`, `ctx.cancel` unset too), the owner-lane path first attempts one
+synchronous take of already-buffered bytes or repeatable end of stream: `.ok (some (some bytes))` data and
+`.ok (some none)` end of stream settle inline with no close registration, stop hook, cancel observer, read
+submission, join cell or pinned-lane item. A declined take or a closed, stopped or cancelled gate runs the
+lightweight owner-lane fast path: one owner-close registration and one one-shot read/close winner with no fresh
+mutex, condition variable, timer or stop observer, preserving the outcomes, cleanup and late-completion
+inertness above (with default controls, a ready stop or already-set observed `ctx.cancel` settles cancelled on
+that path). The calling task's operation-context cancellation token (`ctx.cancel`) is not observed by
+`recvWith?`; `PinnedConn.recvWithPinned` observes it. Compiled pinned bodies awaiting this operation on the
+carried connection may use the internal lowering helper's same buffered inline gate and typed fallback.
 
 **Limit:** withdrawing this operation's Lean registration makes its completion inert and retires its timer or
 stall slot, but a native libuv read request already accepted by a loop cannot be recalled; a later native
@@ -2503,11 +2744,15 @@ any timer/stall slot, detaches the stop and context-cancellation observers (leav
 stop.cell = 0` where a stop cell was supplied), and settles once on the connection owner lane; late
 completions and late stop/cancel signals are inert.
 
-With the default controls (`deadline = none`, `stop = none`) the receive takes the lightweight owner-lane fast
-path: one close registration and one one-shot read/close/context-cancel winner with cleanup, no fresh mutex,
-condition variable, timer or stop observer, and no timer arming. The calling context's cancellation observer is
-the only cross-thread participant on that path and is detached when another winner settles or has already been
-drained by the cancellation it observed.
+With the default controls (`deadline = none`, `stop = none`) and a live owner route with the explicit close flag
+unset and `ctx.cancel` unset, the owner-lane path first attempts one synchronous take of already-buffered bytes
+or repeatable end of stream: `.ok (some (some bytes))` data and `.ok (some none)` end of stream settle inline
+with no close registration, stop hook, cancel observer, read submission, join cell or pinned-lane item. A
+declined take or a closed, stopped or cancelled gate runs the lightweight owner-lane fast path: one close
+registration and one one-shot read/close/context-cancel winner with cleanup, no fresh mutex, condition variable,
+timer or stop observer, and no timer arming. The calling context's cancellation observer is the only
+cross-thread participant on that path and is detached when another winner settles or has already been drained by
+the cancellation it observed.
 
 **Limit:** withdrawing this operation's Lean registration makes its completion inert and retires any timer or
 stall slot, but a native libuv read request already accepted by a loop cannot be recalled; a later native
@@ -2524,6 +2769,13 @@ def recvWithPinned (pc : PinnedConn) (clock : Clock)
 
 /-- The result type of one plain machine-awaitable pinned receive. -/
 private abbrev RecvAsyncOutcome := Except LeanIn.Net.Error (Option ByteArray)
+
+/-- Whether a carrier error message names a connection reset. The transport error channel carries no errno
+constructor, so the libuv name and its platform message wording are matched as substrings. -/
+private def isConnectionResetMessage (msg : String) : Bool :=
+  (msg.splitOn "ECONNRESET").length > 1 ||
+  (msg.splitOn "connection reset").length > 1 ||
+  (msg.splitOn "Connection reset").length > 1
 
 /-- The cleanup actions taken once from an armed `PinnedConn.recvAsync`. -/
 private structure RecvAsyncCleanupRefs where
@@ -2565,6 +2817,13 @@ refusal (reported before any socket submission), `.error .closed` is the connect
 `.error .cancelled` is the cancellation of the operation context's token. There is no Clock, no deadline, no
 timer and no per-call control.
 
+When the owner route is live, the explicit close flag is unset and the calling context's cancellation token is
+unset, the owner-lane path first attempts one synchronous take of already-buffered bytes or repeatable end of
+stream: `.ok (some bytes)` data and `.ok none` end of stream settle inline before any mutex, condition variable,
+stop registration, read submission or pinned-lane item. A declined take, a closed or cancelled gate, a stop or
+read error runs the existing mutex/condvar path below unchanged. Compiled pinned bodies awaiting this operation
+on the carried connection may use the internal lowering helper's same buffered inline gate and typed fallback.
+
 The closed settlement item is registered before the read is submitted, so no close can fire without taking
 the registration; a refused registration settles `.error .closed` inline without submitting a read. Read
 completion, owner close and context cancellation are arbitrated first-wins under one private mutex/condvar
@@ -2590,6 +2849,12 @@ def recvAsync (pc : PinnedConn) (size : UInt64 := 65536) :
         if !laneOwns (some lane) env.executorToken env.owner then
           k (.error (.io (toString (laneRefusal "PinnedConn.recvAsync" (some lane) env.owner)))) ctx
         else
+          if ← eagerRecvGateOpen pc env (some ctx) then
+            match ← (Io.ownerBufferedRead (PinnedConn.raw pc) size).run with
+            | .data bytes => return (← k (.ok (some bytes)) ctx)
+            | .eof => return (← k (.ok none) ctx)
+            | .declined => pure ()
+          else pure ()
           let armingTid := (← IO.getTID).toNat
           let state ← Std.Mutex.new ({ armingTid := armingTid } : RecvAsyncArbState)
           let cv ← Std.Condvar.new
@@ -2748,6 +3013,71 @@ def recvAsync (pc : PinnedConn) (size : UInt64 := 65536) :
               settlePending
               let pendingNow ← state.atomically do return (← get).pending.isSome
               if pendingNow then waitSettled⟩
+
+/-- **One typed readiness event over a pinned connection.** The owner-lane guard runs first, refusing an absent
+lane or another executor/worker before any socket read or flag mutation. A previously observed sticky peer reset
+answers `.ok .peerReset`, and otherwise a previously observed peer end of stream answers `.ok .peerClose`, both
+without submitting a socket read. Otherwise one read is delegated to `PinnedConn.recvAsync`: `.ok (some bytes)`
+answers `.ok (.readable bytes)` losslessly, `.ok none` marks the sticky peer-closed flag release and answers
+`.ok .peerClose`, `.error (.io msg)` whose message names `ECONNRESET` or "connection reset" marks the sticky
+peer-reset flag release and answers `.ok .peerReset`, every other `.error (.io msg)` is returned unchanged, and
+`.error .closed`/`.error .cancelled` are returned unchanged. Each call performs at most one read with no hidden
+retry or accumulation, and `recvAsync`'s cleanup, stop, cancellation and owner-lane settlement are preserved by
+delegation.
+
+**Limits:** the sticky peer-closed and peer-reset flags are set only by `PinnedConn.readEvent`; reset
+classification is by the libuv `ECONNRESET` message text; and one native read already accepted by a loop cannot
+be recalled.
+
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def readEvent (pc : PinnedConn) (size : UInt64 := 65536) :
+    Task.EAsync LeanIn.Net.Error PinnedConnEvent :=
+  ⟨fun k ctx => do
+    let env := PinnedConn.envOf pc
+    match ctx.currentOwnerLane? with
+    | none =>
+        k (.error (.io (toString (laneRefusal "PinnedConn.readEvent" none env.owner)))) ctx
+    | some lane =>
+        if !laneOwns (some lane) env.executorToken env.owner then
+          k (.error (.io (toString (laneRefusal "PinnedConn.readEvent" (some lane) env.owner)))) ctx
+        else
+          let impl := PinnedConn.toImpl pc
+          if ← atomicFlagRead impl.peerResetFlag then
+            k (.ok .peerReset) ctx
+          else if ← atomicFlagRead impl.peerClosedFlag then
+            k (.ok .peerClose) ctx
+          else
+            (recvAsync pc size).step (fun r ctx' => match r with
+              | .ok (some bytes) => k (.ok (.readable bytes)) ctx'
+              | .ok none => do
+                  markFlag impl.peerClosedFlag
+                  k (.ok .peerClose) ctx'
+              | .error (.io msg) =>
+                  if isConnectionResetMessage msg then do
+                    markFlag impl.peerResetFlag
+                    k (.ok .peerReset) ctx'
+                  else k (.error (.io msg)) ctx'
+              | .error e => k (.error e) ctx') ctx⟩
+
+/-- **A monotonic state snapshot of a pinned connection.** Requires the calling step's owner lane before reading
+any flag, then loads the explicit-close, write-shutdown, peer-closed and peer-reset flags with acquire loads and
+returns them as one snapshot. The flags never clear, so later observations are monotonic.
+
+**Limits:** the peer flags reflect only what `PinnedConn.readEvent` has recorded, the write-shutdown flag only
+what `PinnedConn.shutdown` has recorded, and the snapshot is a point-in-time read of separate flags rather than
+an atomic bundle across concurrent writers.
+
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def state (pc : PinnedConn) : Pinned PinnedConnState :=
+  Pinned.ofRun fun _ => do
+    PinnedConn.requireOwner pc "PinnedConn.state"
+    let impl := PinnedConn.toImpl pc
+    let closed ← monadLift (atomicClosedRead impl.closedFlag)
+    let writeShutdown ← monadLift (atomicFlagRead impl.writeShutdownFlag)
+    let peerClosed ← monadLift (atomicFlagRead impl.peerClosedFlag)
+    let peerReset ← monadLift (atomicFlagRead impl.peerResetFlag)
+    pure { closed := closed, writeShutdown := writeShutdown, peerClosed := peerClosed,
+           peerReset := peerReset }
 
 /-- The result type of one plain machine-awaitable pinned write. -/
 private abbrev SendAsyncOutcome := Except LeanIn.Net.Error Unit
@@ -3198,17 +3528,27 @@ def sendAllOnDeliverRoute (pc : PinnedConn) (chunks : Array ByteArray) :
 /-- **Receive on the connection's delivery route, pinned.** End of stream is `none`, which is not a failure. The completion follows the
 connection's recorded delivery route (`Conn.deliver`): the accepting worker's pinned lane for a
 `Runtime.serveGroupCarriers` connection, and inline on the delivering loop thread when no route is recorded (the
-legacy client shape). This does not use the awaited `Join`-cell path. Nothing wider is promised: no owner
-placement independent of the recorded serving route, no claim about reuseport route selection or distribution,
-and no owner check beyond `requireOwner`'s existing step-identity discipline. A raw failure is delivered as an
-error through the pinned error channel (catchable with `Pinned.handle`), not as a success-type value. This
-operation is additive; `Io.recvRaw` and every existing `PinnedConn` operation keep their signatures and
-behavior.
+legacy client shape). When the owner route is live and the explicit close flag is unset, the owner-lane path
+first attempts one synchronous take of already-buffered bytes or repeatable end of stream: `.ok (some bytes)`
+data and `.ok none` end of stream settle inline in this step without submitting a read; a declined take or a
+closed gate runs the `Io.recvRaw` callback path below unchanged. This does not use the awaited `Join`-cell
+path. Nothing wider is promised: no owner placement independent of the recorded serving route, no claim about
+reuseport route selection or distribution, and no owner check beyond `requireOwner`'s existing step-identity
+discipline. A raw failure is delivered as an error through the pinned error channel (catchable with
+`Pinned.handle`), not as a success-type value. This operation is additive; `Io.recvRaw` and every existing
+`PinnedConn` operation keep their signatures and behavior.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def recvOnDeliverRoute (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) :=
-  Pinned.ofRun fun _ => do
+  Pinned.ofRun fun env => do
     PinnedConn.requireOwner pc "PinnedConn.recvOnDeliverRoute"
-    ⟨fun k ctx => Io.recvRaw (PinnedConn.raw pc) size fun r => k r ctx⟩
+    ⟨fun k ctx => do
+      if ← eagerRecvGateOpen pc env none then
+        match ← (Io.ownerBufferedRead (PinnedConn.raw pc) size).run with
+        | .data bytes => return (← k (.ok (some bytes)) ctx)
+        | .eof => return (← k (.ok none) ctx)
+        | .declined => pure ()
+      else pure ()
+      Io.recvRaw (PinnedConn.raw pc) size fun r => k r ctx⟩
 
 /-- **Receive with a deadline, pinned.** `none` when the deadline elapses first; `some result` for the read's
 own outcome. The timer belongs to the caller's clock, as `Io.recvTimeoutRaw` specifies, and the read's
@@ -3323,13 +3663,14 @@ def sendAll (pc : PinnedConn) (data : Array ByteArray) : Pinned Unit :=
 half-close inherited from `Io.shutdown`'s per-connection lifecycle: the first call submits the native shutdown
 and later calls join or report its retained outcome without a second submission, a connection closed through an
 accepted close submission refuses with the typed closed `IO.Error`, and `PinnedConn.recv`/`recv?`/`recvWith?`
-stay usable while `PinnedConn.send`/`sendAll` refuse writes through the write-phase check. A finish-incapable connection refuses with `connFinishUnsupportedError` before any lifecycle-state change or native submission, leaving the connection unchanged so ordinary I/O remains subject to that descriptor's direction; a TCP `PinnedConn` is finish-capable. `PinnedConn.close`
+stay usable while `PinnedConn.send`/`sendAll` refuse writes through the write-phase check. A finish-incapable connection refuses with `connFinishUnsupportedError` before any lifecycle-state change or native submission, leaving the connection unchanged so ordinary I/O remains subject to that descriptor's direction; a TCP `PinnedConn` is finish-capable. After `Io.shutdown` succeeds on the owner lane this records the connection's write-shutdown flag release; a failed or refused shutdown, including the finish-incapable refusal, leaves it false, while a repeated successful shutdown keeps it true. `PinnedConn.close`
 remains the full release.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def shutdown (pc : PinnedConn) : Pinned Unit :=
   Pinned.ofRun fun _ => do
     PinnedConn.requireOwner pc "PinnedConn.shutdown"
     Io.shutdown (PinnedConn.raw pc)
+    monadLift (markFlag (PinnedConn.toImpl pc).writeShutdownFlag)
 
 /-- Close the connection's socket, pinned. A handler usually leaves the close to the serving route, which
 closes the connection when the body is done; this is for a body that closes earlier.
@@ -3462,8 +3803,10 @@ structure PinnedConnRoute where
   commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
   /-- The lane-rechecked owner-origin spelling of `commitStop`: it re-checks the calling thread's runtime lane
   registration and, only on the registered owner lane, places the item with the owner's no-readiness,
-  no-broadcast push; any other caller falls back to `commitStop`'s foreign transition with its wake. Each
-  awaited operation still registers and retires its own stop hook; no no-controls fast path is taken. -/
+  no-broadcast push; any other caller falls back to `commitStop`'s foreign transition with its wake. The
+  awaited, parked and controlled paths still register and retire their own stop hook; a no-controls
+  owner-lane receive may instead settle buffered bytes or end of stream inline without registering, committing
+  or waking. -/
   commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
   /-- Retire a stop registration whose settlement will be delivered another way. -/
   cancelStop : Nat → IO Unit
@@ -3505,6 +3848,15 @@ structure PinnedConnRoute where
   commitStart2 : {α ε : Type} → (abort : IO.Error → IO Unit) →
     (start : (α → IO Unit) → (ε → IO Unit) → IO Unit) →
     (k : α → IO Unit) → (fail : ε → IO Unit) → IO Unit
+
+/-- Internal compiler-lowering plumbing for an awaited no-controls pinned receive on the carried connection,
+with no consumer stability promise. A plan is a pure value whose `run` action attempts one owner-lane buffered
+take and otherwise runs the existing awaited operation path unchanged; it exposes no connection representation,
+token or mutable capability and is not a consumer effect verb, awaited surface or awaitability row. Generated
+lowering applies `run`; ordinary callers use the public receive APIs. -/
+structure PinnedConnEagerAwaitPlan where
+  /-- Attempt one eager buffered settle and fall back to the existing awaited path. -/
+  run : IO Unit
 
 namespace PinnedConn
 
@@ -3642,6 +3994,78 @@ def route (pc : PinnedConn) : PinnedConnRoute :=
         (start : (α → IO Unit) → (ε → IO Unit) → IO Unit)
         (k : α → IO Unit) (fail : ε → IO Unit) =>
       pinnedCommitStart2 (α := α) (ε := ε) pc abort start k fail }
+
+/-- The strictly lock-free gate for a compiled pinned-body eager awaited receive: the per-run bound owner-lane
+context's firing identity owns this connection's recorded lane, the owner route is live and the explicit close
+flag is unset. No cancellation token is observed because the awaited operation mints a fresh token only on its
+existing fallback path. -/
+private def eagerAwaitGateOpen (pc : PinnedConn) : IO Bool := do
+  let env := PinnedConn.envOf pc
+  let lane? :=
+    match PinnedConn.boundCtx? pc with
+    | some bound => bound.currentOwnerLane?
+    | none => none
+  if !laneOwns lane? env.executorToken env.owner then return false
+  if !(← env.routeLive) then return false
+  if ← PinnedConn.isClosed pc then return false
+  return true
+
+/-- Internal compiler-lowering helper only, not a consumer API or awaitability surface: one pure-headed plan
+for an awaited `PinnedConn.recvWith?` on the evaluated connection `pc` in a pinned body holding `carried`. Only
+when the two name the same connection episode (equal private identity), the controls are default and the carried
+connection's gate is open does `run` settle buffered bytes or repeatable end of stream inline on the owner lane,
+calling `k` with `.ok (some (some bytes))` or `.ok (some none)`; an identity mismatch, declined take, non-default
+controls or closed gate runs the existing compiled `PinnedConnRoute.awaitOp` path through `carried` with the
+operation built on `pc` unchanged. The fallback route and operation are constructed only when a fallback branch
+is taken; an eager success evaluates only the gate, the buffered read and `k`. The eager success creates no
+cancellation token, stop hook, cancel watch, join cell or pinned item. -/
+def awaitEagerRecvWith? (carried : PinnedConn) (pc : PinnedConn) (clock : Clock)
+    (controls : PinnedRecvControls)
+    (push : Task.Item → BaseIO Unit)
+    (k : Except LeanIn.Net.Error (Option (Option ByteArray)) → IO Unit)
+    (fail : IO.Error → IO Unit) (abort : IO.Error → IO Unit) : PinnedConnEagerAwaitPlan :=
+  ⟨do
+    if PinnedConn.sameIdentity carried pc &&
+        controls.deadline.isNone && controls.stop.isNone then
+      if ← eagerAwaitGateOpen carried then
+        match ← (Io.ownerBufferedRead (PinnedConn.raw pc) controls.size).run with
+        | .data bytes => k (.ok (some (some bytes)))
+        | .eof => k (.ok (some none))
+        | .declined =>
+          (PinnedConn.route carried).awaitOp push
+            (PinnedConn.recvWith? pc clock controls) k fail abort
+      else
+        (PinnedConn.route carried).awaitOp push
+          (PinnedConn.recvWith? pc clock controls) k fail abort
+    else
+      (PinnedConn.route carried).awaitOp push
+        (PinnedConn.recvWith? pc clock controls) k fail abort⟩
+
+/-- Internal compiler-lowering helper only, not a consumer API or awaitability surface: one pure-headed plan
+for an awaited `PinnedConn.recvAsync` on the evaluated connection `pc` in a pinned body holding `carried`. Only
+when the two name the same connection episode (equal private identity) and the carried connection's gate is
+open does `run` settle buffered bytes or repeatable end of stream inline on the owner lane, calling `k` with
+`.ok (some bytes)` or `.ok none`; an identity mismatch, declined take or closed gate runs the existing compiled
+`PinnedConnRoute.awaitOp` path through `carried` with the operation built on `pc` unchanged. The fallback route
+and operation are constructed only when a fallback branch is taken; an eager success evaluates only the gate,
+the buffered read and `k`. The eager success creates no cancellation token, stop hook, cancel watch, mutex,
+condition variable, join cell or pinned item. -/
+def awaitEagerRecvAsync (carried : PinnedConn) (pc : PinnedConn) (size : UInt64)
+    (push : Task.Item → BaseIO Unit)
+    (k : Except LeanIn.Net.Error (Option ByteArray) → IO Unit)
+    (fail : IO.Error → IO Unit) (abort : IO.Error → IO Unit) : PinnedConnEagerAwaitPlan :=
+  ⟨do
+    if PinnedConn.sameIdentity carried pc then
+      if ← eagerAwaitGateOpen carried then
+        match ← (Io.ownerBufferedRead (PinnedConn.raw pc) size).run with
+        | .data bytes => k (.ok (some bytes))
+        | .eof => k (.ok none)
+        | .declined =>
+          (PinnedConn.route carried).awaitOp push (PinnedConn.recvAsync pc size) k fail abort
+      else
+        (PinnedConn.route carried).awaitOp push (PinnedConn.recvAsync pc size) k fail abort
+    else
+      (PinnedConn.route carried).awaitOp push (PinnedConn.recvAsync pc size) k fail abort⟩
 
 end PinnedConn
 

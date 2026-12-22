@@ -245,12 +245,12 @@ run_cw7() {
       if (name ~ /^LeanIn\./) print name "\t" cls
     }' "$tmp/iface.table" >"$tmp/iface.rows.tsv"
   leanin_rows="$(wc -l <"$tmp/iface.rows.tsv" | tr -d ' ')"
-  [ "$region_rows" -eq 641 ] ||
-    cw7_append "awaitability table region row count is $region_rows, expected 641 (sha256=$region_sha)"
+  [ "$region_rows" -eq 654 ] ||
+    cw7_append "awaitability table region row count is $region_rows, expected 654 (sha256=$region_sha)"
   [ "$headings" -eq 10 ] ||
     cw7_append "awaitability table class heading count is $headings, expected 10"
-  [ "$leanin_rows" -eq 621 ] ||
-    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 621"
+  [ "$leanin_rows" -eq 634 ] ||
+    cw7_append "awaitability table LeanIn data rows are $leanin_rows, expected 634"
 
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.Spawn.spawnOn" "required row" "task-op"
   cw7_row_class "$tmp/iface.rows.tsv" "LeanIn.Runtime.serveRehomed" "required row" "io"
@@ -345,7 +345,8 @@ run_cw7() {
 
   # README.md carries no new headline ratio or route-name headline. The exact historical 0.29.0
   # release-note line (base edc92e5 README.md:353, current README.md:354) is excluded by exact full-line
-  # match, asserted to occur once; every other line is checked against the unchanged forbidden regex.
+  # match, asserted to occur once; history-only passes and history plus a new forbidden line still fails.
+  # Every other line is checked against the unchanged forbidden regex.
   local readme_forbidden='L293|Spawn\.spawnOn|serveRehomed|chosen-worker'
   local readme_history_line='- **0.29.0** — downstream performance follow-ups: netuv event-ready/parked wake handshake (#291), owner-origin commit/TLS lane/targeted wake (#290), pinned owner-lane primitives (#292), chosen-worker placement/rehome/direct-slot lanes (#293), async/executor primitives (#294), plus the `leanin-core`/`leanin-core-proofs` package split (#285) and carried 0.28.1 patch; #278 formalization deferred. Released as `v0.29.0` ([`docs/releases/0.29.0.md`](docs/releases/0.29.0.md)).'
   printf '%s\n' 'chosen-worker' >"$tmp/cw7.readme.probe"

@@ -99,6 +99,9 @@ readonly -a merged_collector_paths=(
   bench/results/profile-p280-head-async-w2.txt
   bench/results/profile-p280-head-async-w4.txt
   bench/results/profile-p280-head-async-w8.txt
+  # P300 paired measurement record and campaign sidecar paths.
+  bench/results/callgrind-p300-df0a20b.txt
+  bench/results/campaign-p300-df0a20b.md
   c/lane_handoff_spsc.c
   c/pinned_cell.c
   docs/PERFORMANCE.md
@@ -234,6 +237,8 @@ readonly -a merged_collector_paths=(
   tests/pinned-owner-lane/OWN5-base-probe.lean
   tests/pinned-owner-lane/OWN5-caller.lean
   tests/pinned-owner-lane/OWN5-measure.lean
+  tests/pinned-owner-lane/OWN13-caller.lean
+  tests/pinned-owner-lane/OWN13-compiled-probe.lean
   tests/pinned-private-lane.sh
   # W291 wake-handshake contract and formal-impact paths.
   bench/results/w291-formal-impact.md
@@ -299,6 +304,35 @@ readonly -a merged_collector_paths=(
   tests/stream-mailbox-contract.lean
   tests/stream-mailbox-contract.md
   tests/stream-mailbox-contract.sh
+  # Combined release/0.30.0 (P300/P303/P304) and bounded stream-job queue paths over base_commit.
+  LeanIn/Runtime/StreamJob.lean
+  c/stream_job.c
+  docs/releases/0.29.0.md
+  docs/releases/0.29.1.md
+  docs/releases/0.29.2.md
+  docs/releases/0.29.3.md
+  examples/handler-package/lake-manifest.json
+  examples/handler-package/lakefile.lean
+  tests/async-diagnostics.sh
+  tests/handler-package.sh
+  tests/native-abort-contract.sh
+  tests/pinned-api-contract.sh
+  tests/pinned-client-streaming-contract.lean
+  tests/pinned-client-streaming-contract.md
+  tests/pinned-client-streaming-contract.sh
+  tests/pinned-owner-lane/OWN10-caller.lean
+  tests/pinned-owner-lane/OWN12-caller.lean
+  tests/pinned-owner-lane/OWN9-caller.lean
+  tests/pinned-owner-lane/OWN9-measure.lean
+  tests/pinned-recv-contract.md
+  tests/pinned-recv-contract.sh
+  tests/proxy-owner-readiness-contract.lean
+  tests/proxy-owner-readiness-contract.md
+  tests/proxy-owner-readiness-contract.sh
+  tests/stream-job-queue-contract.lean
+  tests/stream-job-queue-contract.md
+  tests/stream-job-queue-contract.sh
+  tests/visibility-modifier-contract.sh
 )
 
 scenario="${1:-}"
@@ -3195,8 +3229,8 @@ run_el8() {
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
-  # docs/design/13-runtime-contract.md is re-pinned after the stream-job queue documentation update; hash comparator controls are unchanged.
-  d13_base="cab9726088a18e7ca7df7991eec00c78394d561594f3df5713ea8c9b72ed37f5"
+  # docs/design/13-runtime-contract.md is re-pinned after the combined release/0.30.0 and stream-job queue documentation update; hash comparator controls are unchanged.
+  d13_base="e22faa1d389a1b79799359bf8aebfc38f5977cc873949a87913565ef810a5985"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2
