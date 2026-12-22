@@ -1387,7 +1387,7 @@ perfP300Provenance	docs/PERFORMANCE.md	fq	Measurements were taken on 2026-12-22 
 perfP300Provenance	docs/PERFORMANCE.md	fq	Recorded 1/5/15-minute load averages were base before `3.24/3.48/3.34` and after `3.45/3.31/3.29`; head before `3.45/3.31/3.29` and after `3.15/3.19/3.24`.
 perfP300Provenance	docs/PERFORMANCE.md	fq	[`bench/results/callgrind-p300-df0a20b.txt`](../bench/results/callgrind-p300-df0a20b.txt)
 perfP300Provenance	docs/PERFORMANCE.md	fq	[`bench/results/campaign-p300-df0a20b.md`](../bench/results/campaign-p300-df0a20b.md)
-perfP300Provenance	docs/PERFORMANCE.md	fq	`LeanIn/Runtime/Net.lean` has `8808` lines at the runtime commit
+perfP300Provenance	docs/PERFORMANCE.md	fq	`LeanIn/Runtime/Net.lean` has `8681` lines at the runtime commit
 perfP300Provenance	docs/PERFORMANCE.md	fq	Each of the 46 measurements ran in a fresh process:
 perfP300Provenance	docs/PERFORMANCE.md	fq	timeout 600 valgrind --tool=callgrind --quiet
 perfP300Provenance	docs/PERFORMANCE.md	fq	Seven eager modes (`recv-fast`, `recv-q-fast`, `recv-with-fast`, `recv-with-query-fast`, `recv-async-fast`, `recv-compiled-with-fast`, `recv-compiled-async-fast`) ran at `N=0`, `N=1` and `N=1000`; the closed-connection `recv-fallback` control ran at `N=0` and `N=1`, on both sides.
@@ -1420,7 +1420,7 @@ campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	**Date (UTC):**
 campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	sha256 1b5b386b64e7829defb5b4d182c384bfb30f47c8697003ed7f4b86d48be4b72b58
 campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	baseAsyncSha256=83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660
 campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	runtimeAsyncSha256=ed0fe693e3b969e3f90ac4c9e5ba332d7d04a6adf431810de41504518167637b
-campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	`LeanIn/Runtime/Net.lean` line count at the runtime commit is `8808`.
+campaignP300Provenance	bench/results/campaign-p300-df0a20b.md	fq	`LeanIn/Runtime/Net.lean` line count at the runtime commit is `8681`.
 campaignP300Commands	bench/results/campaign-p300-df0a20b.md	fq	## Exact commands and staging
 campaignP300Commands	bench/results/campaign-p300-df0a20b.md	fq	cd <repo>
 campaignP300Commands	bench/results/campaign-p300-df0a20b.md	fq	nix develop -c lake build controls
