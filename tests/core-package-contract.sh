@@ -555,9 +555,9 @@ PINNED_NP_SYNC_EXTERNS = sorted([
 ])
 ROOT_EXTERN_LIBS_NATIVE_SEAM = sorted([
     "netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc",
-    "lane_handoff_spsc", "pinned_cell_bench",
+    "lane_handoff_spsc", "stream_job", "pinned_cell_bench",
 ])
-CORE_EXTERN_LIBS_NATIVE_SEAM = ["sync_core"]
+CORE_EXTERN_LIBS_NATIVE_SEAM = ["sync_core", "file_core"]
 CORE_PUBLIC_IMPORTS_NATIVE_SEAM = [
     "LeanInCore.Model.RuntimeContract",
     "LeanInCore.Native.SyncCore",
@@ -590,11 +590,13 @@ CP8_PRODUCTION_ARCHIVES = [
     ("lane_handoff_mpsc", ".lake/build/lib/liblane_handoff_mpsc.a"),
     ("lane_handoff_spsc", ".lake/build/lib/liblane_handoff_spsc.a"),
     ("sync_core", "leanin-core/.lake/build/lib/libsync_core.a"),
+    ("file_core", "leanin-core/.lake/build/lib/libfile_core.a"),
 ]
 CP8_CLOSURE_LOADER = "lib/libleanin_LeanIn.so"
 CP8_CLOSURE_OLEANS = [
     "lib/lean/LeanInCore/Model/RuntimeContract.olean",
     "lib/lean/LeanInCore/Native/SyncCore.olean",
+    "lib/lean/LeanInCore/Native/FileCore.olean",
     "lib/lean/LeanInCore/Sync/Ops.olean",
     "lib/lean/LeanIn/Task/Sync.olean",
 ]
@@ -1040,12 +1042,24 @@ def parse_production_native_libs(stripped):
     return re.findall(r'"([^"]*)"', m.group(1))
 
 
+def parse_core_native_libs(stripped):
+    m = re.search(
+        r"coreNativeLibs\s*:\s*Array\s+String\s*:=\s*#\[([^\]]*)\]",
+        stripped,
+        re.S,
+    )
+    if not m:
+        return None
+    return re.findall(r'"([^"]*)"', m.group(1))
+
+
 def parse_root_sync_core_link(stripped):
     core_lib_dir_decl = bool(re.search(
         r'coreLibDir\s*:=\s*__dir__\s*/\s*"leanin-core"\s*/', stripped
     ))
     routes_to_core = bool(re.search(
-        r'if\s+name\s*==\s*"sync_core"\s+then\s+coreLibDir\s+else\s+libDir', stripped
+        r'if\s+(?:name\s*==\s*"sync_core"|coreNativeLibs\.contains\s+name)\s+then\s+coreLibDir\s+else\s+libDir',
+        stripped,
     ))
     base_root_map = bool(re.search(
         r'productionNativeLibs\.map\s*\(fun\s+name\s*=>\s*\(libDir\s*/\s*s!"lib\{name\}\.a"\)',
@@ -2495,12 +2509,27 @@ def check_cp7(root, expected_sha=SYNC_C_SHA256, expected_lines=SYNC_C_LINES):
     root_lake = parse_lakefile(rootp / "lakefile.lean")
     core_counts, core_blocks = lakefile_extern_lib_blocks(core_lake["stripped"])
     root_counts, _root_blocks = lakefile_extern_lib_blocks(root_lake["stripped"])
-    core_extern_exact = 1 if core_counts == {"sync_core": 1} else 0
+    core_extern_exact = 1 if core_counts == {"sync_core": 1, "file_core": 1} else 0
     expected_root_counts = {name: 1 for name in ROOT_EXTERN_LIBS_NATIVE_SEAM}
     root_extern_exact = 1 if root_counts == expected_root_counts else 0
     block_facts = sync_core_block_facts(core_blocks.get("sync_core", ""))
     core_block_ok = 1 if all(block_facts[k] == 1 for k in (
         "present", "sourceExact", "archiveExact", "fPIC", "pthread", "leanInclude", "O2"
+    )) else 0
+    file_block = core_blocks.get("file_core", "")
+    file_block_facts = {
+        "present": 1 if file_block else 0,
+        "sourceExact": 1 if re.search(r'pkg\.dir\s*/\s*"c"\s*/\s*"file_core\.c"', file_block) else 0,
+        "archiveExact": 1 if re.search(
+            r'pkg\.buildDir\s*/\s*"lib"\s*/\s*nameToStaticLib\s+"file_core"', file_block
+        ) else 0,
+        "fPIC": 1 if re.search(r'"?-fPIC"?', file_block) else 0,
+        "noPthread": 1 if not re.search(r'"?-pthread"?', file_block) else 0,
+        "leanInclude": 1 if re.search(r'-I\{←\s*getLeanIncludeDir\}', file_block) else 0,
+        "O2": 1 if re.search(r'"?-O2"?', file_block) else 0,
+    }
+    core_file_block_ok = 1 if all(file_block_facts[k] == 1 for k in (
+        "present", "sourceExact", "archiveExact", "fPIC", "noPthread", "leanInclude", "O2"
     )) else 0
 
     task_stripped = strip_lean_comments_only(read_text(rootp / "LeanIn/Task/Sync.lean"))
@@ -2624,6 +2653,9 @@ def check_cp7(root, expected_sha=SYNC_C_SHA256, expected_lines=SYNC_C_LINES):
     facts = path_facts + [
         ("coreExternLibSetExact", core_extern_exact),
         ("coreExternLibNames", ",".join(sorted(core_counts)) if core_counts else "none"),
+        ("coreFileBlockSourceExact", file_block_facts["sourceExact"]),
+        ("coreFileBlockArchiveExact", file_block_facts["archiveExact"]),
+        ("coreFileBlockFlagsExact", core_file_block_ok),
         ("rootExternLibSetExact", root_extern_exact),
         ("rootExternLibNames", ",".join(sorted(root_counts)) if root_counts else "none"),
         ("coreSyncBlockSourceExact", block_facts["sourceExact"]),
@@ -2662,6 +2694,7 @@ def check_cp7(root, expected_sha=SYNC_C_SHA256, expected_lines=SYNC_C_LINES):
         core_extern_exact == 1
         and root_extern_exact == 1
         and core_block_ok == 1
+        and core_file_block_ok == 1
         and task_extern_attr_count == 0
         and task_native_ns_count == 0
         and task_public_imports_core == 1
@@ -2706,17 +2739,37 @@ def check_cp8_source(root):
     root_counts, _root_blocks = lakefile_extern_lib_blocks(root_lake["stripped"])
     core_sync_count = core_counts.get("sync_core", 0)
     core_block = sync_core_block_facts(core_blocks.get("sync_core", ""))
+    core_file_count = core_counts.get("file_core", 0)
+    core_file_block = core_blocks.get("file_core", "")
+    core_file_ok = 1 if (
+        core_file_count == 1
+        and re.search(r'pkg\.dir\s*/\s*"c"\s*/\s*"file_core\.c"', core_file_block)
+        and re.search(r'pkg\.buildDir\s*/\s*"lib"\s*/\s*nameToStaticLib\s+"file_core"', core_file_block)
+        and not re.search(r'"?-pthread"?', core_file_block)
+    ) else 0
     root_sync_count = root_counts.get("sync_core", 0)
     prod_libs = parse_production_native_libs(root_lake["stripped"])
-    prod_includes = 1 if prod_libs is not None and "sync_core" in prod_libs else 0
+    prod_includes = 1 if (
+        prod_libs is not None and "sync_core" in prod_libs and "file_core" in prod_libs
+    ) else 0
+    core_native_libs = parse_core_native_libs(root_lake["stripped"])
+    core_native_libs_exact = 1 if (
+        core_native_libs is not None
+        and len(core_native_libs) == 2
+        and set(core_native_libs) == {"sync_core", "file_core"}
+    ) else 0
     link = parse_root_sync_core_link(root_lake["stripped"])
     facts = [
         ("cp8CoreSyncExternCount", core_sync_count),
         ("cp8CoreSyncSourceExact", core_block["sourceExact"] if core_sync_count == 1 else 0),
         ("cp8CoreSyncArchiveExact", core_block["archiveExact"] if core_sync_count == 1 else 0),
+        ("cp8CoreFileExternCount", core_file_count),
+        ("cp8CoreFileBlockExact", core_file_ok),
         ("cp8RootSyncExternCount", root_sync_count),
         ("cp8RootProductionNativeLibs", ",".join(prod_libs) if prod_libs else "none"),
         ("cp8RootProductionNativeIncludesSync", prod_includes),
+        ("cp8RootCoreNativeLibs", ",".join(core_native_libs) if core_native_libs else "none"),
+        ("cp8RootCoreNativeLibsExact", core_native_libs_exact),
         ("cp8RootSyncLinkSource", link["source"]),
         ("cp8RootCoreLibDirDeclared", link["coreLibDirDeclared"]),
         ("cp8RootSyncCoreRoutedToCoreLib", link["syncCoreRoutedToCoreLib"]),
@@ -2726,8 +2779,10 @@ def check_cp8_source(root):
         core_sync_count == 1
         and core_block["sourceExact"] == 1
         and core_block["archiveExact"] == 1
+        and core_file_ok == 1
         and root_sync_count == 0
         and prod_includes == 1
+        and core_native_libs_exact == 1
         and link["source"] == "core-package-build-dir"
         and link["coreLibDirDeclared"] == 1
         and link["syncCoreRoutedToCoreLib"] == 1
@@ -3864,6 +3919,9 @@ extern_lib lane_handoff_mpsc pkg := do
 extern_lib lane_handoff_spsc pkg := do
   pure ()
 
+extern_lib stream_job pkg := do
+  pure ()
+
 extern_lib pinned_cell_bench pkg := do
   pure ()
 """)
@@ -3882,6 +3940,12 @@ extern_lib sync_core pkg := do
   let oJob ← buildO (pkg.buildDir / "c" / "sync_core.o") srcJob
     #["-fPIC", "-pthread", s!"-I{← getLeanIncludeDir}"] #["-O2"]
   buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "sync_core") #[oJob]
+
+extern_lib file_core pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "file_core.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "file_core.o") srcJob
+    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "file_core") #[oJob]
 """)
     write_file(Path(base) / CORE_NATIVE, synthetic_native_sync_core_lean())
     task_lines = [
@@ -3953,6 +4017,10 @@ def controls_cp7(workdir):
     negative("root-extern-sync-core-present", lambda c: append(
         c / "lakefile.lean",
         "\nextern_lib sync_core pkg := do\n  pure ()\n",
+    ))
+    negative("root-extern-file-core-present", lambda c: append(
+        c / "lakefile.lean",
+        "\nextern_lib file_core pkg := do\n  pure ()\n",
     ))
     negative("core-extern-sync-core-missing", lambda c: write_file(c / CORE_LAKEFILE, """import Lake
 open System Lake DSL
@@ -4043,14 +4111,17 @@ package leanin where
   version := v!"0.0.0"
 
 private def productionNativeLibs : Array String :=
-  #["netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc", "lane_handoff_spsc", "sync_core"]
+  #["netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc", "lane_handoff_spsc", "sync_core", "file_core"]
+
+private def coreNativeLibs : Array String :=
+  #["sync_core", "file_core"]
 
 private def interpreterLinkArgs : Array String :=
   let cfg := _package.config
   let libDir := __dir__ / cfg.buildDir.normalize / cfg.nativeLibDir.normalize
   let coreLibDir := __dir__ / "leanin-core" / cfg.buildDir.normalize / cfg.nativeLibDir.normalize
   productionNativeLibs.map (fun name =>
-    let dir := if name == "sync_core" then coreLibDir else libDir
+    let dir := if coreNativeLibs.contains name then coreLibDir else libDir
     (dir / s!"lib{name}.a").toString)
 """)
     write_file(Path(base) / CORE_LAKEFILE, """import Lake
@@ -4065,6 +4136,12 @@ extern_lib sync_core pkg := do
   let oJob ← buildO (pkg.buildDir / "c" / "sync_core.o") srcJob
     #["-fPIC", "-pthread", s!"-I{← getLeanIncludeDir}"] #["-O2"]
   buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "sync_core") #[oJob]
+
+extern_lib file_core pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "file_core.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "file_core.o") srcJob
+    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "file_core") #[oJob]
 """)
 
 
@@ -4104,11 +4181,26 @@ package «leanin-core» where
         '"sync_core"',
         '"other"',
     ))
+    negative("core-native-libs-lacks-file-core", lambda c: replace(
+        c / "lakefile.lean",
+        '#["sync_core", "file_core"]',
+        '#["sync_core"]',
+    ))
+    negative("core-native-libs-lacks-sync-core", lambda c: replace(
+        c / "lakefile.lean",
+        '#["sync_core", "file_core"]',
+        '#["file_core"]',
+    ))
+    negative("core-native-libs-absent", lambda c: replace(
+        c / "lakefile.lean",
+        'private def coreNativeLibs : Array String :=\n  #["sync_core", "file_core"]\n\n',
+        '',
+    ))
     negative("link-resolves-root-build-dir", lambda c: replace(
         c / "lakefile.lean",
         """  let coreLibDir := __dir__ / "leanin-core" / cfg.buildDir.normalize / cfg.nativeLibDir.normalize
   productionNativeLibs.map (fun name =>
-    let dir := if name == "sync_core" then coreLibDir else libDir
+    let dir := if coreNativeLibs.contains name then coreLibDir else libDir
     (dir / s!"lib{name}.a").toString)""",
         """  productionNativeLibs.map (fun name => (libDir / s!"lib{name}.a").toString)""",
     ))
@@ -5217,8 +5309,20 @@ def cp9_check(root):
         core_l = parse_lakefile(rootp / CORE_LAKEFILE)
         counts, blocks_ex = lakefile_extern_lib_blocks(core_l["stripped"])
         facts_ex = sync_core_block_facts(blocks_ex.get("sync_core", ""))
-        core_lake_ok = counts == {"sync_core": 1} and facts_ex["sourceExact"] == 1 and facts_ex["archiveExact"] == 1
-        core_lake_detail = f"counts={counts} block={facts_ex}"
+        file_block_ex = blocks_ex.get("file_core", "")
+        file_ex_ok = (
+            counts.get("file_core") == 1
+            and re.search(r'pkg\.dir\s*/\s*"c"\s*/\s*"file_core\.c"', file_block_ex) is not None
+            and re.search(r'pkg\.buildDir\s*/\s*"lib"\s*/\s*nameToStaticLib\s+"file_core"', file_block_ex) is not None
+            and re.search(r'"?-pthread"?', file_block_ex) is None
+        )
+        core_lake_ok = (
+            counts == {"sync_core": 1, "file_core": 1}
+            and facts_ex["sourceExact"] == 1
+            and facts_ex["archiveExact"] == 1
+            and file_ex_ok
+        )
+        core_lake_detail = f"counts={counts} block={facts_ex} fileCoreBlock={file_ex_ok}"
     except SetupError as exc:
         core_lake_detail = str(exc)
     drivers_ok = all((rootp / d).is_file() and (rootp / d).stat().st_size > 0 for d in [CHANNEL_DRIVER_NEW, SEMAPHORE_DRIVER_NEW])
@@ -6860,9 +6964,10 @@ run_cp8() {
     setup_error "CP8 affirmative input control: copied root/core lakefiles do not satisfy the source composition" \
       "$(cat "$work/prebuild.err" 2>/dev/null || true)" "$(cat "$pre_facts" 2>/dev/null || true)"
 
-  bounded_build "$work/build.log" "$scratch" build sync_core LeanIn:shared LeanIn:static
+    bounded_build "$work/build.log" "$scratch" build sync_core file_core LeanIn:shared LeanIn:static
 
   local core_archive="$scratch/leanin-core/.lake/build/lib/libsync_core.a"
+  local core_file_archive="$scratch/leanin-core/.lake/build/lib/libfile_core.a"
   local loader="$scratch/.lake/build/lib/libleanin_LeanIn.so"
   local static_archive="$scratch/.lake/build/lib/libleanin_LeanIn.a"
   [ -f "$core_archive" ] ||
@@ -6871,6 +6976,12 @@ run_cp8() {
     setup_error "ar t failed on $core_archive"
   grep -Fxq 'sync_core.o' "$work/core-sync-members.txt" ||
     assertion_failed "dependency libsync_core.a does not contain sync_core.o" "$(cat "$work/core-sync-members.txt")"
+  [ -f "$core_file_archive" ] ||
+    assertion_failed "clean-copy build did not produce the dependency file_core archive" "$core_file_archive"
+  watched_cmd "ar t core file_core archive" ar t "$core_file_archive" >"$work/core-file-members.txt" ||
+    setup_error "ar t failed on $core_file_archive"
+  grep -Fxq 'file_core.o' "$work/core-file-members.txt" ||
+    assertion_failed "dependency libfile_core.a does not contain file_core.o" "$(cat "$work/core-file-members.txt")"
   cp8_filter_check cp8-root-sync-archive "$scratch" root-sync-archive \
     "root build produced a duplicate libsync_core.a at .lake/build/lib/libsync_core.a"
   [ -f "$loader" ] ||
@@ -6901,7 +7012,8 @@ run_cp8() {
     "lane_handoff_common:.lake/build/lib/liblane_handoff_common.a" \
     "lane_handoff_mpsc:.lake/build/lib/liblane_handoff_mpsc.a" \
     "lane_handoff_spsc:.lake/build/lib/liblane_handoff_spsc.a" \
-    "sync_core:leanin-core/.lake/build/lib/libsync_core.a"; do
+    "sync_core:leanin-core/.lake/build/lib/libsync_core.a" \
+    "file_core:leanin-core/.lake/build/lib/libfile_core.a"; do
     name="${spec%%:*}"
     rel="${spec#*:}"
     archive="$scratch/$rel"
@@ -7009,7 +7121,7 @@ LEAN
     "coreArchivePresent=1" "rootSyncCoreArchiveAbsent=1" "sharedLoaderPresent=1" \
     "rootStaticArchivePresent=1" "undefinedForbiddenCount=0" "forbiddenNeededCount=0" \
     "benchSymbolCount=0" "archiveMemberListValid=1" "closureSoExact=1" "closureACount=0" \
-    "closureRequiredOleansPresent=4" "probeRecordExact=1" "missingLoaderFailedLoudly=1" "controls=ok"
+    "closureRequiredOleansPresent=5" "probeRecordExact=1" "missingLoaderFailedLoudly=1" "controls=ok"
   printf 'core-package-contract: CP8 relations hold\n' >&2
 }
 

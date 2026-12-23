@@ -627,11 +627,13 @@ sources under `LeanIn/`, `leanin-core/`, `leanin-core-proofs/`.
    `1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a`; no copy exists under
    `LeanIn/`, `tests/`, `bench/`, `leanin-core-proofs/` or root `c/`.
 2. Package ownership: parsed `leanin-core/lakefile.lean` `extern_lib` name set equals exactly
-   `{sync_core}`; its `sync_core` block binds source `pkg.dir / "c" / "sync_core.c"` and produces
+   `{sync_core, file_core}`; its `sync_core` block binds source `pkg.dir / "c" / "sync_core.c"` and produces
    static archive `libsync_core.a` under the package build lib directory, keeping `-fPIC`,
-   `-pthread`, the Lean include flag and `-O2`; parsed root `lakefile.lean` `extern_lib` name set
+   `-pthread`, the Lean include flag and `-O2`; its `file_core` block binds source
+   `pkg.dir / "c" / "file_core.c"` and produces static archive `libfile_core.a` with `-fPIC`,
+   the Lean include flag and `-O2` and no `-pthread`; parsed root `lakefile.lean` `extern_lib` name set
    is exactly `{netuv, pinned_cell, lane_handoff_common, lane_handoff_mpsc, lane_handoff_spsc,
-   pinned_cell_bench}` (no `sync_core`), and root `c/sync_core.c` is absent.
+   stream_job, pinned_cell_bench}` (no `sync_core` or `file_core`), and root `c/sync_core.c` is absent.
 3. Native-extern migration: parsed `leanin-core/LeanInCore/Native/SyncCore.lean`
    `@[extern "np_sync_*"]` names equal exactly the pinned 25-name set above, each once, and match
    the pinned base 25-name set; `LeanIn/Task/Sync.lean` contains zero `@[extern` occurrences and
@@ -707,12 +709,16 @@ scenario watchdog.
 **Then.**
 
 1. Dependency archive ownership and build: parsed `leanin-core/lakefile.lean` declares exactly one
-   `extern_lib sync_core` sourcing `pkg.dir / "c" / "sync_core.c"` and building `libsync_core.a`;
-   parsed root `lakefile.lean` declares no `extern_lib sync_core`, its parsed
-   `productionNativeLibs` array includes `"sync_core"` among the production libraries, and its
-   link-argument relation routes `sync_core` to the dependency's core build lib directory while
-   other production libraries resolve from the root build lib directory; the clean build exits `0`
-   and produces `leanin-core/.lake/build/lib/libsync_core.a` containing `sync_core.o`, while root
+   `extern_lib sync_core` sourcing `pkg.dir / "c" / "sync_core.c"` and building `libsync_core.a`
+   and one `extern_lib file_core` sourcing `pkg.dir / "c" / "file_core.c"` and building
+   `libfile_core.a` without `-pthread`; parsed root `lakefile.lean` declares no `extern_lib sync_core`
+   or `extern_lib file_core`, its parsed `productionNativeLibs` array includes `"sync_core"` and
+   `"file_core"` among the production libraries, its parsed `coreNativeLibs` array is exactly
+   `["sync_core", "file_core"]` (both members required), and its link-argument relation routes both
+   core archives to the dependency's core build lib directory (through `coreNativeLibs.contains`)
+   while other production libraries resolve from the root build lib directory; the clean build exits `0`
+   and produces `leanin-core/.lake/build/lib/libsync_core.a` containing `sync_core.o` and
+   `leanin-core/.lake/build/lib/libfile_core.a` containing `file_core.o`, while root
    `.lake/build/lib/libsync_core.a` is absent.
 2. Shared loader composition: `.lake/build/lib/libleanin_LeanIn.so` exists; `nm -D
    --undefined-only` has zero symbols matching `^(np_|uv_|lp_leanin_x2dcore_)`; `readelf -d`
@@ -720,8 +726,9 @@ scenario watchdog.
    `nm -D --defined-only` contains no `np_pinned_bench_cell_*` or `np_pinned_probe_*` symbol; for
    each production archive — root `.lake/build/lib/libnetuv.a`, `libpinned_cell.a`,
    `liblane_handoff_common.a`, `liblane_handoff_mpsc.a`, `liblane_handoff_spsc.a` and core
-   `leanin-core/.lake/build/lib/libsync_core.a` — every global defined symbol (`T`/`D`/`B`/`R`) is
-   defined in the `.so` and none is left in the `.so`'s undefined list.
+   `leanin-core/.lake/build/lib/libsync_core.a` and `leanin-core/.lake/build/lib/libfile_core.a` —
+   every global defined symbol (`T`/`D`/`B`/`R`) is defined in the `.so` and none is left in the
+   `.so`'s undefined list.
 3. Root static archive stays flat: after `LeanIn:static`,
    `.lake/build/lib/libleanin_LeanIn.a` exists and `ar t` lists a nonempty member set where every
    member is an object member (no member ends `.a`/`.a.export`/`.so`, contains `/`, or otherwise
@@ -731,7 +738,7 @@ scenario watchdog.
    into `closure/lib/lean`; the closure contains exactly one `.so` file (that loader path) and
    zero `.a` files; the merged tree contains
    `LeanInCore/Model/RuntimeContract.olean`, `LeanInCore/Native/SyncCore.olean`,
-   `LeanInCore/Sync/Ops.olean` and `LeanIn/Task/Sync.olean`. A probe importing
+   `LeanInCore/Native/FileCore.olean`, `LeanInCore/Sync/Ops.olean` and `LeanIn/Task/Sync.olean`. A probe importing
    `LeanInCore.Native.SyncCore`, `LeanInCore.Sync.Ops` and `LeanIn.Task.Sync` — constructing a
    synthetic `CancelPort` (`isSet := pure false`, `watch := fun _ => pure none`,
    `unwatch := fun _ => pure ()`), calling `CancelPort.watchOr`, creating `Channel Unit 2`,
@@ -744,9 +751,10 @@ scenario watchdog.
    missing path, and reports `error loading library`; otherwise the scenario's own `Then` fails.
 
 **Controls.** Same-invocation controls under `mktemp -d` exercise the lakefile
-ownership/link-path parser (valid synthetic source accepted; missing core extern, root extern
-present, production list lacking `sync_core`, root-build-dir link route, wrong core source path
-and wrong archive name rejected), symbol/NEEDED filters (clean synthetic `nm`/`readelf` text
+ ownership/link-path parser (valid synthetic source accepted; missing core extern, root extern
+ present, production list lacking `sync_core`, `coreNativeLibs` lacking `file_core` or `sync_core`
+ or absent altogether, root-build-dir link route, wrong core source path
+ and wrong archive name rejected), symbol/NEEDED filters (clean synthetic `nm`/`readelf` text
 accepted; `np_*`, `uv_*`, `lp_leanin_x2dcore_*`, forbidden `NEEDED` entries and benchmark symbols
 rejected), the nested-archive member detector (all-`.o` list accepted; nested `.a`, `.a.export`,
 `.so`, slash path and empty list rejected), the root duplicate-archive absence detector (clean
@@ -834,7 +842,8 @@ same-invocation synthetic-doc controls under `mktemp -d`.
    requiring core; no documented command places the proof package in the root/default build.
 3. **`sync_core` source, contract and model placement and module↔path bindings.** `leanin-core/c/sync_core.c` is the only
    `sync_core.c` path, and core `leanin-core/lakefile.lean` declares `extern_lib sync_core` sourcing
-   package-relative `c/sync_core.c` into `libsync_core.a`. Module↔path pairs and their parsed
+   package-relative `c/sync_core.c` into `libsync_core.a`, alongside the `file_core` block yielding
+   `libfile_core.a` without `-pthread`. Module↔path pairs and their parsed
    namespaces are bound: `LeanInCore.Model.RuntimeContract` ↔
    `leanin-core/LeanInCore/Model/RuntimeContract.lean` (`namespace LeanInCore.Model.RuntimeContract`),
    `LeanInCore.Native.SyncCore` ↔ `leanin-core/LeanInCore/Native/SyncCore.lean`

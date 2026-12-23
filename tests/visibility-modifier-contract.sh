@@ -92,6 +92,7 @@ prepare_build() {
   local leanin_lib="$repo_root/.lake/build/lib/libleanin_LeanIn.a"
   local core_lib="$repo_root/leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export"
   local sync_lib="$repo_root/leanin-core/.lake/build/lib/libsync_core.a"
+  local file_core_lib="$repo_root/leanin-core/.lake/build/lib/libfile_core.a"
   local netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
   local pinned_lib="$repo_root/.lake/build/lib/libpinned_cell.a"
   local lane_common_lib="$repo_root/.lake/build/lib/liblane_handoff_common.a"
@@ -99,7 +100,7 @@ prepare_build() {
   local lane_spsc_lib="$repo_root/.lake/build/lib/liblane_handoff_spsc.a"
   local stream_job_lib="$repo_root/.lake/build/lib/libstream_job.a"
   loader="$tmp/lp.so"
-  if ! timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc stream_job sync_core @leanin-core/LeanInCore:static.export >"$build_log" 2>&1; then
+  if ! timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc stream_job sync_core file_core @leanin-core/LeanInCore:static.export >"$build_log" 2>&1; then
     setup_error "LeanIn:static, netuv or pinned_cell did not build" "$(tail -n 20 "$build_log")"
   fi
   [ -f "$leanin_lib" ] ||
@@ -108,6 +109,8 @@ prepare_build() {
     setup_error "missing core exported archive: $core_lib" "run: lake build @leanin-core/LeanInCore:static.export"
   [ -f "$sync_lib" ] ||
     setup_error "missing core sync archive: $sync_lib" "run: lake build sync_core"
+  [ -f "$file_core_lib" ] ||
+    setup_error "missing core file archive: $file_core_lib" "run: lake build file_core"
   [ -f "$netuv_lib" ] ||
     setup_error "missing socket shim archive: $netuv_lib" "run: lake build netuv"
   [ -f "$pinned_lib" ] ||
@@ -115,7 +118,7 @@ prepare_build() {
   [ -f "$stream_job_lib" ] ||
     setup_error "missing stream-job shim archive: $stream_job_lib" "run: lake build stream_job"
   if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$loader" \
-      -Wl,--whole-archive "$leanin_lib" "$core_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" "$stream_job_lib" "$lane_common_lib" "$lane_mpsc_lib" "$lane_spsc_lib" "$sync_lib" -luv \
+      -Wl,--whole-archive "$leanin_lib" "$core_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" "$stream_job_lib" "$lane_common_lib" "$lane_mpsc_lib" "$lane_spsc_lib" "$sync_lib" "$file_core_lib" -luv \
       >"$tmp/loader.log" 2>&1; then
     setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/loader.log")"
   fi

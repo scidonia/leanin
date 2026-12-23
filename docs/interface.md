@@ -1267,6 +1267,59 @@ undischarged.
 
 **The pollable descriptor source family holds at most 256 source slots per loop.** A further `IoSource.adopt`/`IoSource.register` registration fails with an `ENOMEM` error until a closing source's close completes and releases its slot; an owned refusal closes the descriptor once and a borrowed refusal leaves it open. The local invalid-descriptor refusal covers descriptor numbers at or above 2^31; an in-range descriptor that is not open fails registration with a native `EBADF` error.
 
+### Asynchronous files and positional slice writes
+
+`LeanIn.FS.File` is an **opt-in** module family: caller code writes `import LeanIn.FS.File` (or `import LeanIn.FS.Error`), and `LeanIn.lean` does not re-export it. It is a small asynchronous regular-file bridge over a caller-owned `LeanIn.Runtime.BlockingPool` and `Runtime.Hooks`, not a namespace, stream or buffered-file API. Every data operation takes an explicit byte offset and calls positional `pread`/`pwrite`, so concurrent callers on one shared handle never share a cursor; there is no `seek`, no hidden read or write buffer, no `flush`, no `FileReader`/`FileWriter`/`FileStream`, no namespace operations (`stat`/`readDir`/`remove`/`rename`), and no `File` wrapper around `ConnectedStream`. The public surface is:
+
+```lean
+namespace LeanIn.FS
+inductive FsError | os (errno : Int32) (message : String) | closed | cancelled | runtime (message : String)
+def FsError.isClosed : FsError → Bool
+def FsError.isCancelled : FsError → Bool
+def FsError.errno? : FsError → Option Int32
+
+structure OpenOptions where
+  read write append truncate create createNew : Bool := false
+  mode : Nat := 0o644
+def OpenOptions.default : OpenOptions
+def OpenOptions.validate : OpenOptions → Except FsError Unit
+
+inductive FileType | file | directory | symlink | other
+structure Metadata where
+  fileType : FileType; size : UInt64; mode : UInt32; inode : UInt64; device : UInt64
+  modifiedSec : Int64; modifiedNsec : Int64
+structure WriteAllResult where written : Nat := 0; failure? : Option FsError := none
+abbrev File := Bridge.FileHandle   -- opaque: no public constructor or eliminator
+
+namespace File
+def «open» (pool : Runtime.BlockingPool) (hooks : Runtime.Hooks) (path : String)
+    (opts : OpenOptions := {}) : Task.EAsync FsError File
+def readAt (f : File) (offset : UInt64) (maxBytes : Nat) : Task.EAsync FsError (Option ByteArray)
+def writeAt (f : File) (offset : UInt64) (bytes : ByteArray) : Task.EAsync FsError Nat
+def append (f : File) (bytes : ByteArray) : Task.EAsync FsError Nat
+def writeAllAt (f : File) (offset : UInt64) (bytes : ByteArray) (chunk : Nat := 1048576) :
+    Task.EAsync FsError WriteAllResult
+def setLength (f : File) (length : UInt64) : Task.EAsync FsError Unit
+def size (f : File) : Task.EAsync FsError UInt64
+def metadata (f : File) : Task.EAsync FsError Metadata
+def syncAll (f : File) : Task.EAsync FsError Unit
+def syncData (f : File) : Task.EAsync FsError Unit
+def close (f : File) : Task.EAsync FsError Unit
+def isClosed (f : File) : IO Bool
+end File
+end LeanIn.FS
+```
+
+**Awaitability.** Every `File.*` operation except `isClosed` is a **task-op** (`Task.EAsync`): await it from `async def` with `Machine.awaitOp push` or from monadic code with `Task.Async.await`; none is a classifier-recognized machine-direct leaf and none adds an awaitability table row or `Awaitable` instance. `File.isClosed` is plain synchronous `IO` with no syscall; it reports `true` from the moment `close` starts, including while admitted operations drain. The `LeanIn.FS.*` names stay outside the four-prefix awaitability enumeration.
+
+**Positional and append semantics.** `readAt` performs one `pread` job and returns `none` at EOF or `some bytes` for a non-empty short or full read; `writeAt` performs one `pwrite` job and returns the accepted count (a short count is normal and the caller loops); writing past EOF extends sparsely. `append` performs one `write` job on an `O_APPEND` handle with kernel append ordering and is the only write operation available on an append handle; `writeAt`/`writeAllAt` on an append handle refuse `.os EINVAL`. `setLength` performs one `ftruncate`: extension is a sparse zero-filled hole, not a preallocation guarantee. `size` and `metadata` each perform one `fstat` job; a `File` handle is always a regular file, so `metadata.fileType` is `.file`. `syncAll` is `fsync` and `syncData` is `fdatasync`: completion of a write means only that the kernel accepted the bytes, closing does not imply durability, and durability requires an explicit sync.
+
+**Open options, validation and refusal.** `File.«open»` validates `OpenOptions` locally before any pool submission: at least one of `read`, `write` or `append` is required, `create`/`createNew`/`truncate` require write access, and `mode` must be at most `0o7777` (the process umask still applies), otherwise it returns `.os` with the native `EINVAL` value. A path containing a NUL byte is refused locally as `.os EINVAL` before any C string handoff. The native open always sets `O_CLOEXEC | O_NONBLOCK` and checks the opened descriptor with `fstat` as a regular file: a directory is closed once and refused `.os EISDIR`, and any other non-regular file (FIFO, device, socket) is closed once and refused `.os EINVAL`. `createNew` asks for exclusive creation and ignores `create` and `truncate`; `append` requests `O_APPEND` with `O_RDWR` when `read` is set and `O_WRONLY` otherwise. Out-of-range offsets (`> 2^63 - 1`), overflowing `offset + bytes.size`, `maxBytes` outside `1..2^31-1`, and `chunk` outside `1..2^31-1` are local `.os EINVAL` refusals; access mismatches refuse `.os EBADF` (read on write-only, write on read-only); an operation on a closing or closed handle refuses `.closed` before argument validation or submission. Errno numbers come from native accessors in `LeanInCore.Native.FileCore`, so no Lean module hardcodes a Linux errno value. These refusals are typed `FsError` values rather than `IO.Error` messages and do not change §9's refusal table.
+
+**Handle admission, close-once and concurrency.** A handle admits operations under a short handle lock never held across a syscall: each admitted operation submits exactly one pool job and increments a pending count; the job action runs the syscall, reacquires the lock, records its result and decrements the count. The first `close` marks the handle closing so `isClosed` is immediately `true` and later operations refuse `.closed`, waits for already admitted jobs, and performs exactly one native `close` (never retried on `EINTR`) either in the single close job or in the last settling operation job. Concurrent and repeated close callers share the one stored outcome with no second submission or native close; a close error is reported to every waiter and the handle is closed regardless; cancelling a close waiter skips only that waiter's continuation while the job action still settles the handle. All settlement runs in the job action, never in the awaiting continuation, so cancelling an operation's await cannot corrupt handle state. If a pool submission is refused because the pool is stopping, no syscall runs and the operation receives `.runtime` preserving the pool's message (`BlockingPool.submit: the pool is shutting down`); a close whose single close job would be submitted to a stopping pool stores that `.runtime` refusal, marks the handle closed, shares it with its waiters, and leaves the descriptor to process exit rather than running an inline carrier-thread syscall. That descriptor reclaim at process exit is the documented leak limit of the stopping-pool close policy.
+
+**Progress, cancellation and limits.** `writeAllAt` is a Lean loop of independently admitted `pwrite` jobs advancing by accepted bytes and continuing on short writes. An error before any byte is admitted (closed handle, invalid offset/size/chunk, read-only or append handle, stopping pool) is delivered on the `EAsync` error channel; after any accepted bytes, a later refusal or failure (including a zero-progress non-empty write mapped to `.os EIO`) is reported in `WriteAllResult.failure?` with `written` equal to the accepted bytes so far. Accepted bytes are never rolled back. Cancellation is cooperative: it skips queued continuations, does not preempt an in-flight syscall or pool job, and does not undo accepted bytes; a cancelled `open` that already created a descriptor closes it once before returning as a best effort, and a cancellation racing after that check can leave the descriptor open until process exit. No garbage-collected or finalizer-based implicit close is claimed, and no `Drop`/GC-based file lifetime is promised. The `BlockingToken` cooperative-token hooks are not wired into `File` in this stage; `FsError.cancelled` is reserved for that later additive token stage and no Stage 1 operation produces it. Writing to overlapping ranges from concurrent callers is outside the contract; disjoint ranges are the supported parallel writer shape.
+
 ______________________________________________________________________
 
 ## 5. Deliberately absent

@@ -29,12 +29,29 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 287 |
-| M2 | 312 |
-| M3a | 873 |
-| M3b | 599 |
+| M1 | 291 |
+| M2 | 316 |
+| M3a | 874 |
+| M3b | 621 |
 
-Sum of the four marker-line counts: 2071.
+Sum of the four marker-line counts: 2102.
+
+### Re-pin (2026-12-23) — P322 asynchronous filesystem file contract fixtures census
+
+The P322 asynchronous regular-file contract adds the two scope files
+`tests/filesystem-file-contract.lean` and `tests/filesystem-file-contract.sh` to the
+unchanged detector scope `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under
+`LC_ALL=C` (scope files `244 -> 246`, 246 scope files). `tests/filesystem-file-contract.lean`
+contributes `4/4/1/22` (M1 +4 continuation lambdas, M2 +4 direct continuation invocations,
+M3a +1 typed `Task.EAsync` declaration, M3b +22 typed `Task.Async` declarations) and
+`tests/filesystem-file-contract.sh` contributes `0/0/0/0`. Old -> new pinned values from the
+P311 totals `287/312/873/599` -> `291/316/874/621`: M1 `287 -> 291`, M2 `312 -> 316`, M3a `873 -> 874`, M3b `599 -> 621`, sum
+`2071 -> 2102`, scope files `244 -> 246`. The unchanged detector over the scope reports
+`246 291 316 874 621`: M1 `291`, M2 `316`, M3a `874`, M3b `621`. Current fixture totals:
+`M1 = 291`, `M2 = 316`, `M3a = 874`, `M3b = 621`. The P311 and earlier re-pin entries remain
+recorded as history; the detector, affirmative needles, ported files and migrated-surface arms
+are unchanged and still hold. Measured on 2026-12-23; `DC1` exits 0 with
+`M1=291 M2=316 M3a=874 M3b=621`.
 
 ### Re-pin (2026-12-23) — P311 cooperative blocking cancellation contract fixtures census
 
