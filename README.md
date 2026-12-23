@@ -33,8 +33,6 @@ The table below is the record of the last run measured through that server — r
 
 `C` is the number of concurrent connections; values are requests per second. Shapes: **depth 1** keeps one request in flight per connection, **pipe 16** keeps sixteen in flight, **churn** opens one connection per request. Measured on commit `554e3b0` with one invocation of `bench/screen.sh` — one of the harnesses removed with the server in 0.11.0, so these rows are the run's record and not a reproduction. Host load rose from ~2.5 to 8.1 during the run after Node's rows were taken, so the single readings and ratios are an illustration — the paired instrument was `bench/paired.sh`. Method and ranges: [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 
-LeanIO — the router and HTTP framework — lives in its own fork at [`scidonia/leanio`](https://github.com/scidonia/leanio), with LeanIn as a Lake dependency. It is no longer part of this repository.
-
 ## Design
 
 Our current focus is a single threaded carrier with high concurrency. In order to achieve that we borrow liberally from the following:
