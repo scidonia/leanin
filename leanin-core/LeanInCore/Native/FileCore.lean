@@ -25,8 +25,19 @@ every return path.
 buffer: type tag (0 file, 1 directory, 2 symlink, 3 other), size, mode, inode, device, mtime seconds, mtime
 nanoseconds, reserved zero. `decodeStat` reads that record into `StatRecord`.
 
-**Errno vocabulary.** `errnoEinval`, `errnoEisdir`, `errnoEbadf` and `errnoEio` are opaque native constants, so
-Lean never hardcodes POSIX errno numbers. `errorMessage` returns the bounded native message for an errno.
+**Namespace wrappers.** `fileStat`, `fileMkdir`, `fileUnlink`, `fileRmdir`, `fileRename`, `fileLink`,
+`fileSymlink`, `fileReadLink`, `fileRealpath`, `fileChmod` and `fileSyncDir` are thin libc-only path calls with
+the same `-errno` convention. `fileDirOpen` returns an opaque job-local `DIR*` handle as a non-negative
+`Int64`; `fileDirNext` fills a fixed 272-byte record (bytes 0..7 type tag 0 file/1 dir/2 symlink/3
+other/4 unknown, bytes 8..15 name length, bytes 16..270 name UTF-8 bytes) skipping `.` and `..`, returning `1`
+for an entry, `0` at end-of-directory or `-errno`; `fileDirClose` `closedir`s the handle exactly once. No
+namespace wrapper retries `EINTR` except `fileSyncDir`'s `fsync`; `realpath` frees its native allocation
+before returning, and `fileReadLink`/`fileRealpath` report `-ENAMETOOLONG` when the caller's buffer is too
+small so Lean can grow it from 4096 to 65536 bytes.
+
+**Errno vocabulary.** `errnoEinval`, `errnoEisdir`, `errnoEbadf`, `errnoEio`, `errnoEnoent`, `errnoEexist`,
+`errnoEnotdir`, `errnoEnotempty`, `errnoEloop` and `errnoEnametoolong` are opaque native constants, so Lean
+never hardcodes POSIX errno numbers. `errorMessage` returns the bounded native message for an errno.
 -/
 
 namespace LeanInCore.Native.FileCore
@@ -64,6 +75,55 @@ offset. Returns the byte count or `-errno`; never loops for a short transfer. -/
 /-- The one non-retried `close(2)` attempt: `0` or `-errno`. The descriptor is treated as gone either way. -/
 @[extern "np_file_close"] opaque fileClose (fd : UInt32) : IO Int64
 
+/-- `stat(path)` when `follow` is true or `lstat(path)` otherwise, writing the fixed 64-byte little-endian
+record into `out` (which must be at least 64 bytes); `0` or `-errno`. Not retried on `EINTR`. -/
+@[extern "np_file_stat"] opaque fileStat (path : @& String) (follow : Bool) (out : ByteArray) : IO Int64
+
+/-- Open a directory stream with `opendir(path)`; a non-negative `Int64` is the opaque job-local `DIR*`
+handle (`closedir`-ed by `fileDirClose`) and a negative value is `-errno`. -/
+@[extern "np_file_dir_open"] opaque fileDirOpen (path : @& String) : IO Int64
+
+/-- Read one entry from the `DIR*` handle into a fresh 272-byte record, skipping `.` and `..`: `1` for an
+entry, `0` at end-of-directory or `-errno`; a short buffer or invalid handle is `-EINVAL`. No `EINTR` retry. -/
+@[extern "np_file_dir_next"] opaque fileDirNext (handle : Int64) (out : ByteArray) : IO Int64
+
+/-- Call `closedir` exactly once on the opaque `DIR*` handle: `0` or `-errno`; no retry. -/
+@[extern "np_file_dir_close"] opaque fileDirClose (handle : Int64) : IO Int64
+
+/-- `mkdir(path, mode)`; `0` or `-errno`. Not retried on `EINTR`. -/
+@[extern "np_file_mkdir"] opaque fileMkdir (path : @& String) (mode : UInt32) : IO Int64
+
+/-- `unlink(path)`; `0` or `-errno`. Not retried on `EINTR`. -/
+@[extern "np_file_unlink"] opaque fileUnlink (path : @& String) : IO Int64
+
+/-- `rmdir(path)`; `0` or `-errno`. Not retried on `EINTR`. -/
+@[extern "np_file_rmdir"] opaque fileRmdir (path : @& String) : IO Int64
+
+/-- `rename(old, new)`; `0` or `-errno`. Not retried on `EINTR`. -/
+@[extern "np_file_rename"] opaque fileRename (oldPath : @& String) (newPath : @& String) : IO Int64
+
+/-- `link(existing, new)`; `0` or `-errno`. Not retried on `EINTR`. -/
+@[extern "np_file_link"] opaque fileLink (existingPath : @& String) (newPath : @& String) : IO Int64
+
+/-- `symlink(target, linkPath)`; `0` or `-errno`. Not retried on `EINTR`. -/
+@[extern "np_file_symlink"] opaque fileSymlink (target : @& String) (linkPath : @& String) : IO Int64
+
+/-- `readlink(path)` into the caller's buffer: returns the byte count, `-ENAMETOOLONG` when the buffer is too
+small, or another `-errno`. No allocation, no `EINTR` retry. -/
+@[extern "np_file_readlink"] opaque fileReadLink (path : @& String) (out : ByteArray) : IO Int64
+
+/-- `realpath(path)` (the path must exist; no `-m`) copied into the caller's buffer: returns the byte count,
+`-ENAMETOOLONG` when the buffer cannot hold the result plus NUL, or another `-errno`; the native allocation is
+freed on every path. Not retried on `EINTR`. -/
+@[extern "np_file_realpath"] opaque fileRealpath (path : @& String) (out : ByteArray) : IO Int64
+
+/-- `chmod(path, mode)` (follows symlinks); `0` or `-errno`. Not retried on `EINTR`. -/
+@[extern "np_file_chmod"] opaque fileChmod (path : @& String) (mode : UInt32) : IO Int64
+
+/-- Open the directory `path` with `O_RDONLY|O_DIRECTORY|O_CLOEXEC`, `fsync` it retrying `EINTR`, and close it
+exactly once; returns the fsync error if any, else the close error, else `0`. -/
+@[extern "np_file_sync_dir"] opaque fileSyncDir (path : @& String) : IO Int64
+
 /-- Native `EINVAL`. Opaque so Lean hardcodes no errno number. The unused `UInt32` tag is the Lean
 function-ABI carrier for a zero-information native accessor. -/
 @[extern "np_file_errno_einval"] opaque errnoEinval (_ : UInt32) : Int32
@@ -76,6 +136,24 @@ function-ABI carrier for a zero-information native accessor. -/
 
 /-- Native `EIO`. -/
 @[extern "np_file_errno_eio"] opaque errnoEio (_ : UInt32) : Int32
+
+/-- Native `ENOENT`. -/
+@[extern "np_file_errno_enoent"] opaque errnoEnoent (_ : UInt32) : Int32
+
+/-- Native `EEXIST`. -/
+@[extern "np_file_errno_eexist"] opaque errnoEexist (_ : UInt32) : Int32
+
+/-- Native `ENOTDIR`. -/
+@[extern "np_file_errno_enotdir"] opaque errnoEnotdir (_ : UInt32) : Int32
+
+/-- Native `ENOTEMPTY`. -/
+@[extern "np_file_errno_enotempty"] opaque errnoEnotempty (_ : UInt32) : Int32
+
+/-- Native `ELOOP`. -/
+@[extern "np_file_errno_eloop"] opaque errnoEloop (_ : UInt32) : Int32
+
+/-- Native `ENAMETOOLONG`. -/
+@[extern "np_file_errno_enametoolong"] opaque errnoEnametoolong (_ : UInt32) : Int32
 
 /-- The bounded native `strerror_r` message for an errno value. -/
 @[extern "np_file_error_message"] opaque errorMessage (errno : Int32) : IO String

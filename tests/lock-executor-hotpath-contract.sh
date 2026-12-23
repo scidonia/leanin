@@ -1762,6 +1762,11 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[tests/filesystem-file-contract.md]=1
     scope_allow[tests/filesystem-file-contract.sh]=1
     scope_allow[tests/filesystem-file-contract.lean]=1
+    # P323 asynchronous filesystem namespace contract and pin-update paths.
+    scope_allow[LeanIn/FS/Namespace.lean]=1
+    scope_allow[tests/filesystem-namespace-contract.md]=1
+    scope_allow[tests/filesystem-namespace-contract.sh]=1
+    scope_allow[tests/filesystem-namespace-contract.lean]=1
     # P322 base-diff documentation paths already present at the item base dcc0bdc (absent at c4373a6).
     scope_allow[docs/notes/LeanIn_AsyncFilesystem_Design.md]=1
     scope_allow[docs/notes/LeanIn_OwnerWait_Lockfree_Design.md]=1
