@@ -8,7 +8,7 @@
 
 LeanIn is a concurrency runtime with a work-stealing scheduler for **Lean 4**. The basic thrust is that we can use techniques found in tokio and node to get a runtime for concurrency that is on par with other highly concurrent languages but which lives in a proof assistant. The basic trick is to use **data, not closures** — i.e. defunctionalisation rather than vanilla `do`.
 
-The default `LeanIn` library is the concurrency toolkit: `import LeanIn` brings in the runtime, scheduler, task and async interfaces, data structures and their model. It carries no HTTP layer: **0.11.0 removes LeanIn's HTTP/1.1 codec, server, handler layer and compatibility shims, and the optional `LeanIn.Http` Lake target they were built as**; downstream protocols own that surface.
+The default `LeanIn` library is the concurrency toolkit: `import LeanIn` brings in the runtime, scheduler, task and async interfaces, data structures and their model. LeanIn used to ship an HTTP/1.1 server, but 0.11.0 removed its HTTP codec, server, handler layer, compatibility shims and `LeanIn.Http` target. HTTP is now provided separately by [`sc-http-lean`](https://github.com/scidonia/sc-http-lean), which is the proper place to look for HTTP on LeanIn; downstream protocols own their own surfaces.
 
 A first-time reader should start with [`docs/introduction.md`](docs/introduction.md): the first-principles introduction and design series builds the shared vocabulary and a mental model first, and the rest of this README assumes them.
 
