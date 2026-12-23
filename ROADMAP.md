@@ -1,6 +1,6 @@
 # Roadmap: 0.33.0 BlockingPool cooperative cancellation and native owner-wait design
 
-This collector carries the bounded cooperative `BlockingPool` cancellation/interrupt token (#311) and a design/feasibility spike for the native lock-free sequential owner-close/context-cancel wait primitive behind #319. Sealean/formal work (#278) remains deferred; #302/#298 residuals wait on downstream measurements/priority.
+This collector carries the bounded cooperative `BlockingPool` cancellation/interrupt token (#311), a design/feasibility spike for the native lock-free sequential owner-close/context-cancel wait primitive behind #319, and a deep design spike for the Tokio-inspired asynchronous filesystem and file-stream abstraction (#322). Sealean/formal work (#278) remains deferred; #302/#298 residuals wait on downstream measurements/priority.
 
 ```json
 {
@@ -78,6 +78,25 @@ This collector carries the bounded cooperative `BlockingPool` cancellation/inter
         "issue #319 report or note links to the committed design note"
       ],
       "commit": "docs: design native lock-free owner-wait cancellation primitive"
+    },
+    {
+      "id": "S322",
+      "issue": 322,
+      "title": "Async filesystem abstraction and parallel-slice file writes design spike",
+      "outcome": "Produce a deep design/feasibility note for a core LeanIn asynchronous filesystem abstraction: files as async streams with read/write/flush/close plus seek, open/create, removal, rename, copy, metadata and directory operations, broadly following Tokio's filesystem surface. Compare Tokio's architecture and map it onto LeanIn's BlockingPool, #311 BlockingToken, #308 IoSource limits and async stream surfaces; evaluate worker-backed file I/O vs io_uring; define handle/cursor/positional pread/pwrite semantics for parallel slice downloads writing to one file; cover ownership, close/drain, flush/fsync, cancellation, partial ops, errors, platform limits and directory/namespace operations. Deliver concrete API sketch, module layout, staged implementation plan and cost estimates, contract/test strategy and open decisions. No production code or API change in this item.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "docs/notes/LeanIn_AsyncFilesystem_Design.md"
+      ],
+      "order": 3,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "design note compares Tokio fs surface and Tokio architecture against LeanIn and records a concrete API/module sketch",
+        "parallel slice-write scenario (10 writers, one file) has explicit offset/ownership/ordering semantics and a contract/verification plan",
+        "worker-pool vs io_uring, cancellation, close/flush, directory operations, platform limits, staged plan and open decisions recorded; no production change"
+      ],
+      "commit": "docs: design async filesystem and file-stream abstraction"
     }
   ]
 }
