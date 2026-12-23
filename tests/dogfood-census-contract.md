@@ -29,12 +29,29 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 283 |
-| M2 | 311 |
-| M3a | 853 |
-| M3b | 590 |
+| M1 | 285 |
+| M2 | 312 |
+| M3a | 854 |
+| M3b | 593 |
 
-Sum of the four marker-line counts: 2037.
+Sum of the four marker-line counts: 2044.
+
+### Re-pin (2026-12-23) — P319 pinned receive fast-path contract fixtures census
+
+The P319 cross-thread fallback allocation-trim contract adds the two scope files
+`tests/pinned-recv-fastpath-contract.lean` and `tests/pinned-recv-fastpath-contract.sh` to the
+unchanged detector scope `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under
+`LC_ALL=C` (scope files `240 -> 242`, 242 scope files). `tests/pinned-recv-fastpath-contract.lean`
+contributes `2/1/1/3` (M1 +2 continuation lambdas, M2 +1 direct continuation invocation, M3a +1
+typed `Task.EAsync` declaration, M3b +3 typed `Task.Async` declarations) and
+`tests/pinned-recv-fastpath-contract.sh` contributes `0/0/0/0`. Old -> new pinned values from the
+P302 totals: M1 `283 -> 285`, M2 `311 -> 312`, M3a `853 -> 854`, M3b `590 -> 593`, sum
+`2037 -> 2044`, scope files `240 -> 242`. The unchanged detector over the scope reports
+`242 285 312 854 593`: M1 `285`, M2 `312`, M3a `854`, M3b `593`. Current fixture totals:
+`M1 = 285`, `M2 = 312`, `M3a = 854`, `M3b = 593`. The P302 and earlier re-pin entries remain
+recorded as history; the detector, affirmative needles, ported files and migrated-surface arms
+are unchanged and still hold. Measured on 2026-12-23; `DC1` exits 0 with
+`M1=285 M2=312 M3a=854 M3b=593`.
 
 ### Re-pin (2026-12-23) — 0.32.0 merge with P302 bounded client-Pinned fast-path contract fixtures census
 

@@ -22,6 +22,7 @@ Then run one scenario:
 nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP1
 nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP2
 nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP3
+nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP4
 ```
 
 FP1 measures the closed-connection no-controls fallback arm at `N=0` and `N=1` on both an isolated base
@@ -30,9 +31,13 @@ external `mktemp` scratch when the current checkout is a git tree containing `ef
 named by `LEANIN_PINNED_RECV_FASTPATH_BASE_REPO` when set. When the script is run in an isolated base archive
 (no `.git` at its root), that archive serves as both sides, so its own `Then` fails on the allocation fields.
 FP2/FP3 measure the same closed-connection arm on the current tree and pass the measured deltas to the
-public-API-only behavior caller, whose single recorded line the shell validates and asserts.
+public-API-only behavior caller, whose single recorded line the shell validates and asserts. FP4 is the
+pure-text read-only documentation and pins detector: it builds nothing, runs no Lean caller, clock or
+network, and checks the tracked P319 documentation claims, existing affirmative anchors, OWN11 line-count
+pin and self-control, dogfood and lock-scope pin consistency, and the lock-free absence detector with a
+same-run positive control.
 
-The shell currently accepts `FP1`, `FP2` and `FP3`.
+The shell accepts `FP1`, `FP2`, `FP3` and `FP4`; only `FP4` runs without a build tree.
 
 `LEANIN_PINNED_RECV_FASTPATH_SCRATCH=<dir>` retains the raw `.cg` files, measurement logs and parsed totals
 outside the repository. `LEANIN_PINNED_RECV_FASTPATH_BUILD_WATCHDOG`,
@@ -231,6 +236,56 @@ head the same bytes exit `0` and print the one validated record line. If a futur
 `Task.Cancel.watch` on this path, `bareCancelResumeBeforeData` and/or `cancelWatchDelta` would flip and fail
 this same scenario.
 
+## FP4 — documentation and pins detector
+
+**Actor.** A read-only literal detector invoked by `tests/pinned-recv-fastpath-contract.sh FP4` over the
+tracked Markdown and pin files; no Lean caller, loop, clock, network, build or test hook.
+
+**Boundary.** Tracked files `docs/PERFORMANCE.md` (P319 section and section order),
+`docs/pinned-conn.md` (appended P319 section plus existing eager-path anchors), `docs/interface.md` (existing
+public receive rows and default literal), `tests/pinned-owner-lane-contract.sh` (`OWN11` net line-count pin
+and self-control plus existing documentation literal anchors), `tests/dogfood-census-contract.sh` and
+`tests/dogfood-census-contract.md` (DC1 pinned totals, re-pin history and consistency) and
+`tests/lock-executor-hotpath-contract.sh` (SCOPE allowlist for the three P319 contract paths and
+`LeanIn/Runtime/Net.lean`).
+
+**Observable outcome.** Every claim bit is `1` only when its exact literal(s) are present in the named
+file/section; controls establish that the same detector sees the existing anchors. The P319 PERFORMANCE
+section sits after `## P302:` and before `## A255:`, with existing P295/P297/P300/P302 headings unchanged.
+`own11NetLineCount` is `wc -l LeanIn/Runtime/Net.lean`, `own11PinnedLineCount` is the OWN11 pin value
+(`10042`), and the match/self-control/document-literal bits bind the observed count, the pin, the
+`lines10042`/`linecount 10042` self-control and the existing docs anchors. Dogfood totals `M1 285`,
+`M2 312`, `M3a 854`, `M3b 593` agree between the shell and Markdown table, sum to `2044`, retain prior
+re-pin entries and record `240 -> 242` and `2037 -> 2044` in the P319 re-pin block. The lock scope
+allowlist contains all three P319 contract paths and `LeanIn/Runtime/Net.lean`. The absence detector
+requires `no strict lock-free` in both P319 sections, rejects any positive `is strictly lock-free` or
+non-negated `lock-free sequential receive` wording there, and carries the same-run positive control
+`The eager gate is strictly lock-free` outside the P319 section of `docs/pinned-conn.md`.
+
+**Then.** Affirmative controls first: `ctlPerfP300Heading`, `ctlPerfP302Heading`, `ctlPconnEagerPath`,
+`ctlIfaceRows`, `ctlOwn11Pin`, `ctlLockFreeDetector` all `1`. Then required P319 claims: `perfP319Heading`,
+`perfP319Provenance`, `perfP319CellFourToTwo`, `perfP319AtomicSlope`, `perfP319RefSlope`,
+`perfP319CellSlope`, `perfP319ClosedLockTwelve`, `perfP319LiveLockFive`, `perfP319LeafRetained`,
+`perfP319CancelWatchAbsent`, `perfP319MutexNewAbsent`, `perfP319RejectedWatch`, `perfP319NoLockFreeClaim`,
+`perfP319NoLosslessClaim`, `perfP319NoWallRatio`, `perfP319CancelNewDeferred`, `perfP319NoApiChange`,
+`perfP319SectionOrder`, `pconnP319Heading`, `pconnFallbackCells`, `pconnClosedLockTwelve`,
+`pconnLeafRetained`, `pconnCancelNewDeferred`, `ifacePublicRowsUnchanged`, `ifaceNoNewAwaitability` all `1`.
+Then pins and absence: `own11NetLineCount == own11PinnedLineCount`, `own11PinnedLineCount == 10042`,
+`own11LineCountMatch == 1`, `own11SelfControlMatch == 1`, `own11DocLiteralMatch == 1`,
+`dogfoodPinConsistent == 1`, `lockScopePinConsistent == 1`, `noStrictLockFreeInP319 == 1`.
+
+**Record line (exact field order).**
+```
+record:pinnedRecvFastpath|case=FP4|ctlPerfP300Heading=<0|1>|ctlPerfP302Heading=<0|1>|ctlPconnEagerPath=<0|1>|ctlIfaceRows=<0|1>|ctlOwn11Pin=<0|1>|ctlLockFreeDetector=<0|1>|perfP319Heading=<0|1>|perfP319Provenance=<0|1>|perfP319CellFourToTwo=<0|1>|perfP319AtomicSlope=<0|1>|perfP319RefSlope=<0|1>|perfP319CellSlope=<0|1>|perfP319ClosedLockTwelve=<0|1>|perfP319LiveLockFive=<0|1>|perfP319LeafRetained=<0|1>|perfP319CancelWatchAbsent=<0|1>|perfP319MutexNewAbsent=<0|1>|perfP319RejectedWatch=<0|1>|perfP319NoLockFreeClaim=<0|1>|perfP319NoLosslessClaim=<0|1>|perfP319NoWallRatio=<0|1>|perfP319CancelNewDeferred=<0|1>|perfP319NoApiChange=<0|1>|perfP319SectionOrder=<0|1>|pconnP319Heading=<0|1>|pconnFallbackCells=<0|1>|pconnClosedLockTwelve=<0|1>|pconnLeafRetained=<0|1>|pconnCancelNewDeferred=<0|1>|ifacePublicRowsUnchanged=<0|1>|ifaceNoNewAwaitability=<0|1>|own11NetLineCount=<n>|own11PinnedLineCount=<n>|own11LineCountMatch=<0|1>|own11SelfControlMatch=<0|1>|own11DocLiteralMatch=<0|1>|dogfoodPinConsistent=<0|1>|lockScopePinConsistent=<0|1>|noStrictLockFreeInP319=<0|1>|done=1
+```
+
+**Reachability / base observation — `red` at `ef137cc`.** The documentation and pin boundary exists at base
+under the same tracked files and pin contracts. At base all affirmative controls match existing P300/P302
+headings, pinned-conn eager-path anchors, interface rows, the `OWN11` pin line and the lock-free positive
+phrase, while `docs/PERFORMANCE.md` lacks the P319 heading and `docs/pinned-conn.md` lacks the P319 section;
+the scenario's own `Then` fails first on `perfP319Heading == 1` (observed `0`). No staged cut is used. On the
+head tree the same bytes exit `0` and print the one validated record line.
+
 ## Limits
 
 - The callgrind evidence is deterministic symbol **call-count** evidence from single fresh `N=0`/`N=1` runs per
@@ -246,3 +301,5 @@ this same scenario.
   request already accepted by a loop.
 - No public API, signature, awaitability row, typed-outcome set or consumer semantic change is made.
 - The owner-lane `watchContextCancel = false` path is unchanged.
+- FP4 is pure text and does not build controls, run a caller or read a clock; it checks the pinned literals
+  and the existing `OWN11`/dogfood/lock-scope consistency only, not the separately run DC1 and SCOPE scenarios.

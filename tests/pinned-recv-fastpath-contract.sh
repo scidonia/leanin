@@ -12,13 +12,17 @@
 #   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP1
 #   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP2
 #   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP3
+#   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP4
 #
 # FP1 measures the closed-connection no-controls recvWithPinned fallback arm at N=0 and N=1 on
 # both the isolated base archive of ef137cc and the current head tree, in fresh Valgrind callgrind
 # processes, parses normalized symbol call totals, and applies the strict record assertions.
 # FP2/FP3 measure the same closed-connection N=0/N=1 arm on the current tree, then run the
 # public-API-only behavior caller with the measured allocation deltas and assert the single
-# validated record line.
+# validated record line. FP4 is a pure-text read-only detector over the tracked P319 docs and pin
+# files; it builds nothing, runs no caller, clock or network, and checks the required claims,
+# affirmative controls, OWN11 line-count pin and self-control, dogfood/lock-scope pins and the
+# lock-free absence detector with a same-run positive control.
 #
 # Base archive for head FP1: when LEANIN_PINNED_RECV_FASTPATH_BASE_REPO names an isolated base
 # checkout it is used directly; otherwise, in a git checkout that contains ef137cc, `git archive`
@@ -45,9 +49,9 @@ readonly measure_watchdog="${LEANIN_PINNED_RECV_FASTPATH_MEASURE_WATCHDOG:-600}"
 readonly run_watchdog="${LEANIN_PINNED_RECV_FASTPATH_WATCHDOG:-300}"
 
 case "$scenario" in
-  FP1 | FP2 | FP3) ;;
+  FP1 | FP2 | FP3 | FP4) ;;
   *)
-    printf 'setup error: usage: %s FP1|FP2|FP3\n' "$0" >&2
+    printf 'setup error: usage: %s FP1|FP2|FP3|FP4\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -156,6 +160,42 @@ readonly -a FP3_KINDS=(
   done
 )
 
+readonly -a FP4_KEYS=(
+  ctlPerfP300Heading ctlPerfP302Heading ctlPconnEagerPath ctlIfaceRows
+  ctlOwn11Pin ctlLockFreeDetector
+  perfP319Heading perfP319Provenance perfP319CellFourToTwo
+  perfP319AtomicSlope perfP319RefSlope perfP319CellSlope
+  perfP319ClosedLockTwelve perfP319LiveLockFive
+  perfP319LeafRetained perfP319CancelWatchAbsent perfP319MutexNewAbsent
+  perfP319RejectedWatch perfP319NoLockFreeClaim perfP319NoLosslessClaim
+  perfP319NoWallRatio perfP319CancelNewDeferred perfP319NoApiChange
+  perfP319SectionOrder
+  pconnP319Heading pconnFallbackCells pconnClosedLockTwelve
+  pconnLeafRetained pconnCancelNewDeferred
+  ifacePublicRowsUnchanged ifaceNoNewAwaitability
+  own11NetLineCount own11PinnedLineCount
+  own11LineCountMatch own11SelfControlMatch own11DocLiteralMatch
+  dogfoodPinConsistent lockScopePinConsistent noStrictLockFreeInP319
+  done
+)
+readonly -a FP4_KINDS=(
+  bit bit bit bit bit bit
+  bit bit bit
+  bit bit bit
+  bit bit
+  bit bit bit
+  bit bit bit
+  bit bit bit
+  bit
+  bit bit bit
+  bit bit
+  bit bit
+  nat nat
+  bit bit bit
+  bit bit bit
+  done
+)
+
 declare -A REC_VAL=()
 RECORD_LINE=""
 
@@ -178,6 +218,7 @@ load_record_file() {
     FP1) keys=("${FP1_KEYS[@]}"); kinds=("${FP1_KINDS[@]}") ;;
     FP2) keys=("${FP2_KEYS[@]}"); kinds=("${FP2_KINDS[@]}") ;;
     FP3) keys=("${FP3_KEYS[@]}"); kinds=("${FP3_KINDS[@]}") ;;
+    FP4) keys=("${FP4_KEYS[@]}"); kinds=("${FP4_KINDS[@]}") ;;
     *) setup_error "unknown record case id: $case_id" ;;
   esac
   [ "${#tokens[@]}" -eq "$((2 + ${#keys[@]}))" ] ||
@@ -319,6 +360,7 @@ build_valid_record() {
     FP1) keys=("${FP1_KEYS[@]}"); kinds=("${FP1_KINDS[@]}") ;;
     FP2) keys=("${FP2_KEYS[@]}"); kinds=("${FP2_KINDS[@]}") ;;
     FP3) keys=("${FP3_KEYS[@]}"); kinds=("${FP3_KINDS[@]}") ;;
+    FP4) keys=("${FP4_KEYS[@]}"); kinds=("${FP4_KINDS[@]}") ;;
   esac
   rec="record:pinnedRecvFastpath|case=$case_id"
   for i in "${!keys[@]}"; do
@@ -340,7 +382,7 @@ record_loader_selftest() {
   local dir="$tmp/selftest" valid rc
   mkdir -p "$dir" || setup_error "cannot create the record-loader self-test directory"
 
-  for case_id in FP1 FP2 FP3; do
+  for case_id in FP1 FP2 FP3 FP4; do
     valid="$(build_valid_record "$case_id")"
     printf '%s\n' "$valid" >"$dir/valid_$case_id"
     load_record_file_selftest_case "$dir/valid_$case_id" "$case_id" "a well-formed $case_id record" accept
@@ -418,6 +460,19 @@ record_loader_selftest() {
   printf '%s\n' "${valid/|ownerTid=1|bareCancelTokenSet=1/|bareCancelTokenSet=1|ownerTid=1}" \
     >"$dir/fp3_reordered"
   load_record_file_selftest_case "$dir/fp3_reordered" FP3 "reordered FP3 keys" reject
+
+  valid="$(build_valid_record FP4)"
+  printf '%s\n' "${valid/|perfP319Heading=1/|perfP319Heading=2}" >"$dir/bad_fp4_bit"
+  load_record_file_selftest_case "$dir/bad_fp4_bit" FP4 "a non-bit FP4 value" reject
+  printf '%s\n' "${valid/|own11NetLineCount=1/|own11NetLineCount=abc}" >"$dir/bad_fp4_nat"
+  load_record_file_selftest_case "$dir/bad_fp4_nat" FP4 "a non-decimal FP4 counter" reject
+  printf '%s\n' "${valid/|ctlPerfP300Heading=1/}" >"$dir/fp4_missing"
+  load_record_file_selftest_case "$dir/fp4_missing" FP4 "a missing FP4 key" reject
+  printf '%s\n' "${valid/|done=1/|extra=1|done=1}" >"$dir/fp4_extra"
+  load_record_file_selftest_case "$dir/fp4_extra" FP4 "an extra FP4 key" reject
+  printf '%s\n' "${valid/|ctlPerfP300Heading=1|ctlPerfP302Heading=1/|ctlPerfP302Heading=1|ctlPerfP300Heading=1}" \
+    >"$dir/fp4_reordered"
+  load_record_file_selftest_case "$dir/fp4_reordered" FP4 "reordered FP4 keys" reject
   ( assert_num_field_eq ownerTid 0 "selftest wrong count" ) >/dev/null 2>&1
   rc=$?
   [ "$rc" -eq 1 ] ||
@@ -1108,6 +1163,356 @@ run_fp3() {
   exit 0
 }
 
+# ---------------------------------------------------------------------------
+# Scenario FP4 — pure-text documentation and pins detector
+# ---------------------------------------------------------------------------
+fp4_count_exact() {
+  local n
+  n="$(grep -Fxc -- "$2" "$1" 2>/dev/null || true)"
+  is_nat "$n" || n=0
+  printf '%s' "$n"
+}
+
+fp4_has() {
+  grep -Fq -- "$2" "$1" 2>/dev/null
+}
+
+fp4_all_has() {
+  local file="$1" lit
+  shift
+  for lit in "$@"; do
+    fp4_has "$file" "$lit" || return 1
+  done
+  return 0
+}
+
+fp4_has_exact1() {
+  [ "$(fp4_count_exact "$1" "$2")" -eq 1 ]
+}
+
+fp4_section() {
+  awk -v pat="$2" '
+    $0 ~ pat { if (started) exit; started = 1; print; next }
+    started && /^## / { exit }
+    started { print }
+  ' "$1" >"$3"
+}
+
+fp4_lockfree_clean() {
+  awk '
+    index($0, "is strictly lock-free") > 0 { bad = 1 }
+    index($0, "lock-free sequential receive") > 0 {
+      if (index($0, "no strict lock-free sequential receive") == 0 &&
+          index($0, "no lock-free sequential receive") == 0 &&
+          index($0, "not lock-free sequential receive") == 0) bad = 1
+    }
+    END { exit bad ? 1 : 0 }
+  ' "$1"
+}
+
+run_fp4() {
+  local perf="docs/PERFORMANCE.md"
+  local pconn="docs/pinned-conn.md"
+  local iface="docs/interface.md"
+  local own11="tests/pinned-owner-lane-contract.sh"
+  local dogsh="tests/dogfood-census-contract.sh"
+  local dogmd="tests/dogfood-census-contract.md"
+  local locksh="tests/lock-executor-hotpath-contract.sh"
+  local net="LeanIn/Runtime/Net.lean"
+  local f
+  for f in "$perf" "$pconn" "$iface" "$own11" "$dogsh" "$dogmd" "$locksh" "$net"; do
+    [ -f "$f" ] || setup_error "required tracked file is absent: $f"
+  done
+
+  local perf_sec="$tmp/fp4-perf-p319.txt"
+  local pconn_sec="$tmp/fp4-pconn-p319.txt"
+  local repin_sec="$tmp/fp4-dog-repin.txt"
+  fp4_section "$perf" '^## P319:' "$perf_sec"
+  fp4_section "$pconn" '^## Cross-thread fast-receive allocation trim [(]P319[)]$' "$pconn_sec"
+
+  local h_p295='## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)'
+  local h_p297='## P297: owner-lane eager pinned receive fast path (measured on 2ecbab4 against 1141cf43)'
+  local h_p300='## P300: owner-lane no-controls eager receive/settlement fast path (measured on df0a20b against f9f2456)'
+  local h_p302='## P302: bounded client-Pinned internal fast paths (measured on 04014d2 against 13f76e66)'
+  local h_p319='## P319: cross-thread FastRecvState fallback allocation trim (measured on ad4c04d against ef137cc)'
+  local h_a255='## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)'
+  local h_pconn_eager='## The owner-lane direct raw receive fast path'
+  local h_pconn_p319='## Cross-thread fast-receive allocation trim (P319)'
+  local pconn_noapi='The receive fast path makes no existing public API or signature change (its additive internal non-consumer plumbing is excluded by EN1 above) and makes no threshold, ratio or wall-time speedup claim; the bounded shared-host callgrind record in [docs/PERFORMANCE.md](PERFORMANCE.md) states instruction and call counts only.'
+  local iface_recvq='| `LeanIn.Runtime.PinnedConn.recvWith?` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |'
+  local iface_recvp='| `LeanIn.Runtime.PinnedConn.recvWithPinned` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |'
+  local iface_default='With default controls (`deadline = none`, `stop = none`) the receive takes a lightweight owner-lane path: one close registration and one one-shot read/close/context-cancel winner with cleanup, no fresh mutex, condition variable, timer or stop observer and no timer arming'
+
+  local c_p300=0 c_p302=0 c_pconn=0 c_iface=0 c_own11=0 c_lockfree=0
+  if fp4_has_exact1 "$perf" "$h_p300"; then c_p300=1; fi
+  if fp4_has_exact1 "$perf" "$h_p302"; then c_p302=1; fi
+  if fp4_has_exact1 "$pconn" "$h_pconn_eager" && \
+      fp4_has "$pconn" "$pconn_noapi" && \
+      fp4_has "$pconn" "$h_pconn_eager"; then
+    c_pconn=1
+  fi
+  if fp4_has_exact1 "$iface" "$iface_recvq" && fp4_has_exact1 "$iface" "$iface_recvp"; then
+    c_iface=1
+  fi
+
+  local pin_lines pin_val net_lines
+  pin_lines="$(awk -F '\t' '$1 == "netLineCount" && $2 == "LeanIn/Runtime/Net.lean" && $3 == "linecount" { n++ } END { print n + 0 }' "$own11")"
+  pin_val="$(awk -F '\t' '$1 == "netLineCount" && $2 == "LeanIn/Runtime/Net.lean" && $3 == "linecount" { print $4; exit }' "$own11")"
+  if [ "$pin_lines" -eq 1 ] && is_nat "${pin_val:-}"; then
+    c_own11=1
+  else
+    pin_val="0"
+  fi
+  net_lines="$(wc -l <"$net" | tr -d '[:space:]')"
+  is_nat "$net_lines" || setup_error "could not read LeanIn/Runtime/Net.lean line count"
+
+  if awk '
+    /^## Cross-thread fast-receive allocation trim [(]P319[)]$/ { exit }
+    index($0, "The eager gate is strictly lock-free") > 0 { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$pconn"; then
+    c_lockfree=1
+  fi
+
+  local l_prov='The measured runtime commit is `ad4c04d8271134bdcabc3f32b2615ce19dba41ce` (`ad4c04d`); the measured base commit is `ef137ccf2d1094b676d24a6b7203f97bfd24a287` (`ef137cc`).'
+  local l_cell_base='allocated four cells at base'
+  local l_cell_head='allocates two cells at head: one packed `doneBit`-tagged `AtomicUInt64` claim/done word (`FastRecvClaim.shared`) plus `cleanup IO.Ref`'
+  local l_cell_owner='The owner-lane `watchContextCancel = false` branch keeps its two `IO.Ref` cells (`laneClaim`+`cleanup`) and is unchanged.'
+  local l_atomic='- `np_atomic_u64_new`: `3 -> 2` (base -> head);'
+  local l_ref='- `lean_st_mk_ref`: `2 -> 1`;'
+  local l_cellslope='- combined cell delta (`np_atomic_u64_new + lean_st_mk_ref`): `5 -> 3`;'
+  local l_closedlock='- `lean_io_basemutex_lock`: `12` on both sides, with observed breakdown `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, `ProcessWaits.register` `4`, `tryPushPinnedRaw` `2`'
+  local l_livelock='- the live open-route fast path retains `5` locks (`2` executor inject + `3` Leaf table), stated separately from the closed-connection arm;'
+  local l_leaf='- `Leaf.watchCancel` / `Leaf.unwatchCancel`: `1` / `1` on both sides (context-cancellation observer retained);'
+  local l_cancelwatch='- `Task.Cancel.watch`: `0` on both sides;'
+  local l_mutexnew='- `Std.Mutex.new` / `lean_io_basemutex_new`: `0` on both sides.'
+  local l_rejected='**Rejected alternative:** replacing `Leaf.watchCancel` with `Task.Cancel.watch` is not made: bare `Task.Cancel.cancel` would wake a parked receive, and `preSettlement` ordering and failure precedence would change. The `Leaf.watchCancel`/`Leaf.unwatchCancel` observer therefore remains.'
+  local l_nolockfree='There is no strict lock-free sequential receive claim;'
+  local l_nolossless='There is no lossless-cancelable receive promise: withdrawing the Lean registration cannot recall a native read already accepted by a loop.'
+  local l_callgrind='Callgrind serializes execution and models no cache hierarchy.'
+  local l_nowall='No wall-time, throughput, ratio or threshold claim is made.'
+  local l_cancelnew='Downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations remain outside this path and deferred.'
+  local l_noapi='No public API, signature, awaitability, typed-outcome or consumer semantic change is made.'
+
+  local p_heading=0 p_prov=0 p_cell=0 p_atomic=0 p_ref=0 p_cellslope=0
+  local p_closedlock=0 p_livelock=0 p_leaf=0 p_cancelwatch=0 p_mutexnew=0
+  local p_rejected=0 p_nolockfree=0 p_nolossless=0 p_nowall=0 p_cancelnew=0 p_noapi=0
+  if fp4_has_exact1 "$perf" "$h_p319" && \
+      [ "$(grep -c '^## P319:' "$perf" 2>/dev/null || true)" -eq 1 ]; then
+    p_heading=1
+  fi
+  if fp4_has "$perf_sec" "$l_prov"; then p_prov=1; fi
+  if fp4_all_has "$perf_sec" "$l_cell_base" "$l_cell_head" "$l_cell_owner"; then p_cell=1; fi
+  if fp4_has "$perf_sec" "$l_atomic"; then p_atomic=1; fi
+  if fp4_has "$perf_sec" "$l_ref"; then p_ref=1; fi
+  if fp4_has "$perf_sec" "$l_cellslope"; then p_cellslope=1; fi
+  if fp4_has "$perf_sec" "$l_closedlock"; then p_closedlock=1; fi
+  if fp4_has "$perf_sec" "$l_livelock"; then p_livelock=1; fi
+  if fp4_has "$perf_sec" "$l_leaf"; then p_leaf=1; fi
+  if fp4_has "$perf_sec" "$l_cancelwatch"; then p_cancelwatch=1; fi
+  if fp4_has "$perf_sec" "$l_mutexnew"; then p_mutexnew=1; fi
+  if fp4_has "$perf_sec" "$l_rejected"; then p_rejected=1; fi
+  if fp4_has "$perf_sec" "$l_nolockfree"; then p_nolockfree=1; fi
+  if fp4_has "$perf_sec" "$l_nolossless"; then p_nolossless=1; fi
+  if fp4_all_has "$perf_sec" "$l_callgrind" "$l_nowall"; then p_nowall=1; fi
+  if fp4_has "$perf_sec" "$l_cancelnew"; then p_cancelnew=1; fi
+  if fp4_has "$perf_sec" "$l_noapi"; then p_noapi=1; fi
+
+  local p302ln p319ln a255ln p_order=0
+  p302ln="$(grep -nFx -- "$h_p302" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
+  p319ln="$(grep -nFx -- "$h_p319" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
+  a255ln="$(grep -nFx -- "$h_a255" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
+  if [ "$p_heading" -eq 1 ] &&
+      fp4_has_exact1 "$perf" "$h_p295" && fp4_has_exact1 "$perf" "$h_p297" &&
+      fp4_has_exact1 "$perf" "$h_p300" && fp4_has_exact1 "$perf" "$h_p302" &&
+      fp4_has_exact1 "$perf" "$h_a255" &&
+      is_nat "${p302ln:-}" && is_nat "${p319ln:-}" && is_nat "${a255ln:-}" &&
+      [ "$p302ln" -lt "$p319ln" ] && [ "$p319ln" -lt "$a255ln" ]; then
+    p_order=1
+  fi
+
+  local l_pc_heading='## Cross-thread fast-receive allocation trim (P319)'
+  local l_pc_fallback='allocates two cells — one packed claim/done atomic word plus one cleanup `IO.Ref` — instead of four (`laneClaim`, separate `action`/`doneCell` atomics and `cleanup`); the owner-lane branch keeps `laneClaim`+`cleanup` and is unchanged.'
+  local l_pc_closed='On the closed-connection callgrind arm, the record is `12` `lean_io_basemutex_lock` per fallback (including `Io.recvWithdrawable -> recvRawTicket` submission locks) while the live open-route fast path retains `5` locks, stated separately.'
+  local l_pc_leaf='The `Leaf.watchCancel`/`Leaf.unwatchCancel` context-cancellation observer remains, and no strict lock-free sequential receive claim is made.'
+  local l_pc_cancelnew='Downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations are deferred; no public API or signature change is made.'
+  local pc_heading=0 pc_fallback=0 pc_closed=0 pc_leaf=0 pc_cancelnew=0
+  if fp4_has_exact1 "$pconn" "$l_pc_heading"; then pc_heading=1; fi
+  if fp4_has "$pconn_sec" "$l_pc_fallback"; then pc_fallback=1; fi
+  if fp4_has "$pconn_sec" "$l_pc_closed"; then pc_closed=1; fi
+  if fp4_has "$pconn_sec" "$l_pc_leaf"; then pc_leaf=1; fi
+  if fp4_has "$pconn_sec" "$l_pc_cancelnew"; then pc_cancelnew=1; fi
+
+  local iface_public=0 iface_await=0
+  local pin_rows mach_rows
+  pin_rows="$(grep -Ec '^\| `LeanIn\.Runtime\.PinnedConn\.recvWithPinned` \|' "$iface" 2>/dev/null || true)"
+  mach_rows="$(grep -Ec '^\| `LeanIn\.Runtime\.PinnedConn\.recvWithPinned` \|.*machine-op' "$iface" 2>/dev/null || true)"
+  is_nat "$pin_rows" || pin_rows=0
+  is_nat "$mach_rows" || mach_rows=0
+  if fp4_has_exact1 "$iface" "$iface_recvq" && \
+      fp4_has_exact1 "$iface" "$iface_recvp" && \
+      fp4_has "$iface" "$iface_default"; then
+    iface_public=1
+  fi
+  if fp4_has "$iface" "$iface_default" && [ "$pin_rows" -eq 1 ] && [ "$mach_rows" -eq 0 ]; then
+    iface_await=1
+  fi
+
+  local own_match=0 own_self=0 own_doc=0
+  if [ "$net_lines" -eq "$pin_val" ]; then own_match=1; fi
+  if [ "$pin_val" -eq 10042 ] && \
+      fp4_has "$own11" 'lines10042' && \
+      fp4_has "$own11" 'own11_check_field "$lc" linecount 10042'; then
+    own_self=1
+  fi
+  if [ "$c_pconn" -eq 1 ] && [ "$c_iface" -eq 1 ] && [ "$c_p300" -eq 1 ] && \
+      [ "$c_p302" -eq 1 ] && fp4_has "$iface" "$iface_default"; then
+    own_doc=1
+  fi
+
+  local dog_ok=1 dog_sum=0 spec m v sh_line sh_val md_val
+  for spec in "M1:285" "M2:312" "M3a:854" "M3b:593"; do
+    m="${spec%%:*}"
+    v="${spec##*:}"
+    dog_sum=$((dog_sum + v))
+    sh_line="check_equal \"total $m\" \"\$total_$(printf '%s' "$m" | tr '[:upper:]' '[:lower:]')\" $v"
+    [ "$(fp4_count_exact "$dogsh" "$sh_line")" -eq 1 ] || dog_ok=0
+    [ "$(fp4_count_exact "$dogmd" "| $m | $v |")" -eq 1 ] || dog_ok=0
+    sh_val="$(awk -v m="$m" '
+      BEGIN { prefix = "check_equal \"total " m "\" " }
+      index($0, prefix) == 1 { n = split($0, a, " "); print a[n] }
+    ' "$dogsh" | head -n 1)"
+    md_val="$(awk -F '|' -v m="$m" '
+      $2 == " " m " " { x = $3; gsub(/[ \t]/, "", x); print x; exit }
+    ' "$dogmd")"
+    [ "${sh_val:-}" = "$v" ] && [ "${md_val:-}" = "$v" ] || dog_ok=0
+  done
+  [ "$dog_sum" -eq 2044 ] || dog_ok=0
+  awk '
+    /^### Re-pin \(2026-12-23\) — P319 pinned receive fast-path contract fixtures census$/ { f = 1; next }
+    f && /^### / { exit }
+    f { print }
+  ' "$dogmd" >"$repin_sec"
+  if ! [ -s "$repin_sec" ] ||
+      ! fp4_has "$repin_sec" '240 -> 242' ||
+      ! fp4_has "$repin_sec" '2037 -> 2044' ||
+      ! fp4_has "$dogmd" '### Re-pin (2026-12-23) — 0.32.0 merge with P302 bounded client-Pinned fast-path contract fixtures census'; then
+    dog_ok=0
+  fi
+
+  local lock_ok=1 p
+  for p in tests/pinned-recv-fastpath-contract.lean tests/pinned-recv-fastpath-contract.md \
+      tests/pinned-recv-fastpath-contract.sh LeanIn/Runtime/Net.lean; do
+    fp4_has "$locksh" "scope_allow[$p]=1" || lock_ok=0
+  done
+
+  local no_strict=0
+  if fp4_has "$perf_sec" 'no strict lock-free' && \
+      fp4_has "$pconn_sec" 'no strict lock-free' && \
+      fp4_lockfree_clean "$perf_sec" && fp4_lockfree_clean "$pconn_sec"; then
+    no_strict=1
+  fi
+
+  local -A fp4=()
+  fp4[ctlPerfP300Heading]="$c_p300"
+  fp4[ctlPerfP302Heading]="$c_p302"
+  fp4[ctlPconnEagerPath]="$c_pconn"
+  fp4[ctlIfaceRows]="$c_iface"
+  fp4[ctlOwn11Pin]="$c_own11"
+  fp4[ctlLockFreeDetector]="$c_lockfree"
+  fp4[perfP319Heading]="$p_heading"
+  fp4[perfP319Provenance]="$p_prov"
+  fp4[perfP319CellFourToTwo]="$p_cell"
+  fp4[perfP319AtomicSlope]="$p_atomic"
+  fp4[perfP319RefSlope]="$p_ref"
+  fp4[perfP319CellSlope]="$p_cellslope"
+  fp4[perfP319ClosedLockTwelve]="$p_closedlock"
+  fp4[perfP319LiveLockFive]="$p_livelock"
+  fp4[perfP319LeafRetained]="$p_leaf"
+  fp4[perfP319CancelWatchAbsent]="$p_cancelwatch"
+  fp4[perfP319MutexNewAbsent]="$p_mutexnew"
+  fp4[perfP319RejectedWatch]="$p_rejected"
+  fp4[perfP319NoLockFreeClaim]="$p_nolockfree"
+  fp4[perfP319NoLosslessClaim]="$p_nolossless"
+  fp4[perfP319NoWallRatio]="$p_nowall"
+  fp4[perfP319CancelNewDeferred]="$p_cancelnew"
+  fp4[perfP319NoApiChange]="$p_noapi"
+  fp4[perfP319SectionOrder]="$p_order"
+  fp4[pconnP319Heading]="$pc_heading"
+  fp4[pconnFallbackCells]="$pc_fallback"
+  fp4[pconnClosedLockTwelve]="$pc_closed"
+  fp4[pconnLeafRetained]="$pc_leaf"
+  fp4[pconnCancelNewDeferred]="$pc_cancelnew"
+  fp4[ifacePublicRowsUnchanged]="$iface_public"
+  fp4[ifaceNoNewAwaitability]="$iface_await"
+  fp4[own11NetLineCount]="$net_lines"
+  fp4[own11PinnedLineCount]="$pin_val"
+  fp4[own11LineCountMatch]="$own_match"
+  fp4[own11SelfControlMatch]="$own_self"
+  fp4[own11DocLiteralMatch]="$own_doc"
+  fp4[dogfoodPinConsistent]="$dog_ok"
+  fp4[lockScopePinConsistent]="$lock_ok"
+  fp4[noStrictLockFreeInP319]="$no_strict"
+  fp4[done]="1"
+
+  local rec="record:pinnedRecvFastpath|case=FP4" key
+  for key in "${FP4_KEYS[@]}"; do
+    [ -n "${fp4[$key]+x}" ] || setup_error "FP4 detector did not produce field '$key'"
+    rec="$rec|$key=${fp4[$key]}"
+  done
+  printf '%s\n' "$rec" >"$tmp/fp4-record"
+  load_record_file "$tmp/fp4-record" FP4
+
+  # Affirmative controls first.
+  assert_field_eq ctlPerfP300Heading 1 "the existing P300 PERFORMANCE heading is absent or not unique"
+  assert_field_eq ctlPerfP302Heading 1 "the existing P302 PERFORMANCE heading is absent or not unique"
+  assert_field_eq ctlPconnEagerPath 1 "the existing pinned-conn eager-path anchors are absent"
+  assert_field_eq ctlIfaceRows 1 "the existing interface receive rows are absent"
+  assert_field_eq ctlOwn11Pin 1 "the existing OWN11 netLineCount pin line is absent or malformed"
+  assert_field_eq ctlLockFreeDetector 1 "the lock-free detector positive control is absent"
+
+  # Required P319 claims.
+  assert_field_eq perfP319Heading 1 "the P319 PERFORMANCE heading is absent or not unique"
+  assert_field_eq perfP319Provenance 1 "the P319 provenance line differs"
+  assert_field_eq perfP319CellFourToTwo 1 "the P319 4-to-2 cell claim differs"
+  assert_field_eq perfP319AtomicSlope 1 "the P319 atomic slope claim differs"
+  assert_field_eq perfP319RefSlope 1 "the P319 ref slope claim differs"
+  assert_field_eq perfP319CellSlope 1 "the P319 cell slope claim differs"
+  assert_field_eq perfP319ClosedLockTwelve 1 "the P319 closed-arm lock claim differs"
+  assert_field_eq perfP319LiveLockFive 1 "the P319 live fast-path lock claim differs"
+  assert_field_eq perfP319LeafRetained 1 "the P319 Leaf observer claim differs"
+  assert_field_eq perfP319CancelWatchAbsent 1 "the P319 Task.Cancel.watch absence claim differs"
+  assert_field_eq perfP319MutexNewAbsent 1 "the P319 mutex-new absence claim differs"
+  assert_field_eq perfP319RejectedWatch 1 "the P319 rejected-watch alternative claim differs"
+  assert_field_eq perfP319NoLockFreeClaim 1 "the P319 no-strict-lock-free claim differs"
+  assert_field_eq perfP319NoLosslessClaim 1 "the P319 no-lossless claim differs"
+  assert_field_eq perfP319NoWallRatio 1 "the P319 wall/ratio limit claims differ"
+  assert_field_eq perfP319CancelNewDeferred 1 "the P319 deferred Task.Cancel.new claim differs"
+  assert_field_eq perfP319NoApiChange 1 "the P319 no-API-change claim differs"
+  assert_field_eq perfP319SectionOrder 1 "the P319 section order or existing headings differ"
+  assert_field_eq pconnP319Heading 1 "the pinned-conn P319 heading is absent or not unique"
+  assert_field_eq pconnFallbackCells 1 "the pinned-conn P319 cell claim differs"
+  assert_field_eq pconnClosedLockTwelve 1 "the pinned-conn P319 closed-arm lock claim differs"
+  assert_field_eq pconnLeafRetained 1 "the pinned-conn P319 Leaf claim differs"
+  assert_field_eq pconnCancelNewDeferred 1 "the pinned-conn P319 deferred cancellation claim differs"
+  assert_field_eq ifacePublicRowsUnchanged 1 "the interface public receive rows or default literal changed"
+  assert_field_eq ifaceNoNewAwaitability 1 "the interface recvWithPinned awaitability row changed"
+
+  # Pins, consistency and absence.
+  assert_num_field_relation own11NetLineCount own11PinnedLineCount 0 \
+    "OWN11 pinned line count differs from LeanIn/Runtime/Net.lean"
+  assert_num_field_eq own11PinnedLineCount 10042 "OWN11 pinned line count is not 10042"
+  assert_field_eq own11LineCountMatch 1 "OWN11 line-count match is not one"
+  assert_field_eq own11SelfControlMatch 1 "OWN11 self-control does not use the 10042 literal"
+  assert_field_eq own11DocLiteralMatch 1 "OWN11 documentation literal anchors differ"
+  assert_field_eq dogfoodPinConsistent 1 "dogfood census pins are inconsistent"
+  assert_field_eq lockScopePinConsistent 1 "lock SCOPE allowlist is missing a P319 path"
+  assert_field_eq noStrictLockFreeInP319 1 "P319 sections contain a positive strict lock-free claim"
+
+  printf '%s\n' "$RECORD_LINE"
+  exit 0
+}
+
 tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
 trap 'rm -rf "$tmp"' EXIT
 scratch_dir="${LEANIN_PINNED_RECV_FASTPATH_SCRATCH:-}"
@@ -1121,4 +1526,5 @@ case "$scenario" in
   FP1) run_fp1 ;;
   FP2) run_fp2 ;;
   FP3) run_fp3 ;;
+  FP4) run_fp4 ;;
 esac
