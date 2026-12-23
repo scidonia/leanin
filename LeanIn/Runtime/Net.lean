@@ -2423,54 +2423,59 @@ def recv? (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option (Option By
 /-- The result type of a controlled pinned receive. -/
 private abbrev RecvOutcome := Except LeanIn.Net.Error (Option (Option ByteArray))
 
+/-- The claim variant of one `FastRecvState`: the owner lane claims through a boolean ref, while the
+cross-thread path claims through one packed `doneBit`-tagged word that also publishes completion. -/
+private inductive FastRecvClaim where
+  /-- Owner-lane claim; no atomic is allocated. -/
+  | lane (claimed : IO.Ref Bool)
+  /-- Cross-thread claim and done word: bit 0 / the low counter records a claim, `doneBit` records finish. -/
+  | shared (claimDone : AtomicUInt64)
+
+/-- The high bit of the packed cross-thread claim/done word, stored with release semantics by the winner. -/
+private def FastRecvClaim.doneBit : UInt64 := (1 : UInt64) <<< 63
+
 /-- The lightweight one-shot state of a no-controls controlled receive: one close registration, one
-claim on cleanup and settlement, and no mutex, condition variable, timer or stop observer. -/
+claim on cleanup and settlement, and no mutex, condition variable, timer or stop observer. The owner-lane path
+allocates two `IO.Ref` cells (the lane claim and cleanup); the cross-thread path allocates two cells (one packed
+claim/done word and cleanup) rather than four separate claim, action, done and cleanup cells. The cross-thread
+path makes no strict lock-free sequential receive claim: it keeps its Leaf context-cancellation observer and the
+basemutex locks that observer takes. -/
 private structure FastRecvState where
-  /-- The owner-lane claim used when the operation has no off-lane cancellation observer. -/
-  laneClaim : IO.Ref Bool
-  /-- The cross-thread claim when the operation observes the calling context's cancellation token. -/
-  action : Option AtomicUInt64
-  /-- Set once the action owner has finished cleanup and its commit attempt or close delivery. -/
-  doneCell : Option AtomicUInt64
-  /-- The owner-lane cleanup: the read withdrawal action and any context-cancellation observer. -/
+  /-- The first-wins claim: an `IO.Ref` on the owner lane, or a packed atomic word on the cross-thread path. -/
+  claimState : FastRecvClaim
+  /-- The cleanup: the read withdrawal action and any context-cancellation observer. -/
   cleanup : IO.Ref (Option (IO Unit) × Option (Task.Cancel × Nat))
 
 private def FastRecvState.new (crossThread : Bool) : IO FastRecvState := do
-  let laneClaim ← IO.mkRef false
-  let action ←
+  let claimState ←
     if crossThread then
-      let cell ← AtomicUInt64.new 0
-      pure (some cell)
-    else pure (none : Option AtomicUInt64)
-  let doneCell ←
-    if crossThread then
-      let cell ← AtomicUInt64.new 0
-      pure (some cell)
-    else pure (none : Option AtomicUInt64)
+      pure (FastRecvClaim.shared (← AtomicUInt64.new 0))
+    else
+      pure (FastRecvClaim.lane (← IO.mkRef false))
   let cleanup ← IO.mkRef ((none, none) : Option (IO Unit) × Option (Task.Cancel × Nat))
-  pure { laneClaim := laneClaim, action := action, doneCell := doneCell, cleanup := cleanup }
+  pure { claimState := claimState, cleanup := cleanup }
 
 private def FastRecvState.claim (s : FastRecvState) : IO Bool := do
-  match s.action with
-  | some cell => return (← AtomicUInt64.fetchAddRelaxed cell 1) == 0
-  | none =>
-      if ← s.laneClaim.get then
+  match s.claimState with
+  | .shared cell => return (← AtomicUInt64.fetchAddRelaxed cell 1) == 0
+  | .lane claimed =>
+      if ← claimed.get then
         return false
       else
-        s.laneClaim.set true
+        claimed.set true
         return true
 
 private def FastRecvState.finish (s : FastRecvState) : IO Unit := do
-  match s.doneCell with
-  | some cell => AtomicUInt64.storeRelease cell 1
-  | none => pure ()
+  match s.claimState with
+  | .shared cell => AtomicUInt64.storeRelease cell FastRecvClaim.doneBit
+  | .lane _ => pure ()
 
 private def FastRecvState.waitDone (s : FastRecvState) : IO Unit := do
-  match s.doneCell with
-  | some cell =>
-      while (← AtomicUInt64.loadAcquire cell) == 0 do
+  match s.claimState with
+  | .shared cell =>
+      while ((← AtomicUInt64.loadAcquire cell) &&& FastRecvClaim.doneBit) == 0 do
         IO.sleep 0
-  | none => pure ()
+  | .lane _ => pure ()
 
 private def FastRecvState.cleanupLane (s : FastRecvState) : IO Unit := do
   let (withdraw?, cancelWatch?) ← s.cleanup.get
@@ -2491,7 +2496,9 @@ private def FastRecvState.setCancelWatch (s : FastRecvState) (tok : Task.Cancel)
 /-- The no-controls owner-lane receive: one owner-close registration and one first-wins read/close (and,
 when observing the calling context, context-cancellation) action, with the winning action withdrawing the Lean
 read registration and the context-cancellation observer when recorded, committing the single settlement on the
-owner lane, and leaving every later event inert. -/
+owner lane, and leaving every later event inert. On the cross-thread path the winner claims through the low
+counter of one packed word and finishes by releasing its high `doneBit`, which a losing claimer waits on with
+acquire loads; the owner-lane read path keeps its boolean lane claim. -/
 private def fastControlledRecv (pc : PinnedConn) (controls : PinnedRecvControls)
     (watchContextCancel : Bool) (ctx : Task.Ctx)
     (deliver : RecvOutcome → Task.Ctx → IO Unit) : IO Unit := do
