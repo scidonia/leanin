@@ -29,12 +29,30 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 260 |
-| M2 | 292 |
-| M3a | 809 |
-| M3b | 547 |
+| M1 | 261 |
+| M2 | 293 |
+| M3a | 811 |
+| M3b | 555 |
 
-Sum of the four marker-line counts: 1908.
+Sum of the four marker-line counts: 1920.
+
+### Re-pin (2026-12-23) — P302 bounded client-Pinned fast-path contract fixtures census
+
+The P302 bounded client-Pinned internal fast-path contract adds the two scope files
+`tests/pinned-client-fastpath-contract.lean` and `tests/pinned-client-fastpath-contract.sh` to the
+unchanged detector scope `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under
+`LC_ALL=C` (scope files `234 -> 236`, 236 scope files). `tests/pinned-client-fastpath-contract.lean`
+contributes `1/1/1/8` (M1 +1 continuation lambda, M2 +1 direct continuation invocation, M3a +1
+typed `Task.EAsync` declaration, M3b +8 typed `Task.Async` declarations) and
+`tests/pinned-client-fastpath-contract.sh` contributes `0/0/1/0` (one M3a line in its embedded
+public-caller text); no other edited shell fixture moves a marker. Old -> new pinned values from
+the P308 totals: M1 `260 -> 261`, M2 `292 -> 293`, M3a `809 -> 811`, M3b `547 -> 555`, sum
+`1908 -> 1920`, scope files `234 -> 236`. The unchanged detector over the scope reports
+`236 261 293 811 555`: M1 `261`, M2 `293`, M3a `811`, M3b `555`. Current fixture totals:
+`M1 = 261`, `M2 = 293`, `M3a = 811`, `M3b = 555`. The earlier P308 P292/P295/P300/P303/P304/P305
+and release entries remain recorded as history; the detector, affirmative needles, ported files
+and migrated-surface arms are unchanged and still hold. Measured on 2026-12-23; `DC1` exits 0
+with `M1=261 M2=293 M3a=811 M3b=555`.
 
 ### Re-pin (2026-12-22) — P308 pollable descriptor source contract fixtures census
 
@@ -1298,7 +1316,7 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 260`, `M2 = 292`, `M3a = 809`, `M3b = 547`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 261`, `M2 = 293`, `M3a = 811`, `M3b = 555`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 

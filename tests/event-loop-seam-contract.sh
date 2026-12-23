@@ -341,6 +341,10 @@ readonly -a merged_collector_paths=(
   tests/pinned-conn-contract.md
   docs/releases/0.30.0.md
   tests/visibility-modifier-contract.sh
+  # P302 bounded client-Pinned internal fast-path contract paths.
+  tests/pinned-client-fastpath-contract.lean
+  tests/pinned-client-fastpath-contract.md
+  tests/pinned-client-fastpath-contract.sh
   # P308 pollable descriptor source contract paths.
   tests/pollable-fd-contract.lean
   tests/pollable-fd-contract.md
@@ -3241,8 +3245,8 @@ run_el8() {
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
-  # docs/design/13-runtime-contract.md is re-pinned after the P308 pollable descriptor source documentation update; hash comparator controls are unchanged.
-  d13_base="7e9f1d3933882468e993166ac38d4334cf34913e4433dd38e85f3de43d32463c"
+  # docs/design/13-runtime-contract.md is re-pinned after the P302 bounded client-Pinned fast-path documentation update; hash comparator controls are unchanged.
+  d13_base="13b31841f63381ffd232f4c6171fba7a1750600276c16867ecfc9775d06e62dc"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2

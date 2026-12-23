@@ -1692,6 +1692,10 @@ scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[tests/proxy-owner-readiness-contract.md]=1
     scope_allow[tests/proxy-owner-readiness-contract.sh]=1
     scope_allow[tests/proxy-owner-readiness-contract.lean]=1
+    # P302 bounded client-Pinned internal fast-path contract paths.
+    scope_allow[tests/pinned-client-fastpath-contract.md]=1
+    scope_allow[tests/pinned-client-fastpath-contract.sh]=1
+    scope_allow[tests/pinned-client-fastpath-contract.lean]=1
     # P308 pollable descriptor source contract, documentation and pin-fixture paths.
     scope_allow[tests/pollable-fd-contract.lean]=1
     scope_allow[tests/pollable-fd-contract.md]=1

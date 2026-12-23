@@ -608,6 +608,7 @@ if [ "$scenario" = "OWN11" ]; then
   readonly OWN11_P295_HEADING='## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)'
   readonly OWN11_P297_HEADING='## P297: owner-lane eager pinned receive fast path (measured on 2ecbab4 against 1141cf43)'
   readonly OWN11_P300_HEADING='## P300: owner-lane no-controls eager receive/settlement fast path (measured on df0a20b against f9f2456)'
+  readonly OWN11_P302_HEADING='## P302: bounded client-Pinned internal fast paths (measured on 04014d2 against 13f76e66)'
   readonly OWN11_P300_RUNTIME_COMMIT='df0a20b826bbed3242a86c0f5bbd783fe651447f'
   readonly OWN11_P300_BASE_COMMIT='f9f2456d9c563628c08cf2b2bd275c703e232d55'
   readonly OWN11_P300_HEADER='P300-CALGRIND|schema=1|runtimeCommit=df0a20b826bbed3242a86c0f5bbd783fe651447f|baseCommit=f9f2456d9c563628c08cf2b2bd275c703e232d55|date=2026-12-22|host=guanyin|kernel=Linux 6.18.68|cpu=AMD Ryzen 9 7950X3D 16-Core Processor|cpus=32|baseLoadBefore=3.24/3.48/3.34|baseLoadAfter=3.45/3.31/3.29|headLoadBefore=3.45/3.31/3.29|headLoadAfter=3.15/3.19/3.24|noWallTimeClaim=1|noThresholdRatio=1|done=1'
@@ -651,6 +652,12 @@ if [ "$scenario" = "OWN11" ]; then
     design04RecvEager design06RecvEager
     specRecvWithRowEager specRecvAsyncRowEager specRecvStatusEager
     decisionsP300Note agentsP300Record readmeP300Summary
+    perfP302Heading perfP302HeadingUnique perfP302Order perfP302MeasuredCommit perfP302BaseCommit
+    perfP302Provenance perfP302Slopes perfP302Limits perfP302Decision
+    ifaceP302Heading ifaceP302Send ifaceP302Recv ifaceP302Occupied ifaceP302Limits
+    pconnP302Heading pconnP302Mutex asyncP302Heading asyncP302Limits
+    transportP302Heading transportP302Limits design06P302Heading design13P302Heading
+    decisionsP302Note readmeP302Summary agentsP302Record
   )
 
   own11_tmp=""
@@ -775,7 +782,7 @@ if [ "$scenario" = "OWN11" ]; then
     awk -v sec21str="$OWN11_SEC21" -v sec22str="$OWN11_SEC22" '
       BEGIN {
         fence = 0; n = 0; p280 = 0; p292 = 0; o290 = 0; p295 = 0; p295n = 0
-        p297 = 0; p297n = 0; p300 = 0; p300n = 0
+        p297 = 0; p297n = 0; p300 = 0; p300n = 0; p302 = 0; p302n = 0
         a255 = 0; sec21 = 0; sec22 = 0; last = ""
       }
       /^```/ { fence = !fence; next }
@@ -788,15 +795,16 @@ if [ "$scenario" = "OWN11" ]; then
         if (substr($0, 1, 8) == "## P295:") { p295 = n; p295n++ }
         if (substr($0, 1, 8) == "## P297:") { p297 = n; p297n++ }
         if (substr($0, 1, 8) == "## P300:") { p300 = n; p300n++ }
+        if (substr($0, 1, 8) == "## P302:") { p302 = n; p302n++ }
         if (substr($0, 1, 8) == "## A255:") a255 = n
         if ($0 == sec21str) sec21 = n
         if ($0 == sec22str) sec22 = n
         last = $0
       }
       END {
-        ok = (p280 > 0 && p292 > 0 && o290 > 0 && p295 > 0 && p297 > 0 && p300 > 0 && a255 > 0 && sec21 > 0 && sec22 > 0)
-        ok = ok && p280 < p292 && p292 < o290 && o290 < p295 && p295 < p297 && p297 < p300 && p300 < a255 && a255 < sec21 && sec21 < sec22
-        ok = ok && p295n == 1 && p297n == 1 && p300n == 1 && last == sec22str
+        ok = (p280 > 0 && p292 > 0 && o290 > 0 && p295 > 0 && p297 > 0 && p300 > 0 && p302 > 0 && a255 > 0 && sec21 > 0 && sec22 > 0)
+        ok = ok && p280 < p292 && p292 < o290 && o290 < p295 && p295 < p297 && p297 < p300 && p300 < p302 && p302 < a255 && a255 < sec21 && sec21 < sec22
+        ok = ok && p295n == 1 && p297n == 1 && p300n == 1 && p302n == 1 && last == sec22str
         exit ok ? 0 : 1
       }
     ' "$file"
@@ -1001,19 +1009,21 @@ if [ "$scenario" = "OWN11" ]; then
       printf '%s\n' "$OWN11_P295_HEADING"
       printf '%s\n' "$OWN11_P297_HEADING"
       printf '%s\n' "$OWN11_P300_HEADING"
+      printf '%s\n' "$OWN11_P302_HEADING"
       printf '%s\n' '## A255: synthetic heading'
       printf '%s\n' "$OWN11_SEC21"
       printf '%s\n' "$OWN11_SEC22"
     } >"$perf" || own11_setup_error "cannot write the synthetic PERFORMANCE control"
 
     own11_perf_ok() {
-      own11_check_field "$1" perforder "ordering P280<P292<O290<P295<P297<P300<A255<sec21<sec22" &&
+      own11_check_field "$1" perforder "ordering P280<P292<O290<P295<P297<P300<P302<A255<sec21<sec22" &&
         own11_check_field "$1" numbered "numbered headings 1..22 in order" &&
         own11_check_field "$1" a255sec21 "A255 before exact §21" &&
         own11_check_field "$1" sec22last "exact §22 is last top-level heading" &&
         own11_check_field "$1" count1 "$OWN11_P295_HEADING" &&
         own11_check_field "$1" count1 "$OWN11_P297_HEADING" &&
-        own11_check_field "$1" count1 "$OWN11_P300_HEADING"
+        own11_check_field "$1" count1 "$OWN11_P300_HEADING" &&
+        own11_check_field "$1" count1 "$OWN11_P302_HEADING"
     }
 
     own11_perf_ok "$perf"
@@ -1058,6 +1068,19 @@ if [ "$scenario" = "OWN11" ]; then
     own11_perf_ok "$dir/perf_p300_after_a255"
     own11_expect_rc "P300 after A255 mutation rejected" 1 "$?"
 
+    awk -v p="$OWN11_P302_HEADING" -v a='## A255: synthetic heading' '
+      { lines[NR] = $0; if ($0 == p) pidx = NR; if ($0 == a) aidx = NR }
+      END {
+        for (i = 1; i <= NR; i++) {
+          if (i == pidx) { print lines[aidx]; print lines[pidx] }
+          else if (i == aidx) continue
+          else print lines[i]
+        }
+      }' "$perf" >"$dir/perf_p302_after_a255" ||
+      own11_setup_error "cannot write the P302-after-A255 mutation"
+    own11_perf_ok "$dir/perf_p302_after_a255"
+    own11_expect_rc "P302 after A255 mutation rejected" 1 "$?"
+
     own11_swap_lines "$perf" "$dir/perf_a255_after_sec21" '## A255: synthetic heading' "$OWN11_SEC21"
     own11_perf_ok "$dir/perf_a255_after_sec21"
     own11_expect_rc "A255 after §21 mutation rejected" 1 "$?"
@@ -1089,6 +1112,12 @@ if [ "$scenario" = "OWN11" ]; then
     own11_perf_ok "$dir/perf_duplicate_p300"
     own11_expect_rc "duplicate P300 mutation rejected" 1 "$?"
 
+    awk -v p="$OWN11_P302_HEADING" '{ print; if ($0 == p) print }' "$perf" \
+      >"$dir/perf_duplicate_p302" ||
+      own11_setup_error "cannot write the duplicate-P302 mutation"
+    own11_perf_ok "$dir/perf_duplicate_p302"
+    own11_expect_rc "duplicate P302 mutation rejected" 1 "$?"
+
     own11_swap_lines "$perf" "$dir/perf_wrong_numbered" \
       '## 1. synthetic heading' '## 2. synthetic heading'
     own11_perf_ok "$dir/perf_wrong_numbered"
@@ -1112,13 +1141,13 @@ if [ "$scenario" = "OWN11" ]; then
     own11_check_field "$stale" absent_control 'old stale phrase' 'control phrase present'
     own11_expect_rc "stale-absence control rejects a present stale phrase" 1 "$?"
 
-    lc="$dir/lines9613"
-    awk 'BEGIN { for (i = 1; i <= 9613; i++) print i }' >"$lc"
-    own11_check_field "$lc" linecount 9613
-    own11_expect_rc "line-count control accepts 9613 lines" 0 "$?"
-    awk 'BEGIN { for (i = 1; i <= 9612; i++) print i }' >"$dir/lines9612"
-    own11_check_field "$dir/lines9612" linecount 9613
-    own11_expect_rc "line-count control rejects 9612 lines" 1 "$?"
+    lc="$dir/lines9650"
+    awk 'BEGIN { for (i = 1; i <= 9650; i++) print i }' >"$lc"
+    own11_check_field "$lc" linecount 9650
+    own11_expect_rc "line-count control accepts 9650 lines" 0 "$?"
+    awk 'BEGIN { for (i = 1; i <= 9649; i++) print i }' >"$dir/lines9649"
+    own11_check_field "$dir/lines9649" linecount 9650
+    own11_expect_rc "line-count control rejects 9649 lines" 1 "$?"
 
     local netctl="$dir/netctl"
     printf 'def sendOnDeliverRoute\n' >"$netctl"
@@ -1267,7 +1296,7 @@ netEagerNoPerSend	LeanIn/Runtime/Net.lean	fq	no per-send stop registration/mutex
 netFallbackWh7	LeanIn/Runtime/Net.lean	fq	falls back to the existing shim-owned copy path (WH7 unchanged)
 netNoZeroCopyAsyncBorrow	LeanIn/Runtime/Net.lean	fq	no general zero-copy or async-borrow promise
 netStaleAbsent	LeanIn/Runtime/Net.lean	absent_control	no native zero-copy or borrowed-writev malloc avoidance in this change	def sendOnDeliverRoute
-netLineCount	LeanIn/Runtime/Net.lean	linecount	9613
+netLineCount	LeanIn/Runtime/Net.lean	linecount	9650
 perfP295Heading	docs/PERFORMANCE.md	fxq	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
 perfP295HeadingUnique	docs/PERFORMANCE.md	count1	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
 perfP295Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<P297<A255<sec21<sec22
@@ -1463,6 +1492,32 @@ agentsP300Record	AGENTS.md	fq	noWallTimeClaim=1` and `noThresholdRatio=1
 readmeP300Summary	README.md	fq	The owner-lane no-controls eager receive/settlement fast path is implemented on the existing direct pinned receive APIs
 readmeP300Summary	README.md	fq	[`bench/results/callgrind-p300-df0a20b.txt`](bench/results/callgrind-p300-df0a20b.txt) with sidecar [`bench/results/campaign-p300-df0a20b.md`](bench/results/campaign-p300-df0a20b.md)
 readmeP300Summary	README.md	fq	no wall-time, throughput, ratio or threshold claim
+perfP302Heading	docs/PERFORMANCE.md	fxq	## P302: bounded client-Pinned internal fast paths (measured on 04014d2 against 13f76e66)
+perfP302HeadingUnique	docs/PERFORMANCE.md	count1	## P302: bounded client-Pinned internal fast paths (measured on 04014d2 against 13f76e66)
+perfP302Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<P297<P300<P302<A255<sec21<sec22
+perfP302MeasuredCommit	docs/PERFORMANCE.md	fq	04014d249e25f75430a60b20ac71ec0012ad2f0a
+perfP302BaseCommit	docs/PERFORMANCE.md	fq	13f76e660bbb507f457554f43a2f143ff64610a5
+perfP302Provenance	docs/PERFORMANCE.md	fq	Host snapshot collected on 2026-12-23T00:15:34Z UTC
+perfP302Slopes	docs/PERFORMANCE.md	fq	normalized wrapper-symbol slope sums are `0` at head
+perfP302Slopes	docs/PERFORMANCE.md	fq	np_owner_lane_cell_mark_on_publish
+perfP302Limits	docs/PERFORMANCE.md	fq	No zero-allocation arbitrary `Pinned` do-sequence or representation/compiler lowering
+perfP302Decision	docs/PERFORMANCE.md	fq	**Decision:** keep the bounded internal fast paths
+ifaceP302Heading	docs/interface.md	fq	**Bounded client-Pinned internal fast paths (issue #302).**
+ifaceP302Send	docs/interface.md	fq	attempt one owner-lane eager write through the existing `Io.ownerWritePlan`
+ifaceP302Recv	docs/interface.md	fq	allocating one `Task.Join` and one spawned read when a read must start
+ifaceP302Occupied	docs/interface.md	fq	an occupied slot waits for the outstanding read or consumes a buffered outcome without starting a second read
+ifaceP302Limits	docs/interface.md	fq	no fully ticket/route/stop/`Join`/`Cancel`-free pinned client read/write
+pconnP302Heading	docs/pinned-conn.md	fxq	## Bounded client-Pinned internal fast paths (issue #302)
+pconnP302Mutex	docs/pinned-conn.md	fq	the `PinnedClient` lifecycle `State`, `suffix` and private `PinnedSlot` remain `Std.Mutex`-guarded
+asyncP302Heading	docs/async-guide.md	fq	### Bounded client-Pinned internal fast paths (issue #302)
+asyncP302Limits	docs/async-guide.md	fq	No zero-allocation arbitrary `Pinned` do-sequence
+transportP302Heading	docs/transport.md	fq	**The owner-pinned client's bounded fast paths (issue #302).**
+transportP302Limits	docs/transport.md	fq	no fully ticket/route/stop/`Join`/`Cancel`-free pinned client read/write
+design06P302Heading	docs/design/06-io-and-timers.md	fq	**Bounded client-Pinned fast paths (issue #302).**
+design13P302Heading	docs/design/13-runtime-contract.md	fq	**Bounded client-Pinned internal fast paths (issue #302).**
+decisionsP302Note	docs/decisions.md	fq	**Later additive note — bounded client-Pinned internal fast paths (issue #302).**
+readmeP302Summary	README.md	fq	The bounded client-Pinned internal fast-path slice (issue #302) is implemented
+agentsP302Record	AGENTS.md	fq	The P302 bounded client-Pinned fast-path record is in `docs/PERFORMANCE.md`
 OWN11_FIELDS_EOF
 
     local rec="record:pinnedOwnerLane|case=OWN11"

@@ -5,6 +5,7 @@
 #   nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP2
 #   nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP3
 #   nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP4
+#   nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP5
 #
 # The caller under test is tests/pinned-client-fastpath-contract.lean, compiled as a temporary downstream caller
 # against the built `tcpClient` tree, with a separately compiled temporary provider module (`Pfp3Provider`) for
@@ -26,9 +27,9 @@ readonly MEASURE_WATCHDOG="${LEANIN_FASTPATH_MEASURE_WATCHDOG:-600}"
 readonly scenario="${1:-}"
 
 case "$scenario" in
-PFP1 | PFP2 | PFP3 | PFP4) ;;
+PFP1 | PFP2 | PFP3 | PFP4 | PFP5) ;;
 *)
-  printf 'pinned-client-fastpath-contract: SETUP ERROR: usage: %s <PFP1|PFP2|PFP3|PFP4>\n' "$0" >&2
+  printf 'pinned-client-fastpath-contract: SETUP ERROR: usage: %s <PFP1|PFP2|PFP3|PFP4|PFP5>\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -52,6 +53,207 @@ then_failed() {
 
 bounded() { timeout "$WATCHDOG" "$@"; }
 bounded_build() { timeout "$BUILD_WATCHDOG" "$@"; }
+
+pfp5_run() {
+  local file literal id present count=0
+  local -a files=(
+    "docs/interface.md"
+    "docs/async-guide.md"
+    "docs/pinned-conn.md"
+    "docs/transport.md"
+    "docs/design/06-io-and-timers.md"
+    "docs/design/13-runtime-contract.md"
+    "docs/decisions.md"
+    "docs/PERFORMANCE.md"
+    "README.md"
+    "AGENTS.md"
+    "tests/pinned-owner-lane-contract.sh"
+    "tests/dogfood-census-contract.md"
+    "tests/lock-executor-hotpath-contract.sh"
+  )
+  local -a missing=()
+  local -a limit_files=(
+    "docs/interface.md"
+    "docs/async-guide.md"
+    "docs/pinned-conn.md"
+    "docs/transport.md"
+    "docs/design/06-io-and-timers.md"
+    "docs/design/13-runtime-contract.md"
+    "docs/decisions.md"
+    "docs/PERFORMANCE.md"
+    "README.md"
+  )
+  for file in "${files[@]}"; do
+    [ -f "$file" ] || setup_error "PFP5 required file absent: $file"
+  done
+  if grep -qF -- '## P300: owner-lane no-controls eager receive/settlement fast path (measured on df0a20b against f9f2456)' docs/PERFORMANCE.md; then
+    printf 'PFP5-control|file=docs/PERFORMANCE.md|id=existing-p300-heading|present=1|done=1\n'
+  else
+    setup_error "detector-validity control existing-p300-heading absent"
+  fi
+  while IFS='|' read -r file id literal; do
+    [ -n "$file" ] || continue
+    count=$((count + 1))
+    if grep -qF -- "$literal" "$file"; then
+      present=1
+    else
+      present=0
+      missing+=("$file:$id")
+    fi
+    printf 'PFP5-marker|file=%s|id=%s|present=%d\n' "$file" "$id" "$present"
+  done <<'PFP5_SPECS'
+docs/interface.md|interface-302-bounded-heading|**Bounded client-Pinned internal fast paths (issue #302).**
+docs/interface.md|interface-eager-send-recv-gates-heading|**PinnedClient eager send, no-controls recv and folded gates.**
+docs/async-guide.md|async-302-bounded-heading|### Bounded client-Pinned internal fast paths (issue #302)
+docs/pinned-conn.md|pinned-conn-302-bounded-heading|## Bounded client-Pinned internal fast paths (issue #302)
+docs/transport.md|transport-302-bounded-heading|**The owner-pinned client's bounded fast paths (issue #302).**
+docs/design/06-io-and-timers.md|design06-302-bounded-heading|**Bounded client-Pinned fast paths (issue #302).**
+docs/design/13-runtime-contract.md|design13-302-bounded-heading|**Bounded client-Pinned internal fast paths (issue #302).**
+docs/decisions.md|decisions-302-additive-heading|**Later additive note — bounded client-Pinned internal fast paths (issue #302).**
+README.md|readme-302-slice-heading|The bounded client-Pinned internal fast-path slice (issue #302) is implemented
+AGENTS.md|agents-302-record-pointer|The P302 bounded client-Pinned fast-path record is in `docs/PERFORMANCE.md`
+docs/PERFORMANCE.md|performance-302-heading|## P302: bounded client-Pinned internal fast paths (measured on 04014d2 against 13f76e66)
+docs/PERFORMANCE.md|performance-302-1-heading|### P302.1 Provenance, sources, commands and host snapshots
+docs/PERFORMANCE.md|performance-302-2-heading|### P302.2 Callgrind symbol slopes and counts
+docs/PERFORMANCE.md|performance-302-3-heading|### P302.3 Behavior controls, base red, decision and deferred limits
+docs/interface.md|interface-no-public-change|no public signature, typed outcome, awaitability-row, opacity or refusal-text change
+docs/interface.md|interface-liftio-direct-step|run as one direct `Task.EAsync` step that reads the firing context's owner identity inline
+docs/interface.md|interface-connectionless-closedflag|a connectionless `Pinned.start`/`Pinned.startOn` environment carries `closedFlag := none` and checks only route liveness
+docs/interface.md|interface-private-identity-lowering|Private `Pinned.ofRun`/`run` and `OwnerToken.ofImpl`/`toImpl` use `@[implemented_by ..., inline]` identity lowering
+docs/interface.md|interface-pa1-probes|PA1's no-public-eliminator probes stay green
+docs/interface.md|interface-eager-write-plan|attempt one owner-lane eager write through the existing `Io.ownerWritePlan`
+docs/interface.md|interface-remainder-fallback|falls back with exactly the unwritten remainder
+docs/interface.md|interface-writefallback-bit|sets the private `writeFallback` bit so later writes take the queued path
+docs/interface.md|interface-buffered-read-inline|attempts the owner-lane buffered/EOF take through `Io.ownerBufferedRead` inline
+docs/interface.md|interface-recv-decline-start|a decline or an already-cancelled operation starts one in-flight read
+docs/interface.md|interface-recv-occupied-wait|an occupied slot waits for the outstanding read or consumes a buffered outcome without starting a second read
+docs/interface.md|interface-recv-when-start|when a read must start
+docs/interface.md|interface-no-fresh-cancel|no fresh `Task.Cancel`, watcher task or `Leaf.race` per call
+docs/interface.md|interface-folded-owner-gates|Owner and direction checks are folded into direct private helpers with the same refusal text/order and `ctx.ownerStop` fallback
+docs/interface.md|interface-owner-lane-cell|Session and stream owner-only state lives in `OwnerLaneCell` cells published at creation with `markOnPublish` and never destroyed
+docs/interface.md|interface-awaittask-remains|`Pinned.awaitTask` remains for `responseNext` construction and actual client I/O/settlement
+docs/interface.md|interface-std-mutex|`PinnedClient`'s lifecycle `State`, `suffix` and private `PinnedSlot` remain `Std.Mutex`-guarded
+docs/async-guide.md|async-liftio-direct-order|run as one direct `Task.EAsync` step with the same lane → route-live → connection-close → action order
+docs/async-guide.md|async-eager-write-plan|attempt one owner-lane eager write through the existing `Io.ownerWritePlan`
+docs/async-guide.md|async-declined-whole-input|a `.declined` attempt falls back to the existing queued `Io.send`/`Io.sendAll` with the whole input
+docs/async-guide.md|async-remainder-fallback|falls back with exactly the unwritten remainder
+docs/async-guide.md|async-buffered-read-inline|attempts the owner-lane buffered/EOF take through `Io.ownerBufferedRead` inline
+docs/async-guide.md|async-recv-decline-start|a decline or an already-cancelled operation starts one in-flight read
+docs/async-guide.md|async-recv-occupied-wait|an occupied slot waits for the outstanding read or consumes a buffered outcome without starting a second read
+docs/async-guide.md|async-recv-when-start|when a read must start
+docs/async-guide.md|async-no-fresh-cancel|no fresh `Task.Cancel`, watcher task or `Leaf.race` per call
+docs/async-guide.md|async-awaittask-remains|`Pinned.awaitTask` remains for `responseNext` construction and actual client I/O/settlement
+docs/async-guide.md|async-std-mutex|`PinnedClient`'s lifecycle `State`, `suffix` and private `PinnedSlot` remain `Std.Mutex`-guarded
+docs/pinned-conn.md|pinned-conn-liftio-direct|`PinnedConn.liftIO` and `Pinned.liftIO` run as one direct `Task.EAsync` step
+docs/pinned-conn.md|pinned-conn-eager-write-plan|attempt one owner-lane eager write through the existing `Io.ownerWritePlan`
+docs/pinned-conn.md|pinned-conn-remainder-fallback|falls back with exactly the unwritten remainder
+docs/pinned-conn.md|pinned-conn-buffered-read-inline|attempts the owner-lane buffered/EOF take through `Io.ownerBufferedRead` inline
+docs/pinned-conn.md|pinned-conn-recv-decline-start|a decline or an already-cancelled operation starts one in-flight read
+docs/pinned-conn.md|pinned-conn-recv-occupied-wait|an occupied slot waits for the outstanding read or consumes a buffered outcome without starting a second read
+docs/pinned-conn.md|pinned-conn-recv-when-start|when a read must start
+docs/pinned-conn.md|pinned-conn-awaittask-remains|`Pinned.awaitTask` remains for `responseNext` construction and actual client I/O/settlement
+docs/pinned-conn.md|pinned-conn-owner-lane-cell|Session and stream owner-only state lives in `OwnerLaneCell` cells published at creation with `markOnPublish` and never destroyed
+docs/pinned-conn.md|pinned-conn-std-mutex|the `PinnedClient` lifecycle `State`, `suffix` and private `PinnedSlot` remain `Std.Mutex`-guarded
+docs/transport.md|transport-eager-write-plan|attempt one owner-lane eager write through `Io.ownerWritePlan`
+docs/transport.md|transport-remainder-fallback|falls back with exactly the unwritten remainder
+docs/transport.md|transport-buffered-read-inline|attempts `Io.ownerBufferedRead` inline
+docs/transport.md|transport-recv-decline-start|a decline or an already-cancelled operation starts one read
+docs/transport.md|transport-recv-occupied-wait|an occupied slot waits for the outstanding read or consumes a buffered outcome without starting a second read
+docs/transport.md|transport-recv-when-start|when a read must start
+docs/transport.md|transport-awaittask-remains|with `Pinned.awaitTask` retained for `responseNext` construction and actual client I/O/settlement
+docs/transport.md|transport-owner-lane-cell|owner-only session/stream state lives in `OwnerLaneCell` cells published at creation with `markOnPublish` and never destroyed
+docs/transport.md|transport-std-mutex|`PinnedClient`'s lifecycle `State`, `suffix` and `PinnedSlot` remain `Std.Mutex`-guarded
+docs/design/06-io-and-timers.md|design06-eager-write-plan|attempt one owner-lane eager write through `Io.ownerWritePlan`
+docs/design/06-io-and-timers.md|design06-remainder-fallback|falls back with exactly the unwritten remainder
+docs/design/06-io-and-timers.md|design06-buffered-read-inline|attempts `Io.ownerBufferedRead` inline
+docs/design/06-io-and-timers.md|design06-recv-decline-start|a decline or an already-cancelled operation starts one read
+docs/design/06-io-and-timers.md|design06-recv-occupied-wait|an occupied slot waits for the outstanding read or consumes a buffered outcome without starting a second read
+docs/design/06-io-and-timers.md|design06-recv-when-start|when a read must start
+docs/design/06-io-and-timers.md|design06-awaittask-remains|`Pinned.awaitTask` retained for `responseNext` construction and actual client I/O/settlement
+docs/design/06-io-and-timers.md|design06-std-mutex|`PinnedClient`'s lifecycle `State`, `suffix` and private `PinnedSlot` remain `Std.Mutex`-guarded
+docs/design/13-runtime-contract.md|design13-policy-only|stay Lean policy over existing primitives and change no public signature, typed outcome, awaitability row, opacity rule, refusal text or native primitive
+docs/design/13-runtime-contract.md|design13-buffered-read-inline|attempts `Io.ownerBufferedRead` inline and waits through a private `PinnedSlot` plain readiness waiter
+docs/design/13-runtime-contract.md|design13-recv-when-start|when a read must start
+docs/design/13-runtime-contract.md|design13-no-fresh-cancel|no per-call fresh `Task.Cancel`, watcher task or `Leaf.race`
+docs/design/13-runtime-contract.md|design13-raw-exception|raw `IO` exceptions from the eager read/write plan release the admitted direction and are rethrown
+docs/design/13-runtime-contract.md|design13-no-new-primitives|These paths add no seam assumption, obligation discharge, primitive, extern, native call or refinement claim; the eight obligations remain undischarged
+docs/decisions.md|decisions-eager-write-plan|attempt one owner-lane eager write through `Io.ownerWritePlan`
+docs/decisions.md|decisions-remainder-fallback|falls back with exactly the unwritten remainder
+docs/decisions.md|decisions-buffered-read-inline|attempts `Io.ownerBufferedRead` inline
+docs/decisions.md|decisions-recv-decline-start|a decline or an already-cancelled operation starts one read
+docs/decisions.md|decisions-recv-occupied-wait|an occupied slot waits for the outstanding read or consumes a buffered outcome without starting a second read
+docs/decisions.md|decisions-recv-when-start|when a read must start
+docs/decisions.md|decisions-session-gates-direct|Session and stream synchronous owner gates use direct `Pinned.liftIO` steps with the exact owner refusal
+docs/decisions.md|decisions-owner-lane-cell|session and stream owner-only state lives in `OwnerLaneCell` cells published at creation with `markOnPublish` and never destroyed
+docs/decisions.md|decisions-std-mutex|the `PinnedClient` lifecycle `State`, `suffix` and private `PinnedSlot` remain `Std.Mutex`-guarded
+docs/decisions.md|decisions-d42-last-entry|and D42 is this register's last entry
+README.md|readme-no-public-change|no public signature, typed outcome, awaitability-row, opacity or refusal-text change
+README.md|readme-eager-write-plan|attempt one owner-lane eager write through `Io.ownerWritePlan`
+README.md|readme-partial-prefix|exact partial-prefix remainder fallback
+README.md|readme-buffered-read-inline|attempts `Io.ownerBufferedRead` inline
+README.md|readme-recv-when-start|when a read must start
+README.md|readme-no-fresh-cancel|no per-call fresh `Task.Cancel`, watcher task or `Leaf.race`
+README.md|readme-awaittask-remains|`Pinned.awaitTask` retained for `responseNext` construction and actual client I/O/settlement
+README.md|readme-owner-lane-cell|`OwnerLaneCell` cells published at creation and never destroyed
+README.md|readme-std-mutex|`PinnedClient` `State`/`suffix`/`PinnedSlot` remain `Std.Mutex`-guarded
+AGENTS.md|agents-pfp1-pfp4-commands|exact PFP1–PFP4 commands and callgrind symbol slopes/counts
+AGENTS.md|agents-deferred-limits-no-walltime|explicit deferred limits and no wall-time/throughput/ratio/threshold claim
+AGENTS.md|agents-no-bench-results|no new `bench/results` record is committed
+docs/PERFORMANCE.md|performance-head-sha|04014d249e25f75430a60b20ac71ec0012ad2f0a
+docs/PERFORMANCE.md|performance-base-sha|13f76e660bbb507f457554f43a2f143ff64610a5
+docs/PERFORMANCE.md|performance-command-pfp1|nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP1
+docs/PERFORMANCE.md|performance-command-pfp2|nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP2
+docs/PERFORMANCE.md|performance-command-pfp3|nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP3
+docs/PERFORMANCE.md|performance-command-pfp4|nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP4
+docs/PERFORMANCE.md|performance-no-walltime|no wall time was measured, and no throughput, ratio or threshold claim is made
+docs/PERFORMANCE.md|performance-fresh-wait-join|a fresh wait that starts a read still allocates one `Task.Join` and one spawned read
+docs/PERFORMANCE.md|performance-pfp3-symbol-classification|The connectionless-environment modes add `noConnectionClosed___boxed` `100`; the `PinnedConn.liftIO` modes add `PinnedConn_liftIO___redArg___lam__7___boxed` `100`; and the connection-backed-environment modes add `PinnedConn_isClosed` and `PinnedConn_isClosed___boxed` `100` each and `PinnedConn_specImpl___lam__0___boxed` `100`.
+tests/pinned-owner-lane-contract.sh|pinned-owner-lane-own11-p302-heading|OWN11_P302_HEADING='## P302: bounded client-Pinned internal fast paths (measured on 04014d2 against 13f76e66)'
+tests/dogfood-census-contract.md|dogfood-census-p302-entry|P302 bounded client-Pinned fast-path contract fixtures census
+tests/lock-executor-hotpath-contract.sh|lock-scope-fastpath-md|scope_allow[tests/pinned-client-fastpath-contract.md]=1
+tests/lock-executor-hotpath-contract.sh|lock-scope-fastpath-sh|scope_allow[tests/pinned-client-fastpath-contract.sh]=1
+tests/lock-executor-hotpath-contract.sh|lock-scope-fastpath-lean|scope_allow[tests/pinned-client-fastpath-contract.lean]=1
+PFP5_SPECS
+  local limit_file n=0
+  while IFS= read -r literal; do
+    for limit_file in "${limit_files[@]}"; do
+      count=$((count + 1))
+      if grep -qF -- "$literal" "$limit_file"; then
+        present=1
+      else
+        present=0
+        missing+=("$limit_file:limit-$n")
+      fi
+      printf 'PFP5-marker|file=%s|id=limit-%02d|present=%d\n' "$limit_file" "$n" "$present"
+    done
+    n=$((n + 1))
+  done <<'PFP5_LIMIT_SPECS'
+No zero-allocation arbitrary `Pinned` do-sequence or representation/compiler lowering is implemented or claimed
+no public `Pinned` eliminator or representation change is added
+`PinnedCell`/`mark_mt` is not removed
+no `Join`/`Cancel`/native/`c/netuv.c` change is made
+no fully ticket/route/stop/`Join`/`Cancel`-free pinned client read/write is implemented
+requires a new direct API or a native ticketless path
+`recv?`'s arbitrary stop/deadline arbitration is retained
+`Pinned.awaitTask`'s contract is unchanged for arbitrary awaited tasks
+`IO.getTID` arming-path work is deferred
+downstream C3 adoption and remeasurement is deferred
+no throughput or wall-time claim is made
+PFP5_LIMIT_SPECS
+  if [ "${#missing[@]}" -ne 0 ]; then
+    local msg="${missing[0]}" i
+    for ((i = 1; i < ${#missing[@]}; i++)); do
+      msg="$msg,${missing[$i]}"
+    done
+    then_failed "${#missing[@]} required markers absent: $msg"
+  fi
+  printf 'PFP5|ok|files=13|markers=%d|limitsClauses=11|positiveControl=existing-p300-heading|done=1\n' "$count"
+  exit 0
+}
+
+if [ "$scenario" = "PFP5" ]; then
+  pfp5_run
+fi
 
 mkdir -p "$repo_root/.lake" || setup_error "cannot create the package build directory"
 tmp="$(mktemp -d "$repo_root/.lake/pinned-fastpath.XXXXXX")" || setup_error "cannot create a temporary directory"
