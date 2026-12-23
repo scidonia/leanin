@@ -378,6 +378,11 @@ readonly -a merged_collector_paths=(
   tests/filesystem-file-contract.lean
   tests/filesystem-file-contract.md
   tests/filesystem-file-contract.sh
+  # P323 asynchronous filesystem namespace contract paths.
+  LeanIn/FS/Namespace.lean
+  tests/filesystem-namespace-contract.lean
+  tests/filesystem-namespace-contract.md
+  tests/filesystem-namespace-contract.sh
   # P322 base-diff documentation paths already present at the item base dcc0bdc (absent at EL8 base 56fa140).
   docs/notes/LeanIn_AsyncFilesystem_Design.md
   docs/notes/LeanIn_OwnerWait_Lockfree_Design.md
@@ -3278,8 +3283,8 @@ run_el8() {
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
-  # docs/design/13-runtime-contract.md is re-pinned after the P322 minimal asynchronous filesystem bridge documentation update (following the combined 0.32.0 S316 submitted cancel/drain, issue #317 owner-lane readiness, P302 bounded client-Pinned fast-path and issue #311 cooperative blocking cancellation token documentation updates); hash comparator controls are unchanged.
-  d13_base="2ec10ba12868f442e5b7f5a21c871a223f161e05fd4299964dddb87b21d2c0d5"
+  # docs/design/13-runtime-contract.md is re-pinned after the P323 minimal asynchronous filesystem namespace documentation update (following the P322 minimal asynchronous filesystem bridge, combined 0.32.0 S316 submitted cancel/drain, issue #317 owner-lane readiness, P302 bounded client-Pinned fast-path and issue #311 cooperative blocking cancellation token documentation updates); hash comparator controls are unchanged.
+  d13_base="7407fc87e21ee7dc6334b3e46a1a14f19b5616bcf23e6df0073ed46455ef1e23"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2
