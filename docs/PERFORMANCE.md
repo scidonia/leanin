@@ -6924,6 +6924,43 @@ All behavior controls print their `ok` lines on both head and isolated base: PFP
 
 **Limits (deferred).** No zero-allocation arbitrary `Pinned` do-sequence or representation/compiler lowering is implemented or claimed; no public `Pinned` eliminator or representation change is added; `PinnedCell`/`mark_mt` is not removed; no `Join`/`Cancel`/native/`c/netuv.c` change is made; no fully ticket/route/stop/`Join`/`Cancel`-free pinned client read/write is implemented (it requires a new direct API or a native ticketless path); `recv?`'s arbitrary stop/deadline arbitration is retained; `Pinned.awaitTask`'s contract is unchanged for arbitrary awaited tasks; `IO.getTID` arming-path work is deferred; downstream C3 adoption and remeasurement is deferred; and no throughput or wall-time claim is made. Callgrind serializes execution and models no cache hierarchy; workload shapes are loopback only with fixed `N`; a fresh wait that starts a read still allocates one `Task.Join` and one spawned read plus the native read completion Join; `PinnedClient` lifecycle `State`, `suffix` and private `PinnedSlot` remain `Std.Mutex`-guarded; session/stream `OwnerLaneCell` cells have no runtime foreign guard and rely on the owner gate before every cell access, are published at creation with `markOnPublish` and are never destroyed; the private `PinnedSlot` copy of `Transport.ReadSlot` has an internal invariant-violation prefix outside the public contract; raw callgrind files stay external under `<scratch>` and no new `bench/results` record is committed.
 
+## P319: cross-thread FastRecvState fallback allocation trim (measured on ad4c04d against ef137cc)
+
+### P319.1 Provenance, commands and host snapshot
+
+The measured runtime commit is `ad4c04d8271134bdcabc3f32b2615ce19dba41ce` (`ad4c04d`); the measured base commit is `ef137ccf2d1094b676d24a6b7203f97bfd24a287` (`ef137cc`). Host snapshot collected on 2026-12-23 UTC on shared host `guanyin`, Linux `6.18.68` x86_64, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs, Lean 4.35.0 and valgrind 3.27.1; recorded 1/5/15-minute load averages `1.39/1.49/1.63`.
+
+Exact commands; each closed-connection callgrind arm runs fresh processes and the behavior caller runs its public-API episodes:
+
+```bash
+nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP1
+nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP2
+nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP3
+```
+
+Base-red and head observations: on isolated base `ef137cc`, FP1 exits 1 at its own assertion `headAtomicNewDelta=3` (want 2); FP2 and FP3 each exit 1 at own assertion `allocCellDelta=5` (want 3) after affirmative behavior and control fields pass; on head `ad4c04d` the same contract bytes exit 0 with one validated record line per scenario.
+
+### P319.2 Cell allocation and closed-connection callgrind slopes
+
+The cross-thread (`watchContextCancel = true`) `FastRecvState` in `fastControlledRecv` allocated four cells at base (`laneClaim IO.Ref`, separate `action AtomicUInt64` and `doneCell AtomicUInt64` atomics, `cleanup IO.Ref`) and allocates two cells at head: one packed `doneBit`-tagged `AtomicUInt64` claim/done word (`FastRecvClaim.shared`) plus `cleanup IO.Ref`. The owner-lane `watchContextCancel = false` branch keeps its two `IO.Ref` cells (`laneClaim`+`cleanup`) and is unchanged.
+
+On the closed-connection no-controls fallback arm, callgrind slopes per fallback receive are:
+
+- `np_atomic_u64_new`: `3 -> 2` (base -> head);
+- `lean_st_mk_ref`: `2 -> 1`;
+- combined cell delta (`np_atomic_u64_new + lean_st_mk_ref`): `5 -> 3`;
+- `lean_io_basemutex_lock`: `12` on both sides, with observed breakdown `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, `ProcessWaits.register` `4`, `tryPushPinnedRaw` `2` (the closed socket still takes `Io.recvWithdrawable -> recvRawTicket`, adding submission locks);
+- the live open-route fast path retains `5` locks (`2` executor inject + `3` Leaf table), stated separately from the closed-connection arm;
+- `Leaf.watchCancel` / `Leaf.unwatchCancel`: `1` / `1` on both sides (context-cancellation observer retained);
+- `Task.Cancel.watch`: `0` on both sides;
+- `Std.Mutex.new` / `lean_io_basemutex_new`: `0` on both sides.
+
+### P319.3 Rejection record and limits
+
+**Rejected alternative:** replacing `Leaf.watchCancel` with `Task.Cancel.watch` is not made: bare `Task.Cancel.cancel` would wake a parked receive, and `preSettlement` ordering and failure precedence would change. The `Leaf.watchCancel`/`Leaf.unwatchCancel` observer therefore remains.
+
+**Limits.** There is no strict lock-free sequential receive claim; the cross-thread fast path retains its `Leaf.watchCancel` observer and the basemutex locks that observer takes. There is no lossless-cancelable receive promise: withdrawing the Lean registration cannot recall a native read already accepted by a loop. Callgrind serializes execution and models no cache hierarchy. No wall-time, throughput, ratio or threshold claim is made. Downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations remain outside this path and deferred. No public API, signature, awaitability, typed-outcome or consumer semantic change is made. The owner-lane `watchContextCancel = false` path is unchanged.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method

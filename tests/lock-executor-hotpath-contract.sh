@@ -48,7 +48,8 @@
 # paths (tests/pinned-recv-contract.md, tests/pinned-recv-contract.sh), the 3 P303 proxy owner
 # readiness contract paths (tests/proxy-owner-readiness-contract.md, .sh and .lean), and the P304
 # pinned client streaming contract paths (tests/pinned-client-streaming-contract.lean/.md/.sh
-# and docs/transport.md));
+# and docs/transport.md), and the 3 P319 pinned receive fast-path contract paths
+# (tests/pinned-recv-fastpath-contract.lean/.md/.sh));
 # without `.git`
 # metadata it runs the file
 # and symbol checks only.
@@ -1357,6 +1358,7 @@ IODIRECTCALLERS
     scope_allow[tests/lock-executor-hotpath-contract.sh]=1
 scope_allow[docs/releases/0.31.0.md]=1
 scope_allow[docs/releases/0.32.0.md]=1
+scope_allow[docs/releases/0.32.1.md]=1
 scope_allow[tests/pinned-placement-entry-contract.md]=1
 scope_allow[tests/pinned-conn-contract.sh]=1
 scope_allow[tests/pinned-conn-contract.md]=1
@@ -1730,6 +1732,7 @@ scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[tests/lock-executor-hotpath-contract.sh]=1
 scope_allow[docs/releases/0.31.0.md]=1
 scope_allow[docs/releases/0.32.0.md]=1
+scope_allow[docs/releases/0.32.1.md]=1
 scope_allow[tests/pinned-placement-entry-contract.md]=1
 scope_allow[tests/pinned-conn-contract.sh]=1
 scope_allow[tests/pinned-conn-contract.md]=1
@@ -1741,6 +1744,10 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[tests/submitted-cancel-contract.lean]=1
     scope_allow[tests/submitted-cancel-contract.md]=1
     scope_allow[tests/submitted-cancel-contract.sh]=1
+    # P319 pinned receive fast-path contract paths.
+    scope_allow[tests/pinned-recv-fastpath-contract.lean]=1
+    scope_allow[tests/pinned-recv-fastpath-contract.md]=1
+    scope_allow[tests/pinned-recv-fastpath-contract.sh]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

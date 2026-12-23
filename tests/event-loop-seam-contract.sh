@@ -334,6 +334,9 @@ readonly -a merged_collector_paths=(
   tests/pinned-owner-lane/OWN9-measure.lean
   tests/pinned-recv-contract.md
   tests/pinned-recv-contract.sh
+  tests/pinned-recv-fastpath-contract.lean
+  tests/pinned-recv-fastpath-contract.md
+  tests/pinned-recv-fastpath-contract.sh
   tests/proxy-owner-readiness-contract.lean
   tests/proxy-owner-readiness-contract.md
   tests/proxy-owner-readiness-contract.sh
@@ -346,6 +349,7 @@ readonly -a merged_collector_paths=(
   tests/pinned-placement-entry-contract.md
   docs/releases/0.31.0.md
   docs/releases/0.32.0.md
+  docs/releases/0.32.1.md
   tests/pinned-conn-contract.sh
   tests/pinned-conn-contract.md
   docs/releases/0.30.0.md
