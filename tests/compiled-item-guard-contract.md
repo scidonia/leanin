@@ -213,8 +213,8 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   bracket guarantee, the unchanged limits, and the `withSpawnPinned` unguarded hand-written
   `Async.finallyWith` / raw IO-lift step-`throw` boundary.
 - The `docs/interface.md` awaitability table block (same extraction as `direct-machine-fast-path-contract.sh`
-  `DM6`) has exactly `688` table rows and sha256
-  `6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529`; its refusal table has exactly `82`
+  `DM6`) has exactly `695` table rows and sha256
+  `40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937`; its refusal table has exactly `82`
   rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`. The combined release
   tree adds the ten bounded stream-job queue rows (`LeanIn.Runtime.StreamJob.push`/`awaitOwner` `machine-op`;
   `new`, `attachOwner`, `tryPush`, `takeBatch`, `settle`, `close`, `cancel` and `destroy` `io`) plus the §4
@@ -296,10 +296,15 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   extraction to the 686-row /
   `9b2d26408da8423f65d14146822ffdd7528a8450d574701469f52aa61f780f28` value, and the issue #317 re-pin adds the two `PinnedConn` readiness rows (`LeanIn.Runtime.PinnedConn.readinessAsync` `machine-op` and `LeanIn.Runtime.PinnedConn.observeReadiness` `pinned`), moving to the 688-row /
   `6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529` value; the 10 class headings,
-  21 machine-direct rows and 82-row refusal table/hash remain unchanged. CIG4 asserts only
-  the awaitability table count/hash (688 rows,
-  `6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529`) and the unchanged refusal table
-  (82 rows, `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), measured on 2026-12-22 with
+  21 machine-direct rows and 82-row refusal table/hash remain unchanged. The issue #311 re-pin adds the seven
+  `LeanIn.Runtime.BlockingToken.isInterrupted`/`.new`/`.requestInterrupt`/`.unwatchInterrupt`/`.watchInterrupt`
+  `task-op` rows and the two `LeanIn.Runtime.spawnBlockingEWithToken`/`spawnBlockingWithToken` `machine-op` rows,
+  moving from the 688-row /
+  `6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529` value to the 695-row /
+  `40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937` value. CIG4 asserts only
+  the awaitability table count/hash (695 rows,
+  `40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937`) and the unchanged refusal table
+  (82 rows, `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), measured on 2026-12-23 with
   the unchanged extraction command
   `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
   after the withdrawn 631-row / `eb6eb8fe120437935b6d6b64dc95318c10779e666e86a71d14c2bb8e8c8fb8d2`,
@@ -373,7 +378,7 @@ setup error, timeout or hang. The external watchdog bounds only unintended hangs
 `git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
 accept the canonical set and reject every near miss, and the retained PR-g row prefix together with the
 interface refusal (`82` rows) table control hold. The interface awaitability table control now pins the
-  current 688-row table (`6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529`; the withdrawn P308 681-row pin `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` remains recorded as history), while that
+  current 695-row table (`40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937`; the prior 688-row value `6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529` and the withdrawn P308 681-row pin `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` remain recorded as history), while that
   pre-C224 base carries the historical 573-row table
 (`92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`), so that control also fails there.
   The prior 633-row P303 pin `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` remains

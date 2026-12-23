@@ -772,6 +772,8 @@ and formal-impact disposition, citing prior evidence with the correct scope and 
 speedup or timing-threshold claims. The appended sections 21 and 22 follow A255 (section 21 immediately after A255 and section 22 as the final top-level section) without changing the
 E276/P280/A255 records or any P280 raw-derived assertion.
 
+**Later additive note — cooperative blocking cancellation token contract paths (issue #311).** The SCOPE changed-path allowlist includes the three issue #311 paths `tests/blocking-cancel-contract.lean`, `tests/blocking-cancel-contract.md` and `tests/blocking-cancel-contract.sh`, plus `docs/tokio-workplan.md` for the authorized pointer wording correction; the protected-file hashes (`LeanIn/Runtime/Basic.lean` and `LeanIn/Task/Sync.lean` among them) are unchanged because the token lives in `LeanIn/Runtime/Blocking.lean` and the public docs/pins slice touches only allowed documentation and pin paths.
+
 ## SCOPE — changed-path and protected-surface pin (C12)
 
 **Actor.** A reader verifying that L256 (including its integration with merged `release/0.26.0`) changed only

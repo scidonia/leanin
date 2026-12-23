@@ -960,7 +960,7 @@ same-invocation synthetic-doc controls under `mktemp -d`.
    the token), and contains `with no alias modules or re-export shims`, with no `not removed`/
    `not deleted`. Occurrences in Markdown link targets, fenced code blocks/commands or any other
    prose sentence fail. At current bytes the only allowed prose mentions are the removal sentences
-   in `README.md:81`, `docs/decisions.md:884`, `docs/proof-strategy.md:243`,
+   in `README.md:81`, `docs/decisions.md:887`, `docs/proof-strategy.md:243`,
    `docs/design/13-runtime-contract.md:91` and `docs/primitive-theory.md:221`; there are zero
    old-namespace and zero exact old-driver references in scoped docs. Historical excluded surfaces
    retain old tokens and are not scanned.
