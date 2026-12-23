@@ -1748,6 +1748,11 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[tests/pinned-recv-fastpath-contract.lean]=1
     scope_allow[tests/pinned-recv-fastpath-contract.md]=1
     scope_allow[tests/pinned-recv-fastpath-contract.sh]=1
+    # P311 cooperative blocking cancellation token contract paths.
+    scope_allow[tests/blocking-cancel-contract.lean]=1
+    scope_allow[tests/blocking-cancel-contract.md]=1
+    scope_allow[tests/blocking-cancel-contract.sh]=1
+    scope_allow[docs/tokio-workplan.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

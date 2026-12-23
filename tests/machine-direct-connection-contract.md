@@ -536,7 +536,7 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (688 table rows after the sixteen
+- `docs/interface.md` keeps its awaitability table region pinned (695 table rows after the sixteen
   P305 per-worker ownership binding and chosen-worker stream-job rows:
   `LeanIn.Runtime.WorkerBinding.forWorker`, `.current`, `.ownsCurrent`, `.requireCurrent`, `.run`,
   `LeanIn.Runtime.OwnerSession.new`, `.step`, `.stepOnOwner`, `.close`, `.isClosed?`, and
@@ -576,7 +576,8 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   and the two Runtime plumbing rows `LeanIn.Runtime.inCarrierTeardown` and `LeanIn.Runtime.ownerLanePush`, and the issue #317
   owner-lane readiness addition adds the two `LeanIn.Runtime.PinnedConn.readinessAsync` (`machine-op`) and
   `LeanIn.Runtime.PinnedConn.observeReadiness` (`pinned`) rows, moving to the 688-row /
-  `6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529` value, the 10 class headings and 21 machine-direct rows unchanged, and its 82-row MT refusal table unchanged (sha256
+  `6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529` value; the issue #311 cooperative blocking cancellation re-pin adds the seven `BlockingToken` `task-op` rows and the two `spawnBlockingEWithToken`/`spawnBlockingWithToken` `machine-op` rows, moving to the 695-row /
+  `40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937` value, the 10 class headings and 21 machine-direct rows unchanged, and its 82-row MT refusal table unchanged (sha256
   `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), and has the two F246 `io`
   rows `LeanIn.Runtime.serveSingleOwner` and `LeanIn.Runtime.Io.CarrierLoop.directOpCounts`. The
   caller-owned `serveShared` passage pins automatic direct-view delivery on the qualified

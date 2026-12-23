@@ -317,6 +317,31 @@ The six standard operations are machine-ops (await through `Machine.awaitOp push
 
 One loop holds at most 256 source slots; a further `IoSource.adopt`/`IoSource.register` fails with an `ENOMEM` error until a closing source's close completes, closing an owned descriptor once and leaving a borrowed descriptor open.
 
+## Cooperative blocking cancellation
+
+A blocking job can opt into cooperative interruption through an opaque `LeanIn.Runtime.BlockingToken` for one `BlockingPool` job. The existing `spawnBlocking`, `spawnBlockingE` and `spawnBlockingDirect` entries are unchanged; the additive entry points are `BlockingToken.new`, `BlockingToken.isInterrupted`, `BlockingToken.requestInterrupt`, `BlockingToken.watchInterrupt`, `BlockingToken.unwatchInterrupt`, `spawnBlockingEWithToken` and `spawnBlockingWithToken`, with typed `InterruptResult` (`accepted`, `alreadyRequested`, `settled`) and `BlockingError` (`interrupted`, `io`). Interruption is advisory and cooperative: no action, syscall, foreign call, CPU loop or pool worker is preempted, so the action checks `isInterrupted` at its own checkpoints and returns normally; the token wrapper observes the accepted interrupt when it claims the job's settlement.
+
+```lean
+token ← LeanIn.Runtime.BlockingToken.new
+let job := LeanIn.Runtime.spawnBlockingEWithToken pool hooks token fun tok => do
+  -- A checkpoint between finite phases; returning normally is fine.
+  if ← LeanIn.Runtime.BlockingToken.isInterrupted tok then
+    pure none
+  else
+    runOneFinitePhase
+-- From another thread or step:
+match ← LeanIn.Runtime.BlockingToken.requestInterrupt token with
+| .accepted        => pure ()   -- the job outcome will be .error .interrupted
+| .alreadyRequested => pure ()  -- idempotent repeat while still unsettled
+| .settled         => pure ()   -- the job already claimed its outcome
+```
+
+**Settlement and lifetime.** Settlement is first-wins under the token lock: an interrupt accepted before the job claims settlement decides `.error .interrupted` and is persisted (`isInterrupted` remains `true`) even when the action later returns a value or throws; a completion or `IO.Error` that claims first yields `.ok` or `.error (.io e)` and later requests return `.settled`. `watchInterrupt` registers a one-shot action returning `some id` while pending, runs it inline once returning `none` when already interrupted, and a settled token runs no new watch; `requestInterrupt` drains registered watches once on the requesting thread outside the lock, and `unwatchInterrupt` removes only its own id and is idempotent. A registered action must be non-blocking and must not re-enter the token lock or a table lock that calls `requestInterrupt`; a throwing action is not rolled back by the interrupt, and `requestInterrupt` still runs the remaining actions before rethrowing the first failure. Ownership and lifetime are the caller's: a token is a GC-managed Lean value with no close or destroy, the job holds a reference while it runs, the caller maps its own job id to the token, and no watcher survives settlement. A token may outlive its job and keeps answering from its persisted state.
+
+**FUSE-style pending table.** A FUSE front end owns a pending table mapping the kernel request's unique id to its token plus admission, removal and reply accounting. Insert the token before the job can complete and refuse duplicate ids. On `FUSE_INTERRUPT`, look the id up under the table lock; when absent or already settled, answer `EAGAIN`; otherwise release the table lock before calling `requestInterrupt`. A winning `accepted` or `alreadyRequested` keeps the original request pending until its `.error .interrupted` settlement delivers its single reply; if `.settled` won, follow the normal completion reply or `EAGAIN`. Never reply twice and never hold the pending-table lock across a wake callback; the token lock at settlement claim is the linearization point for that single-reply decision.
+
+**Task cancellation and limits.** Cancelling a task spawned with `spawnBlockingEWithToken`/`spawnBlockingWithToken` only forwards an advisory `requestInterrupt` request and removes its `Leaf.watchCancel` observer on every completion, error, interruption and refusal path; the task handle can settle while the worker action is still running, so await the job outcome before releasing resources the action uses. A queued job whose token was interrupted before a worker takes it skips its action and settles `.error .interrupted`; interrupting a queued job does not remove it from the pool queue. The limits are exact: no preemption of arbitrary blocking calls, no native wake descriptor or cross-thread close, no token-aware `submitContinuation`/`spawnBlockingDirect` variant, and unchanged `shutdown`/`shutdownAndWait` semantics that never interrupt jobs — a running job that ignores the token makes `shutdownAndWait` unbounded. Finite-job structure bounds time to unwind only by the action's current phase; callers wanting cancellation on shutdown iterate their own tokens, with the same limit.
+
 ## Starting a pinned computation from an unpinned step
 
 An ordinary unpinned `Task.EAsync`/`Task.Async` step or a genuine `Shared` step can start a supplied `Runtime.Pinned` computation on a worker's pinned lane and await its settlement without moving the body off that lane. `Runtime.Pinned.start (e : Executor cap) (body : Pinned α) : Task.EAsync PinnedEntryRefusal (PinnedEntry α)` uses the current firing worker's lane of `e`; `Runtime.Pinned.startOn e worker body` uses the explicitly named worker's lane, with the index normalized modulo `e`'s carrier count. Both return an opaque `Runtime.PinnedEntry α` handle (private representation; no public constructor, field or eliminator) with `PinnedEntry.await : Task.Async (PinnedEntrySettlement α)` and `PinnedEntry.cancel : IO PinnedEntryCancel`. In a compiled `async def` body the start and await computations are awaited through the existing op route (`await (LeanIn.Async.Machine.awaitOp push (Pinned.start e body))` or `LeanIn.Async.awaitOp`), and in monadic code through `Task.Async.await`; `cancel` is a synchronous IO action. There is no new compiler form, classifier name, `Awaitable` instance or awaitability class.

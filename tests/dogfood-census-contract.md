@@ -29,12 +29,29 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 285 |
+| M1 | 287 |
 | M2 | 312 |
-| M3a | 854 |
-| M3b | 593 |
+| M3a | 873 |
+| M3b | 599 |
 
-Sum of the four marker-line counts: 2044.
+Sum of the four marker-line counts: 2071.
+
+### Re-pin (2026-12-23) — P311 cooperative blocking cancellation contract fixtures census
+
+The P311 cooperative blocking cancellation contract adds the two scope files
+`tests/blocking-cancel-contract.lean` and `tests/blocking-cancel-contract.sh` to the
+unchanged detector scope `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under
+`LC_ALL=C` (scope files `242 -> 244`, 244 scope files). `tests/blocking-cancel-contract.lean`
+contributes `2/0/19/6` (M1 +2 continuation lambdas, M2 +0 direct continuation invocations,
+M3a +19 typed `Task.EAsync` declarations, M3b +6 typed `Task.Async` declarations) and
+`tests/blocking-cancel-contract.sh` contributes `0/0/0/0`. Old -> new pinned values from the
+P319 totals: M1 `285 -> 287`, M2 `312 -> 312`, M3a `854 -> 873`, M3b `593 -> 599`, sum
+`2044 -> 2071`, scope files `242 -> 244`. The unchanged detector over the scope reports
+`244 287 312 873 599`: M1 `287`, M2 `312`, M3a `873`, M3b `599`. Current fixture totals:
+`M1 = 287`, `M2 = 312`, `M3a = 873`, `M3b = 599`. The P319 and earlier re-pin entries remain
+recorded as history; the detector, affirmative needles, ported files and migrated-surface arms
+are unchanged and still hold. Measured on 2026-12-23; `DC1` exits 0 with
+`M1=287 M2=312 M3a=873 M3b=599`.
 
 ### Re-pin (2026-12-23) — P319 pinned receive fast-path contract fixtures census
 
