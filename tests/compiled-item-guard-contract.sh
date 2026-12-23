@@ -1269,13 +1269,29 @@ the unguarded hand-written `Async.finallyWith` body and raw IO-lift step-`throw`
 EOF
 }
 
-# The embedded table predates the Submitted cancel/drain task-op rows, the two Runtime plumbing rows and the two PinnedConn readiness rows;
-# insert them at their table positions so the canonical fixture matches the current docs/interface.md extraction.
+# The embedded table predates the Submitted cancel/drain task-op rows, the two Runtime plumbing rows, the two PinnedConn readiness rows
+# and the cooperative blocking cancellation token rows; insert them at their table positions so the canonical fixture matches the
+# current docs/interface.md extraction.
 cig4_decode_awaitability_table() {
   base64 -d <<'EOF' | gzip -dc | awk '
     index($0, "| `LeanIn.Runtime.PinnedConn.readEvent` |") == 1 {
       print
       print "| `LeanIn.Runtime.PinnedConn.readinessAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |"
+      next
+    }
+    index($0, "| `LeanIn.Runtime.spawnBlockingE` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |") == 1 {
+      print
+      print "| `LeanIn.Runtime.spawnBlockingEWithToken` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |"
+      print "| `LeanIn.Runtime.spawnBlockingWithToken` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |"
+      next
+    }
+    index($0, "| `LeanIn.Runtime.Drain.Ticket.settle` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |") == 1 {
+      print "| `LeanIn.Runtime.BlockingToken.isInterrupted` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |"
+      print "| `LeanIn.Runtime.BlockingToken.new` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |"
+      print "| `LeanIn.Runtime.BlockingToken.requestInterrupt` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |"
+      print "| `LeanIn.Runtime.BlockingToken.unwatchInterrupt` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |"
+      print "| `LeanIn.Runtime.BlockingToken.watchInterrupt` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |"
+      print
       next
     }
     index($0, "| `LeanIn.Runtime.PinnedConn.liftIO` |") == 1 {
@@ -1535,12 +1551,12 @@ cig4_detect() { # <root> <scratch> <log>; returns 0 held, 1 own-Then failure, 2 
       "$iface" >"$scratch/cig4.awaitability.table" || return 2
     if_rows="$(grep -c '^| ' "$scratch/cig4.awaitability.table" || true)"
     if_sha="$(sha256sum "$scratch/cig4.awaitability.table" | awk '{print $1}')" || return 2
-    if [ "$if_rows" -ne 688 ]; then
-      printf 'docs/interface.md: awaitability table has %s rows, expected 688\n' "$if_rows" >>"$log"
+    if [ "$if_rows" -ne 695 ]; then
+      printf 'docs/interface.md: awaitability table has %s rows, expected 695\n' "$if_rows" >>"$log"
       missing=1
     fi
-    if [ "$if_sha" != "6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529" ]; then
-      printf 'docs/interface.md: awaitability table sha256 %s, expected 6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529\n' \
+    if [ "$if_sha" != "40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937" ]; then
+      printf 'docs/interface.md: awaitability table sha256 %s, expected 40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937\n' \
         "$if_sha" >>"$log"
       missing=1
     fi

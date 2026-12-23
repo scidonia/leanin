@@ -337,6 +337,13 @@ readonly -a merged_collector_paths=(
   tests/pinned-recv-fastpath-contract.lean
   tests/pinned-recv-fastpath-contract.md
   tests/pinned-recv-fastpath-contract.sh
+  # P311 cooperative blocking cancellation token contract paths.
+  tests/blocking-cancel-contract.lean
+  tests/blocking-cancel-contract.md
+  tests/blocking-cancel-contract.sh
+  # P311 authorized documentation anchor re-anchor paths.
+  docs/design/09-proofs.md
+  docs/tokio-workplan.md
   tests/proxy-owner-readiness-contract.lean
   tests/proxy-owner-readiness-contract.md
   tests/proxy-owner-readiness-contract.sh
@@ -3258,8 +3265,8 @@ run_el8() {
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
-  # docs/design/13-runtime-contract.md is re-pinned after the combined 0.32.0 S316 submitted cancel/drain, issue #317 owner-lane readiness and P302 bounded client-Pinned fast-path documentation updates; hash comparator controls are unchanged.
-  d13_base="c150afad813d947fb14a0a6ab098a6095ce41e3228b10dacfec009df8b2e886c"
+  # docs/design/13-runtime-contract.md is re-pinned after the issue #311 cooperative blocking cancellation token documentation update (following the combined 0.32.0 S316 submitted cancel/drain, issue #317 owner-lane readiness and P302 bounded client-Pinned fast-path documentation updates); hash comparator controls are unchanged.
+  d13_base="1e495a3dc54306e6c1d80f7f12ee2a3518686f1841d580df258e9efcfaeed800"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2
