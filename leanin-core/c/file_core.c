@@ -1,4 +1,4 @@
-/* The native regular-file core for `LeanIn.FS.File`.
+/* The native file core for `LeanIn.FS.File` and `LeanIn.FS.Namespace`.
 
    Thin libc-only POSIX wrappers over `open`/`pread`/`pwrite`/`write`/`fsync`/`fdatasync`/`ftruncate`/
    `fstat`/`close`. No handle state machine, no scheduling, no buffering, no mutex and no libuv/pthread
@@ -28,21 +28,35 @@
      bytes 32..39  device
      bytes 40..47  mtime seconds (signed)
      bytes 48..55  mtime nanoseconds (signed)
-     bytes 56..63  reserved zero */
+     bytes 56..63  reserved zero
+
+   Namespace wrappers (`np_file_stat`, `np_file_dir_*`, `np_file_mkdir`, `np_file_unlink`,
+   `np_file_rmdir`, `np_file_rename`, `np_file_link`, `np_file_symlink`, `np_file_readlink`,
+   `np_file_realpath`, `np_file_chmod`, `np_file_sync_dir`) are thin libc-only path calls with the
+   same `-errno` convention. The directory snapshot uses an opaque job-local `DIR*` handle cast to a
+   non-negative `Int64`; it never leaves its job and is always `closedir`ed on every path. `realpath`
+   frees its native allocation before returning. No wrapper retries `EINTR` except `np_file_sync_dir`'s
+   `fsync`; `close`/`closedir` are attempted once on every path. */
 
 #define _FILE_OFFSET_BITS 64
 
 #include <lean/lean.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
 
 static lean_object *file_i64_result(int64_t value) {
   return lean_io_result_mk_ok(lean_box_uint64((uint64_t)value));
@@ -67,6 +81,19 @@ static void file_put_u64le(unsigned char *p, uint64_t v) {
 
 static void file_put_i64le(unsigned char *p, int64_t v) {
   file_put_u64le(p, (uint64_t)v);
+}
+
+/* Write the fixed 64-byte little-endian stat record shared by `fstat` and `stat`/`lstat`. */
+static void file_put_stat_record(unsigned char *p, const struct stat *st) {
+  memset(p, 0, 64);
+  uint64_t tag = S_ISREG(st->st_mode) ? 0u : S_ISDIR(st->st_mode) ? 1u : S_ISLNK(st->st_mode) ? 2u : 3u;
+  file_put_u64le(p + 0, tag);
+  file_put_u64le(p + 8, (uint64_t)st->st_size);
+  file_put_u64le(p + 16, (uint64_t)st->st_mode);
+  file_put_u64le(p + 24, (uint64_t)st->st_ino);
+  file_put_u64le(p + 32, (uint64_t)st->st_dev);
+  file_put_i64le(p + 40, (int64_t)st->st_mtim.tv_sec);
+  file_put_i64le(p + 48, (int64_t)st->st_mtim.tv_nsec);
 }
 
 LEAN_EXPORT lean_object *np_file_open(b_lean_obj_arg path, uint32_t access, uint32_t opts,
@@ -191,15 +218,7 @@ LEAN_EXPORT lean_object *np_file_fstat(uint32_t fd, lean_obj_arg out) {
     return file_errno_result(err);
   }
   unsigned char *p = lean_sarray_cptr(out);
-  memset(p, 0, 64);
-  uint64_t tag = S_ISREG(st.st_mode) ? 0u : S_ISDIR(st.st_mode) ? 1u : S_ISLNK(st.st_mode) ? 2u : 3u;
-  file_put_u64le(p + 0, tag);
-  file_put_u64le(p + 8, (uint64_t)st.st_size);
-  file_put_u64le(p + 16, (uint64_t)st.st_mode);
-  file_put_u64le(p + 24, (uint64_t)st.st_ino);
-  file_put_u64le(p + 32, (uint64_t)st.st_dev);
-  file_put_i64le(p + 40, (int64_t)st.st_mtim.tv_sec);
-  file_put_i64le(p + 48, (int64_t)st.st_mtim.tv_nsec);
+  file_put_stat_record(p, &st);
   lean_dec(out);
   return file_i64_result(0);
 }
@@ -208,6 +227,190 @@ LEAN_EXPORT lean_object *np_file_close(uint32_t fd) {
   if (!file_fd_valid(fd)) return file_errno_result(EBADF);
   int r = close((int)fd);
   if (r < 0) return file_errno_result(errno);
+  return file_i64_result(0);
+}
+
+LEAN_EXPORT lean_object *np_file_stat(b_lean_obj_arg path, uint8_t follow, lean_obj_arg out) {
+  if (lean_sarray_size(out) < 64) {
+    lean_dec(out);
+    return file_errno_result(EINVAL);
+  }
+  const char *p = lean_string_cstr(path);
+  struct stat st;
+  int r = follow ? stat(p, &st) : lstat(p, &st);
+  if (r != 0) {
+    int err = errno;
+    lean_dec(out);
+    return file_errno_result(err);
+  }
+  unsigned char *o = lean_sarray_cptr(out);
+  file_put_stat_record(o, &st);
+  lean_dec(out);
+  return file_i64_result(0);
+}
+
+LEAN_EXPORT lean_object *np_file_dir_open(b_lean_obj_arg path) {
+  const char *p = lean_string_cstr(path);
+  DIR *d = opendir(p);
+  if (d == NULL) return file_errno_result(errno);
+  uint64_t h = (uint64_t)(uintptr_t)d;
+  if (h == 0 || h > (uint64_t)INT64_MAX) {
+    (void)closedir(d);
+    return file_errno_result(EIO);
+  }
+  return file_i64_result((int64_t)h);
+}
+
+LEAN_EXPORT lean_object *np_file_dir_next(int64_t handle, lean_obj_arg out) {
+  if (handle <= 0) {
+    lean_dec(out);
+    return file_errno_result(EINVAL);
+  }
+  if (lean_sarray_size(out) < 272) {
+    lean_dec(out);
+    return file_errno_result(EINVAL);
+  }
+  DIR *dir = (DIR *)(uintptr_t)(uint64_t)handle;
+  struct dirent *de = NULL;
+  for (;;) {
+    errno = 0;
+    de = readdir(dir);
+    if (de == NULL) {
+      int err = errno;
+      lean_dec(out);
+      if (err != 0) return file_errno_result(err);
+      return file_i64_result(0);
+    }
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+    break;
+  }
+  size_t len = strlen(de->d_name);
+  if (len > 255) {
+    lean_dec(out);
+    return file_errno_result(ENAMETOOLONG);
+  }
+  unsigned char *p = lean_sarray_cptr(out);
+  memset(p, 0, 272);
+  uint64_t tag = 4u;
+#ifdef DT_UNKNOWN
+  if (de->d_type == DT_REG) tag = 0u;
+  else if (de->d_type == DT_DIR) tag = 1u;
+  else if (de->d_type == DT_LNK) tag = 2u;
+  else if (de->d_type != DT_UNKNOWN) tag = 3u;
+#else
+  if (de->d_type == DT_REG) tag = 0u;
+  else if (de->d_type == DT_DIR) tag = 1u;
+  else if (de->d_type == DT_LNK) tag = 2u;
+#endif
+  file_put_u64le(p + 0, tag);
+  file_put_u64le(p + 8, (uint64_t)len);
+  memcpy(p + 16, de->d_name, len);
+  lean_dec(out);
+  return file_i64_result(1);
+}
+
+LEAN_EXPORT lean_object *np_file_dir_close(int64_t handle) {
+  if (handle <= 0) return file_errno_result(EINVAL);
+  DIR *dir = (DIR *)(uintptr_t)(uint64_t)handle;
+  if (closedir(dir) != 0) return file_errno_result(errno);
+  return file_i64_result(0);
+}
+
+LEAN_EXPORT lean_object *np_file_mkdir(b_lean_obj_arg path, uint32_t mode) {
+  if (mkdir(lean_string_cstr(path), (mode_t)mode) != 0)
+    return file_errno_result(errno);
+  return file_i64_result(0);
+}
+
+LEAN_EXPORT lean_object *np_file_unlink(b_lean_obj_arg path) {
+  if (unlink(lean_string_cstr(path)) != 0) return file_errno_result(errno);
+  return file_i64_result(0);
+}
+
+LEAN_EXPORT lean_object *np_file_rmdir(b_lean_obj_arg path) {
+  if (rmdir(lean_string_cstr(path)) != 0) return file_errno_result(errno);
+  return file_i64_result(0);
+}
+
+LEAN_EXPORT lean_object *np_file_rename(b_lean_obj_arg old_path, b_lean_obj_arg new_path) {
+  if (rename(lean_string_cstr(old_path), lean_string_cstr(new_path)) != 0)
+    return file_errno_result(errno);
+  return file_i64_result(0);
+}
+
+LEAN_EXPORT lean_object *np_file_link(b_lean_obj_arg existing, b_lean_obj_arg new_path) {
+  if (link(lean_string_cstr(existing), lean_string_cstr(new_path)) != 0)
+    return file_errno_result(errno);
+  return file_i64_result(0);
+}
+
+LEAN_EXPORT lean_object *np_file_symlink(b_lean_obj_arg target, b_lean_obj_arg link_path) {
+  if (symlink(lean_string_cstr(target), lean_string_cstr(link_path)) != 0)
+    return file_errno_result(errno);
+  return file_i64_result(0);
+}
+
+LEAN_EXPORT lean_object *np_file_readlink(b_lean_obj_arg path, lean_obj_arg out) {
+  size_t cap = lean_sarray_size(out);
+  if (cap == 0) {
+    lean_dec(out);
+    return file_errno_result(EINVAL);
+  }
+  const char *p = lean_string_cstr(path);
+  unsigned char *buf = lean_sarray_cptr(out);
+  ssize_t r = readlink(p, (char *)buf, cap);
+  if (r < 0) {
+    int err = errno;
+    lean_dec(out);
+    return file_errno_result(err);
+  }
+  lean_dec(out);
+  if ((size_t)r >= cap) return file_errno_result(ENAMETOOLONG);
+  return file_i64_result((int64_t)r);
+}
+
+LEAN_EXPORT lean_object *np_file_realpath(b_lean_obj_arg path, lean_obj_arg out) {
+  const char *p = lean_string_cstr(path);
+  char *resolved = realpath(p, NULL);
+  if (resolved == NULL) {
+    int err = errno;
+    lean_dec(out);
+    return file_errno_result(err);
+  }
+  size_t len = strlen(resolved);
+  size_t cap = lean_sarray_size(out);
+  if (len + 1 > cap) {
+    free(resolved);
+    lean_dec(out);
+    return file_errno_result(ENAMETOOLONG);
+  }
+  memcpy(lean_sarray_cptr(out), resolved, len);
+  free(resolved);
+  lean_dec(out);
+  return file_i64_result((int64_t)len);
+}
+
+LEAN_EXPORT lean_object *np_file_chmod(b_lean_obj_arg path, uint32_t mode) {
+  if (chmod(lean_string_cstr(path), (mode_t)mode) != 0)
+    return file_errno_result(errno);
+  return file_i64_result(0);
+}
+
+LEAN_EXPORT lean_object *np_file_sync_dir(b_lean_obj_arg path) {
+  const char *p = lean_string_cstr(path);
+  int fd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) return file_errno_result(errno);
+  int err = 0;
+  for (;;) {
+    if (fsync(fd) == 0) break;
+    if (errno == EINTR) continue;
+    err = errno;
+    break;
+  }
+  int close_err = 0;
+  if (close(fd) != 0) close_err = errno;
+  if (err != 0) return file_errno_result(err);
+  if (close_err != 0) return file_errno_result(close_err);
   return file_i64_result(0);
 }
 
@@ -226,6 +429,30 @@ LEAN_EXPORT uint32_t np_file_errno_ebadf(uint32_t ignored) {
 LEAN_EXPORT uint32_t np_file_errno_eio(uint32_t ignored) {
   (void)ignored;
   return (uint32_t)EIO;
+}
+LEAN_EXPORT uint32_t np_file_errno_enoent(uint32_t ignored) {
+  (void)ignored;
+  return (uint32_t)ENOENT;
+}
+LEAN_EXPORT uint32_t np_file_errno_eexist(uint32_t ignored) {
+  (void)ignored;
+  return (uint32_t)EEXIST;
+}
+LEAN_EXPORT uint32_t np_file_errno_enotdir(uint32_t ignored) {
+  (void)ignored;
+  return (uint32_t)ENOTDIR;
+}
+LEAN_EXPORT uint32_t np_file_errno_enotempty(uint32_t ignored) {
+  (void)ignored;
+  return (uint32_t)ENOTEMPTY;
+}
+LEAN_EXPORT uint32_t np_file_errno_eloop(uint32_t ignored) {
+  (void)ignored;
+  return (uint32_t)ELOOP;
+}
+LEAN_EXPORT uint32_t np_file_errno_enametoolong(uint32_t ignored) {
+  (void)ignored;
+  return (uint32_t)ENAMETOOLONG;
 }
 
 LEAN_EXPORT lean_object *np_file_error_message(uint32_t errno_value) {
