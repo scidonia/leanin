@@ -6859,22 +6859,22 @@ EOF
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"
   dm6_require_file "DM6 census page" "$census_md"
-  grep -Fxq 'check_equal "total M1" "$total_m1" 283' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M1=283"
-  grep -Fxq 'check_equal "total M2" "$total_m2" 311' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M2=311"
-  grep -Fxq 'check_equal "total M3a" "$total_m3a" 853' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3a=853"
-  grep -Fxq 'check_equal "total M3b" "$total_m3b" 590' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3b=590"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 285' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=285"
+  grep -Fxq 'check_equal "total M2" "$total_m2" 312' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M2=312"
+  grep -Fxq 'check_equal "total M3a" "$total_m3a" 854' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3a=854"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 593' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=593"
   for needle in \
-    '| M1 | 283 |' \
-    '| M2 | 311 |' \
-    '| M3a | 853 |' \
-    '| M3b | 590 |' \
-    'Sum of the four marker-line counts: 2037.' \
-    'M1=283 M2=311 M3a=853 M3b=590' \
-    'M1 = 283`, `M2 = 311`, `M3a = 853`, `M3b = 590' \
+    '| M1 | 285 |' \
+    '| M2 | 312 |' \
+    '| M3a | 854 |' \
+    '| M3b | 593 |' \
+    'Sum of the four marker-line counts: 2044.' \
+    'M1=285 M2=312 M3a=854 M3b=593' \
+    'M1 = 285`, `M2 = 312`, `M3a = 854`, `M3b = 593' \
     'tests/owner-lane-readiness-contract.lean' \
     'tests/owner-lane-readiness-contract.sh' \
     '12/8/30/14' \
@@ -6886,6 +6886,7 @@ EOF
     '0/0/1/0' \
     '238 -> 240' \
     '240 scope files' \
+    '242 scope files' \
     '234 scope files' \
     '236 scope files' \
     'tests/submitted-cancel-contract.lean' \
@@ -6942,7 +6943,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=283|m2=311|m3a=853|m3b=590|sum=2037|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=285|m2=312|m3a=854|m3b=593|sum=2044|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \
