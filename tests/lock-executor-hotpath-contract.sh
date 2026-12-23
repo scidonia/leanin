@@ -1753,6 +1753,19 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[tests/blocking-cancel-contract.md]=1
     scope_allow[tests/blocking-cancel-contract.sh]=1
     scope_allow[docs/tokio-workplan.md]=1
+    # P322 asynchronous filesystem bridge and pin-update paths.
+    scope_allow[LeanIn/FS/Error.lean]=1
+    scope_allow[LeanIn/FS/File.lean]=1
+    scope_allow[LeanIn/FS/Bridge.lean]=1
+    scope_allow[leanin-core/c/file_core.c]=1
+    scope_allow[leanin-core/LeanInCore/Native/FileCore.lean]=1
+    scope_allow[tests/filesystem-file-contract.md]=1
+    scope_allow[tests/filesystem-file-contract.sh]=1
+    scope_allow[tests/filesystem-file-contract.lean]=1
+    # P322 base-diff documentation paths already present at the item base dcc0bdc (absent at c4373a6).
+    scope_allow[docs/notes/LeanIn_AsyncFilesystem_Design.md]=1
+    scope_allow[docs/notes/LeanIn_OwnerWait_Lockfree_Design.md]=1
+    scope_allow[docs/releases/0.33.0.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
