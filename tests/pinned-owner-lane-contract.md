@@ -2313,9 +2313,9 @@ README group asserts the command range/index row with `OWN8`/`OWN9`/`OWN10`/`OWN
 eager single/vector fast-path summary and the no-controls eager buffered receive summaries; the Net.lean group
 asserts both borrowed `uv_try_write`/`uv_try_writev` no-copy limits, `no per-send stop
 registration/mutex/wake`, the `(WH7 unchanged)` fallback, `no general zero-copy or async-borrow promise`, the old
-stale phrase absent with a `def sendOnDeliverRoute` affirmative control and line count `9650` (the final
-`LeanIn/Runtime/Net.lean` line count, re-pinned from the stale `9613`; base `13f76e66` is `9641` and item head
-`04014d2` is `9650` under `wc -l LeanIn/Runtime/Net.lean`); the P295/P297
+stale phrase absent with a `def sendOnDeliverRoute` affirmative control and line count `10035` (the final
+`LeanIn/Runtime/Net.lean` line count after merging release/0.32.0 (`10026`) with the P302 `Net.lean` changes;
+base `13f76e66` is `9641` and P302 item head `04014d2` was `9650` under `wc -l LeanIn/Runtime/Net.lean`); the P295/P297
 group asserts the exact P295 and P297 headings once each, the top-level order `## P280:` < `## P292:` <
 `## O290:` < `## P295:` < `## P297:` < `## P300:` < `## P302:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last
 top-level heading, numbered headings `## 1.`..`## 22.` in order, the measured commits
@@ -2382,7 +2382,7 @@ scratch:
 - the literal checker: two required phrases are accepted and a removed phrase is rejected with exit 1;
 - the stale-absence control: the old phrase absent with its affirmative control present is accepted and the
   injected old phrase is rejected with exit 1;
-- the line-count control: 9650 lines are accepted and 9649 lines are rejected with exit 1;
+- the line-count control: 10035 lines are accepted and 10034 lines are rejected with exit 1;
 - the Net.lean stale-absence control: a file with only `def sendOnDeliverRoute` is accepted and injecting the
   old phrase is rejected with exit 1;
 - the P300 record schema self-control: a synthetic 46-run record with the exact header, all seven eager modes

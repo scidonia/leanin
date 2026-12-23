@@ -59,11 +59,18 @@ select surface: `SelectArm` with cell, relative timer, retained `Submitted` oper
 `selectOwner` with typed `OwnerArmRefusal` preflight refusals and no shared-route fallback. A retained
 submission starts an operation once with a fresh unexposed token, keeps its first-wins result across losing
 arms, and is consumed once by a winning arm or `take?`; a losing arm withdraws only its Lean registrations
-and never cancels the submitted operation. Limits: no lossless-cancelable receive promise is made (a losing
-select does not cancel an accepted native read, and `stop`/`deadline` remain teardown controls with the
-underlying operation's existing behavior), no C-source, weak-memory, FFI or source-level end-to-end IO proof
-is claimed, no compiler form or `Awaitable` instance is added, and no fairness or timing claim is stated
-beyond the list-order tie and first-ready rule.
+and never cancels the submitted operation. Cancellation and withdrawal are opt-in on the opaque token:
+`Submitted.cancel` settles the slot first-wins with the caller-supplied cancellation value on the owner lane
+(an already-completed result wins and is retained unchanged), `Submitted.drain` waits on the owner lane
+until the slot is terminal and every owner-lane delivery queued before the call has been served without
+consuming the result, and `Submitted.cancelAndDrain` sequences the two under one gate/validation. Drivers
+cancel and drain pending submitted arms on every exit path before route return or connection shutdown; a
+native libuv read already accepted cannot be recalled, but withdrawing the Lean registration makes a late
+completion inert. Limits: no lossless-cancelable receive promise is made (a losing select does not cancel
+an accepted native read, and `stop`/`deadline` remain teardown controls with the underlying operation's
+existing behavior), no C-source, weak-memory, FFI or source-level end-to-end IO proof is claimed, no
+compiler form or `Awaitable` instance is added, and no fairness or timing claim is stated beyond the
+list-order tie and first-ready rule.
 
 The representation is the parameterized free machine: `Monad.bind` is `partial` (O(depth) re-wrap, fine for
 connection loops), and `runK` interprets incrementally by raw resume.
@@ -254,6 +261,8 @@ the captured owner-lane identity. Private so no eliminator reaches the cell, the
 private structure SubmittedImpl (α : Type) where
   /-- The retained first-wins result cell the operation's completion publishes into. -/
   cell : Task.Join α
+  /-- The started operation's task-layer cancellation token, used by the opt-in cancel surface. -/
+  cancel : Task.Cancel
   /-- Whether the retained result has already been consumed. -/
   state : Std.Mutex SubmittedState
   /-- The owner-stop capability of the lane that submitted the operation. -/
@@ -280,9 +289,14 @@ private opaque submittedSpec (α : Type) : SubmittedSpec α := submittedSpecImpl
 /-- **An opaque retained submission**: one operation started once on an owner lane whose first-wins result
 stays in a retained cell until a winning `selectOwner`/`select` arm or `take?` consumes it. A token rather
 than a record: its representation is the private spec above, so a caller can hold one and hand it to
-`take?`, `waiterCount` and the select arms, but cannot read the cell, construct one, or cancel it. There is
-no public `cancel` and no public lossless-cancelable receive promise: a losing arm withdraws only its own
-Lean waiter registration, never the submitted operation, and teardown uses the underlying operation's own
+`take?`, `waiterCount`, `cancel`, `drain`, `cancelAndDrain` and the select arms, but cannot read the cell or
+construct one; the started operation's cancellation token stays in the private representation. A losing arm
+withdraws only its own Lean waiter registration and never cancels the submitted operation or consumes its
+result; cancellation and withdrawal are opt-in through `Submitted.cancel`/`drain`/`cancelAndDrain`, which
+settle the slot on its owner lane first-wins with the caller-supplied cancellation value unless the
+operation already produced a value (which wins and is retained unchanged). No public lossless-cancelable
+receive promise is made: a native read already accepted by a loop cannot be recalled, though withdrawing
+the Lean registration makes a late completion inert, and teardown also uses the underlying operation's own
 controls (`PinnedClient.close`, a teardown stop handle, or a receive deadline). -/
 def Submitted (α : Type) : Type := (submittedSpec α).ty
 
@@ -315,6 +329,12 @@ private def ownerStepGate (op : String) (ctx : Task.Ctx) :
       | some false => pure (.error (.ownerCapabilityMismatch op firing))
       | none => pure (.error (.noLaneIdentity op))
 
+/-- The admission-discarding owner route of a validated owner-lane gate: every delivery goes through the
+captured owner-origin-aware route and never a shared fallback. -/
+private def ownerPushOf (gate : OwnerLaneGate) : Task.Item → BaseIO Unit := fun it => do
+  let _ ← gate.route it
+  pure ()
+
 /-- A remaining absolute deadline as a relative millisecond offset, rounded up so the timer never fires
 before the requested instant. -/
 private def ceilMillisOffset (nanos : Nat) : Std.Time.Millisecond.Offset :=
@@ -329,6 +349,34 @@ private def toImpl {α : Type} (s : Submitted α) : SubmittedImpl α := (submitt
 private def isSpent {α : Type} (s : Submitted α) : IO Bool :=
   (Submitted.toImpl s).state.atomically do
     return (← get).consumed
+
+/-- Validate one submitted slot's captured owner token and worker against a firing owner-lane gate, in the
+`selectOwner` submitted-arm order: a foreign executor first, then a same-executor wrong worker. There is no
+spent refusal on this surface. -/
+private def validateSlot {α : Type} (op : String) (s : Submitted α) (gate : OwnerLaneGate) :
+    IO (Option OwnerArmRefusal) := do
+  let impl := Submitted.toImpl s
+  if Sched.Executor.OwnerToken.same impl.ownerToken gate.token then
+    if impl.ownerWorker != gate.worker then
+      pure (some (.wrongLane op gate.worker impl.ownerWorker))
+    else
+      pure none
+  else
+    pure (some (.foreignSubmitted op gate.worker impl.ownerWorker))
+
+/-- Enqueue drain's check through the captured owner route, then wait on the retained cell and enqueue
+drain's own continuation through the same owner route once the cell is terminal. The first item is queued
+behind every owner-lane delivery already queued before the drain call; drain resumes on the owner lane after
+the cell is terminal and after those already-queued deliveries have been served. Task.Join delivers waiters
+newest-first, so drain does not promise to wait for continuations enqueued by other waiters delivered after
+drain's waiter. A still-pending cell parks a join waiter that resumes through the same route. The retained
+value is never consumed. -/
+private def enqueueDrain {α : Type} (impl : SubmittedImpl α) (gate : OwnerLaneGate)
+    (ctx : Task.Ctx) (k : Except OwnerArmRefusal Unit → Task.Ctx → IO Unit) : IO Unit := do
+  let ownerPush := ownerPushOf gate
+  ownerPush (Task.Item.ofDeferred ctx (fun ctx' =>
+    Task.Join.onReady impl.cell ctx' (fun _ ctx'' =>
+      ownerPush (Task.Item.ofDeferred ctx'' (fun ctx''' => k (.ok ()) ctx''')))))
 
 /-- Atomically claim the retained value once under the slot's state mutex: if the slot is already consumed
 answer `none`; otherwise read the retained cell, and on a published value mark the slot consumed and return
@@ -358,11 +406,15 @@ never a foreign/shared push carried by a pinned-body context), while its identit
 executor token, worker index and owner-wake table are the firing owner lane's. The operation's completion
 is delivered on the same captured owner route and publishes into the retained result cell first-wins. The
 operation runs once and is never cancelled by `Submitted.start`, `selectOwner`, `select` or an arm
-withdrawal; its result stays in the slot until `take?` or a winning select arm consumes it. Because
+withdrawal; its result stays in the slot until `take?` or a winning select arm consumes it. Cancellation
+and withdrawal are opt-in through `Submitted.cancel`/`drain`/`cancelAndDrain` on this owner lane; those
+settle the slot first-wins with the caller-supplied cancellation value unless the operation already
+produced a value, which wins and is retained unchanged. Because
 `EAsync ε α` is `Async (Except ε α)`, a submitted `recvFromWith?` yields
 `Submitted (Except LeanIn.Net.Error RecvFrom)` and a submitted `Mpsc.awaitOwner` yields
-`Submitted OwnerReady`. No lossless-cancelable receive promise is added: `stop`/`deadline` remain teardown
-controls with the underlying operation's own behavior.
+`Submitted OwnerReady`. No lossless-cancelable receive promise is added: a native read already accepted
+cannot be recalled (withdrawing its Lean registration makes a late completion inert), and `stop`/`deadline`
+remain teardown controls with the underlying operation's own behavior.
 **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def start {α : Type} (a : Task.Async α) : Task.EAsync OwnerArmRefusal (Submitted α) :=
   ⟨fun k ctx => do
@@ -373,15 +425,16 @@ def start {α : Type} (a : Task.Async α) : Task.EAsync OwnerArmRefusal (Submitt
           let _ ← gate.route it
           pure ()
         let cell ← (Task.Join.new : IO (Task.Join α))
+        let cancel ← Task.Cancel.new
         let state : Std.Mutex SubmittedState ← Std.Mutex.new ({} : SubmittedState)
         let impl : SubmittedImpl α :=
           { cell := cell
+            cancel := cancel
             state := state
             ownerStop := gate.stop
             ownerToken := gate.token
             ownerWorker := gate.worker }
         let slot := Submitted.ofImpl impl
-        let cancel ← Task.Cancel.new
         ownerPush (Task.Item.ofIndexed (some cancel) (fun i =>
           let rebased := ctx.rebind i
           let opCtx : Task.Ctx :=
@@ -408,6 +461,67 @@ withdrawn or the cell resolves, and changes no runtime decision.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def waiterCount {α : Type} (s : Submitted α) : IO Nat :=
   Task.Join.waiterCount (Submitted.toImpl s).cell
+
+/-- **Cancel/withdraw a retained submission on its owner lane.** Validates the firing step's owner-stop
+capability, current owner identity, owner-stop lane match and recorded owner route, then the slot's captured
+owner token and worker (foreign executor first, then same-executor wrong worker), returning typed
+`OwnerArmRefusal` values in `.error` and never falling back to a shared route. On success it requests
+cancellation of the started operation through the stored token with `Task.cancel`'s first-wins semantics,
+draining its registered cancellation observers (read/timer withdrawal, mailbox/job wait withdrawal and
+owner-stop retirement) on the owner lane; the retained slot cell resolves first-wins with `cancelled` only
+if the operation has not already produced a value (an already-completed value wins and stays retained
+unchanged), and waiter continuations are delivered through the captured owner route. Repeated calls are
+inert/idempotent and the retained value is never consumed here. No lossless-cancelable receive promise is
+added: a native libuv read already accepted cannot be recalled, though withdrawing the Lean registration
+makes a late completion inert.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def cancel {α : Type} (s : Submitted α) (cancelled : α) :
+    Task.EAsync OwnerArmRefusal Unit :=
+  ⟨fun k ctx => do
+    match ← ownerStepGate "Submitted.cancel" ctx with
+    | .error r => k (.error r) ctx
+    | .ok gate =>
+        match ← validateSlot "Submitted.cancel" s gate with
+        | some r => k (.error r) ctx
+        | none => do
+            let impl := Submitted.toImpl s
+            Task.Task.cancel (⟨impl.cell, impl.cancel⟩ : Task.Task α) (ownerPushOf gate) cancelled
+            k (.ok ()) ctx⟩
+
+/-- **Drain a retained submission on its owner lane.** Validates the firing owner lane and the slot's
+captured owner token/worker with the same order and typed refusals as `cancel`. Enqueues its own
+continuation through the captured owner route so every owner-lane delivery queued before the call is served
+first (an already-resolved retained cell would otherwise run a `Task.Join.onReady` fast path ahead of those
+queued waiter continuations), then waits until the slot is terminal — retained value or cancellation —
+resuming on the owner lane. It does not consume the retained value, and repeated calls are idempotent.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def drain {α : Type} (s : Submitted α) :
+    Task.EAsync OwnerArmRefusal Unit :=
+  ⟨fun k ctx => do
+    match ← ownerStepGate "Submitted.drain" ctx with
+    | .error r => k (.error r) ctx
+    | .ok gate =>
+        match ← validateSlot "Submitted.drain" s gate with
+        | some r => k (.error r) ctx
+        | none => enqueueDrain (Submitted.toImpl s) gate ctx k⟩
+
+/-- **Cancel then drain on the owner lane.** Runs one owner-lane gate and slot validation (op name
+`Submitted.cancelAndDrain`), requests cancellation with `cancelled` exactly as `cancel` does, then drains
+with the same gate and owner route so the cancellation's waiter deliveries queued before drain run before
+drain resumes. No duplicate delivery or consumption.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def cancelAndDrain {α : Type} (s : Submitted α) (cancelled : α) :
+    Task.EAsync OwnerArmRefusal Unit :=
+  ⟨fun k ctx => do
+    match ← ownerStepGate "Submitted.cancelAndDrain" ctx with
+    | .error r => k (.error r) ctx
+    | .ok gate =>
+        match ← validateSlot "Submitted.cancelAndDrain" s gate with
+        | some r => k (.error r) ctx
+        | none => do
+            let impl := Submitted.toImpl s
+            Task.Task.cancel (⟨impl.cell, impl.cancel⟩ : Task.Task α) (ownerPushOf gate) cancelled
+            enqueueDrain impl gate ctx k⟩
 
 end Submitted
 
@@ -473,7 +587,9 @@ On selection, every losing cell/submitted waiter and every losing timer/deadline
 synchronously before the winning continuation runs, and a winning submitted arm claims its retained value
 atomically once at settlement (`take?` shares the same claim). The select withdraws only its own Lean
 registrations; it does not cancel producers or submitted operations, and does not consume a losing submitted
-result. A submitted slot already spent is skipped; a claim lost during registration skips that arm and
+result. Losing or unselected submitted arms are not auto-cancelled; callers opt in with `Submitted.cancel`,
+`Submitted.drain`, or `Submitted.cancelAndDrain` on the owner lane before route return or connection
+shutdown. A submitted slot already spent is skipped; a claim lost during registration skips that arm and
 continues in list order, and a lost parked claim leaves the other arms registered so one of them can still
 win (plain select delivers no duplicate and never becomes ready if no other arm does; `selectOwner` withdraws
 the other arms and settles `.spentSubmitted "selectOwner"`). No lossless-cancelable receive promise is made
@@ -766,7 +882,9 @@ its executor-delivered fires; use `selectOwner` on an owner lane for typed owner
 owner-route delivery. A spent `Submitted` slot is skipped; a parked claim lost to another consumer leaves
 the other registered arms eligible to win and never delivers a duplicate (if no other arm becomes ready the
 select never does), and a lost claim during registration skips that arm and continues in list order. This
-entry never emits an `OwnerArmRefusal`; `selectOwner` refuses `.spentSubmitted` instead.
+entry never emits an `OwnerArmRefusal`; `selectOwner` refuses `.spentSubmitted` instead. A caller holding a
+losing or unselected submitted arm opts in to owner-lane cleanup with
+`Submitted.cancel`/`drain`/`cancelAndDrain`.
 **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def select {ρ : Type} (arm : SelectArm ρ) (arms : List (SelectArm ρ)) : Task.Async ρ :=
   ⟨fun k ctx => selectCore none arm arms
@@ -804,8 +922,12 @@ only its Lean registration and leaves the submitted operation running with its r
 submitted arm claims the retained value atomically once at settlement (sharing the claim with `take?` and
 other consumers) and a lost claim withdraws the other arms and settles `.spentSubmitted "selectOwner"`
 without delivering a value; cancellation withdraws all arm waiters and retires all timers without
-cancelling submitted operations or consuming their results. No lossless-cancelable receive promise is added;
-`stop`/`deadline` remain the underlying operation's teardown controls.
+cancelling submitted operations or consuming their results. That losing-arm retention and no-auto-cancel
+behavior is unchanged: a caller holding a losing, unselected or otherwise pending `Submitted` arm opts in
+to cleanup with `Submitted.cancel`/`drain`/`cancelAndDrain` on the owner lane before route return or
+connection shutdown. No lossless-cancelable receive promise is added; a native read already accepted cannot
+be recalled (withdrawing its Lean registration makes a late completion inert), and `stop`/`deadline` remain
+the underlying operation's teardown controls.
 **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selectOwner {ρ : Type} (arm : SelectArm ρ) (arms : List (SelectArm ρ)) :
     Task.EAsync OwnerArmRefusal ρ :=

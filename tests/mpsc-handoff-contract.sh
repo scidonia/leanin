@@ -17,6 +17,10 @@
 # MH6 is the preservation control importing only LeanIn.Runtime.Net and LeanIn.Task.Sync: public
 # ParkedLane.Home and Task.Sync.Channel keep their unchanged outcomes; it also runs on a tree with no
 # candidate Mpsc sources.
+# MH8 drives two owner waiters on a capacity-1 queue through the strict owner route: one accepted offer
+# consumes the arm with one wake push, both parked continuations run .work, a later offer adds no route push,
+# a refusing route records refusal with zero fallback and zero continuation, and fresh-process callgrind
+# counts assert no Join wake machinery beside the cancellation watch, with a public Task.Join positive control.
 # MHB1 drives tests/mpsc-handoff/bench.sh, validates and forwards the paired MPSC/Channel/Home BENCH-RECORD
 # rows for the six canonical arms and repeats, and prints the benchmark summary.
 #
@@ -34,6 +38,7 @@
 #   nix develop -c bash tests/mpsc-handoff-contract.sh MH4
 #   nix develop -c bash tests/mpsc-handoff-contract.sh MH5
 #   nix develop -c bash tests/mpsc-handoff-contract.sh MH6
+#   nix develop -c bash tests/mpsc-handoff-contract.sh MH8
 #   nix develop -c bash tests/mpsc-handoff-contract.sh MHB1
 #   nix develop -c bash tests/mpsc-handoff-contract.sh base
 #   nix develop -c bash tests/mpsc-handoff-contract.sh base-i2
@@ -67,9 +72,9 @@ assertion_failed() {
 }
 
 case "$scenario" in
-MH1 | MH2 | MH3 | MH4 | MH5 | MH6 | MHB1 | base | base-i2 | base-i3) ;;
+MH1 | MH2 | MH3 | MH4 | MH5 | MH6 | MH8 | MHB1 | base | base-i2 | base-i3) ;;
 *)
-  printf 'mh: setup error: usage: %s MH1|MH2|MH3|MH4|MH5|MH6|MHB1|base|base-i2|base-i3\n' "$0" >&2
+  printf 'mh: setup error: usage: %s MH1|MH2|MH3|MH4|MH5|MH6|MH8|MHB1|base|base-i2|base-i3\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -806,7 +811,7 @@ if [ -z "$candidate_present" ]; then
   MH6) ;;
   MH1 | MH5 | MHB1 | base) ;;
   *)
-    setup_error "the full-absence base observation is for MH1/MH5/MHB1/base (MH6 runs its preservation caller on the base tree); MH2/MH3/MH4 observe later bases with base-i2/base-i3"
+    setup_error "the full-absence base observation is for MH1/MH5/MHB1/base (MH6 runs its preservation caller on the base tree); MH2/MH3/MH4/MH8 require a tree with the candidate Mpsc sources present"
     ;;
   esac
   if [ "$scenario" != "MH6" ]; then
@@ -2564,6 +2569,431 @@ check_mh6() {
 }
 
 # =====================================================================================================
+# MH8 — Two owner waiters, strict route wake, refusal, and Join-free deterministic counts
+# =====================================================================================================
+
+mh8_source() {
+  cat >"$tmp/MpscHandoffMH8.lean" <<'LEAN'
+module
+
+import Std
+import LeanIn.Runtime.LaneHandoff.Mpsc
+
+open LeanIn
+open LeanIn.Runtime
+open LeanIn.Runtime.LaneHandoff
+
+namespace MpscHandoffMH8
+
+private def say (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+private def u (x : UInt64) : String := toString x.toNat
+
+private def natText (n : Nat) : String := toString n
+
+private def boolText (b : Bool) : String := if b then "yes" else "no"
+
+private def offerText : OfferOutcome → String
+  | .accepted => "accepted"
+  | .full => "full"
+  | .closed => "closed"
+
+private def ownerReadyText : OwnerReady → String
+  | .work => "work"
+  | .sealed => "sealed"
+  | .closed => "closed"
+
+private structure Sink where
+  items : Std.Mutex (List LeanIn.Task.Item)
+
+private def newSink : IO Sink := do
+  let items ← Std.Mutex.new ([] : List LeanIn.Task.Item)
+  pure { items := items }
+
+private def sinkPush (s : Sink) (it : LeanIn.Task.Item) : BaseIO Unit :=
+  s.items.atomically do set (it :: (← get))
+
+private def takeSink (s : Sink) : IO (List LeanIn.Task.Item) :=
+  s.items.atomically do
+    let xs ← get
+    set ([] : List LeanIn.Task.Item)
+    return xs
+
+private def fireItems (xs : List LeanIn.Task.Item) : IO Unit := do
+  for it in xs.reverse do
+    LeanIn.Task.Item.fireWith it 0
+
+private structure RouteLog where
+  pushes : Std.Mutex Nat
+  fallbacks : Std.Mutex Nat
+
+private def newRouteLog : IO RouteLog := do
+  let pushes ← Std.Mutex.new (0 : Nat)
+  let fallbacks ← Std.Mutex.new (0 : Nat)
+  pure { pushes := pushes, fallbacks := fallbacks }
+
+private def recordPush (log : RouteLog) : BaseIO Unit :=
+  log.pushes.atomically do modify (fun n => n + 1)
+
+private def recordFallback (log : RouteLog) : BaseIO Unit :=
+  log.fallbacks.atomically do modify (fun n => n + 1)
+
+private def pushCountOf (log : RouteLog) : IO Nat :=
+  log.pushes.atomically do pure (← get)
+
+private def fallbackCountOf (log : RouteLog) : IO Nat :=
+  log.fallbacks.atomically do pure (← get)
+
+private def readNatCell (cell : Std.Mutex Nat) : IO Nat :=
+  cell.atomically do pure (← get)
+
+private def readTextCell (cell : Std.Mutex String) : IO String :=
+  cell.atomically do pure (← get)
+
+private def runMH8 : IO UInt32 := do
+  let q ← Mpsc.new 1 1
+  let log ← newRouteLog
+  let routeItems ← newSink
+  let fallback : LeanIn.Task.Item → BaseIO Unit := fun _ => recordFallback log
+  Mpsc.attachOwner q (WakeTarget.owner
+    (fun it => do
+      recordPush log
+      sinkPush routeItems it
+      pure .accepted)
+    fallback)
+  let sink0 ← newSink
+  let sink1 ← newSink
+  let token0 ← LeanIn.Task.Cancel.new
+  let token1 ← LeanIn.Task.Cancel.new
+  let ctx0 := LeanIn.Task.Ctx.unbound token0 (sinkPush sink0)
+  let ctx1 := LeanIn.Task.Ctx.unbound token1 (sinkPush sink1)
+  let ownerStopText :=
+    if ctx0.ownerStop.isNone && ctx1.ownerStop.isNone then "none" else "present"
+  let cont0 ← Std.Mutex.new (0 : Nat)
+  let cont1 ← Std.Mutex.new (0 : Nat)
+  let ready0 ← Std.Mutex.new "none"
+  let ready1 ← Std.Mutex.new "none"
+  let k0 : OwnerReady → LeanIn.Task.Ctx → IO Unit := fun r _ => do
+    cont0.atomically do modify (fun n => n + 1)
+    ready0.atomically do set (ownerReadyText r)
+  let k1 : OwnerReady → LeanIn.Task.Ctx → IO Unit := fun r _ => do
+    cont1.atomically do modify (fun n => n + 1)
+    ready1.atomically do set (ownerReadyText r)
+  (Mpsc.awaitOwner q).step k0 ctx0
+  (Mpsc.awaitOwner q).step k1 ctx1
+  let parkedCount := (← readNatCell cont0) + (← readNatCell cont1)
+  let parkedText := boolText (parkedCount == 0)
+  let ownerOffer ← Mpsc.tryOffer q (7 : Nat)
+  let wakePushes ← pushCountOf log
+  let fallbackCalls ← fallbackCountOf log
+  fireItems (← takeSink routeItems)
+  fireItems (← takeSink sink0)
+  fireItems (← takeSink sink1)
+  let c0 ← readNatCell cont0
+  let c1 ← readNatCell cont1
+  let r0 ← readTextCell ready0
+  let r1 ← readTextCell ready1
+  let continuationCount := c0 + c1
+  let beforeNoWaiter ← pushCountOf log
+  let _ ← Mpsc.takeDataBatch (α := Nat) q 1
+  let _ ← Mpsc.settleInFlight q 1
+  let noWaiterOffer ← Mpsc.tryOffer q (8 : Nat)
+  let afterNoWaiter ← pushCountOf log
+  let noWaiterDelta := afterNoWaiter - beforeNoWaiter
+  Mpsc.destroy q
+  say (s!"mh|scenario=MH8" ++
+    s!"|ownerAttach=yes|syntheticOwnerStop={ownerStopText}" ++
+    s!"|twoOwnerWaitersParked={parkedText}" ++
+    s!"|ownerOfferOutcome={offerText ownerOffer}" ++
+    s!"|ownerWakePushes={natText wakePushes}" ++
+    s!"|ownerWakeReady0={r0}|ownerWakeReady1={r1}" ++
+    s!"|ownerContinuationCount={natText continuationCount}" ++
+    s!"|fallbackCalls={natText fallbackCalls}" ++
+    s!"|noWaiterOfferOutcome={offerText noWaiterOffer}" ++
+    s!"|noWaiterWakeDelta={natText noWaiterDelta}|done=1")
+  return 0
+
+private def runMH8Refuse : IO UInt32 := do
+  let q ← Mpsc.new 1 1
+  let log ← newRouteLog
+  let fallback : LeanIn.Task.Item → BaseIO Unit := fun _ => recordFallback log
+  Mpsc.attachOwner q (WakeTarget.owner
+    (fun _ => do
+      recordPush log
+      pure .refused)
+    fallback)
+  let sink ← newSink
+  let token ← LeanIn.Task.Cancel.new
+  let ctx := LeanIn.Task.Ctx.unbound token (sinkPush sink)
+  let cont ← Std.Mutex.new (0 : Nat)
+  let k : OwnerReady → LeanIn.Task.Ctx → IO Unit := fun _ _ =>
+    cont.atomically do modify (fun n => n + 1)
+  (Mpsc.awaitOwner q).step k ctx
+  let parkedCount ← readNatCell cont
+  let waiterParked := boolText (parkedCount == 0)
+  let offerOutcome ← Mpsc.tryOffer q (9 : Nat)
+  let routePushes ← pushCountOf log
+  let refusedCount ← Mpsc.ownerWakeRefusedCount q
+  let fallbackCalls ← fallbackCountOf log
+  let continuationCount ← readNatCell cont
+  LeanIn.Task.Cancel.cancel token
+  Mpsc.destroy q
+  say (s!"mh|scenario=MH8REFUSE|ownerAttach=yes|waiterParked={waiterParked}" ++
+    s!"|offerOutcome={offerText offerOutcome}|routePushes={natText routePushes}" ++
+    s!"|refusedCount={u refusedCount}|fallbackCalls={natText fallbackCalls}" ++
+    s!"|continuationCount={natText continuationCount}|done=1")
+  return 0
+
+private def runMH8Control : IO UInt32 := do
+  let token ← LeanIn.Task.Cancel.new
+  let sink ← newSink
+  let ctx := LeanIn.Task.Ctx.unbound token (sinkPush sink)
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let cont ← Std.Mutex.new (0 : Nat)
+  let k : Unit → LeanIn.Task.Ctx → IO Unit := fun _ _ =>
+    cont.atomically do modify (fun n => n + 1)
+  LeanIn.Task.Join.onReady cell ctx k
+  let _ ← LeanIn.Task.Cancel.watch token (pure ())
+  LeanIn.Task.Join.resolveFirst cell (sinkPush sink) ()
+  fireItems (← takeSink sink)
+  let c ← readNatCell cont
+  unless c == 1 do
+    throw (IO.userError s!"mpsc-handoff-contract: MH8 positive control ran {c} continuations, expected 1")
+  say "mh|scenario=MH8CONTROL|done=1"
+  return 0
+
+end MpscHandoffMH8
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | ["MH8"] => MpscHandoffMH8.runMH8
+  | ["MH8REFUSE"] => MpscHandoffMH8.runMH8Refuse
+  | ["MH8CONTROL"] => MpscHandoffMH8.runMH8Control
+  | _ =>
+      IO.eprintln "usage: mpscHandoffMH8 <MH8|MH8REFUSE|MH8CONTROL>"
+      return 2
+LEAN
+}
+
+readonly -a mh8_join_new_syms=(
+  lp_leanin_LeanIn_Task_Join_new___redArg
+  lp_leanin_LeanIn_Task_Join_new
+)
+
+readonly -a mh8_join_on_ready_syms=(
+  lp_leanin_LeanIn_Task_Join_onReady___redArg
+  lp_leanin_LeanIn_Task_Join_onReady
+)
+
+readonly -a mh8_join_resolve_first_syms=(
+  lp_leanin_LeanIn_Task_Join_resolveFirst_x3f___redArg
+  lp_leanin_LeanIn_Task_Join_resolveFirst_x3f
+)
+
+readonly -a mh8_cancel_watch_syms=(
+  lp_leanin_LeanIn_Task_Cancel_watch
+  lp_leanin_LeanIn_Task_Cancel_watch___redArg
+)
+
+mh8_callgrind_count() {
+  local cg="$1"
+  shift
+  local wanted
+  wanted="$(IFS=,; printf '%s' "$*")"
+  awk -v wanted="$wanted" '
+    function remember(rest,   id, name) {
+      if (rest ~ /^\([0-9]+\) /) {
+        id = rest
+        sub(/^\(/, "", id)
+        sub(/\).*/, "", id)
+        name = rest
+        sub(/^\([0-9]+\) /, "", name)
+        names[id] = name
+        return name
+      }
+      if (rest ~ /^\([0-9]+\)$/) {
+        id = rest
+        sub(/^\(/, "", id)
+        sub(/\)$/, "", id)
+        return names[id]
+      }
+      return rest
+    }
+    BEGIN {
+      n = split(wanted, w, ",")
+      for (i = 1; i <= n; i++) match_sym[w[i]] = 1
+      cur = ""
+    }
+    /^fn=/ {
+      dummy = remember(substr($0, 4))
+      cur = ""
+      next
+    }
+    /^cfn=/ {
+      cur = remember(substr($0, 5))
+      next
+    }
+    /^calls=/ {
+      if (cur != "" && (cur in match_sym)) {
+        c = $0
+        sub(/^calls=/, "", c)
+        sub(/[ \t].*/, "", c)
+        total += c + 0
+      }
+      next
+    }
+    END { print total + 0 }
+  ' "$cg"
+}
+
+assert_count_at_least() {
+  local rec="$1" key="$2" min="$3" got
+  got="$(field "$rec" "$key")" || setup_error "MH8 record has no single nonempty $key field" "record: [$rec]"
+  is_nat "$got" || setup_error "MH8 record field '$key' is not decimal" "record: [$rec]"
+  [ $((10#$got)) -ge "$min" ] ||
+    assertion_failed "$key=$got, expected at least $min" "record: [$rec]"
+}
+
+readonly -a mh8_public_fields=(scenario ownerAttach syntheticOwnerStop twoOwnerWaitersParked
+  ownerOfferOutcome ownerWakePushes ownerWakeReady0 ownerWakeReady1 ownerContinuationCount
+  fallbackCalls noWaiterOfferOutcome noWaiterWakeDelta done)
+
+readonly -a mh8_refuse_fields=(scenario ownerAttach waiterParked offerOutcome routePushes
+  refusedCount fallbackCalls continuationCount done)
+
+readonly -a mh8_fields=(scenario ownerAttach syntheticOwnerStop twoOwnerWaitersParked
+  ownerOfferOutcome ownerWakePushes ownerWakeReady0 ownerWakeReady1 ownerContinuationCount
+  fallbackCalls noWaiterOfferOutcome noWaiterWakeDelta joinNew joinOnReady joinResolveFirst
+  cancelWatch controlJoinNew controlJoinOnReady controlJoinResolveFirst controlCancelWatch done)
+
+run_mh8() {
+  command -v valgrind >/dev/null 2>&1 ||
+    setup_error "valgrind is absent; MH8 cannot observe function-call counts"
+  mh8_source
+  build_caller MpscHandoffMH8 "$tmp/mpscHandoffMH8" no
+
+  local ref_out="$tmp/MH8-refuse.out" ref_err="$tmp/MH8-refuse.err" ref_status=0
+  timeout "$watchdog" "$tmp/mpscHandoffMH8" MH8REFUSE >"$ref_out" 2>"$ref_err" || ref_status=$?
+  [ "$ref_status" -ne 124 ] ||
+    setup_error "MH8: the refusing-route arm did not finish within ${watchdog}s" \
+      "stderr: $(tail -n 5 "$ref_err" | tr '\n' ' ')"
+  [ "$ref_status" -eq 0 ] ||
+    setup_error "MH8: the refusing-route driver exited $ref_status before its record" \
+      "stderr: $(tail -n 10 "$ref_err" | tr '\n' ' ')"
+  local -a ref_lines=()
+  mapfile -t ref_lines <"$ref_out"
+  [ "${#ref_lines[@]}" -eq 1 ] ||
+    setup_error "MH8: expected exactly one refusing-route record line on stdout, saw ${#ref_lines[@]}" \
+      "stdout: $(tr '\n' ' ' <"$ref_out")"
+  local ref_line="${ref_lines[0]}" ref_prefix="mh|scenario=MH8REFUSE|"
+  case "$ref_line" in
+  "$ref_prefix"?*) ;;
+  *) setup_error "MH8: refusing-route record line does not carry exact prefix ${ref_prefix}" "line=[$ref_line]" ;;
+  esac
+  require_mh_fields "$ref_line" "${mh8_refuse_fields[*]}"
+  require_numeric_fields_except "$ref_line" scenario ownerAttach waiterParked offerOutcome done
+  require_value "$ref_line" ownerAttach yes
+  require_value "$ref_line" waiterParked yes
+  require_value "$ref_line" offerOutcome accepted
+  check_fields "$ref_line" assert \
+    scenario=MH8REFUSE ownerAttach=yes waiterParked=yes offerOutcome=accepted \
+    routePushes=1 refusedCount=1 fallbackCalls=0 continuationCount=0 done=1
+
+  local ns_cg="$tmp/MH8-nostop.cg" ns_out="$tmp/MH8-nostop.out"
+  local ns_err="$tmp/MH8-nostop.err" ns_status=0
+  timeout "$watchdog" valgrind --quiet --tool=callgrind \
+    --callgrind-out-file="$ns_cg" "$tmp/mpscHandoffMH8" MH8 \
+    >"$ns_out" 2>"$ns_err" || ns_status=$?
+  [ "$ns_status" -ne 124 ] ||
+    setup_error "MH8: the two-waiter no-stop arm did not finish within ${watchdog}s" \
+      "stdout: $(tail -n 5 "$ns_out" | tr '\n' ' ')" "stderr: $(tail -n 5 "$ns_err" | tr '\n' ' ')"
+  [ "$ns_status" -eq 0 ] ||
+    setup_error "MH8: the two-waiter no-stop driver exited $ns_status before its record" \
+      "stderr: $(tail -n 10 "$ns_err" | tr '\n' ' ')" "stdout: $(tail -n 5 "$ns_out" | tr '\n' ' ')"
+  [ -s "$ns_cg" ] || setup_error "MH8: callgrind produced no output file for the two-waiter no-stop arm"
+  local pub_prefix="mh|scenario=MH8|"
+  local -a ns_lines=()
+  mapfile -t ns_lines <"$ns_out"
+  [ "${#ns_lines[@]}" -eq 1 ] ||
+    setup_error "MH8: expected exactly one record line on stdout for the two-waiter no-stop arm, saw ${#ns_lines[@]}" \
+      "stdout: $(tr '\n' ' ' <"$ns_out")"
+  local pub_line="${ns_lines[0]}"
+  case "$pub_line" in
+  "$pub_prefix"?*) ;;
+  *) setup_error "MH8: two-waiter no-stop record line does not carry exact prefix ${pub_prefix}" "line=[$pub_line]" ;;
+  esac
+  local pub_body="${pub_line#"$pub_prefix"}"
+  local pub_full="mh|scenario=MH8|${pub_body}"
+  require_mh_fields "$pub_full" "${mh8_public_fields[*]}"
+  require_numeric_fields_except "$pub_full" \
+    scenario ownerAttach syntheticOwnerStop twoOwnerWaitersParked ownerOfferOutcome \
+    ownerWakeReady0 ownerWakeReady1 noWaiterOfferOutcome done
+
+  local ctl_cg="$tmp/MH8-control.cg" ctl_out="$tmp/MH8-control.out"
+  local ctl_err="$tmp/MH8-control.err" ctl_status=0
+  timeout "$watchdog" valgrind --quiet --tool=callgrind \
+    --callgrind-out-file="$ctl_cg" "$tmp/mpscHandoffMH8" MH8CONTROL \
+    >"$ctl_out" 2>"$ctl_err" || ctl_status=$?
+  [ "$ctl_status" -ne 124 ] ||
+    setup_error "MH8: the positive-control arm did not finish within ${watchdog}s" \
+      "stdout: $(tail -n 5 "$ctl_out" | tr '\n' ' ')" "stderr: $(tail -n 5 "$ctl_err" | tr '\n' ' ')"
+  [ "$ctl_status" -eq 0 ] ||
+    setup_error "MH8: the positive-control driver exited $ctl_status before its record" \
+      "stderr: $(tail -n 10 "$ctl_err" | tr '\n' ' ')" "stdout: $(tail -n 5 "$ctl_out" | tr '\n' ' ')"
+  [ -s "$ctl_cg" ] || setup_error "MH8: callgrind produced no output file for the positive-control arm"
+  local -a ctl_lines=()
+  mapfile -t ctl_lines <"$ctl_out"
+  [ "${#ctl_lines[@]}" -eq 1 ] ||
+    setup_error "MH8: expected exactly one control record line on stdout, saw ${#ctl_lines[@]}" \
+      "stdout: $(tr '\n' ' ' <"$ctl_out")"
+  [ "${ctl_lines[0]}" = 'mh|scenario=MH8CONTROL|done=1' ] ||
+    setup_error "MH8: positive-control record line is malformed" "line=[${ctl_lines[0]}]"
+
+  local joinNew joinOnReady joinResolveFirst cancelWatch
+  joinNew="$(mh8_callgrind_count "$ns_cg" "${mh8_join_new_syms[@]}")"
+  joinOnReady="$(mh8_callgrind_count "$ns_cg" "${mh8_join_on_ready_syms[@]}")"
+  joinResolveFirst="$(mh8_callgrind_count "$ns_cg" "${mh8_join_resolve_first_syms[@]}")"
+  cancelWatch="$(mh8_callgrind_count "$ns_cg" "${mh8_cancel_watch_syms[@]}")"
+  local controlJoinNew controlJoinOnReady controlJoinResolveFirst controlCancelWatch
+  controlJoinNew="$(mh8_callgrind_count "$ctl_cg" "${mh8_join_new_syms[@]}")"
+  controlJoinOnReady="$(mh8_callgrind_count "$ctl_cg" "${mh8_join_on_ready_syms[@]}")"
+  controlJoinResolveFirst="$(mh8_callgrind_count "$ctl_cg" "${mh8_join_resolve_first_syms[@]}")"
+  controlCancelWatch="$(mh8_callgrind_count "$ctl_cg" "${mh8_cancel_watch_syms[@]}")"
+  local count
+  for count in "$joinNew" "$joinOnReady" "$joinResolveFirst" "$cancelWatch" \
+    "$controlJoinNew" "$controlJoinOnReady" "$controlJoinResolveFirst" "$controlCancelWatch"; do
+    is_nat "$count" || setup_error "MH8: callgrind function-call count is not a decimal number" "count=[$count]"
+  done
+
+  [ "${pub_body%|done=1}" != "$pub_body" ] ||
+    setup_error "MH8: two-waiter no-stop record line is not terminated by done=1" "line=[$pub_line]"
+  local pub_body_no_done="${pub_body%|done=1}"
+  local full_line
+  full_line="mh|scenario=MH8|${pub_body_no_done}|joinNew=${joinNew}|joinOnReady=${joinOnReady}|joinResolveFirst=${joinResolveFirst}|cancelWatch=${cancelWatch}|controlJoinNew=${controlJoinNew}|controlJoinOnReady=${controlJoinOnReady}|controlJoinResolveFirst=${controlJoinResolveFirst}|controlCancelWatch=${controlCancelWatch}|done=1"
+  require_mh_fields "$full_line" "${mh8_fields[*]}"
+  require_numeric_fields_except "$full_line" \
+    scenario ownerAttach syntheticOwnerStop twoOwnerWaitersParked ownerOfferOutcome \
+    ownerWakeReady0 ownerWakeReady1 noWaiterOfferOutcome done
+  printf '%s\n' "$full_line"
+  check_fields "$full_line" assert \
+    scenario=MH8 ownerAttach=yes syntheticOwnerStop=none \
+    twoOwnerWaitersParked=yes ownerOfferOutcome=accepted ownerWakePushes=1 \
+    ownerWakeReady0=work ownerWakeReady1=work ownerContinuationCount=2 \
+    fallbackCalls=0 noWaiterOfferOutcome=accepted noWaiterWakeDelta=0 done=1
+  assert_count_at_least "$full_line" controlJoinNew 1
+  assert_count_at_least "$full_line" controlJoinOnReady 1
+  assert_count_at_least "$full_line" controlJoinResolveFirst 1
+  assert_count_at_least "$full_line" controlCancelWatch 1
+  assert_field "$full_line" joinNew 0
+  assert_field "$full_line" joinOnReady 0
+  assert_field "$full_line" joinResolveFirst 0
+  assert_field "$full_line" cancelWatch 2
+  printf 'MH8: fields, refusal, and deterministic call-count controls hold\n' >&2
+}
+
+# =====================================================================================================
 # MHB1 — MPSC dispatch benchmark
 # =====================================================================================================
 
@@ -2721,6 +3151,9 @@ MH6)
   build_caller MpscHandoffMH6 "$tmp/mpscHandoffMH6" no
   rec="$(run_caller "$tmp/mpscHandoffMH6" MH6)"
   check_mh6 "$rec"
+  ;;
+MH8)
+  run_mh8
   ;;
 MHB1)
   [ -f tests/mpsc-handoff/bench.sh ] ||

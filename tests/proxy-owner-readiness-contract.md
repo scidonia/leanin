@@ -14,7 +14,9 @@ failed/refused shutdown leaves it unchanged.
 
 **Limits and non-claims.** `LeanIn.Net.Error` has no typed errno constructor, so reset classification matches the
 libuv `ECONNRESET` message text (and its connection-reset wording); a different reset message is preserved as
-`.error (.io ...)`. The sticky peer flags are set only by `PinnedConn.readEvent`; `state` reports a point-in-time
+`.error (.io ...)`. The sticky `PinnedConnState` peer flags are set only by `PinnedConn.readEvent`, while the
+separate readiness `peerHalfClosed`/`peerReset` flags are recorded by readiness observation/wait and by
+`PinnedConn` receive surfaces; `state` reports a point-in-time
 read of separate monotonic flags rather than an atomic bundle, and its peer flags report only what `readEvent`
 has observed. Each `readEvent` call performs at most one read with no hidden retry or accumulation; no
 lossless-cancelable receive promise is made, and a native read already accepted by a loop cannot be recalled.

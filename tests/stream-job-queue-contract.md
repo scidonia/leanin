@@ -81,6 +81,7 @@ nix develop -c bash tests/stream-job-queue-contract.sh SJ3
 nix develop -c bash tests/stream-job-queue-contract.sh SJ4
 nix develop -c bash tests/stream-job-queue-contract.sh SJ5
 nix develop -c bash tests/stream-job-queue-contract.sh SJ6
+nix develop -c bash tests/stream-job-queue-contract.sh SJ7
 nix develop -c bash tests/stream-job-queue-contract.sh BASE
 nix develop -c bash tests/stream-job-queue-contract.sh MEASURE
 ```
@@ -93,17 +94,22 @@ and measurement objects with `lake env leanc` in a temporary directory, and run 
 watchdog. No tracked executable and no Lake target is added. `PARSER` runs only the record parser self-tests. `BASE`
 runs on the tree selected by `LEANIN_ROOT` (defaulting to the repository root containing the fixture), does not
 compile the driver, and observes the intended surface's absence with a compile probe, an exact word-bounded
-declaration search, and same-run controls on both detectors.
+declaration search, and same-run controls on both detectors. `SJ7` runs its no-stop arm and its positive-control
+arm in fresh processes under `valgrind --tool=callgrind`, parses the exact function-call counts for
+`Task.Join.new`, `Task.Join.onReady`, `Task.Join.resolveFirst` and `Task.Cancel.watch`, and fails as a setup
+condition (`2`) when `valgrind` is absent or a control detector count is not positive.
 
 ## Output grammar
 
 One line on stdout:
 
 ```
-record:streamjob|case=<SJ1..SJ6>|<key>=<value>|...
+record:streamjob|case=<SJ1..SJ7>|<key>=<value>|...
 ```
 
-Fields are unique, nonempty, in the exact order stated per scenario, with no trailing `|` and no whitespace or `|`
+`SJ7` also runs an internal positive-control driver arm that prints one
+`record:streamjobcontrol|case=SJ7CONTROL|done=1` line; that line is consumed by the fixture and is not a scenario
+record. Fields are unique, nonempty, in the exact order stated per scenario, with no trailing `|` and no whitespace or `|`
 in a value. `PushOutcome` renders `pushed`, `full`, `closed`, `busy`; `OwnerReady` renders `work`, `sealed`,
 `closed`, `busy`; `BatchOutcome` renders `batch`, `empty`, `closed` and its item order renders the comma-separated
 payloads (or `empty`/`closed` when not a batch); booleans render `yes` or `no`; counts and in-flight values render
@@ -117,7 +123,7 @@ repeated, extra, empty, trailing-pipe shapes and malformed values).
 | status | meaning |
 | --- | --- |
 | 0 | every field of the selected scenario's `Then` holds, BASE's absence and controls hold, MEASURE printed every paired record, or PARSER self-tests passed |
-| 1 | the selected scenario's own `Then` failed from the record's named fields, or BASE observed the intended surface present |
+| 1 | the selected scenario's own `Then` failed from the record's named fields, including a `SJ7` count or positive-control assertion, or BASE observed the intended surface present |
 | 2 | setup condition before the assertion: unknown selector, build/compile/link/run failure, missing/repeated/malformed record or field, failed parser or detector control, missing measurement tool, setup error, or watchdog expiry |
 
 ## SJ1 — Capacity, FIFO batches, backpressure and settle accounting
@@ -316,6 +322,54 @@ cancel/destroy/shell-finalizer releasing residual payloads exactly once.
 symbol. Finalizer counts are reference-count driven in the same process; no live clock, network or external system
 is used.
 
+## SJ7 — Join-free owner park/wake, strict route and deterministic call counts
+
+**Actor.** A public caller using `StreamJob` operations directly on the main test thread with a synthetic
+`Task.Ctx.unbound` context and a public `Task.Cancel.new` token, plus a fresh-process positive-control arm using
+public `Task.Join.new`, `Task.Join.onReady`, `Task.Join.resolveFirst` and `Task.Cancel.watch`. The measured
+no-stop arm creates no `Task.Join` cell of its own.
+
+**Boundary.** `StreamJob.new`, `StreamJob.attachOwner` with a strict `LaneHandoff.WakeTarget.owner` sink route,
+`StreamJob.awaitOwner` (`Task.Async.step`), `StreamJob.tryPush`, `Task.Ctx.unbound`, `Task.Cancel.new` and
+`Task.Item.fireWith`; the observation is the single `record:streamjob|case=SJ7|...` line combined with callgrind
+function-call counts collected by the shell fixture in fresh processes for the same bytes. No private field, ring
+or waiter state is read.
+
+**Given.** A fresh capacity-2 `StreamJob String` with a strict counting sink route and a route log; a synthetic
+unbound owner context whose continuation records the outcome and count; a separate fresh process whose
+positive-control arm creates public `Task.Join` and `Task.Cancel` cells.
+
+**When.** Attach the strict sink route; park `awaitOwner` and observe the continuation has not run; `tryPush`
+`"p"` and observe its accepted outcome and route push count; fire the route wake item and its delivered retry and
+observe the owner continuation; `tryPush` `"p2"` with no parked owner waiter and observe the route push delta.
+In the fresh positive-control process, create a `Task.Join` cell, register an `onReady` continuation, register a
+direct `Task.Cancel.watch`, resolve the cell with `Join.resolveFirst` and fire the delivered continuation.
+
+**Then.** Exactly one `record:streamjob|case=SJ7|...` line with the public fields in order
+`ownerAttach=yes`, `ownerPushOutcome=pushed`, `ownerWakeParked=yes`, `ownerWakePushes=1`, `ownerWakeReady=work`,
+`ownerContinuationCount=1`, `fallbackCalls=0`, `noWaiterPushOutcome=pushed`, `noWaiterWakeDelta=0`, followed by
+the no-stop callgrind counts `joinNew=0`, `joinOnReady=0`, `joinResolveFirst=0`, `cancelWatch=1`, and the four
+positive-control counts `controlJoinNew`, `controlJoinOnReady`, `controlJoinResolveFirst`, `controlCancelWatch`,
+each a decimal value `>= 1`. For example, a positive-control run where each detector sees one call (and the two
+watch registrations) renders:
+
+```
+record:streamjob|case=SJ7|ownerAttach=yes|ownerPushOutcome=pushed|ownerWakeParked=yes|ownerWakePushes=1|ownerWakeReady=work|ownerContinuationCount=1|fallbackCalls=0|noWaiterPushOutcome=pushed|noWaiterWakeDelta=0|joinNew=0|joinOnReady=0|joinResolveFirst=0|cancelWatch=1|controlJoinNew=1|controlJoinOnReady=1|controlJoinResolveFirst=1|controlCancelWatch=2
+```
+
+The positive-control fields are asserted at least one, not pinned to an exact call count, so the zero counts on
+the no-stop arm are non-vacuous through the same detector.
+
+**Why.** Binds the strict single route push and single `.work` owner continuation on accepted publication,
+the absence of route push when no owner arm is outstanding, the absence of fallback calls, and the removal of
+the owner-wake `Task.Join` allocation, `Join.onReady` registration, `Join.resolveFirst` resolution and second
+`Task.Cancel.watch` on the no-stop owner-wake path.
+
+**Limits.** Callgrind counts are process-wide function-call counts from fresh processes, and include setup and
+teardown; symbols are matched by exact callgrind function name and validated by the same-run positive control.
+The retained stop-cap `idCell : Task.Join Nat` handshake is deliberately outside this no-stop arm and is covered
+by existing SJ2/SJ4 reruns. No timing, threshold, ratio, concurrency-race or lock-free claim is made.
+
 ## Base observation (new surface)
 
 **Reachability.** `new surface` at base `edc92e5d20eb927b45a1247c6b07ac4ce715be4e`.
@@ -396,6 +450,26 @@ counted); `pthreadLocks` counts process-wide wrapped `pthread_mutex_lock` calls,
 acquisitions; the arms do not park an owner waiter, so `ownerWakePushes` is `0` and wake evidence is the public
 `producerWakeRetries` count; the records are paired observations with the stated environment, not a performance
 guarantee.
+
+## Base observation (`SJ7` — red)
+
+**Reachability.** `red` at base `07efc11c34d0b58a8ae90d50e45141516629be51`.
+
+The public `StreamJob` boundary exists at the base revision, and `SJ7` drives it directly. Running the same
+three contract files against an isolated `07efc11` archive with
+`nix develop -c bash tests/stream-job-queue-contract.sh SJ7` reaches the scenario's own count assertion and exits
+`1` with:
+
+```
+record:streamjob|case=SJ7|ownerAttach=yes|ownerPushOutcome=pushed|ownerWakeParked=yes|ownerWakePushes=1|ownerWakeReady=work|ownerContinuationCount=1|fallbackCalls=0|noWaiterPushOutcome=pushed|noWaiterWakeDelta=0|joinNew=1|joinOnReady=1|joinResolveFirst=1|cancelWatch=2|controlJoinNew=1|controlJoinOnReady=1|controlJoinResolveFirst=1|controlCancelWatch=2
+SJ7 Then failed: joinNew=1, expected 0
+```
+
+The base no-stop owner park/wake arm allocates `Task.Join.new` and `Task.Join.onReady`, resolves through
+`Task.Join.resolveFirst`, and registers the second cancellation watch through `Join.onReady`, so its record
+fails the `joinNew=0`, `joinOnReady=0`, `joinResolveFirst=0` and `cancelWatch=1` fields. The public fields and the
+positive-control counts in the same base record hold; the failure is the scenario's own `Then` on the no-stop
+call counts, not a setup, compile, link or hang failure. No cut or reconstruction is staged.
 
 ## Non-claims and fallback boundary
 
