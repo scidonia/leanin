@@ -2274,7 +2274,7 @@ The pre-existing `ctl*` control anchors were evaluated and passed before that re
 failed; no build command was run. The same selector exits `0` on the implemented tree with the single validated
 record line all fields `1`.
 
-### OWN11 — reader-facing documentation selector (eager fast-path, README/AGENTS/Net doc comments, P295/P297 historical and P300 record)
+### OWN11 — reader-facing documentation selector (eager fast-path, P302 bounded fast paths, README/AGENTS/Net doc comments, P295/P297 historical and P300 record)
 
 **Actor.** A reader or consumer of the final documentation and source doc-comments: the repository's
 documentation pages, `AGENTS.md`, `README.md`, the `LeanIn/Runtime/Net.lean` public send doc-comments and the
@@ -2287,8 +2287,9 @@ and `bench/results/campaign-p300-df0a20b.md` as ordinary files, with no build tr
 clock, network or Git call.
 
 **Given.** The final documentation, README/AGENTS entries, Net.lean doc-comment limits, the P295/P297 historical
-performance records, the P300 PERFORMANCE section and the committed paired record and sidecar campaign record
-as present in the worktree, plus the retained pre-existing anchor text in those files.
+performance records, the P300 PERFORMANCE section and the committed paired record and sidecar campaign record,
+and the P302 bounded client-Pinned performance section with its fast-path/limit wording across the owned reader
+pages, as present in the worktree, plus the retained pre-existing anchor text in those files.
 
 **When.** The selector loads the exact key list, runs the record loader and detector self-controls in mktemp
 scratch, evaluates every claim group and affirmative anchor across the twelve files, validates the emitted record
@@ -2312,9 +2313,11 @@ README group asserts the command range/index row with `OWN8`/`OWN9`/`OWN10`/`OWN
 eager single/vector fast-path summary and the no-controls eager buffered receive summaries; the Net.lean group
 asserts both borrowed `uv_try_write`/`uv_try_writev` no-copy limits, `no per-send stop
 registration/mutex/wake`, the `(WH7 unchanged)` fallback, `no general zero-copy or async-borrow promise`, the old
-stale phrase absent with a `def sendOnDeliverRoute` affirmative control and line count `9613`; the P295/P297
+stale phrase absent with a `def sendOnDeliverRoute` affirmative control and line count `10035` (the final
+`LeanIn/Runtime/Net.lean` line count after merging release/0.32.0 (`10026`) with the P302 `Net.lean` changes;
+base `13f76e66` is `9641` and P302 item head `04014d2` was `9650` under `wc -l LeanIn/Runtime/Net.lean`); the P295/P297
 group asserts the exact P295 and P297 headings once each, the top-level order `## P280:` < `## P292:` <
-`## O290:` < `## P295:` < `## P297:` < `## P300:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last
+`## O290:` < `## P295:` < `## P297:` < `## P300:` < `## P302:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last
 top-level heading, numbered headings `## 1.`..`## 22.` in order, the measured commits
 `2ecbab4af5491b26519e597522b139350da65455` and `1141cf43eb44188f6f35176e4cd71dced090b129`, P297
 provenance/date/host/load/commands/scratch, the P297 callgrind Ir table including `| recv-fast | 0/1000 | head
@@ -2349,7 +2352,14 @@ no-public-API/no-threshold/no-speedup statement) are pinned, together with the u
 and `README.md` P300 receive/internal-lowering and record-summary literals (including the additive internal
 non-consumer plumbing EN1 exclusion, the AGENTS OWN8/OWN11 pure-text versus OWN14 build-scope sentence and the
 AGENTS standalone per-side staging plus OWN14 fresh-run recomputation provenance), while all existing
-P295/P292/Net/AGENTS/README anchors and the `OWN8` range/controls remain intact. A missing
+P295/P292/Net/AGENTS/README anchors and the `OWN8` range/controls remain intact. The P302 group asserts the
+exact P302 heading once, the top-level order `P300 < P302 < A255`, measured commits
+`04014d249e25f75430a60b20ac71ec0012ad2f0a` and `13f76e660bbb507f457554f43a2f143ff64610a5`, the host snapshot
+sentence `Host snapshot collected on 2026-12-23T00:15:34Z UTC`, the wrapper-symbol zero-sum and owner-cell
+slope literals, the deferred-limits wording and the decision sentence, together with the new fast-path/limits
+wording in `docs/interface.md`, `docs/pinned-conn.md`, `docs/async-guide.md`, `docs/transport.md`,
+`docs/design/06-io-and-timers.md`, `docs/design/13-runtime-contract.md`, `docs/decisions.md`, `AGENTS.md` and
+`README.md`. A missing
 required file, malformed record or failed self-control is a setup error
 (exit 2); any claim/order/absence mismatch is the scenario's own assertion failure (exit 1) naming the key and
 literal. The selector prints one `record:pinnedOwnerLane|case=OWN11|...|done=1` line on success.
@@ -2364,15 +2374,15 @@ scratch:
   empty record, repeated record, extra line, wrong prefix, wrong case id, missing/repeated/extra/out-of-order
   key, empty member, non-bit values, `done=0` and missing `done` each exit 2;
 - the PERFORMANCE order self-control: a valid synthetic file with `## 1.`..`## 22.`,
-  `P280` < `P292` < `O290` < `P295` < `P297` < `P300` < `A255` < exact `## 21.` < exact `## 22.`
-  last and one exact P295, P297 and P300 heading is accepted, while mutations
-  moving P295 after A255, P297 after A255, P300 after A255, A255 after `## 21.`, `## 22.` before
-  `## 21.`, adding a heading after `## 22.`, duplicating the P295, P297 or P300 heading,
+  `P280` < `P292` < `O290` < `P295` < `P297` < `P300` < `P302` < `A255` < exact `## 21.` < exact `## 22.`
+  last and one exact P295, P297, P300 and P302 heading is accepted, while mutations
+  moving P295 after A255, P297 after A255, P300 after A255, P302 after A255, A255 after `## 21.`, `## 22.` before
+  `## 21.`, adding a heading after `## 22.`, duplicating the P295, P297, P300 or P302 heading,
   and swapping numbered headings are each rejected with exit 1;
 - the literal checker: two required phrases are accepted and a removed phrase is rejected with exit 1;
 - the stale-absence control: the old phrase absent with its affirmative control present is accepted and the
   injected old phrase is rejected with exit 1;
-- the line-count control: 9613 lines are accepted and 9612 lines are rejected with exit 1;
+- the line-count control: 10035 lines are accepted and 10034 lines are rejected with exit 1;
 - the Net.lean stale-absence control: a file with only `def sendOnDeliverRoute` is accepted and injecting the
   old phrase is rejected with exit 1;
 - the P300 record schema self-control: a synthetic 46-run record with the exact header, all seven eager modes
@@ -2416,8 +2426,19 @@ The exact keys in order are `ctlIfaceDirectSendsHeading`, `ctlPconnDirectSendsHe
 `campaignP300Provenance`, `campaignP300Commands`, `campaignP300LimitsSupersession`, `ifaceRecvEager`,
 `ifaceRecvInternal`, `interfaceSocketOwnershipP300`, `asyncRecvInternal`, `asyncRecvEager`, `design04RecvEager`,
 `design06RecvEager`, `specRecvWithRowEager`, `specRecvAsyncRowEager`, `specRecvStatusEager`, `decisionsP300Note`,
-`agentsP300Record`, `readmeP300Summary`
+`agentsP300Record`, `readmeP300Summary`, `perfP302Heading`, `perfP302HeadingUnique`, `perfP302Order`,
+`perfP302MeasuredCommit`, `perfP302BaseCommit`, `perfP302Provenance`, `perfP302Slopes`, `perfP302Limits`,
+`perfP302Decision`, `ifaceP302Heading`, `ifaceP302Send`, `ifaceP302Recv`, `ifaceP302Occupied`, `ifaceP302Limits`, `pconnP302Heading`,
+`pconnP302Mutex`, `asyncP302Heading`, `asyncP302Limits`, `transportP302Heading`, `transportP302Limits`,
+`design06P302Heading`, `design13P302Heading`, `decisionsP302Note`, `readmeP302Summary`, `agentsP302Record`
 and final `done=1`.
+
+**Line-count provenance (P302 re-pin).** The owned `netLineCount` field had been pinned at `9613`, stale against
+the item base; `wc -l LeanIn/Runtime/Net.lean` reports `9641` at base `13f76e660bbb507f457554f43a2f143ff64610a5`
+and `9650` at implementation head `04014d249e25f75430a60b20ac71ec0012ad2f0a` after the private identity-lowering
+comments, so the field and the detector self-control literal are re-pinned to `9650` with the line-count
+control checking `9650` accepted and `9649` rejected. P295/P297/P300 historical headings and records are
+unchanged.
 
 **Reachability / Base observation.** `red` at the pre-docs nominated base
 `02a6d90b0e4389238d728316c33d6890be3d507b` with the updated `tests/pinned-owner-lane-contract.{md,sh}` copied
@@ -2426,7 +2447,15 @@ record loader and detector self-controls pass; the selector's own claim assertio
 literal (`ifaceEagerHeading=0`, or the first failing claim in key order) with exit 1, no record line on stdout
 and no build command run. The same selector exits 0 on the final tree with every field `1`.
 
-For the P300 revision, the same detector bytes were also run against an isolated archive of the
+For the P302 revision, the same detector bytes were also run against an isolated archive of the pre-docs base
+tree `13f76e660bbb507f457554f43a2f143ff64610a5` with the updated contract files copied in: the retained P300
+record and P295/P297 historical anchors pass, the record loader and detector self-controls pass, and the
+selector fails its own first re-pinned claim with exit 1 and no record line on stdout:
+`pinned-owner-lane-contract: OWN11 assertion failed: netLineCount=0: documentation claim does not hold`
+(`LeanIn/Runtime/Net.lean :: linecount :: 9650`, because the base file is `9641` lines and the P302 docs/literals
+are absent there); on the final docs tree the same bytes exit 0 with every field `1` and the updated linecount
+`9650`. For the P300
+revision, the same detector bytes were also run against an isolated archive of the
 pre-docs tree `df0a20b826bbed3242a86c0f5bbd783fe651447f` with the unchanged historical P295/P297 docs and the
 two new `bench/results/callgrind-p300-df0a20b.txt` and `bench/results/campaign-p300-df0a20b.md` files copied
 beside the updated contract bytes; the record loader and detector

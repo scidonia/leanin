@@ -29,12 +29,53 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 260 |
-| M2 | 292 |
-| M3a | 809 |
-| M3b | 547 |
+| M1 | 283 |
+| M2 | 311 |
+| M3a | 853 |
+| M3b | 590 |
 
-Sum of the four marker-line counts: 1908.
+Sum of the four marker-line counts: 2037.
+
+### Re-pin (2026-12-23) — 0.32.0 merge with P302 bounded client-Pinned fast-path contract fixtures census
+
+The 0.32.0 merge combines the S316 submitted cancel/drain lifecycle, M298 owner-wake and issue #317
+owner-lane readiness fixtures with the P302 bounded client-Pinned fast-path contract fixtures. The
+P302 contract adds the two scope files `tests/pinned-client-fastpath-contract.lean` and
+`tests/pinned-client-fastpath-contract.sh` to the unchanged detector scope `LeanIn/Exe/*.lean
+LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C` (scope files `238 -> 240`, 240 scope files).
+`tests/pinned-client-fastpath-contract.lean` contributes `1/1/1/8` (M1 +1 continuation lambda,
+M2 +1 direct continuation invocation, M3a +1 typed `Task.EAsync` declaration, M3b +8 typed
+`Task.Async` declarations) and `tests/pinned-client-fastpath-contract.sh` contributes `0/0/1/0` (one
+M3a line in its embedded public-caller text); no other edited shell fixture moves a marker. Old ->
+new pinned values from the pre-P302 `0.32.0` totals: M1 `282 -> 283`, M2 `310 -> 311`, M3a
+`851 -> 853`, M3b `582 -> 590`, sum `2025 -> 2037`, scope files `238 -> 240`. The unchanged detector
+over the scope reports `240 283 311 853 590`: M1 `283`, M2 `311`, M3a `853`, M3b `590`. Current
+fixture totals: `M1 = 283`, `M2 = 311`, `M3a = 853`, `M3b = 590`. The S316/M298, issue #317 and
+P308 entries remain recorded as history; the detector, affirmative needles, ported files and
+migrated-surface arms are unchanged and still hold. Measured on 2026-12-23; `DC1` exits 0 with
+`M1=283 M2=311 M3a=853 M3b=590`.
+
+### Re-pin (2026-12-22) — 0.32.0 merge with issue #317 owner-lane readiness contract fixtures census
+
+The 0.32.0 merge adds the two issue #317 owner-lane non-consuming readiness contract files
+`tests/owner-lane-readiness-contract.lean` and `tests/owner-lane-readiness-contract.sh` to the
+S316 submitted cancel/drain lifecycle and M298 owner-wake merged collector totals (two scope files,
+scope files `236 -> 238`, 238 scope files). `tests/owner-lane-readiness-contract.lean` contributes
+`12/8/30/14` (M1 +12 continuation lambdas, M2 +8 direct continuation invocations, M3a +30 typed
+`Task.EAsync` declarations, M3b +14 typed `Task.Async` declarations) and
+`tests/owner-lane-readiness-contract.sh` contributes `0/0/0/0`. Old S316/M298 merged collector
+totals `270/302/821/568` -> current `282/310/851/582` (M1 +12, M2 +8, M3a +30, M3b +14), sum
+`1961 -> 2025`, scope files `236 -> 238`. The unchanged detector over the scope reports
+`238 282 310 851 582`: M1 `282`, M2 `310`, M3a `851`, M3b `582`. Current fixture totals:
+`M1 = 282`, `M2 = 310`, `M3a = 851`, `M3b = 582`. The S316/M298 merged collector entry and the
+P308 entry at `260/292/809/547` over 234 scope files and all earlier re-pin entries remain
+recorded as history; the detector, affirmative needles, ported files and migrated-surface arms
+are unchanged and still hold. Measured on 2026-12-22; `DC1` exits 0 with
+`M1=282 M2=310 M3a=851 M3b=582`.
+
+### Re-pin (2026-12-22) — S316 + M298 merged collector census
+
+The merged collector combines the S316 submitted cancel/drain lifecycle fixtures (`tests/submitted-cancel-contract.lean` contributing `10/6/12/21`, `tests/submitted-cancel-contract.sh` contributing `0/0/0/0`) with the M298 owner-wake Join-removal fixtures (M2 +4). Old P308 totals `260/292/809/547` -> current `270/302/821/568` (M1 +10, M2 +10, M3a +12, M3b +21), sum `1908 -> 1961`, scope files `234 -> 236` (236 scope files). The unchanged detector over the scope reports `236 270 302 821 568`. Current fixture totals: `M1 = 270`, `M2 = 302`, `M3a = 821`, `M3b = 568`. The P308 entry and all earlier re-pin entries remain recorded as history; the detector, affirmative needles, ported files and migrated-surface arms are unchanged. Measured on 2026-12-22; `DC1` exits 0 with `M1=270 M2=302 M3a=821 M3b=568`.
 
 ### Re-pin (2026-12-22) — P308 pollable descriptor source contract fixtures census
 
@@ -1298,7 +1339,7 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 260`, `M2 = 292`, `M3a = 809`, `M3b = 547`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 283`, `M2 = 311`, `M3a = 853`, `M3b = 590`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 

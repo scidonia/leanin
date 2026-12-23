@@ -288,9 +288,9 @@ sub heading_slugs {
   return %h;
 }
 
-# --- C export extraction: guard-aware preprocessor over the six seam files -----------------------
+# --- C export extraction: guard-aware preprocessor over the seven seam files ---------------------
 
-my @c_files = qw(c/netuv.c leanin-core/c/sync_core.c c/lane_handoff_common.c c/lane_handoff_spsc.c c/lane_handoff_mpsc.c c/pinned_cell.c);
+my @c_files = qw(c/netuv.c leanin-core/c/sync_core.c c/lane_handoff_common.c c/lane_handoff_spsc.c c/lane_handoff_mpsc.c c/pinned_cell.c c/stream_job.c);
 my %test_bench_macros = map { $_ => 1 } qw(NATIVE_SYNC_TEST PINNED_CELL_TEST PINNED_CELL_BENCH_ONLY);
 # Only the known target platform guard is modeled, with its explicit defined/value pair.
 # Other predefined platform/compiler macros stay unmodeled: they evaluate as undefined/0
@@ -791,6 +791,7 @@ my @fixed_lean_files = qw(
   LeanIn/Runtime/LaneHandoff/Spsc.lean
   LeanIn/Runtime/LaneHandoff/Mpsc.lean
   LeanIn/Runtime/LaneHandoff/MpscControl.lean
+  LeanIn/Runtime/StreamJob.lean
   LeanIn/Task/Sync.lean
   LeanIn/Task/Basic.lean
   leanin-core/LeanInCore/Native/SyncCore.lean

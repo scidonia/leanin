@@ -143,6 +143,12 @@ readonly -a merged_collector_paths=(
   tests/owner-lane-arms-contract.lean
   tests/owner-lane-arms-contract.md
   tests/owner-lane-arms-contract.sh
+  tests/owner-lane-readiness-contract.lean
+  tests/owner-lane-readiness-contract.md
+  tests/owner-lane-readiness-contract.sh
+  tests/submitted-cancel-contract.lean
+  tests/submitted-cancel-contract.md
+  tests/submitted-cancel-contract.sh
   tests/pinned-cell-core-refinement-contract.md
   tests/pinned-cell-core-refinement-contract.sh
   tests/pinned-cell-core-refinement-driver.c
@@ -195,6 +201,7 @@ readonly -a merged_collector_paths=(
   tests/machine-await-contract.sh
   tests/mpsc-handoff-contract.md
   tests/mpsc-handoff-contract.sh
+  tests/mpsc-control-contract.sh
   tests/mpsc-handoff/bench.sh
   tests/native-sync-contract.md
   tests/native-sync-contract.sh
@@ -306,6 +313,7 @@ readonly -a merged_collector_paths=(
   tests/stream-mailbox-contract.sh
   # Combined release/0.30.0 (P300/P303/P304) and bounded stream-job queue paths over base_commit.
   LeanIn/Runtime/StreamJob.lean
+  LeanIn/Runtime/LaneHandoff/Mpsc.lean
   c/stream_job.c
   docs/releases/0.29.0.md
   docs/releases/0.29.1.md
@@ -337,10 +345,15 @@ readonly -a merged_collector_paths=(
   tests/stream-job-ownership-contract.sh
   tests/pinned-placement-entry-contract.md
   docs/releases/0.31.0.md
+  docs/releases/0.32.0.md
   tests/pinned-conn-contract.sh
   tests/pinned-conn-contract.md
   docs/releases/0.30.0.md
   tests/visibility-modifier-contract.sh
+  # P302 bounded client-Pinned internal fast-path contract paths.
+  tests/pinned-client-fastpath-contract.lean
+  tests/pinned-client-fastpath-contract.md
+  tests/pinned-client-fastpath-contract.sh
   # P308 pollable descriptor source contract paths.
   tests/pollable-fd-contract.lean
   tests/pollable-fd-contract.md
@@ -3241,8 +3254,8 @@ run_el8() {
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
-  # docs/design/13-runtime-contract.md is re-pinned after the P308 pollable descriptor source documentation update; hash comparator controls are unchanged.
-  d13_base="7e9f1d3933882468e993166ac38d4334cf34913e4433dd38e85f3de43d32463c"
+  # docs/design/13-runtime-contract.md is re-pinned after the combined 0.32.0 S316 submitted cancel/drain, issue #317 owner-lane readiness and P302 bounded client-Pinned fast-path documentation updates; hash comparator controls are unchanged.
+  d13_base="c150afad813d947fb14a0a6ab098a6095ce41e3228b10dacfec009df8b2e886c"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2

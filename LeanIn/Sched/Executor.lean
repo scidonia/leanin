@@ -270,8 +270,19 @@ def OwnerToken : Type := (OwnerToken.spec).ty
 
 namespace OwnerToken
 
+/-- Runtime implementation of `OwnerToken.ofImpl`: `OwnerToken` is the private spec's opaque alias of
+`OwnerTokenImpl`, and the spec's `ofImpl` is the identity, so the runtime value is the implementation record
+itself. -/
+private unsafe def ofImplFast (i : OwnerTokenImpl) : OwnerToken := unsafeCast i
+
+@[implemented_by ofImplFast, inline]
 private def ofImpl (i : OwnerTokenImpl) : OwnerToken := (OwnerToken.spec).ofImpl i
 
+/-- Runtime implementation of `OwnerToken.toImpl`: the token's runtime representation is the private
+`OwnerTokenImpl` record, and the spec's `toImpl` is the identity. -/
+private unsafe def toImplFast (t : OwnerToken) : OwnerTokenImpl := unsafeCast t
+
+@[implemented_by toImplFast, inline]
 private def toImpl (t : OwnerToken) : OwnerTokenImpl := (OwnerToken.spec).toImpl t
 
 /-- The next unused serial number. Global because the identity of an executor is minted before any executor
@@ -289,7 +300,10 @@ private def mint : IO OwnerToken := do
 
 /-- **Whether two tokens name the same executor instance.** The identity comparison an owner check makes; not a
 `BEq` instance, so a token cannot be compared accidentally where a value comparison was meant. -/
-def same (a b : OwnerToken) : Bool := (toImpl a).serial == (toImpl b).serial
+@[inline] def same (a b : OwnerToken) : Bool :=
+  let ia := toImpl a
+  let ib := toImpl b
+  ia.serial == ib.serial
 
 end OwnerToken
 
@@ -2294,7 +2308,7 @@ executor's, keyed by the identity this value names. The index is normalized the 
 normalizes it, so an index past the carrier count is the lane it aliases rather than an identity of its own.
 Returning the capability itself when the index resolves to the one it already names keeps a rebind on the same
 lane allocation-free. -/
-def atWorker (c : Executor.OwnerStop α) (token : Executor.OwnerToken) (i : Nat) :
+@[inline] def atWorker (c : Executor.OwnerStop α) (token : Executor.OwnerToken) (i : Nat) :
     Option (Executor.OwnerStop α) :=
   match Executor.OwnerToken.same token c.who.token with
   | false => none
@@ -2308,7 +2322,7 @@ def atWorker (c : Executor.OwnerStop α) (token : Executor.OwnerToken) (i : Nat)
 executor's minted token and the normalized worker index — and nothing is projected out of the capability: no
 identity escapes and no register/commit is reached. A caller holding an opaque firing identity compares it with
 a route capability through this. -/
-def identifies (c : Executor.OwnerStop α) (who : Executor.WorkerId) : Bool :=
+@[inline] def identifies (c : Executor.OwnerStop α) (who : Executor.WorkerId) : Bool :=
   Executor.OwnerToken.same c.who.token who.token && c.who.index == who.index
 
 /-- **Whether the calling thread's registered firing lane is the lane this capability names.** `some true` when
@@ -2332,7 +2346,7 @@ def firesOnRegisteredLane? (c : Executor.OwnerStop α) : BaseIO (Option Bool) :=
 worker index — so the same numeric worker index in another executor's capability is not a match. A delivery uses
 it to ask whether the lane it commits to is the lane the connection's route installed for the loop that delivers
 the completion. -/
-def same (a b : Executor.OwnerStop α) : Bool := a.identifies b.who
+@[inline] def same (a b : Executor.OwnerStop α) : Bool := a.identifies b.who
 
 end OwnerStop
 end Executor

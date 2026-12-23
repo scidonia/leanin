@@ -6879,6 +6879,51 @@ Provenance and supersession: `baseAsyncSha256=83940ece261ab8e2f7ccd0d01479be6911
 
 **Decision:** keep the owner-lane no-controls eager receive/settlement fast path on the deterministic callgrind and OWN13/OWN14 contract evidence; no existing public API/signature/semantic change is made, no wall time was measured, and no throughput, ratio or threshold claim is made.
 
+## P302: bounded client-Pinned internal fast paths (measured on 04014d2 against 13f76e66)
+
+### P302.1 Provenance, sources, commands and host snapshots
+
+The measured implementation head is `04014d249e25f75430a60b20ac71ec0012ad2f0a` (`04014d2`), on branch `wi/p302`, with base `13f76e660bbb507f457554f43a2f143ff64610a5` (`13f76e66`). The runtime changes are commit `0f488c7b0a60e21387763d487b08c8798a38cc11` (single-step `Pinned.liftIO`/`PinnedConn.liftIO`, connectionless `closedFlag`, private `Pinned.ofRun`/`run` and `OwnerToken.ofImpl`/`toImpl` identity lowering, inline owner predicates) and commit `04014d249e25f75430a60b20ac71ec0012ad2f0a` (`PinnedClient` eager send/sendAll, no-controls recv on the private `PinnedSlot`, folded owner/direction/session gates, owner-lane session/stream `OwnerLaneCell` state and the PFP1/PFP2/PFP4 contract additions). The PFP3 contract was added in `0f488c7`.
+
+Host snapshot collected on 2026-12-23T00:15:34Z UTC during the documentation/pin verification pass on shared host `guanyin`: `uname -a` `Linux guanyin 6.18.68 #1-NixOS SMP PREEMPT_DYNAMIC Mon Dec 14 10:16:32 UTC 2026 x86_64 GNU/Linux`, `nproc` `32`, `/proc/loadavg` `2.14 1.85 1.76`, Lean `4.35.0` and valgrind `3.27.1`. The symbol slopes below are the recorded contract runs on the implementation head `04014d2` and isolated base `13f76e66`; the snapshot records the host state at this verification time rather than a fresh callgrind campaign, and the final contract bytes re-run the same selectors.
+
+The exact focused commands are:
+
+```bash
+nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP1
+nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP2
+nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP3
+nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP4
+```
+
+The base red runs use the same contract bytes copied into an isolated `git archive 13f76e660bbb507f457554f43a2f143ff64610a5 | tar -x -C <scratch>` tree built serially away from the head tree; no cut is staged. Each measurement mode runs fresh `valgrind --tool=callgrind --quiet` processes at fixed `N` (`0/100` for the loop modes, `0/1` for `recv-wait`) and normalizes symbol clones by stripping trailing `'<digits>` suffixes. Raw `.cg` files, parsed TSVs and logs stay external under `<scratch>` and are not committed; the exact rows and parser/positive/absent controls live in [`tests/pinned-client-fastpath-contract.md`](../tests/pinned-client-fastpath-contract.md).
+
+### P302.2 Callgrind symbol slopes and counts
+
+`PFP1` (`PinnedClient.send`/`sendAll` owner-lane eager write, `N=0→100`) head `send-full` slopes are `np_ctx_owner_try_write` `0 -> 100` (slope `100`) and `np_ctx_owner_try_writev` `0`; `sendall-full` slopes are `np_ctx_owner_try_writev` `100` and `np_ctx_owner_try_write` `0`. Every queried queued/registration helper (`Task_Join_new___redArg`, `Task_Join_new___boxed`, `np_uv_ctx_write_t`, `np_uv_ctx_writev_t`, `Io_send`, `Io_sendAll`, `Io_sendAllWithRefusal`, their `__lam__0`/`__lam__1` helpers, `Io_freshTicket`/boxed, `withdrawRawTicket`, `tryRegisterRawCtx`, `register`) reads slope `0` at head (with `Io_freshTicket`/`Io_register` constant at `1 -> 1` in the loop), while at base `send-full` records `np_uv_ctx_write_t`, `Io_send`, `Io_send___lam__0`, `Io_send___lam__1`, `Io_register` and `Task_Join_new___redArg` slope `100` and `sendall-full` records `np_uv_ctx_writev_t`, `Io_sendAll`, `Io_sendAllWithRefusal___lam__0`/`___lam__1` and `Task_Join_new___redArg` slope `100`. Head observations `Task_Cancel_new` slope `100` and `l_Std_Mutex_new___redArg`/`lean_io_basemutex_new` slope `400` (base `500`) are driver-side observations only; the same-run `Pinned_bind___redArg___lam__0___boxed` positive symbol control is `100` on both sides. The head behavior record is the 25-byte `pfp1-alphapfp1-betapfp1-x` (hex `706670312d616c706861706670312d62657461706670312d78`), covering `send("pfp1-alpha")`, `sendAll(["pfp1-","beta"])`, empty calls and `sendAll([empty; "pfp1-"; empty; "x"])`; the reset arm observes both sends as typed `.io` errors with details `a socket write failed: ECONNRESET (-104)` and `Io: the connection is closed`.
+
+`PFP2` (no-controls `PinnedClient.recv`) normalized slopes, base | head:
+
+| mode | `np_ctx_owner_read_buffered` | `Join_new` family | `Cancel_new` | invoked `Async_spawn` constructor (`lam__2` / boxed) | `Io_recv` | `Leaf_race` boxed constructor | other queried Join/Cancel/spawn/Leaf rows |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `recv-eof` (`N=0→100`) | `0 / 100` | redArg `600 / 0`, boxed `0 / 0` | `200 / 0` | `200 / 0` / `200 / 0` | `100 / 0` | `100 / 0` | `0 / 0` |
+| `recv-suffix` (`N=0→100`) | `0 / 0` | redArg `100 / 0`, boxed `0 / 0` | `100 / 0` | `0 / 0` / `0 / 0` | `0 / 0` | `0 / 0` | `0 / 0` |
+| `recv-wait` (`N=0→1`) | `0 / 1` | redArg `6 / 3`, boxed `0 / 0` | `2 / 0` | `2 / 1` / `2 / 0` | `1 / 1` | `1 / 0` (`Leaf_race` top/redArg/`lam__3` `0 / 0`) | `Io_recvCore` `0 / 0` |
+
+In `recv-wait` the head Join count `3` is the slot readiness Join plus `Io_recv`'s completion Join and the spawned read's Join; base `6` adds the fresh `neverStop`/`ReadSlot` readiness joins/tokens and the stop watcher. The same-invocation `control-retbind` positive symbol slope is `100` in every PFP2 mode; the per-mode `Pinned_bind...boxed` rows are `0` observations and are not asserted `== N`.
+
+`PFP3` (single-step `liftIO` and private identity lowering) normalized wrapper-symbol slope sums are `0` at head for every mode and `2400` (`lift-connless-generic`, 11 symbols), `2500` (`lift-connless-conn`, 12 symbols), `2600` (`lift-conn-generic`, 13 symbols) and `2700` (`lift-conn-conn`, 14 symbols) at base. The common per-symbol base slopes (all `0` at head) are `Pinned_specImpl___redArg___lam__0___boxed` `400`, `OwnerToken_specImpl___lam__0___boxed` `400`, `laneOwns` `100`, `OwnerToken_same` `200`, `EAsync_ofAsync___redArg___lam__0___boxed` `300`, `EAsync_ofAsync___redArg___lam__1` `300`, `Async_ofIO___redArg___lam__0` `200`, `Async_ofIO___redArg___lam__0___boxed` `200`, `stepOwnerLane?___lam__0___boxed` `100` and `Pinned_liftIOError___redArg___lam__0` `100`; The connectionless-environment modes add `noConnectionClosed___boxed` `100`; the `PinnedConn.liftIO` modes add `PinnedConn_liftIO___redArg___lam__7___boxed` `100`; and the connection-backed-environment modes add `PinnedConn_isClosed` and `PinnedConn_isClosed___boxed` `100` each and `PinnedConn_specImpl___lam__0___boxed` `100`. The same-run `Pinned_bind___redArg___lam__0___boxed` positive symbol control is `100` on both sides. `lean_alloc_closure` totals are detector sanity only: `control-retbind` is `5 -> 105` (slope `100`) at base and `5 -> 305` (slope `300`) at head, and the four lift modes are `5 -> 105` or `3 -> 103` (slope `100`) at base and `5 -> 205` or `3 -> 203` (slope `200`) at head; `lean_alloc_closure` is `static inline` in `lean.h`, so these callgrind calls are inlining artifacts and carry no allocation or regression claim.
+
+`PFP4` (folded owner/direction/session gates and owner-only `OwnerLaneCell` state, `N=0→100`) base | head slopes are: `Pinned.awaitTask` top `0 | 0`, `Pinned.awaitTask___redArg` `800 | 100` (the head `100` is one `Pinned.awaitTask` per `responseBody` construction of `next := responseNext impl`, while the returned source's `next` is not run in `pure-gates`); `l_Std_Mutex_new___redArg` `2600 | 0` and `lean_io_basemutex_new` `2600 | 0`; `np_owner_lane_cell_new` `0 | 200`, `np_owner_lane_cell_mark_on_publish` `0 | 200`, `np_owner_lane_cell_get` `0 | 900`, `np_owner_lane_cell_set` `0 | 200`, `np_owner_lane_cell_swap` `0 | 0`, `np_owner_lane_cell_destroy` `0 | 0`; `OwnerStop.firesOnRegisteredLane?` top `0 | 0`, `___redArg` `600 | 600`, `___boxed` `0 | 0` (family sum `600` both sides as the positive execution control), `LaneProvenance.classify` `1200 | 600` (observation); every queried wrapper symbol reads `0` at head, with base positives `withCtx___redArg___lam__0`/`___boxed` `600`, `PinnedClient.requireOwner___lam__0___boxed` `600`, `PinnedClient.requireOwner___lam__1`/`___boxed` `600`, `PinnedClient.requireOwner___lam__2___boxed` `600` and `PinnedClient.ownerHere?` `600` (while `withCtx`, `withCtx___redArg`, `requireOwner`, `requireOwner___lam__0`, `requireOwner___lam__2`, `requireOwnerP` and `ownerHere?___boxed` read `0` on both sides); `Pinned_bind...boxed` in `pure-gates` is `2500 | 900` as an observation. The same-run `control-retbind` positive symbol control is `100` on both sides.
+
+### P302.3 Behavior controls, base red, decision and deferred limits
+
+All behavior controls print their `ok` lines on both head and isolated base: PFP1 `send-eager`, `send-partial` and `send-controls`; PFP2 `recv-suffix-eof`, `recv-busy-release`, `recv-close`, `recv-error` and `recv-controlled`; PFP3 lift, close, stop-closed, stop-open, foreign and connless arms plus all 11 public-surface negative probes; PFP4 `exchange`, `teardown` and `owner-refusal`. Base exits `1` on its own `Then` in every scenario: PFP1 on the eager-export/queued-symbol slopes, PFP2 on the eager-buffer/Join/Cancel/spawn/Leaf slopes, PFP3 on nonzero wrapper-sum slopes `2400/2500/2600/2700`, and PFP4 on `awaitTask`/Mutex/wrapper/owner-cell rows. Head exits `0` with the exact measured rows above.
+
+**Decision:** keep the bounded internal fast paths on the deterministic callgrind symbol-count evidence and public behavior controls; no public API/signature/typed-outcome/awaitability-row/opacity/refusal-text change is made, no wall time was measured, and no throughput, ratio or threshold claim is made. The contract's exact slope assertions and positive/absent symbol controls are re-run on the final contract bytes.
+
+**Limits (deferred).** No zero-allocation arbitrary `Pinned` do-sequence or representation/compiler lowering is implemented or claimed; no public `Pinned` eliminator or representation change is added; `PinnedCell`/`mark_mt` is not removed; no `Join`/`Cancel`/native/`c/netuv.c` change is made; no fully ticket/route/stop/`Join`/`Cancel`-free pinned client read/write is implemented (it requires a new direct API or a native ticketless path); `recv?`'s arbitrary stop/deadline arbitration is retained; `Pinned.awaitTask`'s contract is unchanged for arbitrary awaited tasks; `IO.getTID` arming-path work is deferred; downstream C3 adoption and remeasurement is deferred; and no throughput or wall-time claim is made. Callgrind serializes execution and models no cache hierarchy; workload shapes are loopback only with fixed `N`; a fresh wait that starts a read still allocates one `Task.Join` and one spawned read plus the native read completion Join; `PinnedClient` lifecycle `State`, `suffix` and private `PinnedSlot` remain `Std.Mutex`-guarded; session/stream `OwnerLaneCell` cells have no runtime foreign guard and rely on the owner gate before every cell access, are published at creation with `markOnPublish` and are never destroyed; the private `PinnedSlot` copy of `Transport.ReadSlot` has an internal invariant-violation prefix outside the public contract; raw callgrind files stay external under `<scratch>` and no new `bench/results` record is committed.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method
@@ -7419,6 +7464,52 @@ All values are `nsPerOp`, in repeat order 1–3 (ranges are min–max, medians a
   changed wait path, `Drain`/`BlockingPool` storage, `Task.Slot`/`AwaitSlot`/`InlineStart`/
   `StreamMailbox`, or the harness changes; corrections are recorded as withdrawn with the
   superseding commit and reason.
+
+### M298 — Owner-wake Join removal and StreamMailbox map-bookkeeping residual (2026-12-22)
+
+The delivered M298 StreamJob/Mpsc owner-wake Join removal was measured deterministically with
+callgrind function-call counts in fresh processes for the same test bytes at base
+`07efc11c34d0b58a8ae90d50e45141516629be51` against head
+`46e7b2a2e1d5f287c4c1a3fad2c8eb98a054aaa5`, dated 2026-12-22. Host snapshot: `guanyin`, kernel
+`6.18.68` x86_64, `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 logical CPUs, no CPU pinning by the
+fixture; record-time load averages 1.80–2.54 (1m), 2.32–2.42 (5m), 2.51–2.53 (15m). The
+head run used a dirty worktree (the committed owner-wake Join removal plus uncommitted
+contract/documentation edits; `dirty=yes`), while the base run used an isolated clean `07efc11`
+archive with the same test bytes. Levels = callgrind exact symbol counts, validated by the same-run
+`Task.Join`/`Task.Cancel` positive controls (`controlJoinNew>=1`,
+`controlJoinOnReady>=1`, `controlJoinResolveFirst>=1`, `controlCancelWatch>=1`, positive control
+`controlCancelWatch=2`).
+
+- **SJ7** (`nix develop -c bash tests/stream-job-queue-contract.sh SJ7`): base
+  `joinNew=1 / joinOnReady=1 / joinResolveFirst=1 / cancelWatch=2` -> head
+  `0 / 0 / 0 / 1`, with `controlJoinNew>=1 / controlJoinOnReady>=1 / controlJoinResolveFirst>=1 /
+  controlCancelWatch>=1` (`controlCancelWatch=2`), `ownerWakePushes=1`, `ownerWakeReady=work`,
+  `ownerContinuationCount=1` and `fallbackCalls=0`.
+- **MH8** (`nix develop -c bash tests/mpsc-handoff-contract.sh MH8`): base
+  `joinNew=2 / joinOnReady=2 / joinResolveFirst=2 / cancelWatch=4` -> head
+  `0 / 0 / 0 / 2`, with two owner continuations (`ownerContinuationCount=2`),
+  `ownerWakePushes=1`, `fallbackCalls=0`; the refusal arm records `refusedCount=1`,
+  `fallbackCalls=0` and `continuationCount=0`.
+- **Decision:** **Keep** the delivered StreamJob/Mpsc owner-wake Join removal; the same-run
+  positive controls show the exact symbol detector finds the removed Join/wake machinery when
+  present and the head removes it from the no-stop owner-wake path.
+- **Limits:** callgrind counts are process-wide function-call counts and include harness
+  setup/teardown; the retained stop-cap `idCell : Task.Join Nat` handshake leaves `Join.new` at
+  `1` for the stop-cap path and the two owner-lane items, outside the measured no-stop arm; MH8
+  uses synthetic no-stop unbound contexts and therefore cannot observe owner-origin versus
+  foreign `commitSettlement`; no threshold, ratio or timing claim is made from these
+  deterministic call counts.
+
+The StreamMailbox outstanding/pending list fast path is deferred: the base lists remain in
+`LeanIn/Runtime/StreamMailbox.lean` with `O(n)` filtering and claiming. Deterministic callgrind
+measurements at outstanding depth 1 vs 1024 against the same-run list-scan control (bound
+122760 instructions) recorded candidate deltas of HashMap `removePending=2,652,388` /
+`register=1,334,177`; TreeMap `removePending=605,495` / `register=223,635` (complete flat); and a
+private persistent bitwise trie `removePending=200,844` / `register=65,294`
+(complete `18,899`), against the base list-scan complete delta `12,400,965`. The root cause is
+Lean 4.35 multi-threaded marking/COW: MT-ref swaps re-mark the new state and a multi-threaded
+hash-map bucket `Array` is copied `O(capacity)` on each update; a true expected-`O(1)` mutable map
+needs a native map/shared-cell primitive and is not provided by this change.
 
 ## 22. Wake handshake, event-ready loop iteration and write-request allocation (measured on 02b4c9c against 0ced2e6)
 

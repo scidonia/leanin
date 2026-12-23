@@ -266,6 +266,14 @@ ticket remains; the outstanding list uses O(n) filtering on `Job.complete` and O
 and no throughput, fairness, progress or ordering claim beyond the existing `Mpsc` ring semantics.
 Contracts: `tests/stream-mailbox-contract.md` AP7 and AP8.
 
+The replacement of the outstanding/pending lists with `Std.HashMap`, `Std.TreeMap`, or a private
+persistent bitwise trie is not adopted in this change: Lean 4.35 multi-threaded marking of a
+published `Mpsc` job recursively marks shared mailbox state (MT-ref swaps re-mark the new state,
+and a multi-threaded bucket `Array` is copied `O(capacity)` on each update), and the measured
+candidate scaling did not meet the deterministic depth-1-vs-1024 bound. The lists therefore
+remain with `O(n)` filtering and claiming, and a true expected-`O(1)` mutable map needs a native
+map/shared-cell primitive deferred to a later change.
+
 ## 2. Preservation statements
 
 - Existing `Task.Async.spawn`, `Runtime.Spawn.spawn` and `Runtime.spawnShared` keep their deferred
