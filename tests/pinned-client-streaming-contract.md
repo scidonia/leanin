@@ -316,9 +316,10 @@ equal to the peer's response, `closeStream = ok`, `postCloseNext = error:closed`
 `cancelClose = error:cancelled`, `sessionClose = ok`; the peer observed request hex+length (`61316232`, 4) and
 connection `eof = 1`.
 
-Foreign-executor same-worker-index and unbound-caller refusals are inherited from the unchanged `PinnedClient`
-`requireOwner` check and are already covered by `tests/pinned-client-contract.sh` `PC3X` and `PC3U`; they are
-not duplicated here.
+Foreign-executor same-worker-index and unbound-caller refusals are inherited from the `PinnedClient` owner
+check (`ownerHere?` in client operations and the direct `ownerGateP` session/stream gate over the registered
+lane) and are already covered by `tests/pinned-client-contract.sh` `PC3X` and `PC3U`; they are not duplicated
+here.
 
 **Why:** the request source wrapper must enforce the PinnedClient owner check, share the request busy guard with
 `pumpRequest`, and refuse typed `.cancelled` and `.closed` after the stream leaves the open phase, while the
