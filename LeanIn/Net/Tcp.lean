@@ -8,6 +8,7 @@ public import LeanIn.Net.Error
 public import LeanIn.Net.Resolver
 public import LeanIn.Net.Transport
 public import LeanIn.Net.Capability
+import LeanIn.Runtime.OwnerLaneCell
 
 public section
 /-!
@@ -2554,6 +2555,278 @@ client and per-write cancellation are not part of this surface. -/
 
 namespace PinnedClient
 
+/-- One readiness waiter of the pinned client's private one-slot receive buffer. `wake` is the cell the waiting
+step parked on; `resume` is the route a plain-IO wake (`close` or a readiness dequeue) enqueues it through; `token`
+is the waiting computation's cancellation token, read by the bounded sweep so cancelled readiness registrations are
+dropped without a separate watcher task. -/
+private structure PinnedSlotWaiter where
+  wake : Task.Join Unit
+  resume : Task.Item → BaseIO Unit
+  token : Task.Cancel
+
+/-- The private one-slot receive buffer of a pinned client: at most one buffered outcome, the terminal closed bit,
+publishers parked while the slot is occupied, and the non-consuming readiness waiters. The controlled receive
+keeps this same shape as the transport's shared slot; the no-controls receive registers one plain readiness waiter
+that resolves on publication or close with no stop or deadline watcher task. -/
+private structure PinnedSlotState where
+  /-- The buffered read outcome, if the reader has published one. -/
+  value : Option (Except LeanIn.Net.Error (Option ByteArray)) := none
+  /-- `close` has been requested. Later publication is refused; a buffered outcome is still takeable. -/
+  closed : Bool := false
+  /-- Publishers parked because the slot was occupied, newest first. -/
+  space : List PinnedSlotWaiter := []
+  /-- Readiness callers parked for a buffered outcome or a close, newest first. A wake transfers nothing, so a
+  readiness waiter never removes the buffered outcome. -/
+  ready : List PinnedSlotWaiter := []
+  /-- The length of `ready`, kept so a sweep can decide whether to walk without walking. -/
+  readyLen : Nat := 0
+  /-- The `ready` length at the previous sweep; the next walk is due when the list exceeds twice it. -/
+  readyScanned : Nat := 0
+
+/-- The pinned client's private capacity-one receive slot. All state is behind this slot's own mutex because a
+publication may be resumed from a plain-IO wake and the no-controls wait's wake route can cross the slot boundary;
+the slot's operations keep the same one-consumer and bounded-waiter discipline as the shared transport slot. -/
+private structure PinnedSlot where
+  state : Std.Mutex PinnedSlotState
+  /-- A slot-owned never-set cancellation token for the no-controls readiness waiter. The waiter registers and
+  is delivered under this token, so a no-controls receive ignores caller cancellation while waiting exactly as
+  the never-set stop did, without a fresh token per wait; the caller's own context token is restored for the
+  continuation. -/
+  neverCancel : Task.Cancel
+
+/-- Resolve every waiter on `ws` outside the slot lock, through each waiter's own route. A wake is a hint and
+`resolveFirst` makes a second wake for the same cell harmless. -/
+private def wakePinnedSlotWaiters (push : Task.Item → BaseIO Unit)
+    (ws : List PinnedSlotWaiter) : IO Unit :=
+  for w in ws do Task.Join.resolveFirst w.wake push ()
+
+/-- The readiness waiters whose tokens are not yet set. Polymorphic so the walk can run inside the slot's critical
+section without a lift at the call site. -/
+private def livePinnedSlotWaiters {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+    (ws : List PinnedSlotWaiter) : m (List PinnedSlotWaiter) :=
+  ws.filterM fun w => do
+    let gone ← liftM (w.token.isSet : BaseIO Bool)
+    return !gone
+
+/-- The readiness list, walked only when it has grown past twice its last-scanned length, so a stalled read that
+absorbs many deadlines stays linear in the number of registrations. -/
+private def sweepPinnedSlotReady {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+    (ws : List PinnedSlotWaiter) (len scanned : Nat) :
+    m (Option (List PinnedSlotWaiter × Nat)) := do
+  if len > 2 * scanned then
+    let ws' ← livePinnedSlotWaiters ws
+    return some (ws', ws'.length)
+  else
+    return none
+
+/-- A slot state with the bounded readiness-list sweep applied. -/
+private def prunePinnedSlotReady {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+    (st : PinnedSlotState) : m PinnedSlotState := do
+  let swept ← sweepPinnedSlotReady st.ready st.readyLen st.readyScanned
+  return match swept with
+    | some (ws, len) => { st with ready := ws, readyLen := len, readyScanned := len }
+    | none           => st
+
+/-- The result of a publication's first critical section. -/
+private inductive PinnedSlotPublishStep where
+  | stored (space ready : List PinnedSlotWaiter)
+  | closed
+
+/-- The result of a second critical section: a settled outcome or the registration that must park. -/
+private inductive PinnedSlotParked (α : Type) where
+  | ready (result : α)
+  | waiting
+
+/-- The result of a readiness dequeue's one critical section. -/
+private inductive PinnedSlotReadyStep where
+  | taken (value : Except LeanIn.Net.Error (Option ByteArray)) (space : List PinnedSlotWaiter)
+  | closed
+  | empty
+
+/-- The result of a no-controls readiness wait's critical section. -/
+private inductive PinnedSlotTakeStep where
+  | taken (value : Except LeanIn.Net.Error (Option ByteArray)) (space : List PinnedSlotWaiter)
+  | closed
+  | waiting
+
+/-- Publish one completed read outcome, parking while the slot is occupied. A closed slot refuses with `.closed`.
+Storing an outcome wakes the parked publishers and every readiness waiter through the publishing step's own route;
+a wake that loses to a cancellation is ignored by `resolveFirst`. -/
+private partial def pinnedSlotPublishStep (slot : PinnedSlot)
+    (outcome : Except LeanIn.Net.Error (Option ByteArray))
+    (k : Except LeanIn.Net.Error Unit → Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit := do
+  let ready : Option PinnedSlotPublishStep ← slot.state.atomically do
+    let st ← get
+    if st.closed then return some .closed
+    else if st.value.isNone then
+      set { st with value := some outcome, space := [], ready := [], readyLen := 0, readyScanned := 0 }
+      return some (.stored st.space st.ready)
+    else return none
+  match ready with
+  | some .closed          => k (.error .closed) ctx
+  | some (.stored ws rws) =>
+      wakePinnedSlotWaiters ctx.resume ws
+      wakePinnedSlotWaiters ctx.resume rws
+      k (.ok ()) ctx
+  | none                  =>
+      let j : Task.Join Unit ← Task.Join.new
+      let parked : PinnedSlotParked PinnedSlotPublishStep ← slot.state.atomically do
+        let st ← get
+        if st.closed then return .ready .closed
+        else if st.value.isNone then
+          set { st with value := some outcome, space := [], ready := [], readyLen := 0, readyScanned := 0 }
+          return .ready (.stored st.space st.ready)
+        else
+          set { st with space := ⟨j, ctx.resumeShared, ctx.cancel⟩ :: st.space }
+          return .waiting
+      match parked with
+      | .ready .closed         => k (.error .closed) ctx
+      | .ready (.stored ws rws) =>
+          wakePinnedSlotWaiters ctx.resume ws
+          wakePinnedSlotWaiters ctx.resume rws
+          k (.ok ()) ctx
+      | .waiting               => Task.Join.onReady j ctx (fun () ctx' => pinnedSlotPublishStep slot outcome k ctx')
+
+/-- **Publish a completed pinned-client read outcome.** -/
+private def PinnedSlot.publish (slot : PinnedSlot)
+    (outcome : Except LeanIn.Net.Error (Option ByteArray)) :
+    Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx => pinnedSlotPublishStep slot outcome k ctx⟩
+
+/-- Register one controlled readiness waiter and return its handle. The handle is backed by its own `Join` cell and
+a fresh cancellation token, and readiness is non-consuming; a waiter whose token is already set is dropped by the
+bounded sweep before the new registration is appended. -/
+private def PinnedSlot.waitReady (slot : PinnedSlot) (resumeShared : Task.Item → BaseIO Unit) :
+    IO (Task.Task Unit) := do
+  let cell : Task.Join Unit ← Task.Join.new
+  let token ← Task.Cancel.new
+  let parked : Bool ← slot.state.atomically do
+    let st ← prunePinnedSlotReady (← get)
+    if st.value.isSome || st.closed then
+      set st
+      return false
+    else
+      set { st with ready := ⟨cell, resumeShared, token⟩ :: st.ready, readyLen := st.readyLen + 1 }
+      return true
+  unless parked do Task.Join.resolveFirst cell resumeShared ()
+  return ⟨cell, token⟩
+
+/-- Remove the buffered outcome, if readiness has said one is there. Atomic and non-parking; freeing the slot wakes
+any parked publisher through that publisher's captured route. A closed slot still reports a buffered outcome before
+`.error .closed`; readiness winning with an empty open slot is the single-consumer invariant failure. -/
+private def PinnedSlot.takeReady (slot : PinnedSlot) :
+    IO (Except LeanIn.Net.Error (Option ByteArray)) := do
+  let step : PinnedSlotReadyStep ← slot.state.atomically do
+    let st ← get
+    match st.value with
+    | some v =>
+        set { st with value := none, space := [] }
+        return .taken v st.space
+    | none => return if st.closed then .closed else .empty
+  match step with
+  | .taken v ws =>
+      for w in ws do Task.Join.resolveFirst w.wake w.resume ()
+      return v
+  | .closed => return .error .closed
+  | .empty =>
+      return .error (.io
+        ("PinnedSlot.takeReady: readiness won with an empty open slot; " ++
+         "a slot has one consumer, which takes in one style"))
+
+/-- A slot with no outcome and nothing parked. -/
+private def PinnedSlot.new : IO PinnedSlot := do
+  let state ← Std.Mutex.new ({} : PinnedSlotState)
+  let neverCancel ← Task.Cancel.new
+  return ⟨state, neverCancel⟩
+
+/-- **Close the pinned-client slot.** Idempotent. Every parked publisher and readiness waiter is woken, later
+publication is refused, and an already-buffered outcome stays takeable before `.error .closed`. -/
+private def PinnedSlot.close (slot : PinnedSlot) : IO Unit := do
+  let (space, ready) ← slot.state.atomically do
+    let st ← get
+    if st.closed then return (([], []) : List PinnedSlotWaiter × List PinnedSlotWaiter)
+    else
+      set { st with closed := true, space := [], ready := [], readyLen := 0, readyScanned := 0 }
+      return (st.space, st.ready)
+  for w in space do Task.Join.resolveFirst w.wake w.resume ()
+  for w in ready do Task.Join.resolveFirst w.wake w.resume ()
+
+/-- **The controlled pinned receive**, mirroring the transport slot's shape: a readiness handle raced against the
+caller's stop and optional deadline by `Runtime.Leaf.race`. A stop reports outer `none`, an expiry `.error
+.deadline`, and neither consumes the buffered outcome; a readiness winner dequeues after the race through the
+non-parking `takeReady`, so no cancellation can interleave with the removal. -/
+private def PinnedSlot.recv? (slot : PinnedSlot) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  let hReady : Task.Task Unit ←
+    Task.EAsync.ofAsync (withCtx fun ctx => slot.waitReady ctx.resumeShared)
+  let stopTask : Task.Async Unit := do
+    let _ ← Task.Async.await stop
+    pure ()
+  let hStop : Task.Task Unit ← Task.EAsync.ofAsync (Task.Async.spawn stopTask)
+  let others : List (Task.Task Unit) ←
+    match deadline with
+    | none => pure [hStop]
+    | some d =>
+      let expiry : Task.Async Unit := do
+        let _ ← clock.sleep d
+        pure ()
+      let hExpiry : Task.Task Unit ← Task.EAsync.ofAsync (Task.Async.spawn expiry)
+      pure [hStop, hExpiry]
+  let (winner, _) ← Task.EAsync.ofAsync (Runtime.Leaf.race hooks () hReady others)
+  if winner = 0 then
+    let buffered ← Task.Async.ofIO (slot.takeReady)
+    return some buffered
+  else if winner = 1 then return none
+  else throw .deadline
+
+/-- **The no-controls readiness wait.** Registers one plain waiter on the slot's readiness list with the slot's
+never-set token and the waiting step's local route, with no stop handle, watcher task, `Leaf.race` or fresh
+cancellation token per wait. A buffered outcome or a closed slot settles inline; otherwise the waiter parks on one
+`Join` cell and is woken by publication or close. The bounded readiness sweep is shared with the controlled
+waiters, so cancelled waiters are dropped without growing the list. The waiter registers and is delivered under
+the slot's never-set token so a caller cancellation cannot remove or skip it while waiting, and the continuation
+restores the caller's own context token and firing-lane fields. The dequeued outcome is handed to `k`; a closed
+slot reports `.error .closed`. -/
+private partial def pinnedSlotTakeNoControlsStep (slot : PinnedSlot)
+    (k : Except LeanIn.Net.Error (Option ByteArray) → Task.Ctx → IO Unit)
+    (ctx : Task.Ctx) : IO Unit := do
+  let ready : PinnedSlotTakeStep ← slot.state.atomically do
+    let st ← get
+    match st.value with
+    | some v =>
+        set { st with value := none, space := [] }
+        return .taken v st.space
+    | none =>
+        if st.closed then return .closed else return .waiting
+  match ready with
+  | .taken v ws => wakePinnedSlotWaiters ctx.resume ws; k v ctx
+  | .closed => k (.error .closed) ctx
+  | .waiting =>
+      let j : Task.Join Unit ← Task.Join.new
+      let parked : PinnedSlotTakeStep ← slot.state.atomically do
+        let st ← prunePinnedSlotReady (← get)
+        match st.value with
+        | some v =>
+            set { st with value := none, space := [] }
+            return .taken v st.space
+        | none =>
+            if st.closed then
+              set st
+              return .closed
+            else
+              set { st with
+                ready := ⟨j, ctx.resume, slot.neverCancel⟩ :: st.ready,
+                readyLen := st.readyLen + 1 }
+              return .waiting
+      match parked with
+      | .taken v ws => wakePinnedSlotWaiters ctx.resume ws; k v ctx
+      | .closed => k (.error .closed) ctx
+      | .waiting =>
+          let waitCtx : Task.Ctx := { ctx with cancel := slot.neverCancel }
+          Task.Join.onReady j waitCtx (fun () ctx' =>
+            pinnedSlotTakeNoControlsStep slot k { ctx' with cancel := ctx.cancel })
+
 /-- One caller waiting on the elected close. A step that carries the owner-stop capability parks on its
 one-shot registration and retains the capability it registered with; a step without one parks on the typed
 shared-admission route it recorded, and the leader delivers the result there — settling it closed when that
@@ -2600,6 +2873,9 @@ private structure State where
   writeFinished : Bool := false
   /-- The terminal typed failure of the first write-side finish attempt, retained for later callers. -/
   finishFailed : Option LeanIn.Net.Error := none
+  /-- A prior write failed and closed the native connection; later writes run the existing queued path so its
+  closed refusal and error voice are unchanged. -/
+  writeFallback : Bool := false
 
 /-- The representation: the connection, the owner-stop capability of the lane its connect ran on, the lifecycle
 lock, and the one-slot read path that retains a completed read across a lost caller wait. -/
@@ -2611,13 +2887,17 @@ private structure Impl where
   `Ctx.matchesCurrentOwnerStop` compares against (and the fallback `OwnerStop.same` operand for a context with
   no current identity), so the gate never trusts the writable `Ctx.worker`/`workerKnown` pair. -/
   ownerStop : Sched.Executor.OwnerStop Task.Item
+  /-- The lifecycle and read-path bookkeeping. It stays behind a mutex: a controlled receive's stop, deadline
+  or close continuation can be delivered off-owner through the shared route, and a token-less context with the
+  matching owner-stop capability also passes the owner gate without a lane registration, so an owner-lane cell
+  would have off-owner readers and writers. -/
   state : Std.Mutex State
   /-- The one-slot read path: a native read publishes its completed outcome here, and a caller takes it only
-  after the non-consuming readiness wait has won. -/
-  slot : ReadSlot
-  /-- The registrations the ordinary receive races its never-set stop against; `recv?` takes the caller's. -/
-  hooks : Runtime.Hooks
-  /-- Plaintext a sized receive took from one slot outcome but did not return, reported before any later read. -/
+  after the readiness wait has won. -/
+  slot : PinnedSlot
+  /-- Plaintext a sized receive took from one slot outcome but did not return, reported before any later read.
+  It shares `state`'s mutex reason: a controlled stop or deadline continuation can restore scanned bytes from
+  off-owner. -/
   suffix : Std.Mutex ByteArray
 
 /-- The operations behind a pinned client, kept in a private spec so the public type has no public eliminator:
@@ -2687,21 +2967,25 @@ private def ownerHere? (c : Task.Ctx) (routeCap : Sched.Executor.OwnerStop Task.
         | none     => pure false
       else pure false
 
-/-- Refuse unless this step is the handle's owner: the firing lane's current identity names the capability the
-connect captured, compared through `Ctx.matchesCurrentOwnerStop`. A current identity whose executor token is
-absent or differs from the context's recorded token is refused, as is a token-bearing context with no current
-identity, even if it carries a settlement capability. The `ctx.ownerStop` fallback is taken only for a context
-with no executor token and no current identity (one built outside the runtime). A foreign executor's worker `0`,
-a different worker of the same executor, and an unbound step therefore all fail. The trusted-runtime
-precondition is that the step runs under a runtime-built `Task.Ctx`, whose identity-only lookup names the lane it
-fires on. Writable worker metadata is never read. -/
-private def requireOwner (pc : PinnedClient) (op : String) : Task.EAsync LeanIn.Net.Error Unit := do
-  let ok ← Task.EAsync.ofAsync (withCtx fun ctx => ownerHere? ctx (toImpl pc).ownerStop)
-  if ok then pure () else throw (ownerRefusal op)
+/-- Owner gate for one synchronous session or stream step, run directly in `Pinned.liftIO`. The runtime's
+registered-lane authority must name the pinned client's owning carrier (`some true`); only then does `act` run,
+so every other answer returns the exact operation refusal before any state, cell, source or socket work.
+`Pinned.liftIO` performs the environment lane, route-live and explicit-close checks before this action, and on
+public pinned routes the current context identity names that lane, so the registered-lane check is the owner
+authority without a task await or stop registration. -/
+private def ownerGateP {α : Type} (pc : PinnedClient) (op : String)
+    (act : IO (Except LeanIn.Net.Error α)) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error α) :=
+  LeanIn.Runtime.Pinned.liftIO do
+    match ← Sched.Executor.OwnerStop.firesOnRegisteredLane? (toImpl pc).ownerStop with
+    | some true => act
+    | _ => pure (.error (ownerRefusal op))
 
 /-- What a directional admission decided. -/
 private inductive Direction where
   | admitted
+  /-- The write direction is admitted on a handle whose previous write failed; use the queued path. -/
+  | admittedFallback
   | busy
   | closed
   /-- The write direction is closed by a successful finish or a terminal finish failure. -/
@@ -2712,13 +2996,13 @@ failure. -/
 private def writeShutDownError : LeanIn.Net.Error :=
   .io "PinnedClient: the write side is shut down"
 
-/-- Admit one direction of the duplex handle, holding it until `releaseDirection`. A released handle refuses
+/-- Admit one direction of the duplex handle, holding it until `releaseDirectionImpl`. A released handle refuses
 `.closed`; a close that has been elected but has not yet seen native release, and an occupied direction, refuse
 `.busy`: only the acknowledgement's terminal publication turns the handle into `.closed`. A write after a
 successful finish or a terminal finish failure is refused as the write-side-shut-down typed `.io` refusal, while
 reads use the independent read direction and stay admitted. -/
-private def admit (pc : PinnedClient) (reading : Bool) : IO Direction :=
-  (toImpl pc).state.atomically do
+private def admitImpl (impl : Impl) (reading : Bool) : IO Direction :=
+  impl.state.atomically do
     let s ← get
     if s.closed then return .closed
     else if s.closing then return .busy
@@ -2731,27 +3015,20 @@ private def admit (pc : PinnedClient) (reading : Bool) : IO Direction :=
     else if s.writing then return .busy
     else
       set { s with writing := true }
-      return .admitted
+      return if s.writeFallback then .admittedFallback else .admitted
 
 /-- Release one admitted direction. -/
-private def releaseDirection (pc : PinnedClient) (reading : Bool) : IO Unit :=
-  (toImpl pc).state.atomically do
+private def releaseDirectionImpl (impl : Impl) (reading : Bool) : IO Unit :=
+  impl.state.atomically do
     let s ← get
     if reading then set { s with reading := false } else set { s with writing := false }
 
-/-- Admit a direction and run `op` under it, releasing on both outcomes and reporting a carrier failure through
-`ofCarrierIO`, so a released owning loop reads as `.closed`. -/
-private def withDirection {α : Type} (pc : PinnedClient) (reading : Bool)
-    (op : LeanIn.Runtime.Conn → Task.EAsync IO.Error α) :
-    Task.EAsync LeanIn.Net.Error α := do
-  match ← liftIO (admit pc reading) with
-  | .closed => throw .closed
-  | .busy   => throw .busy
-  | .writeShut => throw writeShutDownError
-  | .admitted =>
-      match ← captureIO (op (toImpl pc).conn) with
-      | .ok v    => liftIO (releaseDirection pc reading); return v
-      | .error e => liftIO (releaseDirection pc reading); throw (ofCarrierIO e)
+/-- Release a write direction whose operation failed and closed the connection, so later writes run the queued
+path and observe the same closed refusal and error voice the pre-eager path reported. -/
+private def releaseWriteFailed (impl : Impl) : IO Unit :=
+  impl.state.atomically do
+    let s ← get
+    set { s with writing := false, writeFallback := true }
 
 /-- **Open a pinned client** to a caller-resolved address. The connect registers on the caller's own carrier: its
 waiter is submitted on that native context, its completion is enqueued on the owner lane and woken there, and the
@@ -2770,10 +3047,9 @@ def connect (addr : Std.Net.SocketAddress)
     | throw (.io pinnedClientConnectNoOwnerMessage)
   let (conn, _, _) ← mapConnect (Runtime.Io.connectPinnedChecked addr (timeoutMs timeout))
   let state ← liftIO (Std.Mutex.new ({} : State))
-  let slot ← liftIO (ReadSlot.new : IO ReadSlot)
-  let hooks ← liftIO Runtime.Hooks.new
+  let slot ← liftIO (PinnedSlot.new : IO PinnedSlot)
   let suffix ← liftIO (Std.Mutex.new ByteArray.empty)
-  return PinnedClient.ofImpl ⟨conn, ownerStop, state, slot, hooks, suffix⟩
+  return PinnedClient.ofImpl ⟨conn, ownerStop, state, slot, suffix⟩
 
 /-- The shared body of the pinned hostname connects. Resolution runs once as a spawned child through the
 caller's resolver, raced against the total budget on `clock`; the attempt loop then runs inline in the caller's
@@ -2865,8 +3141,8 @@ def connectHostWithClock (host : String) (port : UInt16) (clock : Runtime.Clock)
 
 /-- The bytes a previous sized take left from one slot outcome, in order, bounded by `limit`; a zero limit takes
 the whole suffix. -/
-private def takeReadSuffix (pc : PinnedClient) (limit : UInt64) : IO (Option ByteArray) :=
-  (toImpl pc).suffix.atomically do
+private def takeReadSuffix (impl : Impl) (limit : UInt64) : IO (Option ByteArray) :=
+  impl.suffix.atomically do
     let pending ← get
     if pending.isEmpty then return none
     else
@@ -2875,14 +3151,14 @@ private def takeReadSuffix (pc : PinnedClient) (limit : UInt64) : IO (Option Byt
       return some (pending.extract 0 count)
 
 /-- Retain the part of a chunk the caller's maximum did not return. -/
-private def storeReadSuffix (pc : PinnedClient) (bytes : ByteArray) : IO Unit :=
-  (toImpl pc).suffix.atomically do set bytes
+private def storeReadSuffix (impl : Impl) (bytes : ByteArray) : IO Unit :=
+  impl.suffix.atomically do set bytes
 
 /-- Put bytes back ahead of whatever the pinned client's suffix cell already retains, preserving stream
 order. -/
-private def prependReadSuffix (pc : PinnedClient) (bytes : ByteArray) : IO Unit := do
+private def prependReadSuffix (impl : Impl) (bytes : ByteArray) : IO Unit := do
   if !bytes.isEmpty then
-    (toImpl pc).suffix.atomically do
+    impl.suffix.atomically do
       let current ← get
       set (bytes ++ current)
 
@@ -2890,113 +3166,149 @@ private def prependReadSuffix (pc : PinnedClient) (bytes : ByteArray) : IO Unit 
 that stops waiting for it cannot cancel it: a stop or deadline settles only the caller's readiness wait, and the
 bytes this read produces are stored in the slot for the next receive. `inflight` is cleared once the publication
 has settled, whether it stored the outcome or was refused by a closed slot. -/
-private def readOnce (pc : PinnedClient) (size : UInt64) : Task.EAsync LeanIn.Net.Error Unit := do
-  let r ← captureIO (Runtime.Io.recv (toImpl pc).conn size)
-  let outcome : Except LeanIn.Net.Error (Option ByteArray) :=
-    match r with
-    | .ok v    => .ok v
-    | .error e => .error (ofCarrierIO e)
-  let stored ← captureError (ReadSlot.publish (toImpl pc).slot outcome)
-  let buffered := match stored with
-    | .ok ()   => true
-    | .error _ => false
-  liftIO ((toImpl pc).state.atomically do
-    let s ← get
-    set { s with inflight := false, buffered := buffered || s.buffered })
+private def readOnceImpl (impl : Impl) (size : UInt64) : Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx =>
+    (Runtime.Io.recv impl.conn size).step (fun r ctx' => do
+      let outcome : Except LeanIn.Net.Error (Option ByteArray) :=
+        match r with
+        | .ok v    => .ok v
+        | .error e => .error (ofCarrierIO e)
+      (PinnedSlot.publish impl.slot outcome).step (fun stored ctx'' => do
+        let buffered := match stored with
+          | .ok ()   => true
+          | .error _ => false
+        impl.state.atomically do
+          let s ← get
+          set { s with inflight := false, buffered := buffered || s.buffered }
+        k (.ok ()) ctx'') ctx') ctx⟩
 
 /-- **Ask for one native read** unless one is outstanding or a completed outcome waits in the slot. The decision
 is made under the state lock, so two admitted receives cannot start a second native read; the read itself is a
 spawned computation that outlives the caller's wait. -/
-private def startRead (pc : PinnedClient) (size : UInt64) : Task.EAsync LeanIn.Net.Error Unit := do
-  let go ← liftIO ((toImpl pc).state.atomically do
+private def startReadImpl (impl : Impl) (size : UInt64) (ctx : Task.Ctx) : IO Unit := do
+  let go ← impl.state.atomically do
     let s ← get
     if s.inflight || s.buffered then return false
     else
       set { s with inflight := true }
-      return true)
+      return true
   if go then
-    let _ ← Task.EAsync.ofAsync (Task.Async.spawn (discardNet (readOnce pc size)))
-    pure ()
+    (Task.Async.spawn (discardNet (readOnceImpl impl size))).step (fun _ _ => pure ()) ctx
+
+/-- The EAsync spelling of `startReadImpl`, for computations that carry their own step context. -/
+private def startRead (impl : Impl) (size : UInt64) : Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx => do
+    startReadImpl impl size ctx
+    k (.ok ()) ctx⟩
 
 /-- **Take the slot's outcome after readiness wins**, clearing the buffered bit iff an outcome or a terminal
 slot state was taken. A stop (`outer none`) and a deadline take nothing, so the read's outcome stays in the slot
 for the next receive. -/
-private def consume (pc : PinnedClient) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+private def consumeImpl (impl : Impl) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
-    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
-  let r ← captureError (ReadSlot.recv? (toImpl pc).slot hooks clock stop deadline)
-  let took := match r with
-    | .ok (some _)   => true
-    | .error (.io _) => true
-    | .error .closed => true
-    | _              => false
-  if took then
-    liftIO ((toImpl pc).state.atomically (modify fun s => { s with buffered := false }))
-  match r with
-  | .ok v    => return v
-  | .error e => throw e
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
+  ⟨fun k ctx =>
+    (PinnedSlot.recv? impl.slot hooks clock stop deadline).step (fun r ctx' => do
+      let took := match r with
+        | .ok (some _)   => true
+        | .error (.io _) => true
+        | .error .closed => true
+        | _              => false
+      if took then
+        impl.state.atomically (modify fun s => { s with buffered := false })
+      match r with
+      | .ok v    => k (.ok v) ctx'
+      | .error e => k (.error e) ctx') ctx⟩
 
-/-- **The selectable read over one admitted direction.** Bytes a previous sized take left in the suffix are
-reported first; otherwise the native read is requested if none is outstanding, and the caller waits on the
-slot's non-consuming readiness, which `ReadSlot.recv?` races against `stop` and the optional deadline. The
-admission is released on every path, and a losing wait leaves the read running and its outcome buffered. -/
+/-- **Take the slot's outcome on the no-controls path.** The readiness wait registers one plain waiter on the
+slot and dequeues the outcome (`some none` end of stream, `some (some bytes)` data, `.error .closed` a closed
+slot); no stop handle or deadline exists, so the stop shape `none` is never produced here. The buffered flag is
+cleared on every dequeued outcome, matching the controlled consume. -/
+private def consumeNoControls (impl : Impl) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
+  ⟨fun k ctx =>
+    pinnedSlotTakeNoControlsStep impl.slot (fun outcome ctx' => do
+      impl.state.atomically (modify fun s => { s with buffered := false })
+      match outcome with
+      | .ok v    => k (.ok (some v)) ctx'
+      | .error e => k (.error e) ctx') ctx⟩
+
+/-- **One admitted selectable read.** The caller has passed the owner check; bytes a previous sized take left
+in the suffix are reported first, otherwise the native read is requested if none is outstanding, and the caller
+waits on the slot's non-consuming readiness, which the controlled slot races against `stop` and the optional
+deadline. The admission is released on every path, and a losing wait leaves the read running and its outcome
+buffered. -/
+private def selectBody (impl : Impl) (readSize suffixLimit : UInt64)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset)
+    (k : Except LeanIn.Net.Error (Option (Option ByteArray)) → Task.Ctx → IO Unit)
+    (ctx : Task.Ctx) : IO Unit := do
+  match ← admitImpl impl true with
+  | .closed    => k (.error .closed) ctx
+  | .busy      => k (.error .busy) ctx
+  | .writeShut => k (.error writeShutDownError) ctx
+  | .admitted | .admittedFallback =>
+      match ← takeReadSuffix impl suffixLimit with
+      | some bytes =>
+          releaseDirectionImpl impl true
+          k (.ok (some (some bytes))) ctx
+      | none =>
+          startReadImpl impl readSize ctx
+          (consumeImpl impl hooks clock stop deadline).step (fun r ctx' => do
+            releaseDirectionImpl impl true
+            match r with
+            | .ok v    => k (.ok v) ctx'
+            | .error e => k (.error e) ctx') ctx
+
+/-- **The selectable read over one admitted direction.** Owner-checked, then the suffix-then-wait body runs in
+the same step with `admitImpl`/`releaseDirectionImpl` folded around it. -/
 private def select (pc : PinnedClient) (op : String) (readSize suffixLimit : UInt64)
     (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) :
-    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
-  requireOwner pc op
-  match ← liftIO (admit pc true) with
-  | .closed    => throw .closed
-  | .busy      => throw .busy
-  | .writeShut => throw writeShutDownError
-  | .admitted =>
-      let r ← captureError (do
-        match ← liftIO (takeReadSuffix pc suffixLimit) with
-        | some bytes => return some (some bytes)
-        | none =>
-            startRead pc readSize
-            consume pc hooks clock stop deadline)
-      liftIO (releaseDirection pc true)
-      match r with
-      | .ok v    => return v
-      | .error e => throw e
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
+  ⟨fun k ctx => do
+    let impl := toImpl pc
+    if ← ownerHere? ctx impl.ownerStop then
+      selectBody impl readSize suffixLimit hooks clock stop deadline k ctx
+    else
+      k (.error (ownerRefusal op)) ctx⟩
 
 /-- The delimiter scan over one admitted pinned reader, with the same suffix-cell discipline as the client's
 sized read: the suffix cell is drained first in bounded windows, an empty suffix refills through the slot's
 cancelable read, over-delivered bytes after a hit are retained ahead of the suffix, and a cap, a stop or a
 failure restores every scanned byte ahead of it. -/
-private partial def scanUntilPinned (pc : PinnedClient) (delim : ByteArray) (maxLen : Nat)
+private partial def scanUntilPinned (impl : Impl) (delim : ByteArray) (maxLen : Nat)
     (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) (acc : ByteArray) :
     Task.EAsync LeanIn.Net.Error (Option (Option RecvUntilResult)) := do
   let room := maxLen - acc.size
   if room == 0 then
-    liftIO (prependReadSuffix pc acc)
+    liftIO (prependReadSuffix impl acc)
     return some (some .capped)
   else
-    match ← liftIO (takeReadSuffix pc room.toUInt64) with
+    match ← liftIO (takeReadSuffix impl room.toUInt64) with
     | some chunk =>
         let combined := acc ++ chunk
         let start := acc.size - (delim.size - 1)
         match findDelimiter delim combined start with
         | some e =>
-            liftIO (prependReadSuffix pc (combined.extract e combined.size))
+            liftIO (prependReadSuffix impl (combined.extract e combined.size))
             return some (some (.found (combined.extract 0 e)))
         | none =>
             if combined.size >= maxLen then
-              liftIO (prependReadSuffix pc combined)
+              liftIO (prependReadSuffix impl combined)
               return some (some .capped)
             else
-              scanUntilPinned pc delim maxLen hooks clock stop deadline combined
+              scanUntilPinned impl delim maxLen hooks clock stop deadline combined
     | none =>
-        startRead pc 65536
-        let r ← captureError (consume pc hooks clock stop deadline)
+        startRead impl 65536
+        let r ← captureError (consumeImpl impl hooks clock stop deadline)
         match r with
         | .error e =>
-            liftIO (prependReadSuffix pc acc)
+            liftIO (prependReadSuffix impl acc)
             throw e
         | .ok none =>
-            liftIO (prependReadSuffix pc acc)
+            liftIO (prependReadSuffix impl acc)
             return none
         | .ok (some none) =>
             if acc.isEmpty then return some none
@@ -3014,33 +3326,91 @@ private partial def scanUntilPinned (pc : PinnedClient) (delim : ByteArray) (max
               match findDelimiter delim combined start with
               | some e =>
                   let after := combined.extract e combined.size
-                  liftIO (prependReadSuffix pc (after ++ leftover))
+                  liftIO (prependReadSuffix impl (after ++ leftover))
                   return some (some (.found (combined.extract 0 e)))
               | none =>
                   if combined.size >= maxLen then
-                    liftIO (prependReadSuffix pc (combined ++ leftover))
+                    liftIO (prependReadSuffix impl (combined ++ leftover))
                     return some (some .capped)
                   else
-                    liftIO (prependReadSuffix pc leftover)
-                    scanUntilPinned pc delim maxLen hooks clock stop deadline combined
+                    liftIO (prependReadSuffix impl leftover)
+                    scanUntilPinned impl delim maxLen hooks clock stop deadline combined
+
+/-- Apply the public `recv` size rule to bytes produced by either the owner-native buffered take or the slot
+wait: cap the returned prefix by `splitAt size` and retain the tail in the suffix ahead of later reads. -/
+private def deliverRecvBytes (impl : Impl) (size : UInt64) (bytes : ByteArray) :
+    IO ByteArray := do
+  let count := splitAt size bytes.size
+  if count < bytes.size then storeReadSuffix impl (bytes.extract count bytes.size)
+  return bytes.extract 0 count
+
+/-- **The no-controls receive body.** Owner admitted and the read direction held; bytes a previous sized take
+left in the suffix are reported first; otherwise one owner-lane buffered take is attempted through the connection's
+native guarded export, and only a decline (or an already-cancelled operation) falls back to starting one in-flight
+native read and waiting for it through the slot's plain single readiness waiter. The read direction is released on
+every path, and the public `recv` outcome shapes are mapped here. -/
+private def recvBody (impl : Impl) (size : UInt64)
+    (k : Except LeanIn.Net.Error (Option ByteArray) → Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit := do
+  match ← admitImpl impl true with
+  | .closed    => k (.error .closed) ctx
+  | .busy      => k (.error .busy) ctx
+  | .writeShut => k (.error writeShutDownError) ctx
+  | .admitted | .admittedFallback =>
+      match ← takeReadSuffix impl size with
+      | some bytes =>
+          releaseDirectionImpl impl true
+          k (.ok (some bytes)) ctx
+      | none =>
+          let waitAndConsume : IO Unit := do
+            startReadImpl impl size ctx
+            (consumeNoControls impl).step (fun r ctx' => do
+              releaseDirectionImpl impl true
+              match r with
+              | .ok (some none) => k (.ok none) ctx'
+              | .ok (some (some bytes)) =>
+                  let out ← deliverRecvBytes impl size bytes
+                  k (.ok (some out)) ctx'
+              | .ok none => k (.error (.io "PinnedClient: the receive stopped")) ctx'
+              | .error e => k (.error e) ctx') ctx
+          let slotBusy ← impl.state.atomically do
+            let s ← get
+            return s.inflight || s.buffered
+          if (← Task.Cancel.isSet ctx.cancel) || slotBusy then
+            waitAndConsume
+          else
+            let take ← try
+                (Runtime.Io.ownerBufferedRead impl.conn size).run
+              catch e =>
+                releaseDirectionImpl impl true
+                throw e
+            match take with
+            | .data bytes =>
+                releaseDirectionImpl impl true
+                let out ← deliverRecvBytes impl size bytes
+                k (.ok (some out)) ctx
+            | .eof =>
+                releaseDirectionImpl impl true
+                k (.ok none) ctx
+            | .declined => waitAndConsume
 
 /-- **Receive up to `size` bytes**, `none` at end of stream. Owner-only; one read at a time. Bytes a stopped or
-expired selectable read left in the slot are reported first, and a chunk larger than `size` keeps its tail for the
-next receive.
+expired selectable read left in the slot are reported first, a chunk larger than `size` keeps its tail for the
+next receive, and the no-controls path first attempts the owner-lane buffered take on the connection's native
+guarded export before parking one in-flight native read on the private slot's single readiness wait.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def recv (pc : PinnedClient) (size : UInt64 := 65536) :
-    Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
-  let stop ← liftIO neverStop
-  let hooks := (toImpl pc).hooks
-  let r ← captureError (select pc "PinnedClient.recv" size size hooks (Runtime.Clock.live hooks) stop none)
-  match r with
-  | .ok (some none) => return none
-  | .ok (some (some bytes)) =>
-      let count := splitAt size bytes.size
-      if count < bytes.size then liftIO (storeReadSuffix pc (bytes.extract count bytes.size))
-      return (bytes.extract 0 count)
-  | .ok none => throw (.io "PinnedClient: the receive stopped")
-  | .error e => throw e
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) :=
+  ⟨fun k ctx => do
+    let impl := toImpl pc
+    if ← ownerHere? ctx impl.ownerStop then
+      recvBody impl size k ctx
+    else
+      k (.error (ownerRefusal "PinnedClient.recv")) ctx⟩
+
+/-- The receive body for a stream handler that has already passed its own owner check. -/
+private def recvOwned (pc : PinnedClient) (size : UInt64 := 65536) :
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) :=
+  ⟨fun k ctx => recvBody (toImpl pc) size k ctx⟩
 
 /-- **The selectable read.** The slot's readiness wait is raced against the caller's `stop` and optional deadline:
 a stop reports outer `none`, an expired deadline `.error .deadline`, and neither takes anything from the slot, so
@@ -3062,36 +3432,173 @@ and `maxLen = 0` with a nonempty delimiter returns `capped` immediately; `maxLen
 def recvUntil? (pc : PinnedClient) (delim : ByteArray) (maxLen : UInt64)
     (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
-    Task.EAsync LeanIn.Net.Error (Option (Option RecvUntilResult)) := do
-  requireOwner pc "PinnedClient.recvUntil?"
-  match ← liftIO (admit pc true) with
-  | .closed => throw .closed
-  | .busy   => throw .busy
-  | .writeShut => throw writeShutDownError
+    Task.EAsync LeanIn.Net.Error (Option (Option RecvUntilResult)) :=
+  ⟨fun k ctx => do
+    let impl := toImpl pc
+    if ← ownerHere? ctx impl.ownerStop then
+      match ← admitImpl impl true with
+      | .closed    => k (.error .closed) ctx
+      | .busy      => k (.error .busy) ctx
+      | .writeShut => k (.error writeShutDownError) ctx
+      | .admitted | .admittedFallback =>
+          if delim.size == 0 then
+            releaseDirectionImpl impl true
+            k (.ok (some (some (.found ByteArray.empty)))) ctx
+          else if maxLen == 0 then
+            releaseDirectionImpl impl true
+            k (.ok (some (some .capped))) ctx
+          else
+            (scanUntilPinned impl delim maxLen.toNat hooks clock stop deadline ByteArray.empty).step
+              (fun r ctx' => do
+                releaseDirectionImpl impl true
+                match r with
+                | .ok v    => k (.ok v) ctx'
+                | .error e => k (.error e) ctx') ctx
+    else
+      k (.error (ownerRefusal "PinnedClient.recvUntil?")) ctx⟩
+
+/-- The total byte count of a chunk array, in array order. -/
+private def pinnedChunksTotalBytes (chunks : Array ByteArray) : Nat := Id.run do
+  let mut total := 0
+  for c in chunks do
+    total := total + c.size
+  return total
+
+/-- The exact remainder of `chunks` after its first `written` bytes: the remaining zero-length chunks are kept
+and only the chunk the prefix ended inside is sliced. -/
+private def pinnedChunksAfterPrefix (chunks : Array ByteArray) (written : Nat) : Array ByteArray := Id.run do
+  let mut rest : Array ByteArray := #[]
+  let mut skip := written
+  let mut cutting := true
+  for c in chunks do
+    let n := c.size
+    if cutting then
+      if skip >= n then
+        skip := skip - n
+      else
+        cutting := false
+        rest := rest.push (c.extract skip n)
+        skip := 0
+    else
+      rest := rest.push c
+  return rest
+
+/-- The existing queued single-buffer write, with the direction released before the outcome is reported and a
+carrier failure mapped through `ofCarrierIO` so a released owning loop reads as `.closed`. -/
+private def sendFallback (impl : Impl) (data : ByteArray)
+    (k : Except LeanIn.Net.Error Unit → Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit :=
+  (Runtime.Io.send impl.conn data).step (fun r ctx' => do
+    match r with
+    | .ok ()    =>
+        releaseDirectionImpl impl false
+        k (.ok ()) ctx'
+    | .error e  =>
+        releaseWriteFailed impl
+        k (.error (ofCarrierIO e)) ctx') ctx
+
+/-- The existing queued vectored write, with the same release and error mapping as `sendFallback`. -/
+private def sendAllFallback (impl : Impl) (data : Array ByteArray)
+    (k : Except LeanIn.Net.Error Unit → Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit :=
+  (Runtime.Io.sendAll impl.conn data).step (fun r ctx' => do
+    match r with
+    | .ok ()    =>
+        releaseDirectionImpl impl false
+        k (.ok ()) ctx'
+    | .error e  =>
+        releaseWriteFailed impl
+        k (.error (ofCarrierIO e)) ctx') ctx
+
+/-- One admitted single-buffer write: an owner-lane eager attempt while the operation is not already cancelled,
+falling back to the existing queued write with the full input on decline and with exactly the unwritten remainder
+on a partial prefix; a full eager write releases the direction and returns `.ok ()` with no queued submission,
+and an eager failure releases the direction and reports through the carrier mapping. -/
+private def sendBody (impl : Impl) (data : ByteArray)
+    (k : Except LeanIn.Net.Error Unit → Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit := do
+  match ← admitImpl impl false with
+  | .closed    => k (.error .closed) ctx
+  | .busy      => k (.error .busy) ctx
+  | .writeShut => k (.error writeShutDownError) ctx
+  | .admittedFallback => sendFallback impl data k ctx
   | .admitted =>
-      let r ← captureError do
-        if delim.size == 0 then
-          return some (some (.found ByteArray.empty))
-        else if maxLen == 0 then
-          return some (some .capped)
-        else
-          scanUntilPinned pc delim maxLen.toNat hooks clock stop deadline ByteArray.empty
-      liftIO (releaseDirection pc true)
-      match r with
-      | .ok v    => return v
-      | .error e => throw e
+      if ← Task.Cancel.isSet ctx.cancel then
+        sendFallback impl data k ctx
+      else
+        let outcome ← try
+            (Runtime.Io.ownerWritePlan impl.conn).runBytes data
+          catch e =>
+            releaseDirectionImpl impl false
+            throw e
+        match outcome with
+        | .declined => sendFallback impl data k ctx
+        | .failed e =>
+            releaseWriteFailed impl
+            k (.error (ofCarrierIO e)) ctx
+        | .written n =>
+            if n == data.size then
+              releaseDirectionImpl impl false
+              k (.ok ()) ctx
+            else
+              sendFallback impl (data.extract n data.size) k ctx
 
-/-- **Send one buffer.** Owner-only; shares the write direction with `sendAll`.
-**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
-def send (pc : PinnedClient) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit := do
-  requireOwner pc "PinnedClient.send"
-  withDirection pc false (fun conn => Runtime.Io.send conn data)
+/-- One admitted vectored write with the same eager, partial-remainder, failure and cancellation discipline as
+`sendBody`. -/
+private def sendAllBody (impl : Impl) (data : Array ByteArray)
+    (k : Except LeanIn.Net.Error Unit → Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit := do
+  match ← admitImpl impl false with
+  | .closed    => k (.error .closed) ctx
+  | .busy      => k (.error .busy) ctx
+  | .writeShut => k (.error writeShutDownError) ctx
+  | .admittedFallback => sendAllFallback impl data k ctx
+  | .admitted =>
+      let total := pinnedChunksTotalBytes data
+      if ← Task.Cancel.isSet ctx.cancel then
+        sendAllFallback impl data k ctx
+      else
+        let outcome ← try
+            (Runtime.Io.ownerWritePlan impl.conn).runChunks data
+          catch e =>
+            releaseDirectionImpl impl false
+            throw e
+        match outcome with
+        | .declined => sendAllFallback impl data k ctx
+        | .failed e =>
+            releaseWriteFailed impl
+            k (.error (ofCarrierIO e)) ctx
+        | .written n =>
+            if n == total then
+              releaseDirectionImpl impl false
+              k (.ok ()) ctx
+            else
+              sendAllFallback impl (pinnedChunksAfterPrefix data n) k ctx
 
-/-- **Send several buffers as one write.** Owner-only; shares the write direction with `send`.
+/-- **Send one buffer.** Owner-only; shares the write direction with `sendAll`. An owner-lane full eager write
+returns `.ok ()` with no queued submission; a decline or partial prefix falls back to the queued write for the
+exact unwritten bytes.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
-def sendAll (pc : PinnedClient) (data : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit := do
-  requireOwner pc "PinnedClient.sendAll"
-  withDirection pc false (fun conn => Runtime.Io.sendAll conn data)
+def send (pc : PinnedClient) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx => do
+    let impl := toImpl pc
+    if ← ownerHere? ctx impl.ownerStop then
+      sendBody impl data k ctx
+    else
+      k (.error (ownerRefusal "PinnedClient.send")) ctx⟩
+
+/-- The single-buffer write body for a stream handler that has already passed its own owner check. -/
+private def sendOwned (pc : PinnedClient) (data : ByteArray) :
+    Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx => sendBody (toImpl pc) data k ctx⟩
+
+/-- **Send several buffers as one write.** Owner-only; shares the write direction with `send`. An owner-lane
+full eager write returns `.ok ()` with no queued submission; a decline or partial prefix falls back to the queued
+vectored write for the exact unwritten chunks.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def sendAll (pc : PinnedClient) (data : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx => do
+    let impl := toImpl pc
+    if ← ownerHere? ctx impl.ownerStop then
+      sendAllBody impl data k ctx
+    else
+      k (.error (ownerRefusal "PinnedClient.sendAll")) ctx⟩
 
 /-- The role one close call took: nothing left to do, joining the elected attempt, leading it, or failing
 before a settlement could be installed. -/
@@ -3112,6 +3619,139 @@ This is a local route failure, not the executor's closed admission. -/
 private def unroutableCloseError : LeanIn.Net.Error :=
   .io "PinnedClient.close: the joining step carries neither an owner-stop registration nor a typed \
     shared-admission route, so the close result cannot observe the executor's refusal"
+
+/-- The close body for a step that has already passed the owner check. The first call leads; calls that arrive
+while it is in flight join its result, and a call on a released handle is a no-op; a leader's native acknowledgement
+settles the election and every joiner on the owner lane. -/
+private def closeStep (impl : Impl)
+    (k : Except LeanIn.Net.Error Unit → Task.Ctx → IO Unit) (ctx1 : Task.Ctx) : IO Unit := do
+  -- The joining caller's settlement is built from this step's own continuation, so the item the arbitration
+  -- selects is what resumes it.
+  let closedItem : Task.Item :=
+    Task.Item.ofDeferred ctx1 fun ctx' => k (.error .closed) ctx'
+  -- Classify and, for a joiner, install its closed settlement in the same state section: a leader or a released
+  -- handle therefore never leaves a registration for the stop section to drain, and a joiner cannot be missed by
+  -- a leader that drains `closeWaiters` first. The registration is not made speculatively, because
+  -- `OwnerStop.cancel` cannot retract a hook the stop section has taken.
+  let role ← impl.state.atomically do
+    let s ← get
+    if s.closed then return CloseRole.done
+    else if s.closing then
+      match ctx1.ownerStop with
+      | some cap =>
+          match ← Sched.Executor.OwnerStop.register cap closedItem with
+          | some id =>
+              set { s with closeWaiters :=
+                { stop := some (cap, id), ctx := ctx1, run := k } :: s.closeWaiters }
+              return CloseRole.follower
+          | none =>
+              -- The close already took its registrations: no settlement can be installed and no route
+              -- outlives the closed admission, so settle this caller closed now.
+              return CloseRole.refused
+      | none =>
+          -- No capability: the typed shared-admission sidecar is the only route that reports the executor's
+          -- stop refusal. A context that records no executor identity was refused by the owner check above,
+          -- so what reaches here is an owner-bearing `Task.Ctx.at`, which may default `ownerStop` to none.
+          -- Without the sidecar its Unit-only `resumeShared` cannot observe that refusal, so refuse the call
+          -- locally before any registration or waiter is installed rather than park it and silently report
+          -- it delivered.
+          match ctx1.resumeSharedAdmission with
+          | some admission =>
+              set { s with closeWaiters :=
+                { admission := some admission, ctx := ctx1, run := k } :: s.closeWaiters }
+              return CloseRole.follower
+          | none =>
+              return CloseRole.unroutable
+    else
+      set { s with closing := true }
+      return CloseRole.leader
+  match role with
+  | .done => k (.ok ()) ctx1
+  | .refused => k (.error .closed) ctx1
+  | .unroutable => k (.error unroutableCloseError) ctx1
+  | .follower => pure ()
+  | .leader =>
+      PinnedSlot.close impl.slot
+      (Runtime.Io.closeWaitWithRefusal impl.conn Runtime.Io.loopGoneError).step
+        (fun r ctx2 => do
+          -- `closeWaitWithRefusal` carries the carrier failure on its own channel; unwrap it into the one leader
+          -- outcome the joiners must observe.
+          let result : Except LeanIn.Net.Error Unit :=
+            match r with
+            | .ok ()   => .ok ()
+            | .error e => .error (ofCarrierIO e)
+          -- The attempt is terminal on either outcome, so the election and every joiner are detached under the
+          -- one state lock before any of them is resumed: a later `close` leads a fresh attempt (a failure
+          -- leaves the handle unreleased), and no joined caller is left on a stop hook. The leader's own
+          -- outcome is the joiners' committed result; when the stop section already took a registration its
+          -- closed item is that joiner's settlement instead.
+          let waiters ← impl.state.atomically do
+            let s ← get
+            let closed := match result with
+              | .ok ()   => true
+              | .error _ => s.closed
+            let ws := s.closeWaiters
+            set { s with closing := false, closed := closed, closeWaiters := [] }
+            return ws
+          for w in waiters do
+            -- Each waiter's settlement is built from the context it parked with: its own token and ambient
+            -- context, with only the route read at the worker that fires it. Building the item from the
+            -- leader's context here would stamp it with the leader's token, and a cancellation of that token
+            -- after the commit above retired the registration would skip the still-live follower entirely.
+            let item : Task.Item :=
+              Task.Item.ofDeferred w.ctx fun ctx' => w.run result ctx'
+            match w.stop with
+            | some (cap, stopId) =>
+                -- The delivery origin is the leader's current firing lane alone: a current identity that names
+                -- the follower's route cap is owner-made and takes the lane without a wake; a different
+                -- identity, or no current identity at all, is foreign and makes the lane ready and wakes the
+                -- parked owner. The settlement target stays this waiter's `cap`/`stopId`, and the item stays
+                -- stamped with `w.ctx`, so it still runs under the follower's own context.
+                let laneOwned ← ctx2.matchesCurrentOwnerStop cap
+                match laneOwned with
+                | some true =>
+                    let _ ← Sched.Executor.OwnerStop.commitOwner cap stopId item
+                    pure ()
+
+                | some false =>
+                    let _ ← Sched.Executor.OwnerStop.commit cap stopId item
+                    pure ()
+                | none =>
+                    let _ ← Sched.Executor.OwnerStop.commit cap stopId item
+                    pure ()
+            | none =>
+                -- A caller with no capability parked on its typed shared-admission route, and the item and the
+                -- closed fallback both carry its own stored context: a live delivery succeeds on that route,
+                -- and a refused delivery settles the follower closed.
+                match w.admission with
+                | some typed =>
+                    match ← typed item with
+                    | .accepted => pure ()
+                    | .refused  =>
+                        -- The route refused: the executor's pinned admission is closed, so nothing is queued on
+                        -- the stopped owner lane. The follower's own deferred item is fired through its token
+                        -- gate on the read-only lane its context records; the writable `worker` field selects
+                        -- no lane here.
+                        let fallback : Task.Item :=
+                          Task.Item.ofDeferred w.ctx fun ctx' => w.run (.error .closed) ctx'
+                        match w.ctx.currentOwnerLane? with
+                        | some (_, lane) =>
+                            fallback.fireWith lane
+                        | none =>
+                            -- No current identity: no lane can be selected without the writable worker field,
+                            -- so there is no `fireWith` target. The follower's own token still gates its
+                            -- terminal: a cancelled follower takes its local cancellation terminal and its
+                            -- continuation is not invoked, and a live one gets exactly `.error .closed` under
+                            -- its own saved context.
+                            unless ← fallback.cancelled do
+                              w.run (.error .closed) w.ctx
+                | none =>
+                    -- No waiter is installed without a registration or the typed route, so this cannot arise;
+                    -- fail loudly rather than claim a delivery no route made.
+                    w.run (.error unroutableCloseError) w.ctx
+          match result with
+          | .ok ()   => k (.ok ()) ctx2
+          | .error e => k (.error e) ctx2) ctx1
 
 /-- **Close the connection.** Owner-only. The first call leads; calls that arrive while it is in flight join its
 result, and a call on a released handle is a no-op. A failed attempt leaves the handle unreleased, so a later call
@@ -3146,145 +3786,16 @@ from the context that step parked with, so cancelling the leader's token after t
 registration does not skip the follower.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
-  ⟨fun k ctx =>
-    (requireOwner pc "PinnedClient.close").step (fun r ctx1 =>
-      match r with
-      | .error e => k (.error e) ctx1
-      | .ok () => do
-          -- The joining caller's settlement is built from this step's own continuation, so the item the
-          -- arbitration selects is what resumes it.
-          let closedItem : Task.Item :=
-            Task.Item.ofDeferred ctx1 fun ctx' => k (.error .closed) ctx'
-          -- Classify and, for a joiner, install its closed settlement in the same state section: a leader or
-          -- a released handle therefore never leaves a registration for the stop section to drain, and a
-          -- joiner cannot be missed by a leader that drains `closeWaiters` first. The registration is not
-          -- made speculatively, because `OwnerStop.cancel` cannot retract a hook the stop section has taken.
-          let role ← (toImpl pc).state.atomically do
-            let s ← get
-            if s.closed then return CloseRole.done
-            else if s.closing then
-              match ctx1.ownerStop with
-              | some cap =>
-                  match ← Sched.Executor.OwnerStop.register cap closedItem with
-                  | some id =>
-                      set { s with closeWaiters :=
-                        { stop := some (cap, id), ctx := ctx1, run := k } :: s.closeWaiters }
-                      return CloseRole.follower
-                  | none =>
-                      -- The close already took its registrations: no settlement can be installed and no
-                      -- route outlives the closed admission, so settle this caller closed now.
-                      return CloseRole.refused
-              | none =>
-                  -- No capability: the typed shared-admission sidecar is the only route that reports the
-                  -- executor's stop refusal. A context that records no executor identity was refused by the
-                  -- owner check above, so what reaches here is an owner-bearing `Task.Ctx.at`, which may
-                  -- default `ownerStop` to none. Without the sidecar its Unit-only `resumeShared` cannot
-                  -- observe that refusal, so refuse the call locally before any registration or waiter is
-                  -- installed rather than park it and silently report it delivered.
-                  match ctx1.resumeSharedAdmission with
-                  | some admission =>
-                      set { s with closeWaiters :=
-                        { admission := some admission, ctx := ctx1, run := k } :: s.closeWaiters }
-                      return CloseRole.follower
-                  | none =>
-                      return CloseRole.unroutable
-            else
-              set { s with closing := true }
-              return CloseRole.leader
-          match role with
-          | .done => k (.ok ()) ctx1
-          | .refused => k (.error .closed) ctx1
-          | .unroutable => k (.error unroutableCloseError) ctx1
-          | .follower => pure ()
-          | .leader =>
-              ReadSlot.close (toImpl pc).slot
-              (captureIO (Runtime.Io.closeWaitWithRefusal (toImpl pc).conn Runtime.Io.loopGoneError)).step
-                (fun r ctx2 => do
-                  -- `captureIO` wraps the operation's own outcome: the outer error channel is the Net error
-                  -- (always `ok` for it), the inner is `closeWaitWithRefusal`'s `IO.Error` result. Unwrap both
-                  -- into the one leader outcome the joiners must observe.
-                  let result : Except LeanIn.Net.Error Unit :=
-                    match r with
-                    | .error e => .error e
-                    | .ok inner =>
-                        match inner with
-                        | .ok ()   => .ok ()
-                        | .error e => .error (ofCarrierIO e)
-                  -- The attempt is terminal on either outcome, so the election and every joiner are detached
-                  -- under the one state lock before any of them is resumed: a later `close` leads a fresh
-                  -- attempt (a failure leaves the handle unreleased), and no joined caller is left on a stop
-                  -- hook. The leader's own outcome is the joiners' committed result; when the stop section
-                  -- already took a registration its closed item is that joiner's settlement instead.
-                  let waiters ← (toImpl pc).state.atomically do
-                    let s ← get
-                    let closed := match result with
-                      | .ok ()   => true
-                      | .error _ => s.closed
-                    let ws := s.closeWaiters
-                    set { s with closing := false, closed := closed, closeWaiters := [] }
-                    return ws
-                  for w in waiters do
-                    -- Each waiter's settlement is built from the context it parked with: its own token and
-                    -- ambient context, with only the route read at the worker that fires it. Building the
-                    -- item from the leader's context here would stamp it with the leader's token, and a
-                    -- cancellation of that token after the commit above retired the registration would
-                    -- skip the still-live follower entirely.
-                    let item : Task.Item :=
-                      Task.Item.ofDeferred w.ctx fun ctx' => w.run result ctx'
-                    match w.stop with
-                    | some (cap, stopId) =>
-                        -- The delivery origin is the leader's current firing lane alone: a current identity
-                        -- that names the follower's route cap is owner-made and takes the lane without a
-                        -- wake; a different identity, or no current identity at all, is foreign and makes
-                        -- the lane ready and wakes the parked owner. The settlement target stays this
-                        -- waiter's `cap`/`stopId`, and the item stays stamped with `w.ctx`, so it still runs
-                        -- under the follower's own context.
-                        let laneOwned ← ctx2.matchesCurrentOwnerStop cap
-                        match laneOwned with
-                        | some true =>
-                            let _ ← Sched.Executor.OwnerStop.commitOwner cap stopId item
-                            pure ()
+  ⟨fun k ctx => do
+    let impl := toImpl pc
+    if ← ownerHere? ctx impl.ownerStop then
+      closeStep impl k ctx
+    else
+      k (.error (ownerRefusal "PinnedClient.close")) ctx⟩
 
-                        | some false =>
-                            let _ ← Sched.Executor.OwnerStop.commit cap stopId item
-                            pure ()
-                        | none =>
-                            let _ ← Sched.Executor.OwnerStop.commit cap stopId item
-                            pure ()
-                    | none =>
-                        -- A caller with no capability parked on its typed shared-admission route, and the
-                        -- item and the closed fallback both carry its own stored context: a live delivery
-                        -- succeeds on that route, and a refused delivery settles the follower closed.
-                        match w.admission with
-                        | some typed =>
-                            match ← typed item with
-                            | .accepted => pure ()
-                            | .refused  =>
-                                -- The route refused: the executor's pinned admission is closed, so nothing
-                                -- is queued on the stopped owner lane. The follower's own deferred item is
-                                -- fired through its token gate on the read-only lane its context records;
-                                -- the writable `worker` field selects no lane here.
-                                let fallback : Task.Item :=
-                                  Task.Item.ofDeferred w.ctx fun ctx' => w.run (.error .closed) ctx'
-                                match w.ctx.currentOwnerLane? with
-                                | some (_, lane) =>
-                                    fallback.fireWith lane
-                                | none =>
-                                    -- No current identity: no lane can be selected without the writable
-                                    -- worker field, so there is no `fireWith` target. The follower's own
-                                    -- token still gates its terminal: a cancelled follower takes its
-                                    -- local cancellation terminal and its continuation is not invoked, and
-                                    -- a live one gets exactly `.error .closed` under its own saved
-                                    -- context.
-                                    unless ← fallback.cancelled do
-                                      w.run (.error .closed) w.ctx
-                        | none =>
-                            -- No waiter is installed without a registration or the typed route, so this
-                            -- cannot arise; fail loudly rather than claim a delivery no route made.
-                            w.run (.error unroutableCloseError) w.ctx
-                  match result with
-                  | .ok ()   => k (.ok ()) ctx2
-                  | .error e => k (.error e) ctx2) ctx1) ctx⟩
+/-- The close body for a session or stream handler that has already passed its own owner check. -/
+private def closeOwned (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx => closeStep (toImpl pc) k ctx⟩
 
 /-- **The `Transport` dictionary for a pinned client.** The selectable read is the slot-backed `recv?`: a stop
 returns outer `none`, an expired deadline `.error .deadline`, and neither consumes the read's outcome. A carrier
@@ -3302,7 +3813,8 @@ def transport : Transport PinnedClient where
     match r with
     | some (some bytes) =>
         let count := splitAt size bytes.size
-        if count < bytes.size then liftIO (storeReadSuffix pc (bytes.extract count bytes.size))
+        if count < bytes.size then
+          liftIO (storeReadSuffix (toImpl pc) (bytes.extract count bytes.size))
         return some (some (bytes.extract 0 count))
     | other => return other)
 
@@ -3314,37 +3826,50 @@ without carrier I/O, and a write in progress refuses `.busy`. Otherwise the writ
 refuse while reads stay admitted, and a native failure is stored as the terminal typed `finishFailed` (`.closed`
 for a closed or loop-gone handle, otherwise `.io` with the carrier's description). The write direction is
 released on every path. -/
-private def finishPinnedClient (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit := do
-  requireOwner pc "PinnedClient.finish"
-  let plan : Except LeanIn.Net.Error Bool ←
-    liftIO ((toImpl pc).state.atomically do
-      let s ← get
-      if s.closed then return .error .closed
-      else if s.closing then return .error .busy
-      else
-        match s.finishFailed with
-        | some e => return .error e
-        | none =>
-            if s.writeFinished then return .ok false
-            else if s.writing then return .error .busy
-            else
-              set { s with writing := true }
-              return .ok true)
+private def finishStep (impl : Impl)
+    (k : Except LeanIn.Net.Error Unit → Task.Ctx → IO Unit) (ctx : Task.Ctx) : IO Unit := do
+  let plan : Except LeanIn.Net.Error Bool ← impl.state.atomically do
+    let s ← get
+    if s.closed then return .error .closed
+    else if s.closing then return .error .busy
+    else
+      match s.finishFailed with
+      | some e => return .error e
+      | none =>
+          if s.writeFinished then return .ok false
+          else if s.writing then return .error .busy
+          else
+            set { s with writing := true }
+            return .ok true
   match plan with
-  | .error e => throw e
-  | .ok false => pure ()
+  | .error e => k (.error e) ctx
+  | .ok false => k (.ok ()) ctx
   | .ok true =>
-      match ← captureIO (Runtime.Io.shutdown (toImpl pc).conn) with
-      | .ok () =>
-          liftIO ((toImpl pc).state.atomically do
-            let s ← get
-            set { s with writing := false, writeFinished := true })
-      | .error e =>
-          let mapped := finishErrorOf e
-          liftIO ((toImpl pc).state.atomically do
-            let s ← get
-            set { s with writing := false, finishFailed := some mapped })
-          throw mapped
+      (Runtime.Io.shutdown impl.conn).step (fun r ctx' => do
+        match r with
+        | .ok () =>
+            impl.state.atomically do
+              let s ← get
+              set { s with writing := false, writeFinished := true }
+            k (.ok ()) ctx'
+        | .error e =>
+            let mapped := finishErrorOf e
+            impl.state.atomically do
+              let s ← get
+              set { s with writing := false, finishFailed := some mapped }
+            k (.error mapped) ctx') ctx
+
+private def finishPinnedClient (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx => do
+    let impl := toImpl pc
+    if ← ownerHere? ctx impl.ownerStop then
+      finishStep impl k ctx
+    else
+      k (.error (ownerRefusal "PinnedClient.finish")) ctx⟩
+
+/-- The finish body for a stream handler that has already passed its own owner check. -/
+private def finishOwned (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx => finishStep (toImpl pc) k ctx⟩
 
 /-- **The `ConnectedStream` dictionary for a pinned client.** The handle stays owner-only and keeps its
 `LeanIn.Net.Error` channel: `read` and `write` run through the owner-checked receive and send, `write` reports
@@ -3371,8 +3896,11 @@ end PinnedClient
 The session and stream tokens below sit on top of the owner-only pinned client: a session admits one active
 stream at a time over its connection and closes the session's client on an unclean teardown, while a stream
 exposes a pull-based request body and a pull-based response body. Every operation is a `Pinned` computation whose
-first step re-checks the pinned client's owner lane through the client's own refusal, and every state transition
-runs under its own mutex; a typed `LeanIn.Net.Error` refusal travels on the returned `Except` rather than thrown. -/
+first step re-checks the pinned client's owner lane through the client's own refusal; every state transition runs
+on the owner lane in an `OwnerLaneCell` whose stored cell is published at creation so a handle dropped on any
+thread can finalize it safely, while the cells are never destroyed because a closed session or stream still
+answers idempotent close and terminal refusals from its state. A typed `LeanIn.Net.Error` refusal travels on the
+returned `Except` rather than thrown. -/
 
 /-- **A pull-based body source whose operations run on the owner lane.** `next` pulls the next chunk, with
 `.ok none` at end of stream, and `close` releases the source; both carry the source's own typed
@@ -3389,13 +3917,13 @@ private inductive StreamPhase
   | cancelled
   | closed
 
-/-- The session's lifecycle behind one lock: closed, one active stream id, and the next id to allocate. -/
+/-- The session's lifecycle in an owner-lane cell: closed, one active stream id, and the next id to allocate. -/
 private structure SessionState where
   closed : Bool := false
   active : Option Nat := none
   nextId : Nat := 0
 
-/-- One stream's lifecycle behind one lock: its phase, the request pump's busy and finished bits, and the
+/-- One stream's lifecycle in an owner-lane cell: its phase, the request pump's busy and finished bits, and the
 response reader's reading and done bits. -/
 private structure StreamState where
   phase : StreamPhase := .«open»
@@ -3405,16 +3933,19 @@ private structure StreamState where
   responseDone : Bool := false
   responseClosed : Bool := false
 
+private instance : Nonempty SessionState := ⟨{}⟩
+private instance : Nonempty StreamState := ⟨{}⟩
+
 private structure ClientSessionImpl where
   client : PinnedClient
-  state : Std.Mutex SessionState
+  state : Runtime.OwnerLaneCell SessionState
 
 private structure StreamImpl where
   client : PinnedClient
   session : ClientSessionImpl
   id : Nat
   request : PinnedBodySource
-  state : Std.Mutex StreamState
+  state : Runtime.OwnerLaneCell StreamState
 
 namespace ClientSession
 private structure Spec where
@@ -3467,64 +3998,48 @@ private def toImpl (h : StreamHandle) : StreamImpl := (StreamHandle.spec).toImpl
 
 end StreamHandle
 
-/-- Await the pinned client's owner check as a pinned computation, keeping its typed refusal on the returned
-`Except`. -/
-private def requireOwnerP (pc : PinnedClient) (op : String) :
-    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) :=
-  LeanIn.Runtime.Pinned.awaitTask (PinnedClient.requireOwner pc op)
-
 namespace ClientSession
 
-/-- **Open one stream on the session.** Owner-only through the session's client. Under the session lock a closed
-session refuses `.closed`, a session with an active stream refuses `.busy`, and otherwise the next id is allocated
-and recorded as the active stream. The stream's request source is the supplied `PinnedBodySource`, pulled one
-chunk at a time by `StreamHandle.pumpRequest`.
+/-- **Open one stream on the session.** Owner-only through the session's client. A closed session refuses
+`.closed`, a session with an active stream refuses `.busy`, and otherwise the next id is allocated and recorded
+as the active stream. The stream's request source is the supplied `PinnedBodySource`, pulled one chunk at a time
+by `StreamHandle.pumpRequest`.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def openStream (s : ClientSession) (request : PinnedBodySource) :
-    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error StreamHandle) := do
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error StreamHandle) :=
   let impl := ClientSession.toImpl s
-  match ← requireOwnerP impl.client "ClientSession.openStream" with
-  | .error e => pure (.error e)
-  | .ok () =>
-      let gate : IO (Except LeanIn.Net.Error Nat) :=
-        impl.state.atomically do
-          let st ← get
-          if st.closed then return .error .closed
-          else
-            match st.active with
-            | some _ => return .error .busy
-            | none =>
-                let id := st.nextId
-                set { st with nextId := id + 1, active := some id }
-                return .ok id
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .error e => pure (.error e)
-      | .ok id =>
-          let state ← LeanIn.Runtime.Pinned.liftIO (Std.Mutex.new ({} : StreamState))
+  PinnedClient.ownerGateP impl.client "ClientSession.openStream" do
+    let st ← Runtime.OwnerLaneCell.get impl.state
+    if st.closed then pure (.error .closed)
+    else
+      match st.active with
+      | some _ => pure (.error .busy)
+      | none =>
+          let id := st.nextId
+          Runtime.OwnerLaneCell.set impl.state { st with nextId := id + 1, active := some id }
+          let state ← Runtime.OwnerLaneCell.new ({} : StreamState)
+          let _ ← Runtime.OwnerLaneCell.markOnPublish state
           pure (.ok (StreamHandle.ofImpl ⟨impl.client, impl, id, request, state⟩))
 
-/-- **Close the session.** Owner-only. Under the session lock a closed session returns `.ok ()` idempotently;
-otherwise the session is marked closed with no active stream, and the client is closed through
-`PinnedClient.close`, whose typed outcome is returned. A previously opened stream observes the session as closed
-and refuses further stream operations or tears down its socket on an unclean close.
+/-- **Close the session.** Owner-only. A closed session returns `.ok ()` idempotently; otherwise the session is
+marked closed with no active stream, and the client is closed through the pinned client's close path, whose typed
+outcome is returned. A previously opened stream observes the session as closed and refuses further stream
+operations or tears down its socket on an unclean close.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def close (s : ClientSession) :
     LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
   let impl := ClientSession.toImpl s
-  match ← requireOwnerP impl.client "ClientSession.close" with
-  | .error e => pure (.error e)
-  | .ok () =>
-      let alreadyClosed : IO Bool :=
-        impl.state.atomically do
-          let st ← get
-          if st.closed then return true
-          else
-            set { st with closed := true, active := none }
-            return false
-      if ← LeanIn.Runtime.Pinned.liftIO alreadyClosed then
-        pure (.ok ())
+  let gate : LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Bool) :=
+    PinnedClient.ownerGateP impl.client "ClientSession.close" do
+      let st ← Runtime.OwnerLaneCell.get impl.state
+      if st.closed then pure (.ok true)
       else
-        LeanIn.Runtime.Pinned.awaitTask (PinnedClient.close impl.client)
+        Runtime.OwnerLaneCell.set impl.state { st with closed := true, active := none }
+        pure (.ok false)
+  match ← gate with
+  | .error e => pure (.error e)
+  | .ok true => pure (.ok ())
+  | .ok false => LeanIn.Runtime.Pinned.awaitTask (PinnedClient.closeOwned impl.client)
 
 end ClientSession
 
@@ -3539,18 +4054,44 @@ private def closeSourceBestEffort (impl : StreamImpl) : LeanIn.Runtime.Pinned Un
       pure ())
     (fun _ => pure ())
 
-/-- Whether the stream's owning session has been marked closed. Read under the session lock and never while
-holding the stream lock, so the two locks are never nested. -/
-private def sessionClosed (impl : StreamImpl) : IO Bool :=
-  impl.session.state.atomically do
-    return (← get).closed
-
 /-- Pull one raw chunk from the request source, mapping a raised `IO.Error` to `.io (toString e)`. -/
 private def pullRequestRaw (impl : StreamImpl) :
     LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option ByteArray)) :=
   LeanIn.Runtime.Pinned.handle
     impl.request.next
     (fun e => pure (.error (LeanIn.Net.Error.io (toString e))))
+
+/-- Clear the request pump's busy bit in the owner-lane stream cell. -/
+private def clearRequestBusy (impl : StreamImpl) : IO Unit := do
+  let st ← Runtime.OwnerLaneCell.get impl.state
+  Runtime.OwnerLaneCell.set impl.state { st with requestBusy := false }
+
+/-- Clear the request busy bit and record the request's write-side finish. -/
+private def markRequestFinished (impl : StreamImpl) : IO Unit := do
+  let st ← Runtime.OwnerLaneCell.get impl.state
+  Runtime.OwnerLaneCell.set impl.state { st with requestBusy := false, requestFinished := true }
+
+/-- One owner-gated request-side step: cancelled and closed phases refuse their typed outcomes, a busy request
+refuses `.busy`, a finished request reports `false` after the session-closed check, and an open request is
+admitted by setting the busy bit and clearing it again if the session closed before the admission. -/
+private def requestGateP (impl : StreamImpl) (op : String) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Bool) :=
+  PinnedClient.ownerGateP impl.client op do
+    let st ← Runtime.OwnerLaneCell.get impl.state
+    match st.phase with
+    | .cancelled => pure (.error .cancelled)
+    | .closed => pure (.error .closed)
+    | .«open» =>
+        if st.requestBusy then pure (.error .busy)
+        else if st.requestFinished then
+          if (← Runtime.OwnerLaneCell.get impl.session.state).closed then pure (.error .closed)
+          else pure (.ok false)
+        else
+          Runtime.OwnerLaneCell.set impl.state { st with requestBusy := true }
+          if (← Runtime.OwnerLaneCell.get impl.session.state).closed then
+            clearRequestBusy impl
+            pure (.error .closed)
+          else pure (.ok true)
 
 /-- **Pull one request chunk without sending it.** Owner-only. A cancelled stream refuses `.cancelled`, a closed
 stream or a closed session refuses `.closed`, a concurrent request operation refuses `.busy`, a finished request
@@ -3559,73 +4100,45 @@ directly (no send and no finish). The busy bit is cleared before returning the s
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 private def requestNextImpl (impl : StreamImpl) :
     LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option ByteArray)) := do
-  match ← requireOwnerP impl.client "StreamHandle.requestBody.next" with
+  match ← requestGateP impl "StreamHandle.requestBody.next" with
   | .error e => pure (.error e)
-  | .ok () =>
-      let gate : IO (Except LeanIn.Net.Error Bool) :=
-        impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .cancelled => return .error .cancelled
-          | .closed => return .error .closed
-          | .«open» =>
-              if st.requestBusy then return .error .busy
-              else if st.requestFinished then return .ok false
-              else
-                set { st with requestBusy := true }
-                return .ok true
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .error e => pure (.error e)
-      | .ok admitted =>
-          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
-          if closed then
-            if admitted then
-              let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                modify fun st => { st with requestBusy := false })
-              pure (.error .closed)
-            else pure (.error .closed)
-          else if !admitted then pure (.ok none)
-          else
-            match ← pullRequestRaw impl with
-            | .error e =>
-                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                  modify fun st => { st with requestBusy := false })
-                pure (.error e)
-            | .ok none =>
-                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                  modify fun st => { st with requestBusy := false })
-                pure (.ok none)
-            | .ok (some chunk) =>
-                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                  modify fun st => { st with requestBusy := false })
-                pure (.ok (some chunk))
+  | .ok admitted =>
+      if !admitted then pure (.ok none)
+      else
+        match ← pullRequestRaw impl with
+        | .error e =>
+            let _ ← LeanIn.Runtime.Pinned.liftIO (clearRequestBusy impl)
+            pure (.error e)
+        | .ok none =>
+            let _ ← LeanIn.Runtime.Pinned.liftIO (clearRequestBusy impl)
+            pure (.ok none)
+        | .ok (some chunk) =>
+            let _ ← LeanIn.Runtime.Pinned.liftIO (clearRequestBusy impl)
+            pure (.ok (some chunk))
 
 /-- **Close the stream's request source.** Owner-only. A cancelled stream refuses `.cancelled`, a closed stream
 or a closed session refuses `.closed`, and a concurrent request operation refuses `.busy`; otherwise the request
 source is closed best-effort and `.ok ()` is returned.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+private def requestCloseGateP (impl : StreamImpl) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) :=
+  PinnedClient.ownerGateP impl.client "StreamHandle.requestBody.close" do
+    let st ← Runtime.OwnerLaneCell.get impl.state
+    match st.phase with
+    | .cancelled => pure (.error .cancelled)
+    | .closed => pure (.error .closed)
+    | .«open» =>
+        if st.requestBusy then pure (.error .busy)
+        else if (← Runtime.OwnerLaneCell.get impl.session.state).closed then pure (.error .closed)
+        else pure (.ok ())
+
 private def requestCloseImpl (impl : StreamImpl) :
     LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
-  match ← requireOwnerP impl.client "StreamHandle.requestBody.close" with
+  match ← requestCloseGateP impl with
   | .error e => pure (.error e)
   | .ok () =>
-      let gate : IO (Except LeanIn.Net.Error Unit) :=
-        impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .cancelled => return .error .cancelled
-          | .closed => return .error .closed
-          | .«open» =>
-              if st.requestBusy then return .error .busy
-              else return .ok ()
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .error e => pure (.error e)
-      | .ok () =>
-          if ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl) then
-            pure (.error .closed)
-          else
-            let _ ← closeSourceBestEffort impl
-            pure (.ok ())
+      let _ ← closeSourceBestEffort impl
+      pure (.ok ())
 
 /-- **Take the stream's request body source.** Owner-only. A cancelled stream refuses `.cancelled`, a closed
 stream or a closed session refuses `.closed`, and an open stream returns a source whose `next` pulls a chunk from
@@ -3634,25 +4147,36 @@ and whose `close` closes the request source best-effort (`requestCloseImpl`, con
 refused `.busy`).
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def requestBody (h : StreamHandle) :
-    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error PinnedBodySource) := do
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error PinnedBodySource) :=
   let impl := StreamHandle.toImpl h
-  match ← requireOwnerP impl.client "StreamHandle.requestBody" with
-  | .error e => pure (.error e)
-  | .ok () =>
-      let gate : IO (Except LeanIn.Net.Error Unit) :=
-        impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .cancelled => return .error .cancelled
-          | .closed => return .error .closed
-          | .«open» => return .ok ()
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .error e => pure (.error e)
-      | .ok () =>
-          if ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl) then
-            pure (.error .closed)
-          else
-            pure (.ok { next := requestNextImpl impl, close := requestCloseImpl impl })
+  PinnedClient.ownerGateP impl.client "StreamHandle.requestBody" do
+    let st ← Runtime.OwnerLaneCell.get impl.state
+    match st.phase with
+    | .cancelled => pure (.error .cancelled)
+    | .closed => pure (.error .closed)
+    | .«open» =>
+        if (← Runtime.OwnerLaneCell.get impl.session.state).closed then pure (.error .closed)
+        else pure (.ok { next := requestNextImpl impl, close := requestCloseImpl impl })
+
+private def cancelGateP (impl : StreamImpl) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Bool) :=
+  PinnedClient.ownerGateP impl.client "StreamHandle.cancel" do
+    let st ← Runtime.OwnerLaneCell.get impl.state
+    match st.phase with
+    | .closed => pure (.error .closed)
+    | .cancelled => pure (.ok false)
+    | .«open» =>
+        Runtime.OwnerLaneCell.set impl.state { st with phase := .cancelled }
+        let ss ← Runtime.OwnerLaneCell.get impl.session.state
+        if ss.closed then
+          let st2 ← Runtime.OwnerLaneCell.get impl.state
+          match st2.phase with
+          | .cancelled => Runtime.OwnerLaneCell.set impl.state { st2 with phase := .«open» }
+          | _ => pure ()
+          pure (.error .closed)
+        else
+          Runtime.OwnerLaneCell.set impl.session.state { ss with closed := true, active := none }
+          pure (.ok true)
 
 /-- **Cancel the stream.** Owner-only. A closed stream refuses `.closed`; a cancelled stream returns `.ok ()`
 idempotently without repeating teardown. An open stream on a closed session refuses `.closed`. Otherwise an open
@@ -3663,36 +4187,13 @@ therefore terminates the whole session's connection rather than only this stream
 def cancel (h : StreamHandle) :
     LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
   let impl := StreamHandle.toImpl h
-  match ← requireOwnerP impl.client "StreamHandle.cancel" with
+  match ← cancelGateP impl with
   | .error e => pure (.error e)
-  | .ok () =>
-      let gate : IO (Except LeanIn.Net.Error Bool) :=
-        impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .closed => return .error .closed
-          | .cancelled => return .ok false
-          | .«open» =>
-              set { st with phase := .cancelled }
-              return .ok true
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .error e => pure (.error e)
-      | .ok admitted =>
-          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
-          if closed && admitted then
-            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-              let st ← get
-              match st.phase with
-              | .cancelled => set { st with phase := .«open» }
-              | _ => pure ())
-            pure (.error .closed)
-          else if admitted then
-            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.session.state.atomically do
-              let ss ← get
-              set { ss with closed := true, active := none })
-            let _ ← closeSourceBestEffort impl
-            LeanIn.Runtime.Pinned.awaitTask (PinnedClient.close impl.client)
-          else pure (.ok ())
+  | .ok admitted =>
+      if admitted then
+        let _ ← closeSourceBestEffort impl
+        LeanIn.Runtime.Pinned.awaitTask (PinnedClient.closeOwned impl.client)
+      else pure (.ok ())
 
 /-- **Pull one response chunk directly from the pinned client.** Owner-only. A cancelled stream refuses
 `.cancelled`, a closed stream or a closed session refuses `.closed`, a completed response returns `.ok none`
@@ -3701,82 +4202,72 @@ awaited through `PinnedClient.recv`; a read error clears the in-flight bit and r
 marks the response done, and a chunk clears the in-flight bit and returns `.ok (some chunk)`. One chunk per call,
 with no background task.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
-private def responseNext (impl : StreamImpl) :
-    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option ByteArray)) := do
-  match ← requireOwnerP impl.client "StreamHandle.responseBody.next" with
-  | .error e => pure (.error e)
-  | .ok () =>
-      let gate : IO (Except LeanIn.Net.Error Bool) :=
-        impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .cancelled => return .error .cancelled
-          | .closed => return .error .closed
-          | .«open» =>
-              if st.responseClosed then return .error .closed
-              else if st.responseDone then return .ok false
-              else if st.responseReading then return .error .busy
-              else
-                set { st with responseReading := true }
-                return .ok true
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .error e => pure (.error e)
-      | .ok admitted =>
-          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
-          if closed then
-            if admitted then
-              let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                modify fun st => { st with responseReading := false })
-              pure (.error .closed)
-            else pure (.error .closed)
-          else if !admitted then pure (.ok none)
+private def responseNextAsync (impl : StreamImpl) :
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) :=
+  ⟨fun k ctx => do
+    let pcImpl := PinnedClient.toImpl impl.client
+    if ← PinnedClient.ownerHere? ctx pcImpl.ownerStop then
+      let st ← Runtime.OwnerLaneCell.get impl.state
+      match st.phase with
+      | .cancelled => k (.error .cancelled) ctx
+      | .closed => k (.error .closed) ctx
+      | .«open» =>
+          if st.responseClosed then k (.error .closed) ctx
+          else if st.responseDone then
+            if (← Runtime.OwnerLaneCell.get impl.session.state).closed then k (.error .closed) ctx
+            else k (.ok none) ctx
+          else if st.responseReading then k (.error .busy) ctx
           else
-            match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.recv impl.client 65536) with
-            | .error e =>
-                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                  modify fun st => { st with responseReading := false })
-                pure (.error e)
-            | .ok none =>
-                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                  let st ← get
-                  set { st with responseReading := false, responseDone := true })
-                pure (.ok none)
-            | .ok (some chunk) =>
-                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                  modify fun st => { st with responseReading := false })
-                pure (.ok (some chunk))
+            Runtime.OwnerLaneCell.set impl.state { st with responseReading := true }
+            if (← Runtime.OwnerLaneCell.get impl.session.state).closed then
+              let st2 ← Runtime.OwnerLaneCell.get impl.state
+              Runtime.OwnerLaneCell.set impl.state { st2 with responseReading := false }
+              k (.error .closed) ctx
+            else
+              (PinnedClient.recvOwned impl.client 65536).step (fun r ctx' => do
+                match r with
+                | .error e =>
+                    let st2 ← Runtime.OwnerLaneCell.get impl.state
+                    Runtime.OwnerLaneCell.set impl.state { st2 with responseReading := false }
+                    k (.error e) ctx'
+                | .ok none =>
+                    let st2 ← Runtime.OwnerLaneCell.get impl.state
+                    Runtime.OwnerLaneCell.set impl.state
+                      { st2 with responseReading := false, responseDone := true }
+                    k (.ok none) ctx'
+                | .ok (some chunk) =>
+                    let st2 ← Runtime.OwnerLaneCell.get impl.state
+                    Runtime.OwnerLaneCell.set impl.state { st2 with responseReading := false }
+                    k (.ok (some chunk)) ctx') ctx
+    else
+      k (.error (PinnedClient.ownerRefusal "StreamHandle.responseBody.next")) ctx⟩
+
+private def responseNext (impl : StreamImpl) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option ByteArray)) :=
+  LeanIn.Runtime.Pinned.awaitTask (responseNextAsync impl)
 
 /-- **Close the stream's response source.** Owner-only. A cancelled stream refuses `.cancelled`, a closed stream
 or a closed session refuses `.closed`, and a concurrent read refuses `.busy`; otherwise the response source is
 marked closed (returning `.ok ()` idempotently when already closed). `responseNext` then refuses `.closed`.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 private def responseCloseImpl (impl : StreamImpl) :
-    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
-  match ← requireOwnerP impl.client "StreamHandle.responseBody.close" with
-  | .error e => pure (.error e)
-  | .ok () =>
-      let gate : IO (Except LeanIn.Net.Error Bool) :=
-        impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .cancelled => return .error .cancelled
-          | .closed => return .error .closed
-          | .«open» =>
-              if st.responseReading then return .error .busy
-              else if st.responseClosed then return .ok false
-              else
-                set { st with responseClosed := true }
-                return .ok true
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .error e => pure (.error e)
-      | .ok admitted =>
-          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
-          if closed then
-            if admitted then
-              let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                modify fun st => { st with responseClosed := false })
-              pure (.error .closed)
-            else pure (.error .closed)
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) :=
+  PinnedClient.ownerGateP impl.client "StreamHandle.responseBody.close" do
+    let st ← Runtime.OwnerLaneCell.get impl.state
+    match st.phase with
+    | .cancelled => pure (.error .cancelled)
+    | .closed => pure (.error .closed)
+    | .«open» =>
+        if st.responseReading then pure (.error .busy)
+        else if st.responseClosed then
+          if (← Runtime.OwnerLaneCell.get impl.session.state).closed then pure (.error .closed)
+          else pure (.ok ())
+        else
+          Runtime.OwnerLaneCell.set impl.state { st with responseClosed := true }
+          if (← Runtime.OwnerLaneCell.get impl.session.state).closed then
+            let st2 ← Runtime.OwnerLaneCell.get impl.state
+            Runtime.OwnerLaneCell.set impl.state { st2 with responseClosed := false }
+            pure (.error .closed)
           else pure (.ok ())
 
 /-- **Take a pull-based response body source.** Owner-only. A cancelled stream refuses `.cancelled`, a closed
@@ -3785,25 +4276,16 @@ stream or a closed session refuses `.closed`, and an open stream returns a sourc
 only the response source closed, refusing `.busy` during an in-flight read).
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def responseBody (h : StreamHandle) :
-    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error PinnedBodySource) := do
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error PinnedBodySource) :=
   let impl := StreamHandle.toImpl h
-  match ← requireOwnerP impl.client "StreamHandle.responseBody" with
-  | .error e => pure (.error e)
-  | .ok () =>
-      let gate : IO (Except LeanIn.Net.Error Unit) :=
-        impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .cancelled => return .error .cancelled
-          | .closed => return .error .closed
-          | .«open» => return .ok ()
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .error e => pure (.error e)
-      | .ok () =>
-          if ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl) then
-            pure (.error .closed)
-          else
-            pure (.ok { next := responseNext impl, close := responseCloseImpl impl })
+  PinnedClient.ownerGateP impl.client "StreamHandle.responseBody" do
+    let st ← Runtime.OwnerLaneCell.get impl.state
+    match st.phase with
+    | .cancelled => pure (.error .cancelled)
+    | .closed => pure (.error .closed)
+    | .«open» =>
+        if (← Runtime.OwnerLaneCell.get impl.session.state).closed then pure (.error .closed)
+        else pure (.ok { next := responseNext impl, close := responseCloseImpl impl })
 
 /-- **Pull and send one request chunk.** Owner-only. A cancelled stream refuses `.cancelled`, a closed stream or
 a closed session refuses `.closed`, a concurrent pump refuses `.busy`, a finished request returns `.ok none`, and
@@ -3816,60 +4298,33 @@ background task.
 def pumpRequest (h : StreamHandle) :
     LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option ByteArray)) := do
   let impl := StreamHandle.toImpl h
-  match ← requireOwnerP impl.client "StreamHandle.pumpRequest" with
+  match ← requestGateP impl "StreamHandle.pumpRequest" with
   | .error e => pure (.error e)
-  | .ok () =>
-      let gate : IO (Except LeanIn.Net.Error Bool) :=
-        impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .cancelled => return .error .cancelled
-          | .closed => return .error .closed
-          | .«open» =>
-              if st.requestBusy then return .error .busy
-              else if st.requestFinished then return .ok false
-              else
-                set { st with requestBusy := true }
-                return .ok true
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .error e => pure (.error e)
-      | .ok admitted =>
-          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
-          if closed then
-            if admitted then
-              let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                modify fun st => { st with requestBusy := false })
-              pure (.error .closed)
-            else pure (.error .closed)
-          else if !admitted then pure (.ok none)
-          else
-            match ← pullRequestRaw impl with
-            | .error e =>
-                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                  modify fun st => { st with requestBusy := false })
+  | .ok admitted =>
+      if !admitted then pure (.ok none)
+      else
+        match ← pullRequestRaw impl with
+        | .error e =>
+            let _ ← LeanIn.Runtime.Pinned.liftIO (clearRequestBusy impl)
+            let _ ← closeSourceBestEffort impl
+            pure (.error e)
+        | .ok none =>
+            match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.finishOwned impl.client) with
+            | .ok () =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (markRequestFinished impl)
                 let _ ← closeSourceBestEffort impl
+                pure (.ok none)
+            | .error e =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (clearRequestBusy impl)
                 pure (.error e)
-            | .ok none =>
-                match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.finishPinnedClient impl.client) with
-                | .ok () =>
-                    let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                      modify fun st => { st with requestBusy := false, requestFinished := true })
-                    let _ ← closeSourceBestEffort impl
-                    pure (.ok none)
-                | .error e =>
-                    let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                      modify fun st => { st with requestBusy := false })
-                    pure (.error e)
-            | .ok (some chunk) =>
-                match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.send impl.client chunk) with
-                | .ok () =>
-                    let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                      modify fun st => { st with requestBusy := false })
-                    pure (.ok (some chunk))
-                | .error e =>
-                    let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                      modify fun st => { st with requestBusy := false })
-                    pure (.error e)
+        | .ok (some chunk) =>
+            match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.sendOwned impl.client chunk) with
+            | .ok () =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (clearRequestBusy impl)
+                pure (.ok (some chunk))
+            | .error e =>
+                let _ ← LeanIn.Runtime.Pinned.liftIO (clearRequestBusy impl)
+                pure (.error e)
 
 /-- **Finish the request side.** Owner-only. A cancelled stream refuses `.cancelled`, a closed stream or a
 closed session refuses `.closed`, an in-flight pump refuses `.busy`, and an already finished request returns
@@ -3879,49 +4334,19 @@ marks the request finished and closes the source best-effort on success, and cle
 def finishRequest (h : StreamHandle) :
     LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
   let impl := StreamHandle.toImpl h
-  match ← requireOwnerP impl.client "StreamHandle.finishRequest" with
+  match ← requestGateP impl "StreamHandle.finishRequest" with
   | .error e => pure (.error e)
-  | .ok () =>
-      let gate : IO (Except LeanIn.Net.Error Bool) :=
-        impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .cancelled => return .error .cancelled
-          | .closed => return .error .closed
-          | .«open» =>
-              if st.requestBusy then return .error .busy
-              else if st.requestFinished then return .ok false
-              else
-                set { st with requestBusy := true }
-                return .ok true
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .error e => pure (.error e)
-      | .ok admitted =>
-          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
-          if closed then
-            if admitted then
-              let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                modify fun st => { st with requestBusy := false })
-              pure (.error .closed)
-            else pure (.error .closed)
-          else if !admitted then pure (.ok ())
-          else
-            match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.finishPinnedClient impl.client) with
-            | .ok () =>
-                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                  modify fun st => { st with requestBusy := false, requestFinished := true })
-                let _ ← closeSourceBestEffort impl
-                pure (.ok ())
-            | .error e =>
-                let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-                  modify fun st => { st with requestBusy := false })
-                pure (.error e)
-
-/-- What a stream close found under its lock. -/
-private inductive CloseGate where
-  | done
-  | clean
-  | dirty
+  | .ok admitted =>
+      if !admitted then pure (.ok ())
+      else
+        match ← LeanIn.Runtime.Pinned.awaitTask (PinnedClient.finishOwned impl.client) with
+        | .ok () =>
+            let _ ← LeanIn.Runtime.Pinned.liftIO (markRequestFinished impl)
+            let _ ← closeSourceBestEffort impl
+            pure (.ok ())
+        | .error e =>
+            let _ ← LeanIn.Runtime.Pinned.liftIO (clearRequestBusy impl)
+            pure (.error e)
 
 /-- **Close the stream.** Owner-only. A closed stream returns `.ok ()` idempotently; a cancelled stream moves to
 the closed phase and returns `.ok ()` without repeating teardown. An open stream on a closed session refuses
@@ -3930,73 +4355,63 @@ done its session's active slot is cleared when it still names this stream and th
 otherwise the session is marked closed with no active stream, the request source is closed best-effort, and the
 pinned client is closed, returning that close's typed outcome.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+private def closeGateP (impl : StreamImpl) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Bool) :=
+  PinnedClient.ownerGateP impl.client "StreamHandle.close" do
+    let st ← Runtime.OwnerLaneCell.get impl.state
+    match st.phase with
+    | .closed => pure (.ok false)
+    | .cancelled =>
+        Runtime.OwnerLaneCell.set impl.state { st with phase := .closed }
+        pure (.ok false)
+    | .«open» =>
+        let clean := st.requestFinished && st.responseDone
+        Runtime.OwnerLaneCell.set impl.state { st with phase := .closed }
+        let ss ← Runtime.OwnerLaneCell.get impl.session.state
+        if ss.closed then
+          let st2 ← Runtime.OwnerLaneCell.get impl.state
+          match st2.phase with
+          | .closed => Runtime.OwnerLaneCell.set impl.state { st2 with phase := .«open» }
+          | _ => pure ()
+          pure (.error .closed)
+        else if clean then
+          let ss2 ← Runtime.OwnerLaneCell.get impl.session.state
+          match ss2.active with
+          | some aid =>
+              if aid == impl.id then
+                Runtime.OwnerLaneCell.set impl.session.state { ss2 with active := none }
+          | none => pure ()
+          pure (.ok false)
+        else
+          Runtime.OwnerLaneCell.set impl.session.state { ss with closed := true, active := none }
+          pure (.ok true)
+
 def close (h : StreamHandle) :
     LeanIn.Runtime.Pinned (Except LeanIn.Net.Error Unit) := do
   let impl := StreamHandle.toImpl h
-  match ← requireOwnerP impl.client "StreamHandle.close" with
+  match ← closeGateP impl with
   | .error e => pure (.error e)
-  | .ok () =>
-      let gate : IO CloseGate :=
-        impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .closed => return .done
-          | .cancelled =>
-              set { st with phase := .closed }
-              return .done
-          | .«open» =>
-              let clean := st.requestFinished && st.responseDone
-              set { st with phase := .closed }
-              if clean then return .clean else return .dirty
-      match ← LeanIn.Runtime.Pinned.liftIO gate with
-      | .done => pure (.ok ())
-      | .clean =>
-          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
-          if closed then
-            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-              let st ← get
-              match st.phase with
-              | .closed => set { st with phase := .«open» }
-              | _ => pure ())
-            pure (.error .closed)
-          else
-            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.session.state.atomically do
-              let ss ← get
-              match ss.active with
-              | some aid => if aid == impl.id then set { ss with active := none } else pure ()
-              | none => pure ())
-            pure (.ok ())
-      | .dirty =>
-          let closed ← LeanIn.Runtime.Pinned.liftIO (sessionClosed impl)
-          if closed then
-            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.state.atomically do
-              let st ← get
-              match st.phase with
-              | .closed => set { st with phase := .«open» }
-              | _ => pure ())
-            pure (.error .closed)
-          else
-            let _ ← LeanIn.Runtime.Pinned.liftIO (impl.session.state.atomically do
-              let ss ← get
-              set { ss with closed := true, active := none })
-            let _ ← closeSourceBestEffort impl
-            LeanIn.Runtime.Pinned.awaitTask (PinnedClient.close impl.client)
+  | .ok dirty =>
+      if dirty then
+        let _ ← closeSourceBestEffort impl
+        LeanIn.Runtime.Pinned.awaitTask (PinnedClient.closeOwned impl.client)
+      else pure (.ok ())
 
 end StreamHandle
 
 namespace PinnedClient
 
 /-- **Open a pinned client session.** Owner-only through the client's own owner check. The returned session owns
-the supplied client handle and its locked one-active-stream lifecycle; a fresh `SessionState` starts open with no
-active stream and id zero.
+the supplied client handle and its owner-lane one-active-stream lifecycle; a fresh `SessionState` starts open with
+no active stream and id zero. The session state cell is created and published for cross-thread handle
+finalization before the opaque session value is returned.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def openSession (pc : PinnedClient) :
-    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error ClientSession) := do
-  match ← requireOwnerP pc "PinnedClient.openSession" with
-  | .error e => pure (.error e)
-  | .ok () =>
-      let state ← LeanIn.Runtime.Pinned.liftIO (Std.Mutex.new ({} : SessionState))
-      pure (.ok (ClientSession.ofImpl ⟨pc, state⟩))
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error ClientSession) :=
+  ownerGateP pc "PinnedClient.openSession" do
+    let state ← Runtime.OwnerLaneCell.new ({} : SessionState)
+    let _ ← Runtime.OwnerLaneCell.markOnPublish state
+    pure (.ok (ClientSession.ofImpl ⟨pc, state⟩))
 
 end PinnedClient
 

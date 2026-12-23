@@ -320,3 +320,426 @@ connection-backed modes).
    arms check owner, route-live, connection-close and action order against one local loopback peer.
    No cancellation/preemption of a running lifted action, timer, deadline, external network or service
    participates.
+
+# Pinned client owner-lane and session/stream fast-path contracts (PFP1, PFP2, PFP4)
+
+The same caller file, build setup and loopback peer idiom carry three further selectors. From the
+repository root, through the pinned dev shell:
+
+```bash
+nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP1
+nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP2
+nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP4
+```
+
+Each selector builds `tcpClient`, the interpreter loader and native dependencies, a separately compiled
+provider module (`Pfp3Provider`), compiles `tests/pinned-client-fastpath-contract.lean` as a temporary
+downstream caller, starts only same-host `127.0.0.1` loopback Python peers, and exits `0` only when
+every named behavior field, peer record, parser self-test, control and symbol-count assertion holds;
+exit `1` is the scenario's own `Then` failure and exit `2` is setup only (build, compile, link, peer
+staging, malformed or absent record, parser failure, absent-symbol control failure, positive control
+failure, or a bounded watchdog expiry). No live clock, timer, sleep, language model, HTTP, TLS or
+external service participates; the deadline control uses the public virtual `HarnessClock`.
+
+All scenario behavior records are one strict line
+`record:pinnedFastpath|case=PFP<n>|arm=<arm>|...` with ordered nonempty fields and `done=1`. All
+measurement records are the five-member
+`pinnedFastpathMeasure|n=<N>|mode=<mode>|lifts=<N>|done=1`. Fresh callgrind runs use
+`valgrind --tool=callgrind --quiet`, normalize a trailing `'<digits>` clone suffix in `fn`/`cfn`
+names, check the absent symbol is `0`, and require the same-run positive symbol-detector control
+`lp_leanin_LeanIn_Runtime_Pinned_bind___redArg___lam__0___boxed` to read slope `100` in its
+`control-retbind` measurement (a zero control is a setup error).
+
+## PFP1 — `PinnedClient.send`/`sendAll` owner-lane eager write fast path
+
+**Actor.** A downstream public-API-only Lean caller on the owning carrier lane of one fresh metered
+executor, holding a public `PinnedClient` connected to a local loopback Python peer that drains and
+records exact bytes.
+
+**Boundary.** Public `PinnedClient.connect`, `PinnedClient.send`, `PinnedClient.sendAll`,
+`PinnedClient.close`, `PinnedClient.connectedStream` with public
+`LeanIn.Net.ConnectedStream.finish`, `PinnedClient.recv`, public `Pinned.awaitTask`/`Task.Async`,
+and the peer's byte/EOF records.
+
+**Given.** One loopback peer per arm: a byte-draining peer for `send-eager`; a gated peer with a
+small receive window that withholds reads until a FIFO release for `send-partial`; and a
+six-connection sequential peer for `send-controls` (busy parked write, closing window, released
+handle, write-side finish, reset after synchronized marker, fresh success control). Deterministic
+in-memory gates/counters and FIFOs only; no private state is read.
+
+**When.** The caller connects on the owner lane and drives the public calls in one process per arm;
+the peer records exact bytes/EOF or reset state.
+
+**Then.** All behavior controls and the callgrind assertion hold:
+
+1. **`send-eager`.** `connect`, `send("pfp1-alpha")`, `sendAll(["pfp1-","beta"])`,
+   `send(ByteArray.empty)`, `sendAll(#[])` and
+   `sendAll([empty; "pfp1-"; empty; "x"])` return `.ok ()`; `close` returns `.ok ()`; the peer's
+   complete record is exactly the concatenated bytes
+   `pfp1-alphapfp1-betapfp1-x` (hex
+   `706670312d616c706861706670312d62657461706670312d78`, length 25), with no duplicate, omitted or
+   extra bytes and EOF after them. The byte-record detector is itself checked in the same run: the
+   exact expected hex/len is accepted and a synthetic duplicated-prefix or omitted-tail record is
+   rejected.
+2. **`send-partial`.** The peer is gated and a small receive buffer withholds `sendAll` of a
+   patterned 16 MiB payload (`16 * 1 MiB` of byte `0x5a`); while the first write is parked the second
+   `send("busy-probe")` returns `.error .busy`; releasing the gate lets the first `sendAll` return
+   `.ok ()`; a following `send("after-partial")` returns `.ok ()`; `close` returns `.ok ()`; the
+   peer records length `16777229`, prefix length `16777216` all `0x5a`, suffix exactly
+   `after-partial`, no `busy-probe` bytes, and EOF. If the first write completed before the second
+   call, the fixture exits `2` (setup), not `0`.
+3. **`send-controls`.** Busy parked write returns `.error .busy` and the parked write succeeds;
+   closing-window (PC4L order) gives `close = .ok`, send during close = `.error .busy`, send after
+   release = `.error .closed`; a released handle refuses `send`/`sendAll` as `.error .closed` with
+   no peer bytes; `ConnectedStream.finish` on `PinnedClient.connectedStream` returns success and is
+   idempotent, later `send`/`sendAll` return exact
+   `.error (.io "PinnedClient: the write side is shut down")`, a peer byte `0x46` is still
+   receivable, and `close` returns `.ok`; after a synchronized `SO_LINGER=0` reset both sends return
+   typed `.io` write-failure errors (observed first
+   `a socket write failed: ECONNRESET (-104)`, second `Io: the connection is closed`) with no extra
+   peer bytes; a fresh-handle success control sends `control-ok` and closes cleanly. Every peer
+   connection's byte record is checked.
+4. **Callgrind `send-full` / `sendall-full`.** Fresh processes at `N=0` and `N=100` run a fixed
+   Pinned loop of `PinnedClient.send("x")` or `PinnedClient.sendAll(["x"])` on one connected client
+   whose peer drains, then close. `send-full` requires
+   `np_ctx_owner_try_write` slope exactly `100` and `np_ctx_owner_try_writev` slope `0`;
+   `sendall-full` requires `np_ctx_owner_try_writev` slope exactly `100` and
+   `np_ctx_owner_try_write` slope `0`. In both modes the observed present loop symbol
+   `lp_leanin_LeanIn_Runtime_Pinned_bind___redArg___lam__0___boxed` reads slope `100`, the
+   absent symbol reads `0`, and the queued/registration helpers read slope `0`:
+   `lp_leanin_LeanIn_Task_Join_new___redArg`,
+   `lp_leanin_LeanIn_Task_Join_new___boxed`, `np_uv_ctx_write_t`, `np_uv_ctx_writev_t`,
+   `lp_leanin_LeanIn_Runtime_Io_send`, `lp_leanin_LeanIn_Runtime_Io_sendAll`,
+   `lp_leanin_LeanIn_Runtime_Io_sendAllWithRefusal`, their `__lam__0/__lam__1` helpers,
+   `lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_freshTicket` (and boxed),
+   `withdrawRawTicket`, `tryRegisterRawCtx` and `register`. `Task_Cancel_new` (slope `100`),
+   `Std_Mutex_new___redArg` (slope `400`) and `lean_io_basemutex_new` (slope `400`) are recorded as
+   observations only; no cancellation or allocation claim is made.
+
+**Head observation (green).** The `send-eager`, `send-partial` and `send-controls` arms print their
+ok lines; `control-retbind` prints `Pinned_bind... n0=0 n100=100 slope=100`; both full modes print
+`np_ctx_owner_try_write`/`try_writev` slopes `100`/`0` and `0`/`100`; every queued/registration
+row prints `n0=0 n100=0 slope=0` except `Io_freshTicket` and `Io_register` which stay constant at
+`1 -> 1`; every mode's positive symbol row prints `slope=100`; the summary is
+`PFP1|ok|arms=3|positiveSymbolControl=Pinned_bind|done=1` with exit `0`.
+
+**Base observation (`red`).** At base commit
+`13f76e660bbb507f457554f43a2f143ff64610a5`, in an isolated archive copy (`git archive
+13f76e660bbb507f457554f43a2f143ff64610a5 | tar -x -C <scratch>` outside the repository,
+with the three contract files copied in and `tcpClient`, the loader and native deps built there),
+the same command:
+
+```bash
+cd <scratch>
+flock -x <lockfile> bash -c \
+  'timeout 900 nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP1'
+```
+
+exits `1` on the scenario's own `Then`. All three behavior arms print `ok` before the
+callgrind assertion. Base `control-retbind` positive symbol control is
+`Pinned_bind... n0=0 n100=100 slope=100`, the absent shape reads `0`, and the parser
+self-tests pass. The base normalized slopes are:
+
+```text
+send-full:  np_ctx_owner_try_write 0->0 (0)   np_ctx_owner_try_writev 0->0 (0)
+            np_uv_ctx_write_t 0->100 (100)    Io_send 0->100 (100)
+            Io_send___lam__0 0->100 (100)     Io_send___lam__1 0->100 (100)
+            Io_register 1->101 (100)          Join_new___redArg 4->104 (100)
+            Cancel_new 3->103 (100)           Std_Mutex_new 67->567 (500)
+            lean_io_basemutex_new 69->569 (500)  Pinned_bind...boxed 3->103 (100)
+            other queried queued/registration rows 0
+sendall-full: np_ctx_owner_try_writev 0->0 (0)  np_ctx_owner_try_write 0->0 (0)
+            np_uv_ctx_writev_t 0->100 (100)   Io_sendAll 0->100 (100)
+            Io_sendAllWithRefusal___lam__0 0->100 (100)
+            Io_sendAllWithRefusal___lam__1 0->100 (100)
+            Join_new___redArg 4->104 (100)    Cancel_new 3->103 (100)
+            Std_Mutex_new 67->567 (500)       lean_io_basemutex_new 69->569 (500)
+            Pinned_bind...boxed 3->103 (100)
+            other queried queued/registration rows 0
+```
+
+The exact own-`Then` line is:
+
+```text
+PFP1|Then failed|PFP1 callgrind assertion: send-full owner_try_write slope 0 != 100; sendall-full owner_try_writev slope 0 != 100; pfp1-send-full lp_leanin_LeanIn_Task_Join_new___redArg slope 100 != 0; pfp1-send-full np_uv_ctx_write_t slope 100 != 0; pfp1-send-full lp_leanin_LeanIn_Runtime_Io_send slope 100 != 0; pfp1-send-full lp_leanin_LeanIn_Runtime_Io_send___lam__0 slope 100 != 0; pfp1-send-full lp_leanin_LeanIn_Runtime_Io_send___lam__1 slope 100 != 0; pfp1-send-full lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_register slope 100 != 0; pfp1-sendall-full lp_leanin_LeanIn_Task_Join_new___redArg slope 100 != 0; pfp1-sendall-full np_uv_ctx_writev_t slope 100 != 0; pfp1-sendall-full lp_leanin_LeanIn_Runtime_Io_sendAll slope 100 != 0; pfp1-sendall-full lp_leanin_LeanIn_Runtime_Io_sendAllWithRefusal___lam__0 slope 100 != 0; pfp1-sendall-full lp_leanin_LeanIn_Runtime_Io_sendAllWithRefusal___lam__1 slope 100 != 0
+```
+
+**Why.** The public send path is synchronous on the owning lane, and the removed queued path is
+observable only through its native eager export versus its queued native/registration/Join calls
+and public typed outcomes/peer bytes. The positive symbol and byte-detector controls keep the
+callgrind graph and peer recorder from passing on an empty or broken measurement.
+
+**Limits.** No wall-time, throughput, ratio or threshold claim; public API only; loopback only;
+no live clock/model/external service; no public API/opacity change; the 16 MiB arm's native
+partial-versus-decline split depends on the kernel socket buffer, so the claim is exact bytes,
+no duplicate/loss and typed outcomes plus the separate eager-export slope; private
+`State.writeFallback` is not read; the reset arm's exact carrier messages are recorded (both typed
+`.io`); deferred plan limits (zero-allocation arbitrary `Pinned`, representation/compiler lowering,
+`PinnedCell`/`mark_mt`, Join/Cancel/native redesign, ticketless client I/O API/native,
+`Transport.lean` edits, downstream adoption, arbitrary `Pinned.awaitTask` contract, `IO.getTID`
+arming deferral, no throughput/wall-time claim) stand.
+
+## PFP2 — no-controls `PinnedClient.recv` fast path
+
+**Actor.** A downstream public-API-only Lean caller on one fresh metered executor's owner lane,
+holding a public `PinnedClient` connected to a local loopback peer that scripts exact sends,
+half-close/EOF, reset and withholding gates.
+
+**Boundary.** Public `PinnedClient.recv`, `PinnedClient.recv?`, `PinnedClient.recvUntil?`,
+`PinnedClient.transport` (`recv?`, `recvSized?`), `PinnedClient.close`, public
+`Task.Join`/`Task.Cancel`/`Task.Sync` gates and the loopback peer records.
+
+**Given / When.** One loopback peer per arm scripts the gated sends, EOF, mid-stream reset and
+withholding; the caller runs on the public owner lane through `Runtime.withCarrierLoop` /
+`Runtime.runOn`, with a public virtual `HarnessClock` for the 1 ms deadline control and FIFO/file
+gates for deterministic ordering.
+
+**Then.** The five behavior arms and the callgrind assertion hold:
+
+1. **`recv-suffix-eof`.** A pre-resolved controlled `recv?` returns outer `none` while the peer is
+   silent and starts one read; after the peer sends `abcde`, three `recv (size := 2)` calls return
+   `ab` (`6162`), `cd` (`6364`), `e` (`65`); after a gated half-close the 4th/5th/6th calls return
+   `.ok none` (`ok:none`). A second connection's owner control returns `z` (`ok:some:7a`) then
+   `ok:none`. Peer records: `conn1Sent=6162636465`, `conn2Sent=7a`.
+2. **`recv-busy-release`.** A parked first `recv` makes the second return `.error .busy`; a
+   `send("duplex")` returns `.ok ()`; the peer then releases `reply`, the first recv returns
+   `ok:some:7265706c79`, and the following recv returns `ok:some:6e657874`; the peer records exactly
+   `duplex` (hex `6475706c6578`, len 6).
+3. **`recv-close`.** A parked first recv is settled `.error .closed` by a public `close` returning
+   `.ok ()`; the next recv returns `.error .closed`; a repeated close returns `.ok ()`; the peer
+   records zero bytes and EOF.
+4. **`recv-error`.** After the peer's synchronized `SO_LINGER=0` reset, the record carries
+   `resetAck=reset`, first and second recv both typed errors (observed first
+   `error:io:a socket read failed: ECONNRESET (-104)`, second
+   `error:io:a socket read failed: ECANCELED (-125)`, both `error:io:` with `same=1`), and a second
+   connection's affirmative control returns `ok` (`6f6b`) then `ok:none`.
+5. **`recv-controlled`.** Pre-resolved `recv?` returns `none` and does not consume the later byte
+   `5a`; unresolved-stop `transport.recv?` with virtual 1 ms deadline returns `error:deadline`
+   (`deadlineAdvanced=1`) and leaves `59` for the next recv; `transport.recvSized?` returns
+   `some:some:6162` and the next read returns `ok:some:6364`; `recvUntil?` returns
+   `found:68656c6c6f0d0a` with next `rest` (`72657374`), `capped` with next
+   `616263646566`, `eof:7461696c`, `found:-` for empty delimiter, and `capped` for `maxLen=0`.
+6. **Callgrind `recv-eof`, `recv-suffix`, `recv-wait`.** Fresh processes at `N=0/100` (and `N=0/1`
+   for `recv-wait`) run public `recv` loops on one connection; `recv-eof` requires
+   `np_ctx_owner_read_buffered` slope `100` and zero slopes for the Join/Cancel families, both
+   `Task_Async_spawn` top/redArg and the invoked `Task_Async_spawn___redArg___lam__2` family,
+   `Io_recv`/`Io_recvCore`, and all four Leaf `race`/`redArg`/`lam__3`/`lam__3___boxed` rows;
+   `recv-suffix` requires `Task_Join_new` family slope in `[-1,1]`, zero Cancel and the same
+   spawn/`Io_recv`/`Io_recvCore`/Leaf rows, and records `owner_read_buffered=0`; `recv-wait`
+   requires `owner_read_buffered=1`, Join family `3`, Cancel family `0`, the invoked spawn
+   family `Task_Async_spawn___redArg___lam__2` plus `___boxed` slope `1` with `Task_Async_spawn`
+   top/redArg zero ceilings, Leaf top/redArg/`lam__3`/`lam__3___boxed` zero, `Io_recv=1`, and
+   `Io_recvCore=0`. Every mode queries `Pinned_bind...__boxed` as an observation row, the absent
+   symbol `0`, and same-invocation `control-retbind` positive symbol slope `100`.
+
+**Measured head observation (green).** The behavior arms all print their `ok` lines on the
+present head. The measured callgrind rows are:
+
+```text
+PFP2 head: owner_read_buffered / Join_new___redArg / Join_boxed / Cancel_new / Cancel_boxed /
+           Async_spawn / Async_spawn_redArg / Async_spawn_lam2 / Spawn_lam2_boxed /
+           Io_recvCore / Io_recv / Leaf_race / Leaf_redArg / Leaf_lam3 / Leaf_lam3_boxed /
+           Pinned_bind_boxed (slope)
+recv-eof:    100 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0
+recv-suffix:   0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0
+recv-wait:     1 / 3 / 0 / 0 / 0 / 0 / 0 / 1 / 0 / 0 / 1 / 0 / 0 / 0 / 0 / 0
+```
+
+`control-retbind` prints `Pinned_bind... n0=0 n100=100 slope=100`; absent shape `0`. The
+invoked `Task_Async_spawn` closure is `lp_leanin_LeanIn_Task_Async_spawn___redArg___lam__2`
+(slope `1` in `recv-wait`, `0` in the other modes) while top/`___redArg` remain `0`; the invoked
+Leaf constructor is `lp_leanin_LeanIn_Runtime_Leaf_race___redArg___lam__3___boxed` (head `0` in
+all modes; base `100` in `recv-eof`, `1` in `recv-wait`, `0` in `recv-suffix`), with
+top/`___redArg`/`lam__3` all `0`; `recv-wait` `Join_new` family is `3` because one native wait
+allocates the `Io.recv` completion Join, the spawned read's Join and the slot readiness Join
+(`Io_recv=1`, `Io_recvCore=0`). The fixture asserts those exact measured rows and exits `0` on
+the present head; the base run below exits `1` on its own `Then`.
+
+**Base observation (`red`).** At base
+`13f76e660bbb507f457554f43a2f143ff64610a5`, in the isolated archive copy (`git archive
+13f76e660bbb507f457554f43a2f143ff64610a5 | tar -x -C <scratch>`, contract files copied in,
+`tcpClient`/loader/native deps built there), the same command:
+
+```bash
+cd <scratch>
+flock -x <lockfile> bash -c \
+  'timeout 900 nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP2'
+```
+
+exits `1` on the own `Then` after all five behavior arms print `ok`. `control-retbind`
+positive symbol control is `n0=0 n100=100 slope=100` and the absent shape reads `0`. The base
+normalized slopes are:
+
+```text
+recv-eof:    owner_read_buffered=0
+             Join_new___redArg 8->608 (600), Join_boxed=0
+             Cancel_new 3->203 (200), Cancel_boxed=0
+             Async_spawn/redArg=0, Async_spawn_lam2 2->202 (200), lam2_boxed 200
+             Io_recv 1->101 (100), Io_recvCore=0
+             Leaf_race=0, Leaf_redArg=0, Leaf_lam3=0, Leaf_lam3_boxed 1->101 (100)
+             Pinned_bind...boxed=0
+recv-suffix: owner_read_buffered=0
+             Join_new___redArg 12->112 (100), Join_boxed=0
+             Cancel_new 4->104 (100), Cancel_boxed=0
+             Async_spawn/redArg=0, spawn_lam2/lam2_boxed=0
+             Io_recv 1->1 (0), Leaf_race/redArg/lam3/lam3_boxed slope 0 (lam3_boxed 2->2)
+             Pinned_bind...boxed=0
+recv-wait:   owner_read_buffered 0->1 (1)
+             Join_new___redArg 2->8 (6), Join_boxed=0
+             Cancel_new 1->3 (2), Cancel_boxed=0
+             Async_spawn/redArg=0, Async_spawn_lam2 0->2 (2), lam2_boxed 2
+             Io_recv 0->1 (1), Io_recvCore=0
+             Leaf_race/redArg/lam3=0, Leaf_lam3_boxed 0->1 (1)
+             Pinned_bind...boxed=0
+```
+
+The exact own-`Then` line is:
+
+```text
+PFP2|Then failed|PFP2 callgrind assertion: recv-eof owner_read_buffered slope 0 != 100; recv-eof lp_leanin_LeanIn_Task_Join_new___redArg slope 600 != 0; recv-eof lp_leanin_LeanIn_Task_Cancel_new slope 200 != 0; recv-eof lp_leanin_LeanIn_Task_Async_spawn___redArg___lam__2 slope 200 != 0; recv-eof lp_leanin_LeanIn_Task_Async_spawn___redArg___lam__2___boxed slope 200 != 0; recv-eof lp_leanin_LeanIn_Runtime_Io_recv slope 100 != 0; recv-eof lp_leanin_LeanIn_Runtime_Leaf_race___redArg___lam__3___boxed slope 100 != 0; recv-suffix join family slope 100 outside [-1, 1]; recv-suffix lp_leanin_LeanIn_Task_Cancel_new slope 100 != 0; recv-wait owner_read_buffered slope 0 != 1; recv-wait join family slope 6 != 3; recv-wait cancel family slope 2 != 0; recv-wait spawn invoked family slope 4 != 1; recv-wait lp_leanin_LeanIn_Runtime_Leaf_race___redArg___lam__3___boxed slope 1 != 0
+```
+
+**Why / Limits.** No wall-time, throughput, ratio or threshold claim; public API only; loopback
+only; no live clock/model/external service; controlled `recv?`/`recvSized?`/`recvUntil?` share
+the private `PinnedSlot` copy of `Transport.ReadSlot` (public shapes only); no native
+ticket/route/Join/Cancel-free wait is claimed (the wait still allocates the plain readiness Join
+and one spawned read, plus the native read completion Join); `PinnedClient` state/suffix/slot
+remain `Std.Mutex`; the error-mapping arm records the observed carrier messages and requires both
+reads to be typed `.io` (or `.closed` if the loop is gone) errors of the same kind, rejecting success/EOF; deferred plan limits stand.
+
+## PFP4 — folded owner/direction/session gates and owner-only `OwnerLaneCell` state
+
+**Actor.** An owner carrier worker (fresh public executor carrying a `PinnedClient`, session,
+stream and body sources over one loopback peer) with a foreign public Pinned body on worker 1
+whose TID is the worker-1 carrier TID and differs from the owner TID, plus the public unbound
+`LeanIn.Async.awaitOp` connect control.
+
+**Boundary.** Public `PinnedClient` (`connect`, `send`, `sendAll`, `recv`, `recv?`,
+`recvUntil?`, `transport.recvSized?`, `close`, `connectedStream.finish`, `openSession`,
+`pinnedClientOwnerRefusalMessage`, `pinnedClientConnectNoOwnerMessage`), `ClientSession`
+(`openStream`, `close`), `StreamHandle` (`requestBody`, `responseBody`, `pumpRequest`,
+`finishRequest`, `cancel`, `close`), `PinnedBodySource`, public
+`Runtime.Pinned.liftIO`/`awaitTask`/`spawn`/`handle`, `Pinned.startOn`, `PinnedEntry.await`,
+public `Task.Sync` gates and the peer byte/EOF record.
+
+**Given / When.** One same-host loopback peer per arm: an exchange peer that reads until the
+request write-side EOF, then sends the scripted response and half-closes; a withholding peer for
+the dirty teardown; and a synchronized owner/foreign ordering for the owner-refusal arm. One
+process per arm; no private state is read.
+
+**Then.** The three behavior arms and the callgrind assertion hold:
+
+1. **`exchange`.** On a public route handler, `connect`, `openSession`, `openStream`, `requestBody`,
+   three `pumpRequest` calls (`ab`=`6162`, `cd`=`6364`, `none`), `sourceCloseCount=1`,
+   `responseBody`, three `responseBody.next` calls (`resp2`=`7265737032`, `ok:none`, `ok:none`),
+   and idempotent stream/session closes all return their typed success; owner TID equals the
+   carrier TID (`ownerTid == metric0Tid`); the peer's complete request record is `abcd` (len 4)
+   and EOF.
+2. **`teardown`.** Clean stream close after request/response EOF clears the active slot so a
+   second `ClientSession.openStream` succeeds; repeated stream/session closes are `.ok ()`; a
+   closed client refuses `.error .closed`. On the dirty connection, the first pump is parked on a
+   gated source, the second pump returns `.error .busy`, release lets it return `chunk`
+   (`6368756e6b`); a parked response read makes a second response read and response close return
+   `.error .busy`; `cancel` returns `.ok ()`, the parked response settles `.error .closed`,
+   repeated cancel is `.ok ()`, close is `.ok ()`, cancel after close refuses `.error .closed`,
+   `openStream` on the closed session refuses `.error .closed`, repeated session close is
+   `.ok ()`, the closed client's send refuses `.error .closed`, source close count is `1` and
+   source next count `1`; the withholding peer sees the exact request chunk and EOF.
+3. **`owner-refusal`.** The foreign body on worker 1 (TID equals worker-1 carrier TID and differs
+   from owner TID) receives exact `pinnedClientOwnerRefusalMessage` `.error (.io ...)` for
+   `PinnedClient.send`, `sendAll`, `recv`, `recv?`, `recvUntil?`, `transport.recvSized?`,
+   `close`, `openSession`; `ClientSession.openStream`/`close`; and all `StreamHandle` operations
+   `requestBody`, `responseBody`, `requestBody.next`/`close`, `responseBody.next`/`close`,
+   `pumpRequest`, `finishRequest`, `cancel`, `close`; `connectedStream.finish` returns
+   `error:stream:io:<ownerRefusal "PinnedClient.finish">`. A same-run exact-message detector
+   accepts the owner/refusal literal and rejects wrong-op, missing-carrier-phrase and mixed
+   unbound-connect near-misses. No foreign byte, source next/close increment or phase change
+   occurs (`foreignSourceNextCount=0`, `foreignSourceCloseCount=0`). The owner then performs a
+   successful exchange on the same handles (`owner-req`=`6f776e65722d726571`, response
+   `owner-resp`=`6f776e65722d72657370`, source close count `1`); the peer sees only `owner-req`.
+   Public unbound `awaitOp` `PinnedClient.connect` returns exact
+   `.error (.io pinnedClientConnectNoOwnerMessage)` (`unboundMatch=1`), with the owner connect
+   control succeeding.
+4. **Callgrind `pure-gates`.** `N=0/100` fresh processes loop over `openSession`, `openStream`,
+   `requestBody`, `responseBody`, response-source close and request-source close on one live
+   client. Head requires `Pinned.awaitTask` top slope `0` and `___redArg` slope `100` (the
+   documented `responseBody` source-construction cost of building `next := responseNext impl`),
+   both mutex family slopes `0`, owner-lane cell `new=200`, `mark_on_publish=200`, `get=900`,
+   `set=200`, `swap=0`, `destroy=0`, all queried `withCtx`/`requireOwner`/`requireOwnerP`/
+   `ownerHere?` wrapper ceilings `0`, registered-lane owner-check sum top+`___redArg` `600`
+   (observed top `0`, redArg `600`), and same-run positive symbol control `100`; the per-mode
+   `Pinned_bind...__boxed` pure-gates row is an observation only. Base is positive in awaitTask,
+   Mutex and wrapper rows and `0` in all six owner-lane cell rows.
+
+**Measured head observation (green).** All three behavior arms print `ok` on the present head.
+`PFP4-symctl` (`control-retbind`) is `n0=0 n100=100 slope=100`; the head rows are:
+
+```text
+awaitTask top=0  awaitTask___redArg=100  Std_Mutex_new=0  lean_io_basemutex_new=0
+np_owner_lane_cell_new=200  mark_on_publish=200  get=900  set=200  swap=0  destroy=0
+withCtx=0  withCtx_redArg=0  withCtx_lam0=0  withCtx_lam0_boxed=0
+requireOwner=0  requireOwner_lam0=0  requireOwner_lam0_boxed=0  requireOwner_lam1=0
+requireOwner_lam1_boxed=0  requireOwner_lam2=0  requireOwner_lam2_boxed=0  requireOwnerP=0
+ownerHere=0  ownerHere_boxed=0
+OwnerStop_firesOnRegisteredLane=0  OwnerStop_firesOnRegisteredLane_redArg=600
+OwnerStop_firesOnRegisteredLane_boxed=0  LaneProvenance_classify=600
+Pinned_bind...boxed=900 (pure-gates loop; control-retbind is 100)
+```
+
+`Pinned.awaitTask___redArg` measures `100` because public `responseBody` constructs the
+`next := responseNext impl` field value, and that constructor invokes `Pinned.awaitTask` once per
+returned source even though `next` is not called; the top `awaitTask` symbol remains `0`. All
+six owner-cell values, the owner-check sum (`OwnerStop_firesOnRegisteredLane` top `0`, redArg
+`600`, sum `600`), both mutex zeros and all queried wrapper zero ceilings match the assertion;
+the `Pinned_bind...boxed` pure-gates row is `900` (multiple Pinned binds per iteration) while
+the same-run `control-retbind` positive symbol control is `100`. Wrapper spelling observations
+are recorded: `requireOwnerP` reads `0` on both base and head (inlined/absent as a callable
+symbol), as do `withCtx`, `withCtx_redArg`, `requireOwner` and `requireOwner_lam0`/`lam2`; the
+observed per-iteration base wrapper rows are `withCtx_redArg_lam0`/`lam0_boxed` `600`,
+`requireOwner_lam0_boxed` `600`, `requireOwner_lam1`/`lam1_boxed` `600`,
+`requireOwner_lam2_boxed` `600` and `ownerHere` `600`. The fixture asserts these exact rows and
+exits `0` on the present head; the base run below exits `1` on its own `Then`.
+
+**Base observation (`red`).** At base
+`13f76e660bbb507f457554f43a2f143ff64610a5`, in the isolated archive copy (`git archive
+13f76e660bbb507f457554f43a2f143ff64610a5 | tar -x -C <scratch>`, contract files copied in,
+`tcpClient`/loader/native deps built there), the same command:
+
+```bash
+cd <scratch>
+flock -x <lockfile> bash -c \
+  'timeout 900 nix develop -c bash tests/pinned-client-fastpath-contract.sh PFP4'
+```
+
+exits `1` on the own `Then` after `exchange`, `teardown` and `owner-refusal` print `ok`.
+`control-retbind` positive symbol control is `n0=0 n100=100 slope=100`; absent shape `0`.
+Base normalized slopes:
+
+```text
+awaitTask top 0->0 (0)     awaitTask___redArg 2->802 (800)
+Std_Mutex_new 67->2667 (2600)       lean_io_basemutex_new 69->2669 (2600)
+np_owner_lane_cell_new/mark_on_publish/get/set/swap/destroy all 0
+withCtx 0->0 (0)   withCtx_redArg 0->0 (0)
+withCtx_lam0 / lam0_boxed 2->602 (600)
+requireOwner 0->0 (0)  lam0 0  lam0_boxed 1->601 (600)
+requireOwner_lam1 / lam1_boxed 1->601 (600)  lam2 0  lam2_boxed 1->601 (600)
+requireOwnerP 0->0 (0)   ownerHere 1->601 (600)   ownerHere_boxed 0
+OwnerStop_firesOnRegisteredLane 0  redArg 4->604 (600)  boxed 0
+LaneProvenance_classify 10->1210 (1200)
+Pinned_bind...boxed 3->2503 (2500)
+```
+
+The exact own-`Then` line is:
+
+```text
+PFP4|Then failed|PFP4 callgrind assertion: pure-gates awaitTask redArg slope 800 != 100; pure-gates l_Std_Mutex_new___redArg slope 2600 != 0; pure-gates lean_io_basemutex_new slope 2600 != 0; pure-gates lp_leanin___private_LeanIn_Net_Tcp_0__LeanIn_Net_Tcp_withCtx___redArg___lam__0 slope 600 != 0; pure-gates lp_leanin___private_LeanIn_Net_Tcp_0__LeanIn_Net_Tcp_withCtx___redArg___lam__0___boxed slope 600 != 0; pure-gates lp_leanin___private_LeanIn_Net_Tcp_0__LeanIn_Net_Tcp_PinnedClient_requireOwner___lam__0___boxed slope 600 != 0; pure-gates lp_leanin___private_LeanIn_Net_Tcp_0__LeanIn_Net_Tcp_PinnedClient_requireOwner___lam__1 slope 600 != 0; pure-gates lp_leanin___private_LeanIn_Net_Tcp_0__LeanIn_Net_Tcp_PinnedClient_requireOwner___lam__1___boxed slope 600 != 0; pure-gates lp_leanin___private_LeanIn_Net_Tcp_0__LeanIn_Net_Tcp_PinnedClient_requireOwner___lam__2___boxed slope 600 != 0; pure-gates lp_leanin___private_LeanIn_Net_Tcp_0__LeanIn_Net_Tcp_PinnedClient_ownerHere_x3f slope 600 != 0; pure-gates owner_lane_cell_new slope 0 != 200; pure-gates owner_lane_cell_mark_on_publish slope 0 != 200; pure-gates owner_lane_cell_get slope 0 != 900; pure-gates owner_lane_cell_set slope 0 != 200
+```
+
+**Why / Limits.** No wall-time, throughput, ratio or threshold claim; public boundary only;
+loopback only; no live clock/model; no public API/opacity/refusal text change; `OwnerLaneCell`
+has no runtime foreign guard (the owner gate precedes every cell access and the foreign arm
+proves refusal before state; source inspection is the limit); cells are published at creation
+and never destroyed because closed handles still answer state-based outcomes; `PinnedClient`
+state/suffix/`PinnedSlot` remain `Std.Mutex`; pure gates as synchronous `Pinned.liftIO` are not
+cancellation points while actual I/O/settlement awaits keep `Pinned.awaitTask` semantics;
+deferred plan limits stand.
