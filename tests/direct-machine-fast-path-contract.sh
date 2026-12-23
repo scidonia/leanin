@@ -6859,22 +6859,38 @@ EOF
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"
   dm6_require_file "DM6 census page" "$census_md"
-  grep -Fxq 'check_equal "total M1" "$total_m1" 287' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M1=287"
-  grep -Fxq 'check_equal "total M2" "$total_m2" 312' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M2=312"
-  grep -Fxq 'check_equal "total M3a" "$total_m3a" 873' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3a=873"
-  grep -Fxq 'check_equal "total M3b" "$total_m3b" 599' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3b=599"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 295' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=295"
+  grep -Fxq 'check_equal "total M2" "$total_m2" 321' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M2=321"
+  grep -Fxq 'check_equal "total M3a" "$total_m3a" 875' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3a=875"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 640' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=640"
   for needle in \
-    '| M1 | 287 |' \
-    '| M2 | 312 |' \
-    '| M3a | 873 |' \
-    '| M3b | 599 |' \
-    'Sum of the four marker-line counts: 2071.' \
-    'M1=287 M2=312 M3a=873 M3b=599' \
-    'M1 = 287`, `M2 = 312`, `M3a = 873`, `M3b = 599`' \
+    '| M1 | 295 |' \
+    '| M2 | 321 |' \
+    '| M3a | 875 |' \
+    '| M3b | 640 |' \
+    'Sum of the four marker-line counts: 2131.' \
+    'M1=295 M2=321 M3a=875 M3b=640' \
+    'M1 = 295`, `M2 = 321`, `M3a = 875`, `M3b = 640`' \
+    'tests/filesystem-namespace-contract.lean' \
+    'tests/filesystem-namespace-contract.sh' \
+    '4/5/1/19' \
+    '246 -> 248' \
+    '248 scope files' \
+    '291/316/874/621' \
+    '295/321/875/640' \
+    '2102 -> 2131' \
+    'M1=291 M2=316 M3a=874 M3b=621' \
+    'M1 = 291`, `M2 = 316`, `M3a = 874`, `M3b = 621`' \
+    'tests/filesystem-file-contract.lean' \
+    'tests/filesystem-file-contract.sh' \
+    '4/4/1/22' \
+    '244 -> 246' \
+    '246 scope files' \
+    '287/312/873/599' \
     'tests/owner-lane-readiness-contract.lean' \
     'tests/owner-lane-readiness-contract.sh' \
     '12/8/30/14' \
@@ -6943,7 +6959,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=287|m2=312|m3a=873|m3b=599|sum=2071|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=295|m2=321|m3a=875|m3b=640|sum=2131|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \
@@ -7019,7 +7035,11 @@ EOF
   cat "$d6/p12a.txt" "$d6/p12b.txt" "$d6/p12c.txt" >"$d6/p12.combined"
   dm6_check_process_free "design chapter 12 additions" "$d6/p12.combined"
   dm6_check_process_free "design chapter 7" "$design07"
-  dm6_check_process_free "async guide" "$guide"
+  # The filesystem section heading names its documented domain term "slice writes"; strip only that
+  # exact heading line before the workflow-vocabulary detector so the domain term is not flagged.
+  grep -vFx '### Asynchronous files and positional slice writes' "$guide" >"$d6/guide.process.txt" ||
+    setup_error "cannot prepare the async-guide process-free check input"
+  dm6_check_process_free "async guide" "$d6/guide.process.txt"
   cat "$d6/if.select.txt" "$d6/if.channel.txt" "$d6/if.collapse.txt" >"$d6/pif.combined"
   dm6_check_process_free "interface additions" "$d6/pif.combined"
   dm6_check_process_free "D39" "$d6/d39.sec"

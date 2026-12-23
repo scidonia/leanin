@@ -2,7 +2,7 @@ import Lake
 open System Lake DSL
 
 package leanin where
-  version := v!"0.33.0"
+  version := v!"0.34.0"
   description := "A concurrency runtime and work-stealing scheduler for Lean 4: Tokio's algorithms, an async that compiles to data rather than closures, and machine-checked proofs for the properties that matter."
   keywords := #["concurrency", "scheduler", "async", "runtime", "software-verification", "ffi"]
   license := "Apache-2.0"
@@ -19,7 +19,12 @@ run needs one `--load-dynlib` entry rather than a hand-maintained library list. 
 `extern_lib` adds its name here (downstream scripts do not change); the benchmark-only
 `pinned_cell_bench` archive is deliberately excluded. -/
 private def productionNativeLibs : Array String :=
-  #["netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc", "lane_handoff_spsc", "stream_job", "sync_core"]
+  #["netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc", "lane_handoff_spsc", "stream_job", "sync_core", "file_core"]
+
+/-- The production native archives owned by the required `leanin-core` package and folded from that
+package's build directory. -/
+private def coreNativeLibs : Array String :=
+  #["sync_core", "file_core"]
 
 /-- The dependency package's exported Lean objects, linked directly into the root shared loader.
 The core library's shared facet builds these objects during `LeanIn:shared`; listing them rather than
@@ -31,13 +36,14 @@ private def coreLeanObjectPaths : Array String :=
     (irDir / "LeanInCore.c.o.export").toString,
     (irDir / "LeanInCore" / "Model" / "RuntimeContract.c.o.export").toString,
     (irDir / "LeanInCore" / "Native" / "SyncCore.c.o.export").toString,
+    (irDir / "LeanInCore" / "Native" / "FileCore.c.o.export").toString,
     (irDir / "LeanInCore" / "Sync" / "Ops.c.o.export").toString
   ]
 
 /-- The shared library's link arguments: every production native archive is linked whole into the
 Lean library, next to the Lean module objects and the dependency's exported Lean object files, and
-the Lean toolchain supplies libuv and the other runtime libraries. The `sync_core` archive belongs
-to the required `leanin-core` package and is folded from that package's build directory. -/
+the Lean toolchain supplies libuv and the other runtime libraries. The `sync_core` and `file_core`
+archives belong to the required `leanin-core` package and are folded from that package's build directory. -/
 private def interpreterLinkArgs : Array String :=
   let cfg := _package.config
   let libDir := __dir__ / cfg.buildDir.normalize / cfg.nativeLibDir.normalize
@@ -45,7 +51,7 @@ private def interpreterLinkArgs : Array String :=
   coreLeanObjectPaths ++
     #["-Wl,--whole-archive"] ++
     productionNativeLibs.map (fun name =>
-      let dir := if name == "sync_core" then coreLibDir else libDir
+      let dir := if coreNativeLibs.contains name then coreLibDir else libDir
       (dir / s!"lib{name}.a").toString) ++
     #["-Wl,--no-whole-archive"]
 
@@ -56,6 +62,7 @@ theory that verify them. It imports nothing from `LeanIn/Examples/` or `LeanIn/E
   globs := #[.one `LeanIn,
              .one `LeanIn.Async, .submodules `LeanIn.Async,
              .submodules `LeanIn.Data,
+             .submodules `LeanIn.FS,
              .submodules `LeanIn.Model,
              .submodules `LeanIn.Runtime,
              .submodules `LeanIn.Net,

@@ -19,3 +19,11 @@ extern_lib sync_core pkg := do
   let oJob ← buildO (pkg.buildDir / "c" / "sync_core.o") srcJob
     #["-fPIC", "-pthread", s!"-I{← getLeanIncludeDir}"] #["-O2"]
   buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "sync_core") #[oJob]
+
+/-- The regular-file core's native wrappers: `c/file_core.c` compiled and archived the same way, into
+`.lake/build/lib/libfile_core.a`. It is libc-only: no `-pthread` and no libuv. -/
+extern_lib file_core pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "file_core.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "file_core.o") srcJob
+    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "file_core") #[oJob]

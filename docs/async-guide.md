@@ -640,3 +640,130 @@ nix develop -c bash tests/async-diagnostics.sh
 - `defuncEcho` is single-carrier: the accept loop, the connection's effects and its resumes run on one thread. The runtime's multi-carrier entries (`Runtime.Net.runCarriersWait`, `Runtime.Net.serveGroupCarriers`) serve with `workers=N`; the compiled example deliberately stays single-carrier. The multi-carrier reading for the spawn-await surface is SC29's: served under `runCarriersWait` with `workers = 3`, each spawn-await completion arrives at a recorded parked parent and resumes it exactly once with the child's own payload, and the same exchanges on `workers = 1` are the carrier-count detector's affirmative control.
 - A spawned connection's outcome is not supervised by the example's loop (the handle is discarded): each connection's failure is handled at that connection's own boundary — an unbound send discards its failure result and does not end the path (the loop still closes the failed connection) — and reaches no other connection. A loop that must observe its children awaits their handles; a child that can end without resolving one (an end of stream before its continuation is reached) makes that wait unbounded, which is why this loop does not.
 - The example has no graceful-stop path: the accept loop runs until the process is stopped, and a signal ends the process without draining connections in flight. `Listener.accept` fails once the loop is stopped, which is the loop's only terminal and the one outcome `main` reports.
+
+### Asynchronous files and positional slice writes
+
+`LeanIn.FS.File` is an opt-in module family (`import LeanIn.FS.File`); it is not re-exported by `LeanIn.lean`. A `File` is an opaque regular-file handle over a caller-owned `BlockingPool` and `Hooks`; every data operation takes an explicit offset and issues a positional `pread`/`pwrite` (or an `O_APPEND` `write`), so concurrent callers share no cursor and no hidden buffer. `File.«open»`, `readAt`, `writeAt`, `append`, `writeAllAt`, `setLength`, `size`, `metadata`, `syncAll`, `syncData` and `close` are task-ops awaiting through the op route; `File.isClosed` is plain `IO` with no syscall, and its awaitability is documented in [the interface page](interface.md) rather than added to the awaitability table.
+
+This example writes ten disjoint ranges from ten tasks on one shared handle and checks the result by independent read-back. `capture` exposes the typed `Except FsError α` outcome on a `Task.Async` step.
+
+```lean
+import LeanIn
+import LeanIn.FS.File
+
+open LeanIn LeanIn.FS
+
+private def capture {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
+    LeanIn.Task.Async (Except ε α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k r ctx') ctx⟩
+
+def writeTenRanges (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (path : String) (rangeLen : Nat) (rangeBytes : Nat → ByteArray) :
+    LeanIn.Task.Async (Except FsError Unit) := do
+  let opened ← capture (File.«open» pool hooks path
+    { read := true, write := true, create := true, truncate := true })
+  let f ← match opened with
+    | .ok f => pure f
+    | .error e => return .error e
+  -- Ten workers, each with one outstanding writeAllAt over its own disjoint range.
+  let handles ← (List.range 10).mapM fun i => do
+    let offset := UInt64.ofNat (i * rangeLen)
+    LeanIn.Task.Async.spawn (α := Except FsError Unit) (do
+      match ← capture (File.writeAllAt f offset (rangeBytes i) 1048576) with
+      | .error e => return .error e
+      | .ok r =>
+          match r.failure? with
+          | none => return .ok ()
+          | some e => return .error e)
+  let mut outcome : Except FsError Unit := .ok ()
+  for h in handles do
+    match ← LeanIn.Task.Async.await h with
+    | .ok () => pure ()
+    | .error e => if outcome.isOk then outcome := .error e
+  match outcome with
+  | .error e => return .error e
+  | .ok () => pure ()
+  -- Durability is explicit: completion only means the kernel accepted the bytes.
+  match ← capture (File.syncAll f) with
+  | .error e => return .error e
+  | .ok () => pure ()
+  let closed ← capture (File.close f)
+  match closed with
+  | .error e => return .error e
+  | .ok () => pure ()
+  -- Read back every range through the same positional API and compare exact bytes.
+  let check ← capture (File.«open» pool hooks path { read := true })
+  let g ← match check with
+    | .ok g => pure g
+    | .error e => return .error e
+  let mut ok : Except FsError Unit := .ok ()
+  for i in List.range 10 do
+    match ← capture (File.readAt g (UInt64.ofNat (i * rangeLen)) rangeLen) with
+    | .error e => if ok.isOk then ok := .error e
+    | .ok none => if ok.isOk then ok := .error (.runtime "read-back reached EOF early")
+    | .ok (some got) =>
+        if got != rangeBytes i && ok.isOk then
+          ok := .error (.runtime s!"range {i} read-back differs")
+  let _ ← capture (File.close g)
+  return ok
+```
+
+**Errors, progress and cancellation.** Each operation returns a typed `FsError`: `.os errno message` carries a positive native errno (from `LeanInCore.Native.FileCore` accessors) and a context message, `.closed` refuses any operation after close starts, `.runtime` carries a bridge or stopping-pool refusal, and `.cancelled` is reserved for the later cooperative-token stage and is not produced today. `writeAllAt` reports a refusal before the first admitted byte on the `EAsync` error channel, but a refusal or failure after any accepted byte in `WriteAllResult.failure?` with `written` equal to the bytes accepted so far; accepted bytes are never rolled back, so a partial writer leaves its prefix on disk for the caller to reconcile. Cancelling an await skips the awaiting continuation while an already admitted pool job still runs and settles the handle; cancellation does not preempt a syscall and does not undo accepted bytes. A cancelled `open` closes a descriptor it already created as a best effort, with a documented race that can leave it open until process exit.
+
+**Close policy and limits.** The first `close` marks the handle closing (`isClosed` becomes `true` immediately), waits for admitted jobs, and executes exactly one native `close` (never retried on `EINTR`); concurrent and repeated closes share one outcome. If the pool is stopping when `close` would submit its single close job, the close is refused `.runtime` with the pool's shutdown message and the descriptor is left to process exit — close handles before shutting the pool down. Regular files only: directories refuse `.os EISDIR`, FIFO/device/socket refuse `.os EINVAL`, NUL paths and invalid options refuse locally before any submission. There is no namespace operation in `File` itself, no stream wrapper, buffered reader/writer, `seek`, `try_clone`, preallocation guarantee, `io_uring`, FUSE or Windows support; `BlockingToken` token hooks are not wired into `File` in this stage; overlapping concurrent writes are outside the contract. The fixture-backed contract is [`tests/filesystem-file-contract.md`](../tests/filesystem-file-contract.md) (FS1–FS8, `BASE`): `nix develop -c bash tests/filesystem-file-contract.sh FS8` runs the ten-range scenario and no timing or throughput claim is made.
+
+### Asynchronous namespace operations
+
+`LeanIn.FS.Namespace` is a separate opt-in module (`import LeanIn.FS.Namespace`); `LeanIn.lean` does not re-export it. It reuses `FileType`, `Metadata` and `FsError` from `LeanIn.FS.File` and adds `DirEntry { name, fileType : Option FileType }`. Every function takes a caller-owned `BlockingPool` and `Hooks` explicitly — there is no global or runtime-owned pool — and is a task-op (`Task.EAsync`) awaited through the op route; none adds an `Awaitable` instance or awaitability table row.
+
+This example creates a directory tree, makes and reads a symlink, inspects metadata and a directory snapshot, copies to a temporary name before replacing it with `rename` and `syncDir`, and removes an old tree safely. The `capture` helper exposes the typed `Except FsError α` outcome on a `Task.Async` step, as in the previous example.
+
+```lean
+import LeanIn
+import LeanIn.FS.Namespace
+
+open LeanIn LeanIn.FS
+
+private def capture {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
+    LeanIn.Task.Async (Except ε α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k r ctx') ctx⟩
+
+def stageRelease (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (root src : String) : LeanIn.Task.Async (Except FsError Unit) := do
+  let release := root ++ "/release"
+  let linkPath := root ++ "/current"
+  match ← capture (createDirAll pool hooks release) with
+  | .error e => return .error e
+  | .ok () => pure ()
+  match ← capture (symlink pool hooks src linkPath) with
+  | .error e => return .error e
+  | .ok () => pure ()
+  match ← capture (readLink pool hooks linkPath) with
+  | .error e => return .error e
+  | .ok _ => pure ()
+  match ← capture (stat pool hooks linkPath) with
+  | .error e => return .error e
+  | .ok _ => pure ()
+  match ← capture (lstat pool hooks linkPath) with
+  | .error e => return .error e
+  | .ok _ => pure ()
+  match ← capture (readDir pool hooks root) with
+  | .error e => return .error e
+  | .ok _ => pure ()
+  -- Copy bytes to a temporary name, then replace and sync the directory.
+  let tmp := release ++ "/.tmp"
+  let dst := release ++ "/payload"
+  match ← capture (copy pool hooks src tmp) with
+  | .error e => return .error e
+  | .ok _ => pure ()
+  match ← capture (rename pool hooks tmp dst) with
+  | .error e => return .error e
+  | .ok () => pure ()
+  match ← capture (syncDir pool hooks release) with
+  | .error e => return .error e
+  | .ok () => pure ()
+  -- removeDirAll unlinks symlinks without following them and refuses empty and `/` paths.
+  capture (removeDirAll pool hooks (root ++ "/old"))
+```
+
+**Errors, cancellation and limits.** Local validation (NUL paths, mode above `0o7777`, copy chunk outside `1..2^31-1`, empty `createDirAll`/`removeDirAll`, `removeDirAll` on `/`) refuses `.os EINVAL` before any submission; native failures are `.os` with a positive errno from the `LeanInCore.Native.FileCore` accessors and a `<op>: <native strerror>` context, and `metadata` is an alias for `stat` so its errors carry `stat:`. A stopping pool delivers `.runtime` with the pool message unchanged and runs no syscall; `.closed` and `.cancelled` are never produced by namespace functions. `stat` follows symlinks, `lstat` does not, and `readDir` returns an unordered snapshot without `.`/`..` whose `fileType` is `none` on `DT_UNKNOWN` (call `lstat` for authoritative metadata). `createDirAll` treats an existing directory unchanged and a non-directory leaf as `.os EEXIST` and a non-directory intermediate component as `.os ENOTDIR` without following symlinks. `removeDirAll` is narrow and safe: it refuses empty and `/` paths, never follows a symlink at any level (top-level or nested links are unlinked as links; a trailing `/` on the top-level path is stripped so a top-level symlink is unlinked), refuses a non-symlink non-directory top target with `.os ENOTDIR`, stops at the first error and does not roll back; it is path-based with no `openat` handles, so concurrent tree mutation can escape the tree and it needs exclusive control. `copy` is bytes-only and non-atomic (mode, timestamps, owner and xattrs are not copied; use temp + `rename` + `syncDir` to replace), validates chunk then paths before any open, retains the underlying `File` context on open/data errors, closes destination then source on every non-cancelled path and reports success-path close errors destination first without masking prior errors. Cancellation is checked between components/steps/chunks; an observed cancellation stops further submissions without rollback and `copy` closes both handles best effort, while ordinary await cancellation after an admitted chunk skips the continuation and leaves `copy` descriptors until process exit. Further limits: no stream/buffered/`seek` wrapper, no `io_uring`, FUSE or Windows, and `readLink`/`canonicalize` fail `.os ENAMETOOLONG` beyond a 65536-byte buffer. The fixture-backed contract is [`tests/filesystem-namespace-contract.md`](../tests/filesystem-namespace-contract.md) (NS1–NS10, `BASE`): run one scenario with `nix develop -c bash tests/filesystem-namespace-contract.sh NS1`.
