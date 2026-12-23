@@ -345,6 +345,7 @@ readonly -a merged_collector_paths=(
   tests/stream-job-ownership-contract.sh
   tests/pinned-placement-entry-contract.md
   docs/releases/0.31.0.md
+  docs/releases/0.32.0.md
   tests/pinned-conn-contract.sh
   tests/pinned-conn-contract.md
   docs/releases/0.30.0.md

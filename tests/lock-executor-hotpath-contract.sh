@@ -1356,6 +1356,7 @@ IODIRECTCALLERS
     scope_allow[tests/lock-executor-hotpath-contract.md]=1
     scope_allow[tests/lock-executor-hotpath-contract.sh]=1
 scope_allow[docs/releases/0.31.0.md]=1
+scope_allow[docs/releases/0.32.0.md]=1
 scope_allow[tests/pinned-placement-entry-contract.md]=1
 scope_allow[tests/pinned-conn-contract.sh]=1
 scope_allow[tests/pinned-conn-contract.md]=1
@@ -1728,6 +1729,7 @@ scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[tests/lock-executor-hotpath-contract.md]=1
     scope_allow[tests/lock-executor-hotpath-contract.sh]=1
 scope_allow[docs/releases/0.31.0.md]=1
+scope_allow[docs/releases/0.32.0.md]=1
 scope_allow[tests/pinned-placement-entry-contract.md]=1
 scope_allow[tests/pinned-conn-contract.sh]=1
 scope_allow[tests/pinned-conn-contract.md]=1
