@@ -49,8 +49,9 @@
 # readiness contract paths (tests/proxy-owner-readiness-contract.md, .sh and .lean), and the P304
 # pinned client streaming contract paths (tests/pinned-client-streaming-contract.lean/.md/.sh
 # and docs/transport.md), the 3 P319 pinned receive fast-path contract paths
-# (tests/pinned-recv-fastpath-contract.lean/.md/.sh), and the 3 P325 pinned-spawn first-step
-# contract paths (tests/pinned-spawn-first-step-contract.lean/.md/.sh));
+# (tests/pinned-recv-fastpath-contract.lean/.md/.sh), the 3 P325 pinned-spawn first-step
+# contract paths (tests/pinned-spawn-first-step-contract.lean/.md/.sh), and the v0.34.0/v0.34.1
+# release-note paths (docs/releases/0.34.0.md, docs/releases/0.34.1.md));
 # without `.git`
 # metadata it runs the file
 # and symbol checks only.
@@ -1776,6 +1777,9 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[docs/notes/LeanIn_AsyncFilesystem_Design.md]=1
     scope_allow[docs/notes/LeanIn_OwnerWait_Lockfree_Design.md]=1
     scope_allow[docs/releases/0.33.0.md]=1
+    # v0.34.0/v0.34.1 release-note paths.
+    scope_allow[docs/releases/0.34.0.md]=1
+    scope_allow[docs/releases/0.34.1.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

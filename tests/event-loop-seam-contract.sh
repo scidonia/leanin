@@ -391,6 +391,8 @@ readonly -a merged_collector_paths=(
   docs/notes/LeanIn_AsyncFilesystem_Design.md
   docs/notes/LeanIn_OwnerWait_Lockfree_Design.md
   docs/releases/0.33.0.md
+  docs/releases/0.34.0.md
+  docs/releases/0.34.1.md
 )
 
 scenario="${1:-}"
