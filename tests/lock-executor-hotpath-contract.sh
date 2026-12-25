@@ -48,8 +48,9 @@
 # paths (tests/pinned-recv-contract.md, tests/pinned-recv-contract.sh), the 3 P303 proxy owner
 # readiness contract paths (tests/proxy-owner-readiness-contract.md, .sh and .lean), and the P304
 # pinned client streaming contract paths (tests/pinned-client-streaming-contract.lean/.md/.sh
-# and docs/transport.md), and the 3 P319 pinned receive fast-path contract paths
-# (tests/pinned-recv-fastpath-contract.lean/.md/.sh));
+# and docs/transport.md), the 3 P319 pinned receive fast-path contract paths
+# (tests/pinned-recv-fastpath-contract.lean/.md/.sh), and the 3 P325 pinned-spawn first-step
+# contract paths (tests/pinned-spawn-first-step-contract.lean/.md/.sh));
 # without `.git`
 # metadata it runs the file
 # and symbol checks only.
@@ -1767,6 +1768,10 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[tests/filesystem-namespace-contract.md]=1
     scope_allow[tests/filesystem-namespace-contract.sh]=1
     scope_allow[tests/filesystem-namespace-contract.lean]=1
+    # P325 pinned-spawn first-step contract and pin-update paths.
+    scope_allow[tests/pinned-spawn-first-step-contract.md]=1
+    scope_allow[tests/pinned-spawn-first-step-contract.sh]=1
+    scope_allow[tests/pinned-spawn-first-step-contract.lean]=1
     # P322 base-diff documentation paths already present at the item base dcc0bdc (absent at c4373a6).
     scope_allow[docs/notes/LeanIn_AsyncFilesystem_Design.md]=1
     scope_allow[docs/notes/LeanIn_OwnerWait_Lockfree_Design.md]=1

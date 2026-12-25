@@ -1662,23 +1662,23 @@ def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
         if ← Task.Cancel.isSet ctx.cancel then retireNow
         (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨cell, ctx.cancel⟩)).step
           (fun r ctx' => k r ctx') ctx⟩
-
 /-- **Start a pinned computation as a child of the connection's carrier.** The child's first step is enqueued
-through the spawning step's own route, which is the owner's own queue, so the child starts on that carrier; its
-later steps follow the route table at the worker that fires them. The handle records the owner. The guard reads
-the step's opaque firing-lane identity (executor token plus normalized worker index) through
-`Ctx.currentOwnerLane?` and refuses unless it names this connection's owner lane; an absent identity refuses,
-and the writable `worker`/`workerKnown` pair is never consulted.
+on the owner's pinned lane, not the spawning step's stealable route, so a sibling carrier cannot fire it; the guard reads the opaque firing identity (`Ctx.currentOwnerLane?`, never the writable `worker`/`workerKnown` pair), refuses unless it names this connection's owner lane, and fails a refused enqueue or off-owner first step through the pinned error channel. The handle records the owner.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def spawn {α : Type} (a : Pinned α) : Pinned (PinnedTask α) :=
-  Pinned.ofRun fun env => do
-    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
-    if laneOwns lane? env.executorToken env.owner then
-      let h ← Task.MonadAsync.spawn (Pinned.run a env)
-      pure (PinnedTask.ofHandle h env.owner env.executorToken env.admissionPush env.routeLive)
+  Pinned.ofRun fun env => ⟨fun k ctx => do
+    let lane? := ctx.currentOwnerLane?
+    if !laneOwns lane? env.executorToken env.owner then
+      k (.error (laneRefusal "Pinned.spawn" lane? env.owner)) ctx
     else
-      throw (laneRefusal "Pinned.spawn" lane? env.owner)
-
+      let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error α)))
+      let cancel ← Task.Cancel.new
+      let child : Task.Task (Except IO.Error α) := ⟨cell, cancel⟩
+      let item := Task.Item.ofIndexed (some cancel) (fun i =>
+        if i != env.owner then Task.settleCompleted child env.ownerPush (.error (.userError "Pinned.spawn: the connection owner's lane fired the child's first step on a foreign worker index, so the child was not run; spawn from the connection's owner lane and let that lane admit the child")) else (Pinned.run a env).step (fun v ctx' => Task.settleCompleted child ctx'.resume v) { ctx.rebind i with cancel := cancel })
+      match ← env.admissionPush item with
+      | .accepted => k (.ok (PinnedTask.ofHandle child env.owner env.executorToken env.admissionPush env.routeLive)) ctx
+      | .refused => k (.error (.userError "Pinned.spawn: the connection owner's executor stopped accepting pinned work before the child's first step was enqueued, so the child was not started; start the child while the owner admits pinned work or handle the refusal through the pinned error channel")) ctx⟩
 /-- **Await a child this connection started.** The guard runs before any await: the step's opaque firing-lane
 identity (executor token plus normalized worker index, from `Ctx.currentOwnerLane?`) must name both this
 connection's owner lane and the child's owner lane, or the await is refused through the pinned error channel.

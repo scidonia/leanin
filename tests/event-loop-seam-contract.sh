@@ -383,6 +383,10 @@ readonly -a merged_collector_paths=(
   tests/filesystem-namespace-contract.lean
   tests/filesystem-namespace-contract.md
   tests/filesystem-namespace-contract.sh
+  # P325 pinned-spawn first-step contract and pin-update paths.
+  tests/pinned-spawn-first-step-contract.lean
+  tests/pinned-spawn-first-step-contract.md
+  tests/pinned-spawn-first-step-contract.sh
   # P322 base-diff documentation paths already present at the item base dcc0bdc (absent at EL8 base 56fa140).
   docs/notes/LeanIn_AsyncFilesystem_Design.md
   docs/notes/LeanIn_OwnerWait_Lockfree_Design.md
