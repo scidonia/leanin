@@ -482,6 +482,14 @@ private structure PinnedEnv where
   stop hook; a no-controls owner-lane receive may instead settle buffered bytes or end of stream inline without
   registering, committing or waking. -/
   commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- Internal close-slot registration for the no-controls owner-lane receive: it attempts the native owner-close
+  wait slot on this connection's owner lane and falls back to the existing `onStopItem` registration when the
+  native table refuses. Used only by `fastControlledRecv`. -/
+  registerCloseSlot : Task.Item → BaseIO (Option Nat)
+  /-- Internal close-slot settlement commit for the no-controls owner-lane receive: a native slot commits on the
+  lane-rechecked owner origin (or the foreign close-path wake spelling), and falls back to the existing
+  `commitStopOwner` transition for an inject registration. Used only by `fastControlledRecv`. -/
+  commitCloseSlotOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
   /-- Retire one registration whose settlement will never be delivered — a sleep cancelled before its timer
   armed never parks, so its pre-registered closed item must not wait for the close. -/
   cancelStop : Nat → IO Unit
@@ -1439,6 +1447,8 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     (onStopItem onStopItemStrict : Task.Item → BaseIO (Option Nat))
     (commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
+    (registerCloseSlot : Task.Item → BaseIO (Option Nat))
+    (commitCloseSlotOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (cancelStop : Nat → IO Unit) : IO PinnedConn := do
   let wakeSlot ← WakeSlot.new
   let closedFlag ← AtomicUInt64.new 0
@@ -1464,6 +1474,8 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     onStopItemStrict := onStopItemStrict
     commitStop := commitStop
     commitStopOwner := commitStopOwner
+    registerCloseSlot := registerCloseSlot
+    commitCloseSlotOwner := commitCloseSlotOwner
     cancelStop := cancelStop }, none, wakeSlot, closedFlag, explicitCloseFlag, identity, peerClosedFlag,
     peerResetFlag, writeShutdownFlag, lookahead, readinessHalfClosedFlag, readinessResetFlag⟩)
 
@@ -2496,9 +2508,11 @@ private def FastRecvState.setCancelWatch (s : FastRecvState) (tok : Task.Cancel)
 /-- The no-controls owner-lane receive: one owner-close registration and one first-wins read/close (and,
 when observing the calling context, context-cancellation) action, with the winning action withdrawing the Lean
 read registration and the context-cancellation observer when recorded, committing the single settlement on the
-owner lane, and leaving every later event inert. On the cross-thread path the winner claims through the low
-counter of one packed word and finishes by releasing its high `doneBit`, which a losing claimer waits on with
-acquire loads; the owner-lane read path keeps its boolean lane claim. -/
+owner lane, and leaving every later event inert. The registration and settlement commit use the connection's
+close-slot fast path when its native wait table accepts them and fall back to the inject registration otherwise.
+On the cross-thread path the winner claims through the low counter of one packed word and finishes by releasing
+its high `doneBit`, which a losing claimer waits on with acquire loads; the owner-lane read path keeps its
+boolean lane claim. -/
 private def fastControlledRecv (pc : PinnedConn) (controls : PinnedRecvControls)
     (watchContextCancel : Bool) (ctx : Task.Ctx)
     (deliver : RecvOutcome → Task.Ctx → IO Unit) : IO Unit := do
@@ -2517,7 +2531,7 @@ private def fastControlledRecv (pc : PinnedConn) (controls : PinnedRecvControls)
       else
         state.waitDone
         deliver (.error .closed) (ctx.rebind i))
-  match ← env.onStopItem closedItem with
+  match ← env.registerCloseSlot closedItem with
   | none =>
       deliver (.error .closed) ctx
   | some stopId =>
@@ -2536,7 +2550,7 @@ private def fastControlledRecv (pc : PinnedConn) (controls : PinnedRecvControls)
         finishAction cleanup do
           let item : Task.Item :=
             Task.Item.ofIndexed none (fun i => deliver outcome (ctx.rebind i))
-          let _ ← env.commitStopOwner stopId item
+          let _ ← env.commitCloseSlotOwner stopId item
           pure ()
       let cancelReady ←
         if watchContextCancel then ctx.cancel.isSet else pure false
@@ -2560,7 +2574,7 @@ private def fastControlledRecv (pc : PinnedConn) (controls : PinnedRecvControls)
                     withdraw
                     let item : Task.Item :=
                       Task.Item.ofIndexed none (fun i => deliver (.error .cancelled) (ctx.rebind i))
-                    let _ ← env.commitStopOwner stopId item
+                    let _ ← env.commitCloseSlotOwner stopId item
                     state.finish
                   catch e =>
                     state.finish
@@ -5584,6 +5598,8 @@ private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Optio
       onStopItemStrict := Sched.Executor.OwnerStop.registerStrict capTarget
       commitStop := Sched.Executor.OwnerStop.commit capTarget
       commitStopOwner := Sched.Executor.OwnerStop.commitOwner capTarget
+      registerCloseSlot := Sched.Executor.registerCloseSlot e (e.workerId target)
+      commitCloseSlotOwner := Sched.Executor.commitCloseSlotOwner e (e.workerId target)
       cancelStop := fun id => Sched.Executor.OwnerStop.cancel capTarget id }
   let closedItem : Task.Item :=
     Task.Item.ofAction (do
@@ -5815,6 +5831,8 @@ private def pinnedInstallAccepted (e : Executor cap) (c : Conn) :
     (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
+    (Sched.Executor.registerCloseSlot e (e.workerId worker))
+    (Sched.Executor.commitCloseSlotOwner e (e.workerId worker))
     (fun id => Sched.Executor.OwnerStop.cancel cap id))
   let env : PinnedEnv :=
     { owner := worker
@@ -5830,6 +5848,8 @@ private def pinnedInstallAccepted (e : Executor cap) (c : Conn) :
       onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
       commitStop := Sched.Executor.OwnerStop.commit cap
       commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
+      registerCloseSlot := Sched.Executor.registerCloseSlot e (e.workerId worker)
+      commitCloseSlotOwner := Sched.Executor.commitCloseSlotOwner e (e.workerId worker)
       cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }
   pure { worker := worker, pc := pc, env := env }
 
@@ -6033,6 +6053,8 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
     (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
+    (Sched.Executor.registerCloseSlot e (e.workerId worker))
+    (Sched.Executor.commitCloseSlotOwner e (e.workerId worker))
     (fun id => Sched.Executor.OwnerStop.cancel cap id))
   pure pc
 
@@ -6142,6 +6164,8 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
     (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
+    (Sched.Executor.registerCloseSlot e (e.workerId worker))
+    (Sched.Executor.commitCloseSlotOwner e (e.workerId worker))
     (fun id => Sched.Executor.OwnerStop.cancel cap id))
   let env : PinnedEnv :=
     { owner := worker
@@ -6157,6 +6181,8 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
       onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
       commitStop := Sched.Executor.OwnerStop.commit cap
       commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
+      registerCloseSlot := Sched.Executor.registerCloseSlot e (e.workerId worker)
+      commitCloseSlotOwner := Sched.Executor.commitCloseSlotOwner e (e.workerId worker)
       cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }
   -- The verified calling step is the owner lane, and the dial's continuation resumes there, so the body runs
   -- inline on that lane and its continuations stay on the owner.
@@ -6861,6 +6887,8 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
         (Sched.Executor.OwnerStop.registerStrict cap)
         (Sched.Executor.OwnerStop.commit cap)
         (Sched.Executor.OwnerStop.commitOwner cap)
+        (Sched.Executor.registerCloseSlot e (e.workerId worker))
+        (Sched.Executor.commitCloseSlotOwner e (e.workerId worker))
         (fun id => Sched.Executor.OwnerStop.cancel cap id))
       Task.EAsync.ofAsync (spawnGroupPinned e worker
         (Pinned.run
@@ -6878,6 +6906,8 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
             onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
             commitStop := Sched.Executor.OwnerStop.commit cap
             commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
+            registerCloseSlot := Sched.Executor.registerCloseSlot e (e.workerId worker)
+            commitCloseSlotOwner := Sched.Executor.commitCloseSlotOwner e (e.workerId worker)
             cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id })
         onRaw)
 

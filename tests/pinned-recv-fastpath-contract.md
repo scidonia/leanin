@@ -25,6 +25,7 @@ nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP3
 nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP4
 nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP5
 nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP5-base
+nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP6
 ```
 
 FP1 measures the closed-connection no-controls fallback arm at `N=0` and `N=1` on both an isolated base
@@ -41,10 +42,15 @@ same-run positive control. FP5 compiles a temporary `-DPINNED_CELL_TEST` object 
 standalone C fixture `tests/pinned-owner-lane/OWN15-slot-probe.c` in scratch, links one executable with
 `leanc` against libuv (no `lake build` and no Lean library build), and validates the single `case=FP5`
 record; FP5-base extracts base `1640384f` with `git archive` into external `mktemp` scratch and prints the
-absence-evidence, detector-validity-control and equivalent-exposure observation lines.
+absence-evidence, detector-validity-control and equivalent-exposure observation lines. FP6 extends the callgrind
+symbol query with `np_owner_wait_register`/`np_owner_wait_commit`/`np_owner_wait_seal`, measures the live
+open-route and closed-connection no-controls fallback arms at `N=0`/`N=1` on base `e9e06d3` and the current
+tree, validates the `mode=live` measurement records, and drives the public-API behavior caller with the 24
+measurement values.
 
-The shell accepts `FP1`, `FP2`, `FP3`, `FP4`, `FP5` and `FP5-base`; `FP4` is pure text and `FP5`/`FP5-base`
-compile only temporary native objects in scratch.
+The shell accepts `FP1`, `FP2`, `FP3`, `FP4`, `FP5`, `FP5-base` and `FP6`; `FP4` is pure text and
+`FP5`/`FP5-base` compile only temporary native objects in scratch, while `FP6` uses the existing `prepare_tree`
+build/compile/link path for both the head and base trees.
 
 `LEANIN_PINNED_RECV_FASTPATH_SCRATCH=<dir>` retains the raw `.cg` files, measurement logs and parsed totals
 outside the repository. `LEANIN_PINNED_RECV_FASTPATH_BUILD_WATCHDOG`,
@@ -404,14 +410,99 @@ and prints three role lines:
 No staged cut or waiver is used; this is a recorded `new surface`, and the approved contract is accepted only
 when pinned green on the final Item 1 bytes.
 
+## FP6 — sequential empty-buffer fallback behavior, lock reduction and residual
+
+**Actor.** A public-API-only Lean caller compiled from `tests/pinned-recv-fastpath-contract.lean` in `mktemp`
+scratch and linked against the tree's runtime/native archives by the existing filtered-link idiom, plus the
+existing loopback peer `tests/pinned-owner-lane/OWN1-peer.c` compiled read-only into scratch. It drives public
+`PinnedConn.recvWithPinned` (default no-controls fast path), `PinnedConn.recvWith?` via
+`PinnedConn.route.run`, `PinnedConn.send`/`PinnedConn.liftIO`, `PinnedConn.close`, `PinnedConn.readEvent` where
+needed, `Sched.Executor.stop`/`isStopping`, public `Task.Task.cancel`/`Task.Cancel`, public
+`Pinned.spawn`/`Pinned.await`, and `Runtime.HarnessClock` only as a never-advanced value. Measurement runs are
+fresh `valgrind --tool=callgrind --quiet` processes (`N=0`/`N=1`) on both the isolated pre-item base archive at
+`e9e06d327d5d6075f378596bf64b87c8796d4ae2` and the current worktree; no private hook, sleep, entropy, external
+network, model or live clock is used.
+
+**Boundary.** (a) Live open-route fallback measurement: each fresh process starts one executor/loop and one
+pinned connection; a root pinned body spawns child A then child B on the owner lane (`Pinned.spawn` FIFO on the
+owner FIFO). For `N=1` child A calls `recvWithPinned pc clock { size := 8, deadline := none, stop := none }` on
+an empty socket and suspends; child B then runs `PinnedConn.liftIO (peerWrite 0 "live-ok!")`, which writes the
+8-byte payload only after child A has armed its read; the receive completes via `fastControlledRecv`. For `N=0`
+the identical scaffold runs with child A returning without calling receive (child B still writes the same
+payload, unread). The root awaits both children; the `N=1` process requires the exact 8-byte data outcome.
+(b) Closed-connection arm: the existing `measure <N>` mode (`PinnedConn.close pc` then `N` default no-controls
+`recvWithPinned` calls) runs fresh `N=0`/`N=1` processes on base and head. (c) Behavior episodes through the
+public boundary: live single receive with late data, no-loss split remainder, cancel-first-wins, owner-close
+first-wins (seal path), read-vs-close first-win, `recvWith?` owner-lane control, and admitted-lane post-stop
+through the sealed-table fallback into the inject registration (`Task.Cancel.cancel` on the body's context
+token then `Sched.Executor.stop e` inside one lifted action, then default `recvWithPinned`: the native register
+refuses after seal, `onStopItem` retains the admitted-lane registration, and the commit settles
+`.error .cancelled` once on the owner thread).
+
+**Observable outcome and Then.** All affirmative behavior fields pass first: `ownerTid > 0`, live
+`data`/`6c6976652d6f6b21`/8/1 on `ownerTid`, late `6c61746521`/5/1 on `ownerTid`, split
+`01234567`/8 and `89abcdefghij`/12 once each, cancel `error`/`cancelled`/1 with `cancelAfterLate == 1` on
+`ownerTid`, close `error`/`closed`/1 with `closeAfterLate == 1` on `ownerTid`, first-win
+`data`/`first-win`/9/1 with `firstWinAfterClose == 1`, `recvWith?` `data`/`withq-ok`/8/1 on `ownerTid`, and
+post-stop `error`/`cancelled`/1 with `postStopStopping == 1` on `ownerTid`. Measurement assertions last (so the
+base red lands here): `liveFallbackCount == 1`, `closedFallbackCount == 1`; `baseLiveLockDelta == 8`,
+`headLiveLockDelta == 6`, `headLiveLockDelta == baseLiveLockDelta - 2`; `headLiveLeafWatchDelta == 1`,
+`headLiveLeafUnwatchDelta == 1`, `headLiveCancelWatchDelta == 0`, `headLiveMutexNewDelta == 0`;
+`baseLiveOwnerWaitRegisterDelta == 0`, `headLiveOwnerWaitRegisterDelta == 1`;
+`baseLiveOwnerWaitCommitDelta == 0`, `headLiveOwnerWaitCommitDelta == 1`;
+`baseLiveOwnerWaitSealTotal == 0`, `headLiveOwnerWaitSealTotal == 1`; `baseClosedLockDelta == 12`,
+`headClosedLockDelta == 10`, `headClosedLockDelta == baseClosedLockDelta - 2`;
+`headClosedLeafWatchDelta == 1`, `headClosedLeafUnwatchDelta == 1`, `headClosedCancelWatchDelta == 0`,
+`headClosedMutexNewDelta == 0`; `baseClosedOwnerWaitRegisterDelta == 0`,
+`headClosedOwnerWaitRegisterDelta == 1`; `baseClosedOwnerWaitCommitDelta == 0`,
+`headClosedOwnerWaitCommitDelta == 1`. The measured live scaffold (`headLiveLockDelta == 8 -> 6`) includes
+`3` continuation-wrapper `Std.Mutex.atomically` locks from `runDriving lam2` in both sides; subtracting that
+constant scaffold gives the fallback-only derivation `(8 - 3) -> (6 - 3) = 5 -> 3`, i.e. the two Executor
+inject-cell locks removed, leaving the `3` Leaf observer-table locks and the closed-arm/foreign-commit
+residual in place. No strict lock-free sequential receive claim is made.
+
+**Measurement records.** The live arm prints the strict single-line
+`pinnedRecvFastpathMeasure|mode=live|n=<N>|receives=<N>|errors=0|done=1` record (`N=0` receives `0`, `N=1`
+receives `1`), validated by `live_measure_load_record`; the closed arm keeps the existing
+`pinnedRecvFastpathMeasure|n=<N>|fallbacks=<N>|errors=<N>|done=1` record validated by `measure_load_record`.
+The shell runs eight fresh callgrind processes in order base-live-0, base-live-1, head-live-0, head-live-1,
+base-closed-0, base-closed-1, head-closed-0, head-closed-1, extends `CG_SYMBOLS` with
+`np_owner_wait_register`, `np_owner_wait_commit` and `np_owner_wait_seal`, and passes the 24 measurement
+values to the behavior caller in the fixed order `liveFallbackCount closedFallbackCount baseLiveLockDelta
+headLiveLockDelta headLiveLeafWatchDelta headLiveLeafUnwatchDelta headLiveCancelWatchDelta
+headLiveMutexNewDelta baseLiveOwnerWaitRegisterDelta headLiveOwnerWaitRegisterDelta
+baseLiveOwnerWaitCommitDelta headLiveOwnerWaitCommitDelta baseLiveOwnerWaitSealTotal headLiveOwnerWaitSealTotal
+baseClosedLockDelta headClosedLockDelta headClosedLeafWatchDelta headClosedLeafUnwatchDelta
+headClosedCancelWatchDelta headClosedMutexNewDelta baseClosedOwnerWaitRegisterDelta
+headClosedOwnerWaitRegisterDelta baseClosedOwnerWaitCommitDelta headClosedOwnerWaitCommitDelta`.
+
+**Record line (exact field order).**
+```
+record:pinnedRecvFastpath|case=FP6|ownerTid=<n>|liveFallbackCount=<n>|closedFallbackCount=<n>|baseLiveLockDelta=<n>|headLiveLockDelta=<n>|headLiveLeafWatchDelta=<n>|headLiveLeafUnwatchDelta=<n>|headLiveCancelWatchDelta=<n>|headLiveMutexNewDelta=<n>|baseLiveOwnerWaitRegisterDelta=<n>|headLiveOwnerWaitRegisterDelta=<n>|baseLiveOwnerWaitCommitDelta=<n>|headLiveOwnerWaitCommitDelta=<n>|baseLiveOwnerWaitSealTotal=<n>|headLiveOwnerWaitSealTotal=<n>|baseClosedLockDelta=<n>|headClosedLockDelta=<n>|headClosedLeafWatchDelta=<n>|headClosedLeafUnwatchDelta=<n>|headClosedCancelWatchDelta=<n>|headClosedMutexNewDelta=<n>|baseClosedOwnerWaitRegisterDelta=<n>|headClosedOwnerWaitRegisterDelta=<n>|baseClosedOwnerWaitCommitDelta=<n>|headClosedOwnerWaitCommitDelta=<n>|liveClass=<shapeClass>|liveHex=<hex>|liveLen=<n>|liveCount=<n>|liveTid=<n>|lateHex=<hex>|lateLen=<n>|lateCount=<n>|lateTid=<n>|splitFirstHex=<hex>|splitFirstLen=<n>|splitRestHex=<hex>|splitRestLen=<n>|splitFirstCount=<n>|splitRestCount=<n>|cancelClass=<shapeClass>|cancelErrKind=<errKind>|cancelCount=<n>|cancelAfterLate=<n>|cancelTid=<n>|closeClass=<shapeClass>|closeErrKind=<errKind>|closeCount=<n>|closeAfterLate=<n>|closeTid=<n>|firstWinClass=<shapeClass>|firstWinHex=<hex>|firstWinLen=<n>|firstWinCount=<n>|firstWinAfterClose=<n>|withqClass=<shapeClass>|withqHex=<hex>|withqLen=<n>|withqCount=<n>|withqTid=<n>|postStopClass=<shapeClass>|postStopErrKind=<errKind>|postStopCount=<n>|postStopStopping=<0|1>|postStopTid=<n>|done=1
+```
+
+**Reachability / base observation — `red` at `e9e06d3`.** The public receive boundary and `fastControlledRecv`
+fallback exist at base under the same public names. Item 1's native `np_owner_wait_*` symbols exist in the base
+`c/pinned_cell.c`/archive, but `fastControlledRecv`/`Executor.stop` do not call them, so the base live and closed
+call slopes are `0` and `Executor.stop`'s seal total is `0`. In an isolated `git archive e9e06d3` copy with the
+FP6 contract bytes copied in (so the fixture runs with base as both sides), all behavior and affirmative control
+fields pass; the scenario's own `Then` fails deterministically at the live measurement assertions:
+`headLiveLockDelta == 6` (observed `8`), `headLiveLockDelta == baseLiveLockDelta - 2` (observed `8` vs `8`),
+`headLiveOwnerWaitRegisterDelta == 1` (observed `0`), `headLiveOwnerWaitCommitDelta == 1` (observed `0`), and
+`headLiveOwnerWaitSealTotal == 1` (observed `0`). No staged cut is used. On the Item 2 worktree the same bytes
+exit `0` and print the one validated record line.
+
 ## Limits
 
 - The callgrind evidence is deterministic symbol **call-count** evidence from single fresh `N=0`/`N=1` runs per
   side on one host; it is not a wall-time, throughput, ratio or threshold claim, and callgrind serializes
   execution and models no cache hierarchy.
 - The closed-connection arm intentionally measures the fallback after `PinnedConn.close`, including the
-  `Io.recvWithdrawable -> recvRawTicket` submission locks (12 `lean_io_basemutex_lock` per fallback). It makes no
-  claim about the live open-route fast path's 5-lock residual, which is stated separately in the docs record.
+  `Io.recvWithdrawable -> recvRawTicket` submission locks (12 `lean_io_basemutex_lock` per fallback). The live
+  open-route scaffold measures `8 -> 6` `lean_io_basemutex_lock`; its `3` continuation-wrapper
+  `Std.Mutex.atomically` locks from `runDriving lam2` are scaffold overhead present on both sides, so the
+  fallback-only derivation is `5 -> 3` (`2` Executor inject-cell locks removed) and the `3` Leaf observer-table
+  locks remain. This makes no strict lock-free sequential receive claim.
 - No strict lock-free sequential receive claim is made: the cross-thread fast path retains its
   `Leaf.watchCancel` context-cancellation observer and the basemutex locks that observer takes.
 - Downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations are outside this path and deferred.
@@ -424,3 +515,10 @@ when pinned green on the final Item 1 bytes.
 - FP5 is a native-only probe of the owner-wait slot state machine and its bounded concurrent arbitration; it
   exercises no Lean `LeanIn` library caller, receive path, clock, network or external service, and makes no
   callgrind, wall-time or throughput claim. The watchdog only bounds a hang (timeout is a setup error `2`).
+- FP6 does not claim to fill the native slot table through the public boundary (the public single-connection
+  serialized receive cannot deterministically stage 16 simultaneous parked registrations; FP5 pins capacity
+  refusal and FP6 exercises the refusal-to-inject branch through the sealed-table post-stop episode). The live
+  measurement delta isolates one deterministic live empty-buffer fallback against a zero-receive scaffold; the
+  closed-arm `12 -> 10` removal leaves the Leaf observer-table locks, the closed-socket read/submission locks
+  and the foreign close-slot commit residual in place. No strict lock-free sequential receive claim is made;
+  `Leaf.watchCancel`/`unwatchCancel` remain `1/1` and `Task.Cancel.watch` remains `0`.
