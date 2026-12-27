@@ -243,7 +243,7 @@ private def keysFor (id : String) : Option (List String) :=
   | "TRC3" => some ["parseEmpty", "formatEmpty", "normalized", "formatSimple", "multiTenant",
       "multiMember", "rejDuplicate", "rejTooMany", "rejUppercaseKey", "rejLeadingDigitKey",
       "rejInvalidKeyChar", "rejEmptyValue", "rejEqualsInValue", "rejTabInValue", "rejControlInValue",
-      "rejOver512", "formatRejDuplicate", "combineState", "combineHi", "combineLo", "combineSpan",
+      "rejOver512", "rejRawOver512", "formatRejDuplicate", "combineState", "combineHi", "combineLo", "combineSpan",
       "combineFlags", "combineRejState", "combineRejHeader"]
   | "TRC4" => some ["defaultReqId", "defaultDeadline", "defaultTraceLen", "defaultContextZero",
       "explicitPreserved", "explicitTrace", "explicitState", "updatePreserved", "ctxCopyPreserved",

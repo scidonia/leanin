@@ -13,8 +13,11 @@ holds the queue/record harness, and each row block between `-- @row LP<n>` and `
 program with its own `public def main`. `tests/local-propagation-contract.sh` extracts the common prefix plus one
 row block into a temporary file, compiles it, and runs it.
 
-Every row uses only public API present at base `1640384ff664d64f75256c5df079621af6342efb` and the `Local`
-fields present there (`requestId`, `deadline`, `trace`), so each row compiles unchanged at that base. Compiled
+LP1–LP11 use only public API present at base `1640384ff664d64f75256c5df079621af6342efb` and the `Local`
+fields present there (`requestId`, `deadline`, `trace`), so those rows compile unchanged at that base. LP12
+is the Service local-aware new-surface row using the additive `HandlerWithLocal`/`Handler.machineWithLocal`/
+`Service.handlerWithLocal`/`Service.newWithLocal`/`runWithLocal`/`runWithAbort` arity surface that is absent at
+base and does not compile there. Compiled
 lowering wraps the hidden
 `__asyncLocal` and the authored push into the public route value `Machine.ContextRoute` and calls the existing
 `Machine.awaitOp` (`{ «local» := __asyncLocal, push := push }` / `Machine.ContextRoute.mk __asyncLocal push`);
