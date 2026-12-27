@@ -1711,6 +1711,10 @@ scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[tests/pollable-fd-contract.lean]=1
     scope_allow[tests/pollable-fd-contract.md]=1
     scope_allow[tests/pollable-fd-contract.sh]=1
+    # P332 cross-carrier IoSource wake contract paths.
+    scope_allow[tests/iowake-multicarrier-contract.lean]=1
+    scope_allow[tests/iowake-multicarrier-contract.md]=1
+    scope_allow[tests/iowake-multicarrier-contract.sh]=1
     scope_allow[docs/design/00-glossary.md]=1
     scope_allow[docs/design/06-io-and-timers.md]=1
     scope_allow[docs/design/13-runtime-contract.md]=1
@@ -1782,9 +1786,10 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[docs/notes/LeanIn_AsyncFilesystem_Design.md]=1
     scope_allow[docs/notes/LeanIn_OwnerWait_Lockfree_Design.md]=1
     scope_allow[docs/releases/0.33.0.md]=1
-    # v0.34.0/v0.34.1 release-note paths.
+    # v0.34.0/v0.34.1/v0.34.2 release-note paths.
     scope_allow[docs/releases/0.34.0.md]=1
     scope_allow[docs/releases/0.34.1.md]=1
+    scope_allow[docs/releases/0.34.2.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

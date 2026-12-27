@@ -369,6 +369,10 @@ readonly -a merged_collector_paths=(
   tests/pollable-fd-contract.lean
   tests/pollable-fd-contract.md
   tests/pollable-fd-contract.sh
+  # P332 cross-carrier IoSource wake contract paths.
+  tests/iowake-multicarrier-contract.lean
+  tests/iowake-multicarrier-contract.md
+  tests/iowake-multicarrier-contract.sh
   # P322 asynchronous filesystem bridge contract paths.
   LeanIn/FS/Error.lean
   LeanIn/FS/File.lean

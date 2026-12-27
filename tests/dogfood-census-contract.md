@@ -29,32 +29,16 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 296 |
+| M1 | 297 |
 | M2 | 321 |
-| M3a | 875 |
-| M3b | 653 |
+| M3a | 879 |
+| M3b | 665 |
 
-Sum of the four marker-line counts: 2145.
+Sum of the four marker-line counts: 2162.
 
-### Re-pin (2026-12-27) — P329 opt-in metered task-lifecycle counters contract fixtures census
+### Re-pin (2026-12-27) — merged census with task-lifecycle counters and cross-carrier IoSource wake fixtures
 
-The P329 opt-in metered task-lifecycle counters contract adds the two scope files
-`tests/task-lifecycle-counters-contract.lean` and `tests/task-lifecycle-counters-contract.sh` to the
-unchanged detector scope `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under
-`LC_ALL=C`. The P323 pinned note recorded 248 scope files; the item base `1640384` already carried the
-two zero-marker P325 scope files, so the measured pre-P329 scope is 250 and the measured tree after the
-P329 additions is 252 scope files. `tests/task-lifecycle-counters-contract.lean` contributes
-`1/0/0/12` (M1 +1 continuation lambda, M2 +0 direct continuation invocations, M3a +0 typed
-`Task.EAsync` declarations, M3b +12 typed `Task.Async` declarations) and
-`tests/task-lifecycle-counters-contract.sh` contributes `0/0/0/1` (one embedded typed declaration
-line); no `LeanIn/Exe` or `LeanIn/Test` fixture changes. Old -> new pinned values from the P323 totals
-`295/321/875/640` -> `296/321/875/653`: M1 `295 -> 296`, M2 `321 -> 321`, M3a `875 -> 875`, M3b
-`640 -> 653`, sum `2131 -> 2145`, measured scope files `252` (`250` at the item base before P329).
-The unchanged detector over the scope reports `252 296 321 875 653`: M1 `296`, M2 `321`, M3a `875`,
-M3b `653`. Current fixture totals: `M1 = 296`, `M2 = 321`, `M3a = 875`, `M3b = 653`. The P323 and
-earlier re-pin entries remain recorded as history; the detector, affirmative needles, ported files and
-migrated-surface arms are unchanged and still hold. Measured on 2026-12-27; `DC1` exits 0 with
-`M1=296 M2=321 M3a=875 M3b=653`.
+The merged tree adds four scope files to the unchanged detector scope `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C`: the task-lifecycle-counters contract adds `tests/task-lifecycle-counters-contract.lean` contributing `1/0/0/12` and `tests/task-lifecycle-counters-contract.sh` contributing `0/0/0/1` (combined `1/0/0/13`), and the cross-carrier IoSource wake contract adds `tests/iowake-multicarrier-contract.lean` contributing `1/0/0/12` and `tests/iowake-multicarrier-contract.sh` contributing `0/0/4/0` (combined `1/0/4/12`), for a total contribution of `2/0/4/25`. The P323 pinned note recorded 248 scope files; the base carried 250 and the merged tree has 254 scope files. Old -> new pinned values from the P323 totals `295/321/875/640` -> `297/321/879/665`: M1 `295 -> 297`, M2 `321 -> 321`, M3a `875 -> 879`, M3b `640 -> 665`, sum `2131 -> 2162`, measured scope files `250 -> 254` (`254` total; `250` before the additions). The unmerged branch figures `296/321/875/653` (sum `2145`, 252 files) and `296/321/879/652` (sum `2148`, 252 files) are withdrawn and superseded by these combined values. The unchanged detector over the scope reports `254 297 321 879 665`: M1 `297`, M2 `321`, M3a `879`, M3b `665`. Current fixture totals: `M1 = 297`, `M2 = 321`, `M3a = 879`, `M3b = 665`. The P323 and earlier re-pin entries remain recorded as history; the detector, affirmative needles, ported files and migrated-surface arms are unchanged and still hold. Measured on 2026-12-27; `DC1` exits 0 with `M1=297 M2=321 M3a=879 M3b=665`.
 
 ### Re-pin (2026-12-23) — P323 asynchronous filesystem namespace contract fixtures census
 

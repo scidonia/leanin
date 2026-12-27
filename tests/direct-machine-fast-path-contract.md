@@ -663,14 +663,18 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D42.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 296`, `M2 = 321`, `M3a = 875`, `M3b = 653`, the page's pinned table and sum carry the
-    same four values and sum `2145` (252 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for the 2026-12-27 P329
-    opt-in metered task-lifecycle counters contract fixtures re-pin
+    `M1 = 297`, `M2 = 321`, `M3a = 879`, `M3b = 665`, the page's pinned table and sum carry the
+    same four values and sum `2162` (254 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-27 merged census
+    of the task-lifecycle-counters contract fixtures re-pin
     (`tests/task-lifecycle-counters-contract.lean` contributes `1/0/0/12` and
-    `tests/task-lifecycle-counters-contract.sh` contributes `0/0/0/1`; pre-P329 totals
-    `295/321/875/640` -> `296/321/875/653`, sum `2131` -> `2145`, scope `250 -> 252` files
-    measured at the item base, with the prior P323 note recording `248`) and for the 2026-12-23 P323
+    `tests/task-lifecycle-counters-contract.sh` contributes `0/0/0/1`) and the cross-carrier IoSource
+    wake contract fixtures re-pin (`tests/iowake-multicarrier-contract.lean` contributes `1/0/0/12`
+    and `tests/iowake-multicarrier-contract.sh` contributes `0/0/4/0`, a combined contribution of
+    `1/0/4/12`; together `2/0/4/25`; old totals `295/321/875/640` -> `297/321/879/665`, sum
+    `2131` -> `2162`, scope `250 -> 254` files; the withdrawn branch figures `296/321/875/653`
+    sum `2145`, 252 files and `296/321/879/652` sum `2148`, 252 files are superseded; prior P323
+    note records `248`) and for the 2026-12-23 P323
     filesystem-namespace contract fixtures re-pin (`tests/filesystem-namespace-contract.lean`
     contributes `4/5/1/19` and `tests/filesystem-namespace-contract.sh` contributes `0/0/0/0`;
     pre-P323 totals `291/316/874/621` -> `295/321/875/640`, sum `2102` -> `2131`,
