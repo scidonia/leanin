@@ -117,15 +117,23 @@ basemutex locks that observer takes (`docs/PERFORMANCE.md:6956-6960`).
 
 ### 2.2 Closed-connection arm
 
-On the closed-connection no-controls fallback arm, P319.2 records **12** `lean_io_basemutex_lock` on
-both base and head, with the observed breakdown:
+On the closed-connection no-controls fallback arm, the historical P319.2 baseline records **12**
+`lean_io_basemutex_lock` on both base and head of that record, with the observed breakdown (this
+table is the historical base P319.2 attribution, before the P319 continuation):
 
 | Residual | Count | Note |
 | --- | ---: | --- |
 | `Leaf.watchCancel` table | 3 | Context-cancellation observer registration and cleanup |
 | `publishSubmitted` | 3 | Closed socket still takes `Io.recvWithdrawable -> recvRawTicket`, adding submission locks |
 | `ProcessWaits.register` / folded generic mutex family | 4 | Recorded folded ICF generic family on the closed arm |
-| `tryPushPinnedRaw` | 2 | Foreign pin-cell admission/readiness and shared-cell notification |
+| `tryPushPinnedRaw` | 2 | Base attribution: foreign pin-cell admission/readiness and shared-cell notification (the two Executor inject-cell locks, `onStopItem` registration and `commitStopItemCore` commit, removed by the P319 continuation) |
+
+The P319 continuation removes the two Executor inject-cell locks from this path. In the base `12`
+breakdown those are the `tryPushPinnedRaw` `2` entries — `onStopItem` registration and
+`commitStopItemCore` commit — so the head closed arm is **10** = `Leaf.watchCancel` `3` +
+`publishSubmitted` `3` + `ProcessWaits.register` `4`. The `tryPushPinnedRaw` caller count itself is
+constant at `2` in both head `N=0` and head `N=1` runs (per-fallback slope `0` at head), so it is
+not a head residual addition.
 
 The closed arm therefore includes `Io.recvWithdrawable`'s fallback into `recvRawTicket`
 (`LeanIn/Runtime/Io.lean:9583-9610`, `:9655-9695`), which is where the `publishSubmitted` and
