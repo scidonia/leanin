@@ -1,38 +1,38 @@
-# Roadmap: 0.34.1 Pinned.spawn first-step owner placement
+# Roadmap: 0.34.2 IoSource cross-carrier wake patch
 
-Patch collector for issue #325: `Pinned.spawn` must start the child's first step on the connection's owner pinned lane so a multi-carrier work-stealing sibling cannot fire it under the wrong lane identity and silently kill the child.
+Patch collector for #332: an `IoSource` registered on carrier loop A whose wait/read/write/close is submitted from carrier B must wake carrier A even when A is parked on the executor's condition variable; native async-handle wake alone is insufficient under `Runtime.runCarriers`.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/0.34.1",
-  "base": "64046b2c",
+  "collector": "dag/0.34.2",
+  "base": "8fd028ee28d00368e40c2fcfad1c31258f4ef099",
   "merge": "merge",
-  "delivery": "branch",
+  "delivery": "pr",
   "ci": "advisory",
-  "gate": "nix develop -c lake build",
-  "interfaces": [],
+  "gate": "nix develop -c lake build LeanIn controls",
   "items": [
     {
-      "id": "P325",
-      "title": "Pinned.spawn owner-originated first step and multi-carrier regression",
-      "issue": 325,
-      "outcome": "Make Pinned.spawn place the child's first step explicitly on the connection owner's pinned lane instead of relying on ctx.resume, preserving the existing PinnedTask/Pinned API and owner semantics. If the owner route refuses or the child would fire off-owner, fail loudly through the Pinned error channel rather than leaving a silently dead child. Add a multi-carrier p>=2 sibling-work-stealing regression covering group-served PinnedConn and connectPinned/Pinned.start child spawns.",
+      "id": "P332",
+      "issue": 332,
+      "title": "Wake the owning carrier when IoSource submits across carriers",
       "profile": "Standard",
       "workflow": "build-first",
-      "dependsOn": [],
       "order": 1,
-      "overlap": "advisory",
-      "overlapNote": "Patch lane for #325; conductor accepts reviewed bytes and final gate.",
+      "dependsOn": [],
       "ownedPaths": [
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Basic.lean",
         "LeanIn/Runtime/Net.lean",
-        "tests/pinned-spawn-first-step-contract.md",
-        "tests/pinned-spawn-first-step-contract.sh",
-        "tests/pinned-spawn-first-step-contract.lean",
-        "tests/pinned-conn-contract.md",
-        "tests/pinned-conn-contract.sh",
-        "tests/pinned-owner-lane-contract.md",
-        "tests/pinned-owner-lane-contract.sh",
+        "c/netuv.c",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/pollable-fd-contract.md",
+        "tests/pollable-fd-contract.sh",
+        "tests/pollable-fd-contract.lean",
+        "tests/iowake-multicarrier-contract.md",
+        "tests/iowake-multicarrier-contract.sh",
+        "tests/iowake-multicarrier-contract.lean",
         "tests/lock-executor-hotpath-contract.md",
         "tests/lock-executor-hotpath-contract.sh",
         "tests/dogfood-census-contract.md",
@@ -45,20 +45,21 @@ Patch collector for issue #325: `Pinned.spawn` must start the child's first step
         "tests/direct-machine-fast-path-contract.sh",
         "tests/machine-direct-connection-contract.md",
         "tests/machine-direct-connection-contract.sh",
-        "docs/design/04-pinning.md",
-        "docs/pinned-conn.md",
+        "tests/pinned-owner-lane-contract.md",
+        "tests/pinned-owner-lane-contract.sh",
+        "docs/design/06-io-and-timers.md",
         "docs/interface.md",
         "docs/decisions.md",
         "AGENTS.md",
         "README.md"
       ],
+      "outcome": "Make IoSource submissions from a foreign carrier wake the owning carrier loop through the targeted owner-wake path (native wake plus installed executor owner wake, as appropriate), covering wait/read/write/close and withdrawal/cancel paths while preserving same-owner behavior and existing ownership/close/withdrawal semantics; no public API/awaitability change.",
+      "contract": "A source registered on carrier loop A with wait/read/write submitted from carrier B under Runtime.runCarriers (p>=2) must wake and settle carrier A without hang/timeout; base-red/fix-green and same-owner controls; existing PF1-PF10 and related contracts remain green.",
       "evidence": [
-        "multi-carrier p>=2 sibling-work-stealing regression: child first step/body runs on connection owner worker; no dead handle",
-        "owner-originated push refusal/off-owner path fails loudly through Pinned error channel",
-        "existing pinned/connected-stream/owner-lane contracts remain green",
-        "focused build and affected pin gates green; no public API change"
+        "multi-carrier p>=2 IoSource cross-carrier wake/read/write regression with base-red/fix-green and owner-pinned control",
+        "build LeanIn controls and affected pin/PF contracts green; docs limits updated"
       ],
-      "commit": "runtime: start Pinned.spawn children on the owner pinned lane"
+      "commit": "runtime: wake owner carrier for cross-carrier IoSource submissions"
     }
   ]
 }

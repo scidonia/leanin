@@ -11272,6 +11272,20 @@ private def validateSourceFd (what : String) (fd : Nat) : Except IO.Error UInt32
   else
     .ok fd.toUInt32
 
+/-- Wake the registered carrier loop that owns `ctx` when the caller is not that loop's own carrier: the shim's
+native submission wake ends only the native poll, while `wakeCarrierLoop` also invokes the loop's installed owner
+wake for a carrier parked on the executor condition variable. The default context (`ctx == 0`) and a submission
+from the source's own carrier need no extra wake. -/
+private def wakeSourceOwnerIfForeign (ctx : UInt64) : IO Unit := do
+  if ctx == 0 then return
+  match ← currentCarrierLoop? with
+  | some current =>
+      if current.nativeHandle == ctx then return
+  | none => pure ()
+  match ← carrierLoopForCtx? ctx with
+  | some owner => wakeCarrierLoop owner
+  | none => pure ()
+
 /-- Park a descriptor source operation in the table of the loop that owns it, refusing with the loop-gone
 error when a carrier loop that owns the source has been released. -/
 private def sourceRegister (table : TableRef) (ctx : UInt64) (conn : UInt32) (op : Op)
@@ -11372,6 +11386,7 @@ def IoSource.waitReady (s : IoSource) (readable writable : Bool := false) :
           withdraw impl.table impl.id .ioWait ticket
           k (.error (.userError "IoSource.waitReady: the loop refused a readiness wait submission")) ctx
         else
+          wakeSourceOwnerIfForeign impl.ctx
           (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
             (fun r ctx' => do
               let out ← match r with
@@ -11410,6 +11425,7 @@ def IoSource.read (s : IoSource) (size : Nat) :
           withdraw impl.table impl.id .ioRead ticket
           k (.error (.userError "IoSource.read: the loop refused a read submission")) ctx
         else
+          wakeSourceOwnerIfForeign impl.ctx
           (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
             (fun r ctx' => do
               let out ← match r with
@@ -11444,6 +11460,7 @@ def IoSource.write (s : IoSource) (bytes : ByteArray) :
           withdraw impl.table impl.id .ioWrite ticket
           k (.error (.userError "IoSource.write: the loop refused a write submission")) ctx
         else
+          wakeSourceOwnerIfForeign impl.ctx
           (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
             (fun r ctx' => do
               let out ← match r with
@@ -11484,6 +11501,7 @@ def IoSource.close (s : IoSource) : Task.EAsync IO.Error Unit :=
           withdraw impl.table impl.id .ioClose ticket
           k (.error (.userError "IoSource.close: the loop refused a close submission")) ctx
         else
+          wakeSourceOwnerIfForeign impl.ctx
           (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
             (fun r ctx' => do
               let out ← match r with
@@ -11587,11 +11605,14 @@ def IoSource.waitReadyWithdrawable (s : IoSource) (readable writable : Bool)
             resume (.error (.userError
               "IoSource.waitReadyWithdrawable: the loop refused a readiness wait submission"))
             return noop
+          wakeSourceOwnerIfForeign impl.ctx
           return (do
             if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed settled 1) == 0 then
               Task.Cancel.cancel cancel
               withdraw impl.table impl.id .ioWait ticket
-              let _ ← npUvCtxIoCancel impl.ctx impl.id ticket
+              let cancelled ← npUvCtxIoCancel impl.ctx impl.id ticket
+              if cancelled != 0 then
+                wakeSourceOwnerIfForeign impl.ctx
               pure ()
             else pure ())
 
@@ -11643,11 +11664,14 @@ def IoSource.readWithdrawable (s : IoSource) (size : Nat)
             Task.Cancel.cancel cancel
             resume (.error (.userError "IoSource.readWithdrawable: the loop refused a read submission"))
             return noop
+          wakeSourceOwnerIfForeign impl.ctx
           return (do
             if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed settled 1) == 0 then
               Task.Cancel.cancel cancel
               withdraw impl.table impl.id .ioRead ticket
-              let _ ← npUvCtxIoCancel impl.ctx impl.id ticket
+              let cancelled ← npUvCtxIoCancel impl.ctx impl.id ticket
+              if cancelled != 0 then
+                wakeSourceOwnerIfForeign impl.ctx
               pure ()
             else pure ())
 
@@ -11696,11 +11720,14 @@ def IoSource.writeWithdrawable (s : IoSource) (bytes : ByteArray)
             Task.Cancel.cancel cancel
             resume (.error (.userError "IoSource.writeWithdrawable: the loop refused a write submission"))
             return noop
+          wakeSourceOwnerIfForeign impl.ctx
           return (do
             if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed settled 1) == 0 then
               Task.Cancel.cancel cancel
               withdraw impl.table impl.id .ioWrite ticket
-              let _ ← npUvCtxIoCancel impl.ctx impl.id ticket
+              let cancelled ← npUvCtxIoCancel impl.ctx impl.id ticket
+              if cancelled != 0 then
+                wakeSourceOwnerIfForeign impl.ctx
               pure ()
             else pure ())
 
