@@ -1267,6 +1267,8 @@ undischarged.
 
 **The pollable descriptor source family holds at most 256 source slots per loop.** A further `IoSource.adopt`/`IoSource.register` registration fails with an `ENOMEM` error until a closing source's close completes and releases its slot; an owned refusal closes the descriptor once and a borrowed refusal leaves it open. The local invalid-descriptor refusal covers descriptor numbers at or above 2^31; an in-range descriptor that is not open fails registration with a native `EBADF` error.
 
+A source operation submitted from a foreign carrier wakes the owning carrier loop through the targeted owner wake, so an owner parked on the executor condition variable applies the submission; same-owner submissions add no extra wake.
+
 ### Asynchronous files and positional slice writes
 
 `LeanIn.FS.File` is an **opt-in** module family: caller code writes `import LeanIn.FS.File` (or `import LeanIn.FS.Error`), and `LeanIn.lean` does not re-export it. It is a small asynchronous regular-file handle bridge over a caller-owned `LeanIn.Runtime.BlockingPool` and `Runtime.Hooks`, not a stream or buffered-file API; path-based namespace operations live in the separate opt-in `LeanIn.FS.Namespace` module described in the next section. Every data operation takes an explicit byte offset and calls positional `pread`/`pwrite`, so concurrent callers on one shared handle never share a cursor; there is no `seek`, no hidden read or write buffer, no `flush`, no `FileReader`/`FileWriter`/`FileStream`, no namespace operation in `File` itself, and no `File` wrapper around `ConnectedStream`. The public surface is:
