@@ -1,6 +1,6 @@
 # Roadmap: 0.35.0 LeanIn telemetry substrate and owner-wait slice
 
-Collector for the next wave after v0.34.1: carry `Task.Local` through compiled machines and awaited op contexts (#327), add opt-in metered task lifecycle counters (#329), and start the native owner-wait/lock-free sequential receive slice (#319). #328 typed `TraceContext` remains later pending this design, #302 remains blocked on sc-http-lean matched client rows, #298 remains later, #278 Sealean remains deferred, and #185 is closed.
+Collector for the next wave after v0.34.1: carry `Task.Local` through compiled machines and awaited op contexts (#327), add opt-in metered task lifecycle counters (#329), and start the native owner-wait/lock-free sequential receive slice (#319). #328 typed `TraceContext` is folded into P327 so the final Local shape lands with propagation, #302 remains blocked on sc-http-lean matched client rows, #298 remains later, #278 Sealean remains deferred, and #185 is closed.
 
 ```json
 {
