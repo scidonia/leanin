@@ -661,10 +661,10 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     load range, 60 records over 5 interleaved cycles, `--iterations 1000 --repeats 1`, no
     thresholds/ratios/fixed-worker claim and raw stream not committed under `bench/results/`. The
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
-    unrenumbered, and the register's last-entry sentence names D42.
+    unrenumbered, and the register's last-entry sentence names D43.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 295`, `M2 = 321`, `M3a = 875`, `M3b = 640`, the page's pinned table and sum carry the
-    same four values and sum `2131` (248 scope files), the live `## DC1` Then states the same four
+    `M1 = 297`, `M2 = 325`, `M3a = 875`, `M3b = 648`, the page's pinned table and sum carry the
+    same four values and sum `2145` (254 scope files), the live `## DC1` Then states the same four
     values, and the page retains the old-to-new provenance history for the 2026-12-23 P323
     filesystem-namespace contract fixtures re-pin (`tests/filesystem-namespace-contract.lean`
     contributes `4/5/1/19` and `tests/filesystem-namespace-contract.sh` contributes `0/0/0/0`;

@@ -302,7 +302,7 @@ literal or failed rule is `Then` exit `1`.
    `no new native readiness seam`, `lookahead`. `docs/design/13-runtime-contract.md`: literals
    `PinnedConn.observeReadiness`, `PinnedConn.readinessAsync`, `no new Awaitable instance`.
 5. `docs/decisions.md`: literals `(issue #317)`, `PinnedConnReadiness`, and affirmative control
-   `D42 is this register's last entry`; no heading matching `^###? D4[3-9]` is present.
+   `D43 is this register's last entry`; no heading matching `^###? D4[4-9]` is present.
 6. `AGENTS.md`: the literal line
    ```text
    The owner-lane readiness contract is `tests/owner-lane-readiness-contract.md` with `tests/owner-lane-readiness-contract.sh`
@@ -331,7 +331,7 @@ literal or failed rule is `Then` exit `1`.
    `tests/dogfood-census-contract.sh DC1`, `tests/pinned-owner-lane-contract.sh OWN11`.
 10. Detector self-controls build a canonical synthetic fixture under `$tmp` that passes the whole
     detector, then verify each mutation fails: a missing new interface row, an interface class
-    change, a missing D42 sentence, an injected `D43` heading, an off-by-one OWN11 line count, and
+    change, a missing D43 sentence, an injected `D44` heading, an off-by-one OWN11 line count, and
     a missing allowlist path each return `1`; a missing required tracked file returns `2`. The
     detector setup returns `2` if the required existing readEvent control row or proxy allowlist
     control path is absent. The failure exit is setup exit `2` if the self-control itself fails.
@@ -398,7 +398,7 @@ Both builds exit `0`. The base copy carries two separately named roles on the sa
   narrative anchors/headings and the new contract files are absent (`grep -n -F` each exits `1`;
   `ls tests/owner-lane-readiness-contract.*` exits `2`). Same-run affirmative controls on the same
   text detector find the existing `LeanIn.Runtime.PinnedConn.readEvent` row and
-  `D42 is this register's last entry`. At the base the existing pure-text owned pins
+  `D43 is this register's last entry`. At the base the existing pure-text owned pins
   CIG4/DM6/MD7/CW7/RR8/DC1 exit `0`, while OWN11 exits `1` from a pre-existing line-count drift
   (its pinned `9613` predates `60819ca6`, which grew base `LeanIn/Runtime/Net.lean` to `9641`
   lines); the new-surface absence evidence and controls are unchanged. OLR13's required-new-row and

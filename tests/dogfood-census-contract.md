@@ -29,12 +29,30 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 295 |
-| M2 | 321 |
+| M1 | 297 |
+| M2 | 325 |
 | M3a | 875 |
-| M3b | 640 |
+| M3b | 648 |
 
-Sum of the four marker-line counts: 2131.
+Sum of the four marker-line counts: 2145.
+
+### Re-pin (2026-12-27) — P327 hidden Local, ContextRoute, TraceContext and Service contract fixtures census
+
+The P327 contract work adds four scope files under the unchanged detector scope
+`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C` (scope files
+`250 -> 254`, 254 scope files). `tests/local-propagation-contract.lean` contributes `2/2/0/8` (M1 +2
+continuation lambdas, M2 +2 direct continuation invocations, M3a +0 typed `Task.EAsync` declarations,
+M3b +8 typed `Task.Async` declarations), `tests/local-propagation-contract.sh` contributes `0/1/0/0`
+(M2 +1 direct continuation invocation), and `tests/trace-context-contract.lean` and
+`tests/trace-context-contract.sh` each contribute `0/0/0/0`. The S5 pin reconciliation adds one M2
+line in `tests/machine-bracket-contract.sh` for the updated generated `.step` shape row. Old -> new
+pinned values from the P323 totals `295/321/875/640` -> `297/325/875/648`: M1 `295 -> 297`, M2
+`321 -> 325`, M3a `875 -> 875`, M3b `640 -> 648`, sum `2131 -> 2145`. The unchanged detector over
+the scope reports `254 297 325 875 648`: M1 `297`, M2 `325`, M3a `875`, M3b `648`. Current
+fixture totals: `M1 = 297`, `M2 = 325`, `M3a = 875`, `M3b = 648`. The P323 and earlier re-pin
+entries remain recorded as history; the detector, affirmative needles, ported files and
+migrated-surface arms are unchanged and still hold. Measured on 2026-12-27; `DC1` exits 0 with
+`M1=297 M2=325 M3a=875 M3b=648`.
 
 ### Re-pin (2026-12-23) — P323 asynchronous filesystem namespace contract fixtures census
 

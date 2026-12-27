@@ -509,16 +509,17 @@ na_spawn_with_abort_ok() {
   [ -n "$block" ] || return 1
   flat="$(na_flat "$block")"
   case "$flat" in
-    *"→ LeanIn.Async.Op.Interface → LeanIn.Async.AbortDestination → IO (LeanIn.Runtime.RawCell (Except IO.Error Unit))"*) ;;
+    *"→ LeanIn.Task.Local → LeanIn.Async.AbortDestination → IO (LeanIn.Runtime.RawCell (Except IO.Error Unit))"*) ;;
     *) return 1 ;;
   esac
   case "$flat" in
-    *"__asyncAbort =>"* | *" __asyncAbort"*) ;;
+    *"__asyncLocal __asyncAbort =>"*) ;;
     *) return 1 ;;
   esac
   mapfile -t args < <(na_call_args_block "${m}.runWithAbort" "$block") || return 1
   n="${#args[@]}"
-  [ "$n" -eq 3 ] || return 1
+  [ "$n" -eq 4 ] || return 1
+  [ "${args[1]}" = "__asyncLocal" ] || return 1
   last="${args[$((n - 1))]}"
   [ "$last" = "__asyncAbort" ] || return 1
 }
@@ -531,17 +532,17 @@ na_spawn_await_with_abort_ok() {
   [ -n "$block" ] || return 1
   flat="$(na_flat "$block")"
   case "$flat" in
-    *"→ LeanIn.Async.CompletionOf IO.Error Unit → LeanIn.Async.AbortDestination → IO Unit"*) ;;
+    *"→ LeanIn.Task.Local → LeanIn.Async.CompletionOf IO.Error Unit → LeanIn.Async.AbortDestination → IO Unit"*) ;;
     *) return 1 ;;
   esac
   case "$flat" in
-    *"__asyncDone __asyncAbort =>"*) ;;
+    *"__asyncLocal __asyncDone __asyncAbort =>"*) ;;
     *) return 1 ;;
   esac
   mapfile -t args < <(na_call_args_block "${m}.runWithAbort" "$block") || return 1
   n="${#args[@]}"
-  [ "$n" -eq 3 ] || return 1
-  [ "${args[1]}" = "__asyncDone" ] && [ "${args[2]}" = "__asyncAbort" ] || return 1
+  [ "$n" -eq 4 ] || return 1
+  [ "${args[1]}" = "__asyncLocal" ] && [ "${args[2]}" = "__asyncDone" ] && [ "${args[3]}" = "__asyncAbort" ] || return 1
 }
 
 na_public_spawn_ok() {
@@ -559,8 +560,9 @@ na_public_spawn_ok() {
   esac
   mapfile -t args < <(na_call_args_block "${m}.spawnWithAbort" "$block") || return 1
   n="${#args[@]}"
-  [ "$n" -eq 3 ] || return 1
-  [ "${args[2]}" = "LeanIn.Async.AbortDestination.unscoped" ] || return 1
+  [ "$n" -eq 4 ] || return 1
+  [ "${args[2]}" = "{" ] || [ "${args[2]}" = "{ }" ] || return 1
+  [ "${args[3]}" = "LeanIn.Async.AbortDestination.unscoped" ] || return 1
 }
 
 na_public_spawn_await_ok() {
@@ -578,8 +580,9 @@ na_public_spawn_await_ok() {
   esac
   mapfile -t args < <(na_call_args_block "${m}.spawnAwaitWithAbort" "$block") || return 1
   n="${#args[@]}"
-  [ "$n" -eq 4 ] || return 1
-  [ "${args[2]}" = "__asyncDone" ] && [ "${args[3]}" = "LeanIn.Async.AbortDestination.unscoped" ] || return 1
+  [ "$n" -eq 5 ] || return 1
+  [ "${args[2]}" = "{" ] || [ "${args[2]}" = "{ }" ] || return 1
+  [ "${args[3]}" = "__asyncDone" ] && [ "${args[4]}" = "LeanIn.Async.AbortDestination.unscoped" ] || return 1
 }
 
 na_run_with_abort_ok() {
@@ -589,7 +592,7 @@ na_run_with_abort_ok() {
   flat="$(na_flat "$block")"
   sig="$(printf '%s\n' "$flat" | sed 's/ := .*//')"
   case "$sig" in
-    *"→ LeanIn.Async.CompletionOf IO.Error Unit → LeanIn.Async.AbortDestination → IO Unit"*) ;;
+    *"→ LeanIn.Task.Local → LeanIn.Async.CompletionOf IO.Error Unit → LeanIn.Async.AbortDestination → IO Unit"*) ;;
     *) return 1 ;;
   esac
   case "$flat" in
@@ -653,7 +656,8 @@ na1_dump_ok() {
   if printf '%s\n' "$parent_flat" | grep -Eq 'nbChild[.]spawnAwait([^A-Za-z0-9_]|$)'; then return 1; fi
   mapfile -t args < <(na_call_args_block "nbChild.spawnAwaitWithAbort" "$step") || return 1
   n="${#args[@]}"
-  [ "$n" -eq 4 ] || return 1
+  [ "$n" -eq 5 ] || return 1
+  [ "${args[2]}" = "__asyncLocal" ] || return 1
   last="${args[$((n - 1))]}"
   [ "$last" = "__asyncAbort" ] || return 1
   case "$parent_flat" in
@@ -669,7 +673,8 @@ na1_dump_ok() {
   if printf '%s\n' "$spawn_flat" | grep -Eq 'nbChild[.]spawn([^A-Za-z0-9_]|$)'; then return 1; fi
   mapfile -t args < <(na_call_args_block "nbChild.spawnAwaitWithAbort" "$step") || return 1
   n="${#args[@]}"
-  [ "$n" -eq 4 ] || return 1
+  [ "$n" -eq 5 ] || return 1
+  [ "${args[2]}" = "__asyncLocal" ] || return 1
   last="${args[$((n - 1))]}"
   [ "$last" = "__asyncAbort" ] || return 1
   case "$spawn_flat" in
@@ -685,7 +690,8 @@ na1_dump_ok() {
   if printf '%s\n' "$spawn_flat" | grep -Eq 'nbChild[.]spawnAwaitWithAbort'; then return 1; fi
   mapfile -t args < <(na_call_args_block "nbChild.spawnWithAbort" "$step") || return 1
   n="${#args[@]}"
-  [ "$n" -eq 3 ] || return 1
+  [ "$n" -eq 4 ] || return 1
+  [ "${args[2]}" = "__asyncLocal" ] || return 1
   last="${args[$((n - 1))]}"
   [ "$last" = "__asyncAbort" ] || return 1
   case "$spawn_flat" in
@@ -784,8 +790,8 @@ na1_detector_controls() {
   }
   good="$(cat <<'EOF'
 def nbOpSend.step : [LeanIn.Runtime.IntoRaise IO.Error] →
-  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → nbOpSend.St → IO Unit :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c st =>
+  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → LeanIn.Task.Local → nbOpSend.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c __asyncLocal st =>
   match st with
   | nbOpSend.St.s0 __asyncDone __asyncAbort =>
     LeanIn.Async.Op.send c "send".toUTF8 fun r =>
@@ -802,8 +808,8 @@ fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c s
           (Except.ok ())
       | Except.error e => __asyncAbort e
 def nbOpRead.step : [LeanIn.Runtime.IntoRaise IO.Error] →
-  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → nbOpRead.St → IO Unit :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c st =>
+  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → LeanIn.Task.Local → nbOpRead.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c __asyncLocal st =>
   match st with
   | nbOpRead.St.s0 __asyncDone __asyncAbort =>
     LeanIn.Async.Op.read c 0 1 fun r =>
@@ -836,8 +842,8 @@ fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c s
           (some (Except.ok data))
       | some (Except.error e) => __asyncAbort e
 def nbOpSendAll.step : [LeanIn.Runtime.IntoRaise IO.Error] →
-  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → nbOpSendAll.St → IO Unit :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c st =>
+  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → LeanIn.Task.Local → nbOpSendAll.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c __asyncLocal st =>
   match st with
   | nbOpSendAll.St.s0 __asyncDone __asyncAbort =>
     LeanIn.Async.Op.sendAll c #["a".toUTF8] fun r =>
@@ -854,8 +860,8 @@ fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c s
           (Except.ok ())
       | Except.error e => __asyncAbort e
 partial def nbTypedThrow.step._unsafe_rec : [LeanIn.Runtime.IntoRaise IO.Error] →
-  [LeanIn.Runtime.OutOfRaise IO.Error] → Unit → nbTypedThrow.St → IO Unit :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] u st =>
+  [LeanIn.Runtime.OutOfRaise IO.Error] → Unit → LeanIn.Task.Local → nbTypedThrow.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] u __asyncLocal st =>
   match st with
   | nbTypedThrow.St.s1 __asyncErr1 __asyncDone __asyncAbort =>
     let _observed := __asyncErr1;
@@ -863,10 +869,10 @@ fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] u s
     __asyncDone.done ()
     pure ()
   | nbTypedThrow.St.s0 __asyncDone __asyncAbort =>
-    nbTypedThrow.step._unsafe_rec u (nbTypedThrow.St.s1 (IO.userError "typed") __asyncDone __asyncAbort)
+    nbTypedThrow.step._unsafe_rec u __asyncLocal (nbTypedThrow.St.s1 (IO.userError "typed") __asyncDone __asyncAbort)
 def nbChild.step : [LeanIn.Runtime.IntoRaise IO.Error] →
-  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → nbChild.St → IO Unit :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c st =>
+  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → LeanIn.Task.Local → nbChild.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c __asyncLocal st =>
   match st with
   | nbChild.St.s0 __asyncDone __asyncAbort =>
     LeanIn.Async.Op.send c "child".toUTF8 fun r =>
@@ -883,27 +889,27 @@ fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c s
           (Except.ok ())
       | Except.error e => __asyncAbort e
 partial def nbParent.step._unsafe_rec : [LeanIn.Runtime.IntoRaise IO.Error] →
-  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → nbParent.St → IO Unit :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c st =>
+  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → LeanIn.Task.Local → nbParent.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c __asyncLocal st =>
   match st with
   | nbParent.St.s1 __asyncErr1 push __asyncDone __asyncAbort => do
     __asyncDone.done "recovered"
     pure ()
   | nbParent.St.s0 push __asyncDone __asyncAbort =>
-    nbChild.spawnAwaitWithAbort push c
+    nbChild.spawnAwaitWithAbort push c __asyncLocal
       {
         done := fun x => do
           __asyncDone.done "recovered"
           pure (),
         fail := fun __asyncFail1 =>
-          nbParent.step._unsafe_rec c (nbParent.St.s1 __asyncFail1 push __asyncDone __asyncAbort) }
+          nbParent.step._unsafe_rec c __asyncLocal (nbParent.St.s1 __asyncFail1 push __asyncDone __asyncAbort) }
       __asyncAbort
 def nbSpawnParent.step : [LeanIn.Runtime.IntoRaise IO.Error] →
-  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → nbSpawnParent.St → IO Unit :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c st =>
+  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → LeanIn.Task.Local → nbSpawnParent.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c __asyncLocal st =>
   match st with
   | nbSpawnParent.St.s0 push __asyncDone __asyncAbort =>
-    nbChild.spawnAwaitWithAbort push c
+    nbChild.spawnAwaitWithAbort push c __asyncLocal
       {
         done := fun __leanInAsyncInl0 =>
           (fun _r => do
@@ -917,8 +923,8 @@ fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c s
             (Except.error __leanInAsyncInl1) }
       __asyncAbort
 partial def nbSpawnDelayedParent.step._unsafe_rec : [LeanIn.Runtime.IntoRaise IO.Error] →
-  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → nbSpawnDelayedParent.St → IO Unit :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c st =>
+  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → LeanIn.Task.Local → nbSpawnDelayedParent.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c __asyncLocal st =>
   match st with
   | nbSpawnDelayedParent.St.s1 push __asyncDone __asyncAbort cell =>
     let _marker := 0;
@@ -926,8 +932,8 @@ fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c s
       __asyncDone.done ()
       pure ()
   | nbSpawnDelayedParent.St.s0 push __asyncDone __asyncAbort => do
-    let cell ← nbChild.spawnWithAbort push c __asyncAbort
-    nbSpawnDelayedParent.step._unsafe_rec c (nbSpawnDelayedParent.St.s1 push __asyncDone __asyncAbort cell)
+    let cell ← nbChild.spawnWithAbort push c __asyncLocal __asyncAbort
+    nbSpawnDelayedParent.step._unsafe_rec c __asyncLocal (nbSpawnDelayedParent.St.s1 push __asyncDone __asyncAbort cell)
 structure LeanIn.Async.CompletionOf (ε α : Type) : Type
 number of parameters: 2
 fields:
@@ -937,43 +943,43 @@ constructor:
   LeanIn.Async.CompletionOf.mk {ε α : Type} (done : α → IO Unit) (fail : ε → IO Unit) : LeanIn.Async.CompletionOf ε α
 def nbChild.runWithAbort : [LeanIn.Runtime.IntoRaise IO.Error] →
   [LeanIn.Runtime.OutOfRaise IO.Error] →
-    LeanIn.Async.Op.Interface → LeanIn.Async.CompletionOf IO.Error Unit → LeanIn.Async.AbortDestination → IO Unit :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c __asyncDone __asyncAbort =>
-  nbChild.step c (nbChild.St.s0 __asyncDone __asyncAbort)
+    LeanIn.Async.Op.Interface → LeanIn.Task.Local → LeanIn.Async.CompletionOf IO.Error Unit → LeanIn.Async.AbortDestination → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c __asyncLocal __asyncDone __asyncAbort =>
+  nbChild.step c __asyncLocal (nbChild.St.s0 __asyncDone __asyncAbort)
 def nbChild.spawn : [LeanIn.Runtime.IntoRaise IO.Error] →
   [LeanIn.Runtime.OutOfRaise IO.Error] →
     (LeanIn.Task.Item → BaseIO Unit) → LeanIn.Async.Op.Interface → IO (LeanIn.Runtime.RawCell (Except IO.Error Unit)) :=
 fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] push c =>
-  nbChild.spawnWithAbort push c LeanIn.Async.AbortDestination.unscoped
+  nbChild.spawnWithAbort push c { } LeanIn.Async.AbortDestination.unscoped
 def nbChild.spawnAwait : [LeanIn.Runtime.IntoRaise IO.Error] →
   [LeanIn.Runtime.OutOfRaise IO.Error] →
     (LeanIn.Task.Item → BaseIO Unit) → LeanIn.Async.Op.Interface → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] push c __asyncDone =>
-  nbChild.spawnAwaitWithAbort push c __asyncDone LeanIn.Async.AbortDestination.unscoped
+  nbChild.spawnAwaitWithAbort push c { } __asyncDone LeanIn.Async.AbortDestination.unscoped
 def nbChild.spawnWithAbort : [LeanIn.Runtime.IntoRaise IO.Error] →
   [LeanIn.Runtime.OutOfRaise IO.Error] →
     (LeanIn.Task.Item → BaseIO Unit) →
-      LeanIn.Async.Op.Interface → LeanIn.Async.AbortDestination → IO (LeanIn.Runtime.RawCell (Except IO.Error Unit)) :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] push c __asyncAbort => do
+      LeanIn.Async.Op.Interface → LeanIn.Task.Local → LeanIn.Async.AbortDestination → IO (LeanIn.Runtime.RawCell (Except IO.Error Unit)) :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] push c __asyncLocal __asyncAbort => do
   let cell ← LeanIn.Runtime.RawCell.new
   liftM
       (push
         (LeanIn.Task.Item.ofAction
-          (nbChild.runWithAbort c
+          (nbChild.runWithAbort c __asyncLocal
             { done := fun v => cell.resolve (Except.ok v), fail := fun e => cell.resolve (Except.error e) }
             __asyncAbort)))
   pure cell
 def nbChild.spawnAwaitWithAbort : [LeanIn.Runtime.IntoRaise IO.Error] →
   [LeanIn.Runtime.OutOfRaise IO.Error] →
     (LeanIn.Task.Item → BaseIO Unit) →
-      LeanIn.Async.Op.Interface → LeanIn.Async.CompletionOf IO.Error Unit → LeanIn.Async.AbortDestination → IO Unit :=
-fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] push c __asyncDone __asyncAbort =>
-  liftM (push (LeanIn.Task.Item.ofAction (nbChild.runWithAbort c __asyncDone __asyncAbort)))
+      LeanIn.Async.Op.Interface → LeanIn.Task.Local → LeanIn.Async.CompletionOf IO.Error Unit → LeanIn.Async.AbortDestination → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] push c __asyncLocal __asyncDone __asyncAbort =>
+  liftM (push (LeanIn.Task.Item.ofAction (nbChild.runWithAbort c __asyncLocal __asyncDone __asyncAbort)))
 def nbChild.run : [LeanIn.Runtime.IntoRaise IO.Error] →
   [LeanIn.Runtime.OutOfRaise IO.Error] →
     LeanIn.Async.Op.Interface → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c __asyncDone =>
-  nbChild.step c (nbChild.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
+  nbChild.step c { } (nbChild.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
 EOF
 )"
   if ! na1_dump_ok "$good"; then
@@ -1001,17 +1007,17 @@ EOF
     setup_error "NA1: the detector accepted an Op error arm jumping instead of aborting" \
       "the detector's own control, not the NA1 Then"
   fi
-  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbParent[.]step[.]_unsafe_rec([ ]|$)' '    nbChild.spawnAwaitWithAbort push c' '    nbChild.spawnAwait push c')"
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbParent[.]step[.]_unsafe_rec([ ]|$)' '    nbChild.spawnAwaitWithAbort push c __asyncLocal' '    nbChild.spawnAwait push c __asyncLocal')"
   if na1_dump_ok "$near"; then
     setup_error "NA1: the detector accepted spawnAwait instead of spawnAwaitWithAbort" \
       "the detector's own control, not the NA1 Then"
   fi
-  near="$(printf '%s\n' "$good" | mutate_block '^def nbSpawnParent[.]step([ ]|$)' '    nbChild.spawnAwaitWithAbort push c' '    nbChild.spawnAwait push c')"
+  near="$(printf '%s\n' "$good" | mutate_block '^def nbSpawnParent[.]step([ ]|$)' '    nbChild.spawnAwaitWithAbort push c __asyncLocal' '    nbChild.spawnAwait push c __asyncLocal')"
   if na1_dump_ok "$near"; then
     setup_error "NA1: the detector accepted adjacent spawnAwait instead of the collapsed spawnAwaitWithAbort" \
       "the detector's own control, not the NA1 Then"
   fi
-  near="$(printf '%s\n' "$good" | mutate_block '^def nbSpawnParent[.]step([ ]|$)' '    nbChild.spawnAwaitWithAbort push c' '    nbChild.spawnWithAbort push c')"
+  near="$(printf '%s\n' "$good" | mutate_block '^def nbSpawnParent[.]step([ ]|$)' '    nbChild.spawnAwaitWithAbort push c __asyncLocal' '    nbChild.spawnWithAbort push c __asyncLocal')"
   if na1_dump_ok "$near"; then
     setup_error "NA1: the detector accepted the old adjacent nbChild.spawnWithAbort lowering" \
       "the detector's own control, not the NA1 Then"
@@ -1036,17 +1042,17 @@ EOF
     setup_error "NA1: the detector accepted an adjacent unscoped destination" \
       "the detector's own control, not the NA1 Then"
   fi
-  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbSpawnDelayedParent[.]step[.]_unsafe_rec([ ]|$)' '    let cell ← nbChild.spawnWithAbort push c __asyncAbort' '    let cell ← nbChild.spawnAwaitWithAbort push c __asyncAbort')"
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbSpawnDelayedParent[.]step[.]_unsafe_rec([ ]|$)' '    let cell ← nbChild.spawnWithAbort push c __asyncLocal __asyncAbort' '    let cell ← nbChild.spawnAwaitWithAbort push c __asyncLocal __asyncAbort')"
   if na1_dump_ok "$near"; then
     setup_error "NA1: the detector accepted a non-adjacent wrong runner instead of spawnWithAbort" \
       "the detector's own control, not the NA1 Then"
   fi
-  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbSpawnDelayedParent[.]step[.]_unsafe_rec([ ]|$)' '    let cell ← nbChild.spawnWithAbort push c __asyncAbort' '    let cell ← nbChild.spawnWithAbort push c')"
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbSpawnDelayedParent[.]step[.]_unsafe_rec([ ]|$)' '    let cell ← nbChild.spawnWithAbort push c __asyncLocal __asyncAbort' '    let cell ← nbChild.spawnWithAbort push c')"
   if na1_dump_ok "$near"; then
     setup_error "NA1: the detector accepted a non-adjacent spawnWithAbort call without the caller's __asyncAbort" \
       "the detector's own control, not the NA1 Then"
   fi
-  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbSpawnDelayedParent[.]step[.]_unsafe_rec([ ]|$)' '    let cell ← nbChild.spawnWithAbort push c __asyncAbort' '    let cell ← nbChild.spawnWithAbort push c LeanIn.Async.AbortDestination.unscoped')"
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbSpawnDelayedParent[.]step[.]_unsafe_rec([ ]|$)' '    let cell ← nbChild.spawnWithAbort push c __asyncLocal __asyncAbort' '    let cell ← nbChild.spawnWithAbort push c __asyncLocal LeanIn.Async.AbortDestination.unscoped')"
   if na1_dump_ok "$near"; then
     setup_error "NA1: the detector accepted a non-adjacent unscoped destination" \
       "the detector's own control, not the NA1 Then"
@@ -1066,7 +1072,7 @@ EOF
     setup_error "NA1: the detector accepted a public spawnAwait signature carrying AbortDestination" \
       "the detector's own control, not the NA1 Then"
   fi
-  near="$(printf '%s\n' "$good" | sed '0,/^          (nbChild\.runWithAbort c$/s//          (nbChild.run c/')"
+  near="$(printf '%s\n' "$good" | sed '0,/^          (nbChild\.runWithAbort c __asyncLocal$/s//          (nbChild.run c __asyncLocal/')"
   if na1_dump_ok "$near"; then
     setup_error "NA1: the detector accepted a with-abort runner not starting through runWithAbort" \
       "the detector's own control, not the NA1 Then"
@@ -1348,7 +1354,7 @@ private def runArm (arm : String) (isRaise : Bool) (parked : Bool) :
   let mut reads := "0"
   let mut release := "none"
   try
-    nbParent.runWithAbort ops scope rec push
+    nbParent.runWithAbort ops ({} : LeanIn.Task.Local) scope rec push
       ({ done := doneCb, fail := failCb } : LeanIn.Async.CompletionOf IO.Error String)
       abortCb
     let queued ← items.atomically do

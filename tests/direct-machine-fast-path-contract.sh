@@ -2843,7 +2843,7 @@ private def runPinnedStop : IO UInt32 := do
     let _ ← ownerTry pc (do rec.put "handlerTid" (toString (← tidNow)))
     let body : Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error Unit := fun pc' =>
       ⟨fun k ctx =>
-        dmFinPinnedParked.runWithAbort pc' push ch 7 armed fin after
+        dmFinPinnedParked.runWithAbort pc' ({} : LeanIn.Task.Local) push ch 7 armed fin after
           ({ done := fun (_ : Unit) =>
                (do
                  dones.atomically do modify (fun n => n + 1)
@@ -3786,7 +3786,7 @@ private def runAllRuntime5 : IO UInt32 := do
     let ctids ← Std.Mutex.new ([] : List Nat)
     let after ← Std.Mutex.new 0
     let obs ← runCustom5 e fin (fun comp abort =>
-      DM5.dm5AbortParent.runWithAbort () push ops 9 fin ran ctids after comp abort)
+      DM5.dm5AbortParent.runWithAbort () ({} : LeanIn.Task.Local) push ops 9 fin ran ctids after comp abort)
     let rn ← readNat5 ran
     let a ← readNat5 after
     say5 s!"dm5|case=abortReady|abortCount={obs.abortCount}|abortKind={obs.abortKind}|abortText={obs.abortText}|doneCount={obs.doneCount}|failCount={obs.failCount}|after={a}|ran={rn}|fin={obs.fin}|finAtSettle={obs.finAtSettle}"
@@ -3806,7 +3806,7 @@ private def runAllRuntime5 : IO UInt32 := do
       releaseParked5 st (.error (IO.userError "dm5-abort-parked"))
       released.atomically do set true) _root_.Task.Priority.dedicated
     let obs ← runCustom5 e fin (fun comp abort =>
-      DM5.dm5AbortParent.runWithAbort () push ops 9 fin ran ctids after comp abort)
+      DM5.dm5AbortParent.runWithAbort () ({} : LeanIn.Task.Local) push ops 9 fin ran ctids after comp abort)
     let _ ← IO.wait coord
     let rn ← readNat5 ran
     let a ← readNat5 after
@@ -3822,7 +3822,7 @@ private def runAllRuntime5 : IO UInt32 := do
     let after ← Std.Mutex.new 0
     let tids ← Std.Mutex.new ([] : List Nat)
     let obs ← runCustom5 e fin (fun comp abort =>
-      DM5.dm5Final.runWithAbort () push 29 fin ran ctids after tids comp abort)
+      DM5.dm5Final.runWithAbort () ({} : LeanIn.Task.Local) push 29 fin ran ctids after tids comp abort)
     let rn ← readNat5 ran
     let a ← readNat5 after
     let ts ← readTids5 tids
@@ -3836,7 +3836,7 @@ private def runAllRuntime5 : IO UInt32 := do
     let ctids ← Std.Mutex.new ([] : List Nat)
     let after ← Std.Mutex.new 0
     let obs ← runCustom5 e fin (fun comp abort =>
-      DM5.dm5FinalChildErr.runWithAbort () push "dm5-final-child-error" fin ran ctids after comp abort)
+      DM5.dm5FinalChildErr.runWithAbort () ({} : LeanIn.Task.Local) push "dm5-final-child-error" fin ran ctids after comp abort)
     let rn ← readNat5 ran
     let a ← readNat5 after
     say5 s!"dm5|case=finChildErr|doneText={obs.doneText}|doneCount={obs.doneCount}|failCount={obs.failCount}|abortCount={obs.abortCount}|fin={obs.fin}|finAtSettle={obs.finAtSettle}|ran={rn}|after={a}"
@@ -3849,7 +3849,7 @@ private def runAllRuntime5 : IO UInt32 := do
     let ctids ← Std.Mutex.new ([] : List Nat)
     let after ← Std.Mutex.new 0
     let obs ← runCustom5 e fin (fun comp abort =>
-      DM5.dm5FinalParentFail.runWithAbort () push 31 fin ran ctids after comp abort)
+      DM5.dm5FinalParentFail.runWithAbort () ({} : LeanIn.Task.Local) push 31 fin ran ctids after comp abort)
     let rn ← readNat5 ran
     let a ← readNat5 after
     say5 s!"dm5|case=finParentFail|failText={obs.failText}|doneCount={obs.doneCount}|failCount={obs.failCount}|abortCount={obs.abortCount}|fin={obs.fin}|finAtSettle={obs.finAtSettle}|ran={rn}|after={a}"
@@ -4043,10 +4043,10 @@ private def runPinnedArm5 (caseName : String) (isFail : Bool) : IO UInt32 := do
           rec.put "abortKind" (DM3.errorKind reason)
           k (.error reason) ctx
         if isFail then
-          DM5.dm5PinnedFail.runWithAbort pc childPush "dm5-pinned-error"
+          DM5.dm5PinnedFail.runWithAbort pc ({} : LeanIn.Task.Local) childPush "dm5-pinned-error"
             fin ran ctids after tids comp abortDest
         else
-          DM5.dm5Pinned.runWithAbort pc childPush 23
+          DM5.dm5Pinned.runWithAbort pc ({} : LeanIn.Task.Local) childPush 23
             fin ran ctids after tids comp abortDest⟩
     let res ← DM3.runOnRoute pc (fun _ => body)
     let _ ← DM3.ownerTry pc (DM3.recordPlace rec "val" exceptNatText5 res)
@@ -4133,7 +4133,7 @@ private def runPinnedStop5 : IO UInt32 := do
     let res ← attemptPlace5
       (Runtime.Pinned.placeOn 0 .strict
         (⟨fun k ctx =>
-            DM5.dm5PinnedStop.runWithAbort pc childPush 59 childGate nearCollapsed scope
+            DM5.dm5PinnedStop.runWithAbort pc ({} : LeanIn.Task.Local) childPush 59 childGate nearCollapsed scope
               lateFlag ran after cleanupRun lateCall ctids tids cleanupTids seq cleanupSeqBox
               ({ done := fun v => k (.ok v) ctx,
                  fail := fun err => k (.error err) ctx } :
@@ -4339,6 +4339,7 @@ LeanIn.Async.elabSpawnResultType
 LeanIn.Async.finallyDirect
 LeanIn.Async.finallyEntry
 LeanIn.Async.finallyEntryPinned
+LeanIn.Async.instAwaitableContextRouteLocalForallItemBaseIOUnitAsync
 LeanIn.Async.instAwaitableForallItemBaseIOUnitAsync
 LeanIn.Async.instInhabitedCallbackSig.default
 LeanIn.Async.instInhabitedFreeInfo.default
@@ -4867,6 +4868,7 @@ LeanIn.Async.elabSpawnResultType
 LeanIn.Async.finallyDirect
 LeanIn.Async.finallyEntry
 LeanIn.Async.finallyEntryPinned
+LeanIn.Async.instAwaitableContextRouteLocalForallItemBaseIOUnitAsync
 LeanIn.Async.instAwaitableForallItemBaseIOUnitAsync
 LeanIn.Async.instInhabitedCallbackSig.default
 LeanIn.Async.instInhabitedFreeInfo.default
@@ -5406,6 +5408,7 @@ LeanIn.Async.elabSpawnResultType
 LeanIn.Async.finallyDirect
 LeanIn.Async.finallyEntry
 LeanIn.Async.finallyEntryPinned
+LeanIn.Async.instAwaitableContextRouteLocalForallItemBaseIOUnitAsync
 LeanIn.Async.instAwaitableForallItemBaseIOUnitAsync
 LeanIn.Async.instInhabitedCallbackSig.default
 LeanIn.Async.instInhabitedFreeInfo.default
@@ -6852,29 +6855,40 @@ EOF
       then_failed "DM6 decisions historical preservation Then: historical heading is missing or changed" \
         "heading=[$needle]"
   done
-  grep -Fq "and D42 is this register's last entry" "$decisions" ||
-    then_failed "DM6 decisions register Then: the last-entry sentence does not name D42"
-  printf 'dm6|decisions|d39=present|d33-d36-d38=preserved|last-entry=D42|status=ok\n'
+  grep -Fq "and D43 is this register's last entry" "$decisions" ||
+    then_failed "DM6 decisions register Then: the last-entry sentence does not name D43"
+  printf 'dm6|decisions|d39=present|d33-d36-d38=preserved|last-entry=D43|status=ok\n'
 
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"
   dm6_require_file "DM6 census page" "$census_md"
-  grep -Fxq 'check_equal "total M1" "$total_m1" 295' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M1=295"
-  grep -Fxq 'check_equal "total M2" "$total_m2" 321' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M2=321"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 297' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=297"
+  grep -Fxq 'check_equal "total M2" "$total_m2" 325' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M2=325"
   grep -Fxq 'check_equal "total M3a" "$total_m3a" 875' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M3a=875"
-  grep -Fxq 'check_equal "total M3b" "$total_m3b" 640' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3b=640"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 648' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=648"
   for needle in \
-    '| M1 | 295 |' \
-    '| M2 | 321 |' \
+    '| M1 | 297 |' \
+    '| M2 | 325 |' \
     '| M3a | 875 |' \
-    '| M3b | 640 |' \
-    'Sum of the four marker-line counts: 2131.' \
+    '| M3b | 648 |' \
+    'Sum of the four marker-line counts: 2145.' \
+    'M1=297 M2=325 M3a=875 M3b=648' \
+    'M1 = 297`, `M2 = 325`, `M3a = 875`, `M3b = 648`' \
+    'tests/local-propagation-contract.lean' \
+    'tests/local-propagation-contract.sh' \
+    'tests/trace-context-contract.lean' \
+    'tests/trace-context-contract.sh' \
+    '2/2/0/8' \
+    '250 -> 254' \
+    '254 scope files' \
+    '295/321/875/640' \
+    '297/325/875/648' \
+    '2131 -> 2145' \
     'M1=295 M2=321 M3a=875 M3b=640' \
-    'M1 = 295`, `M2 = 321`, `M3a = 875`, `M3b = 640`' \
     'tests/filesystem-namespace-contract.lean' \
     'tests/filesystem-namespace-contract.sh' \
     '4/5/1/19' \
@@ -6959,7 +6973,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=295|m2=321|m3a=875|m3b=640|sum=2131|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=297|m2=325|m3a=875|m3b=648|sum=2145|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \

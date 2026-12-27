@@ -453,7 +453,7 @@ private def runAwaitOpOwner : IO UInt32 := do
       let snapBefore ← e.snapshot
       let route := Runtime.PinnedConn.route pc
       let op : LeanIn.Task.Async Nat := ⟨fun cont ctx => cont (7 : Nat) ctx⟩
-      route.awaitOp (Runtime.sharedPush e) op
+      route.awaitOp ({} : LeanIn.Task.Local) (Runtime.sharedPush e) op
         (fun v => do
           let after ← counter.get
           let snapAfter ← e.snapshot
@@ -511,7 +511,7 @@ private def runAwaitOpForeign : IO UInt32 := do
               Event.wait foreignDone
               Event.signal foreignFinished) _root_.Task.Priority.dedicated
           pure ()⟩
-      route.awaitOp (Runtime.sharedPush e) op
+      route.awaitOp ({} : LeanIn.Task.Local) (Runtime.sharedPush e) op
         (fun v => do
           let after ← counter.get
           let tid ← tidNow
