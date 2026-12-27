@@ -3,6 +3,7 @@ module
 public import Std
 public import LeanIn.Runtime.AtomicUInt64
 public import LeanIn.Sched.Executor
+public import LeanIn.TraceContext
 
 
 public import Std.Sync.Mutex
@@ -1159,7 +1160,8 @@ def Item.fire (it : Item) : IO Unit := it.fireWith 0
 /-- **What a computation carries ambiently, and its children inherit.** A request id, a deadline and a tracing
 context — the values a log line or a deadline check reads without every signature between them gaining a
 parameter. Nothing in the task layer or the runtime reads these fields: the runtime schedules, and a caller's log
-line or a caller's deadline check reads them.
+line or a caller's deadline check reads them. `traceContext` is the typed W3C trace context; `trace` is the
+legacy string field kept for compatibility.
 
 A typed record rather than a heterogeneous store keyed by name: a reader and a writer of a key agree by type
 rather than by convention, and the value is one immutable copy a child takes at its spawn site rather than a map
@@ -1169,8 +1171,14 @@ structure Local where
   requestId : Nat := 0
   /-- An absolute monotonic-nanosecond instant, or none. Nothing here reads it; W13's clock decides it. -/
   deadline : Option Nat := none
-  /-- A tracing context: the one string a log line quotes. -/
+  /-- Legacy tracing context: the one string a log line quotes. Deprecated in favor of `traceContext`; readers
+  prefer `traceContext` when it is non-absent and fall back to this legacy `trace` string only when
+  `traceContext` is absent. LeanIn itself reads neither field. -/
   trace : String := ""
+  /-- The typed W3C trace context; absent when both its trace id halves and its span id are zero, even if its
+  flags or `traceState` are non-zero. Readers prefer this over the legacy `trace` string when it is
+  non-absent. LeanIn itself does not read it. -/
+  traceContext : TraceContext := {}
 
 /-- **The identity state a context fires under**, keyed by firing index. Opaque: the type name is public only
 because the context's public field and default name it, while its constructor and both fields are private — so a
