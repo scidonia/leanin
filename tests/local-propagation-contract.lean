@@ -13,8 +13,9 @@ holds the queue/record harness, and each row block between `-- @row LP<n>` and `
 program with its own `public def main`. `tests/local-propagation-contract.sh` extracts the common prefix plus one
 row block into a temporary file, compiles it, and runs it.
 
-Every row uses only pre-S2 public API and pre-S1 `Local` fields (`requestId`, `deadline`, `trace`), so each row
-compiles unchanged at base `1640384ff664d64f75256c5df079621af6342efb`. Compiled lowering wraps the hidden
+Every row uses only public API present at base `1640384ff664d64f75256c5df079621af6342efb` and the `Local`
+fields present there (`requestId`, `deadline`, `trace`), so each row compiles unchanged at that base. Compiled
+lowering wraps the hidden
 `__asyncLocal` and the authored push into the public route value `Machine.ContextRoute` and calls the existing
 `Machine.awaitOp` (`{ «local» := __asyncLocal, push := push }` / `Machine.ContextRoute.mk __asyncLocal push`);
 the specialized LeanIn `Awaitable` instance reads `route.«local»`, a low-priority generic compatibility
@@ -740,6 +741,53 @@ public def main : IO UInt32 := do
     let (acc5, drained5, out5) ← driveService sink5 empty svc5 "angle"
     let angleForm ← getObs angleCell
 
+    -- Per-entry accept Local: one service receives two accepts under different `withLocal` values.
+    -- The first accept starts the dispatcher under localA; the second happens after the first entry's
+    -- publication has completed under localB. Each publication must observe its own accept Local.
+    let localA : LeanIn.Task.Local := { requestId := 22, trace := "lp-A" }
+    let localB : LeanIn.Task.Local := { requestId := 44, trace := "lp-B" }
+    let sinkPE ← Sink.new
+    let pubA ← IO.mkRef (none : Option String)
+    let pubB ← IO.mkRef (none : Option String)
+    let publishPE : String → LeanIn.Task.EAsync IO.Error Unit := fun res =>
+      LeanIn.Task.EAsync.ofAsync do
+        let l ← LeanIn.Task.Async.«local»
+        LeanIn.Task.Async.ofIO do
+          let tag := localTag l ++ "=" ++ res
+          if res == "A" then pubA.set (some tag) else pubB.set (some tag)
+    let handlerPE : LeanIn.Async.Service.Handler String String :=
+      LeanIn.Async.Service.Handler.io (fun acc => pure acc.payload.payload)
+    let svcPE ← LeanIn.Async.Service.new handlerPE publishPE onFault (Sink.push sinkPE) 4
+    let acceptUnder (loc : LeanIn.Task.Local) (req : String) : IO String := do
+      let push := Sink.push sinkPE
+      let cancel ← LeanIn.Task.Cancel.new
+      let ctx := LeanIn.Task.Ctx.unbound cancel push
+      let ref ← IO.mkRef (none : Option LeanIn.Async.Service.AcceptResult)
+      let _ ← (LeanIn.Task.Async.withLocal loc
+        (LeanIn.Async.Service.accept svcPE req)).step (fun r _ => ref.set (some r)) ctx
+      match ← ref.get with
+      | some (.accepted _) => pure "accepted"
+      | some .full => pure "full"
+      | some .closed => pure "closed"
+      | none => pure "none"
+    let accPEA ← acceptUnder localA "A"
+    let pumpPEA ← pumpSinkUntil sinkPE pubA 2048
+    let perEntryA ← pubA.get
+    let accPEB ← acceptUnder localB "B"
+    let pumpPEB ← pumpSinkUntil sinkPE pubB 2048
+    let perEntryB ← pubB.get
+    let perEntryDrained ← do
+      let push := Sink.push sinkPE
+      let cancel ← LeanIn.Task.Cancel.new
+      let ctx := LeanIn.Task.Ctx.unbound cancel push
+      let drainRef ← IO.mkRef (none : Option Unit)
+      let _ ← (LeanIn.Async.Service.drain svcPE).step (fun _ _ => drainRef.set (some ())) ctx
+      pumpSinkUntil sinkPE drainRef 2048
+    let perEntryOutstanding ← LeanIn.Async.Service.outstanding svcPE
+    let perEntryLifecycle :=
+      if accPEA == "accepted" && accPEB == "accepted" && pumpPEA && pumpPEB &&
+          perEntryDrained && perEntryOutstanding == 0 then "ok" else "bad"
+
     let okCase (a : String) (d : Bool) (o : Nat) : Bool :=
       a == "accepted" && d && o == 0
     let lifecycle :=
@@ -751,7 +799,9 @@ public def main : IO UInt32 := do
     emit "LP11" [("entry", localTag entry), ("published", published),
       ("legacyMachine", legacyMachine), ("ioPublished", ioPublished),
       ("defaultPublished", defaultPublished), ("braceForm", braceForm),
-      ("angleForm", angleForm), ("lifecycle", lifecycle), ("faults", faultText)]
+      ("angleForm", angleForm), ("lifecycle", lifecycle),
+      ("perEntryA", (perEntryA.getD "none")), ("perEntryB", (perEntryB.getD "none")),
+      ("perEntryLifecycle", perEntryLifecycle), ("faults", faultText)]
     return 0
   catch e =>
     IO.eprintln s!"LP11: SETUP ERROR: {errText e}"

@@ -174,9 +174,9 @@ readonly expected_trc2='record:tracecontext|case=TRC2|parsedHi=54744587287335602
 
 readonly -a trc3_fields=(parseEmpty formatEmpty normalized formatSimple multiTenant multiMember rejDuplicate
   rejTooMany rejUppercaseKey rejLeadingDigitKey rejInvalidKeyChar rejEmptyValue rejEqualsInValue
-  rejTabInValue rejControlInValue rejOver512 formatRejDuplicate combineState combineHi combineLo
+  rejTabInValue rejControlInValue rejOver512 rejRawOver512 formatRejDuplicate combineState combineHi combineLo
   combineSpan combineFlags combineRejState combineRejHeader)
-readonly expected_trc3='record:tracecontext|case=TRC3|parseEmpty=empty|formatEmpty=empty|normalized=some:a=1,b=2|formatSimple=some:a=1,b=2|multiTenant=some:t@sys=1|multiMember=some:rojo=1,congo=t61rcWkgMzE|rejDuplicate=none|rejTooMany=none|rejUppercaseKey=none|rejLeadingDigitKey=none|rejInvalidKeyChar=none|rejEmptyValue=none|rejEqualsInValue=none|rejTabInValue=none|rejControlInValue=none|rejOver512=none|formatRejDuplicate=none|combineState=some:a=1,b=2|combineHi=5474458728733560230|combineLo=11803532876627986230|combineSpan=67667974448284343|combineFlags=1|combineRejState=none|combineRejHeader=none'
+readonly expected_trc3='record:tracecontext|case=TRC3|parseEmpty=empty|formatEmpty=empty|normalized=some:a=1,b=2|formatSimple=some:a=1,b=2|multiTenant=some:t@sys=1|multiMember=some:rojo=1,congo=t61rcWkgMzE|rejDuplicate=none|rejTooMany=none|rejUppercaseKey=none|rejLeadingDigitKey=none|rejInvalidKeyChar=none|rejEmptyValue=none|rejEqualsInValue=none|rejTabInValue=none|rejControlInValue=none|rejOver512=none|rejRawOver512=none|formatRejDuplicate=none|combineState=some:a=1,b=2|combineHi=5474458728733560230|combineLo=11803532876627986230|combineSpan=67667974448284343|combineFlags=1|combineRejState=none|combineRejHeader=none'
 
 readonly -a trc4_fields=(defaultReqId defaultDeadline defaultTraceLen defaultContextZero explicitPreserved
   explicitTrace explicitState updatePreserved ctxCopyPreserved ctxRebindPreserved eqSame eqDiffState

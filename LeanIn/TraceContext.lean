@@ -26,9 +26,9 @@ The codec is strict:
 * `formatTraceparent` emits lowercase hex and returns `none` when the trace id or span id is absent, so a
   formatted value round-trips through `parseTraceparent`.
 * `parseTracestate`/`formatTracestate` validate the W3C list grammar (optional OWS around members, at most 32
-  members, valid keys, non-empty values, no duplicate keys, at most 512 bytes) and return the canonical
-  comma-joined form without surrounding OWS, so the canonical form round-trips unchanged. Empty input yields
-  `some ""`.
+  members, valid keys, non-empty values, no duplicate keys, and at most 512 bytes in the raw input before
+  trimming) and return the canonical comma-joined form without surrounding OWS, so the canonical form round-trips
+  unchanged. Empty input yields `some ""`.
 -/
 
 namespace LeanIn
@@ -225,20 +225,22 @@ private def joinMembers : List (String × String) → String
 
 /-- Parse and normalize a W3C `tracestate` field: comma-separated `key=value` members with optional OWS
 around members, at most 32 members, valid key grammar, non-empty values, no duplicate keys, and at most 512
-bytes. Returns the canonical comma-joined form without surrounding OWS (`some ""` for empty input), or
-`none` when the value is invalid. -/
+bytes in the raw input before trimming/normalization. Returns the canonical comma-joined form without
+surrounding OWS (`some ""` for empty input), or `none` when the value is invalid. -/
 def parseTracestate (s : String) : Option String :=
-  let cs := trimOws s.toList
-  if cs.isEmpty then some ""
+  if s.toList.length > 512 then none
   else
-    let members := splitComma cs
-    if members.length > 32 then none
+    let cs := trimOws s.toList
+    if cs.isEmpty then some ""
     else
-      match parseMembers members [] with
-      | none => none
-      | some pairs =>
-          let normalized := joinMembers pairs
-          if normalized.length <= 512 then some normalized else none
+      let members := splitComma cs
+      if members.length > 32 then none
+      else
+        match parseMembers members [] with
+        | none => none
+        | some pairs =>
+            let normalized := joinMembers pairs
+            if normalized.length <= 512 then some normalized else none
 
 /-- Validate and normalize a W3C `tracestate` value; `none` when invalid and `some ""` for empty input. -/
 def formatTracestate (s : String) : Option String :=

@@ -12,7 +12,8 @@ async def carried (c : LeanIn.Runtime.Conn) (tag : ByteArray) : Unit := do
   recurse
 
 -- The representation the carry claim makes: `tag` is a field of the states, not a step parameter — `step`
--- takes the connection alone, while `run` keeps the full parameter list. If `tag` ever becomes a constant
--- step parameter again, `step`'s type gains it and the first example stops elaborating.
-example : LeanIn.Runtime.Conn → carried.St → IO Unit := carried.step
+-- takes the connection and the hidden `LeanIn.Task.Local`, while `run` keeps the full parameter list. If
+-- `tag` ever becomes a constant step parameter again, `step`'s type gains it and the first example stops
+-- elaborating.
+example : LeanIn.Runtime.Conn → LeanIn.Task.Local → carried.St → IO Unit := carried.step
 example : LeanIn.Runtime.Conn → ByteArray → LeanIn.Async.Completion Unit → IO Unit := carried.run

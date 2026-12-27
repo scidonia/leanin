@@ -200,22 +200,25 @@ parameters and application structure, then elaborates the surface companion.
    enclosing declaration's authored order; the carried connection `c` and the unused authored
    parameter `unused` do not appear as state fields.
 2. `McDump.mcHost.inspect.step` has `[LeanIn.Runtime.IntoRaise McDump.McSessionError]
-   [LeanIn.Runtime.OutOfRaise McDump.McSessionError] (c : Unit) : McDump.mcHost.inspect.St → IO
-   Unit`; its return branch applies `__asyncDone` directly to `alpha` (a `Nat` expression) and its
-   throw branch applies `__asyncFail` directly to `McDump.McSessionError.sessionRefused` (direct
-   function application, not `.done`/`.fail` fields).
+   [LeanIn.Runtime.OutOfRaise McDump.McSessionError] (c : Unit)
+   (__asyncLocal : LeanIn.Task.Local) : McDump.mcHost.inspect.St → IO Unit`; its return branch applies
+   `__asyncDone` directly to `alpha` (a `Nat` expression) and its throw branch applies `__asyncFail`
+   directly to `McDump.McSessionError.sessionRefused` (direct function application, not
+   `.done`/`.fail` fields).
 3. `McDump.mcHost.inspect.run` carries the same two raise instances and parameters `(c : Unit)
-   (alpha : Nat) (beta : Bool) (rec : McDump.McRecorder) (push : LeanIn.Task.Item → BaseIO Unit)
-   (__asyncDone : Nat → IO Unit) (__asyncFail : McDump.McSessionError → IO Unit) (__asyncAbort :
-   LeanIn.Async.AbortDestination) : IO Unit`, and its body calls `mcHost.inspect.step c
+   (__asyncLocal : LeanIn.Task.Local) (alpha : Nat) (beta : Bool) (rec : McDump.McRecorder)
+   (push : LeanIn.Task.Item → BaseIO Unit) (__asyncDone : Nat → IO Unit) (__asyncFail :
+   McDump.McSessionError → IO Unit) (__asyncAbort : LeanIn.Async.AbortDestination) : IO Unit`, and
+   its body calls `mcHost.inspect.step c __asyncLocal
    (McDump.mcHost.inspect.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)` in that
    field order.
 4. No callback declaration block (`mcHost.inspect.St`, `.step`, `.run`) contains `CompletionOf`,
    `RawCell` or `Task.EAsync`; the host declaration blocks (`mcHost.St`, `mcHost.run`) do carry
    `LeanIn.Async.CompletionOf McDump.McSessionError Nat`.
 5. The host `step` state 0's callback invocation expression calls `McDump.mcHost.inspect.run`
-   directly with argument order: the connection identifier `c`, captured parameter identifiers
-   `alpha`, `beta`, `rec`, `push`, a done continuation function accepting `Nat`, a fail continuation
+   directly with argument order: the connection identifier `c`, the hidden local identifier
+   `__asyncLocal`, captured parameter identifiers `alpha`, `beta`, `rec`, `push`, a done continuation
+   function accepting `Nat`, a fail continuation
    delegating to the host's typed fail channel (`__asyncDone.fail`), and the host state's
    `__asyncAbort` identifier; the invocation expression contains no `CompletionOf` construction, no
    `RawCell.new`, no `.spawn`, no `Task.EAsync`, and does not pass `AbortDestination.unscoped`.

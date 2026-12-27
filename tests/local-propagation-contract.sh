@@ -207,8 +207,8 @@ readonly expected_lp9='entry=11:lp-entry|observed=11:lp-entry|control=ok:0:'
 readonly -a lp10_fields=(entry observed)
 readonly expected_lp10='entry=11:lp-entry|observed=11:lp-entry'
 readonly -a lp11_fields=(entry published legacyMachine ioPublished defaultPublished braceForm angleForm
-  lifecycle faults)
-readonly expected_lp11='entry=11:lp-entry|published=11:lp-entry|legacyMachine=0:|ioPublished=0:ok|defaultPublished=0:|braceForm=ok:0:|angleForm=ok:0:|lifecycle=ok|faults=none'
+  lifecycle perEntryA perEntryB perEntryLifecycle faults)
+readonly expected_lp11='entry=11:lp-entry|published=11:lp-entry|legacyMachine=0:|ioPublished=0:ok|defaultPublished=0:|braceForm=ok:0:|angleForm=ok:0:|lifecycle=ok|perEntryA=22:lp-A=A|perEntryB=44:lp-B=B|perEntryLifecycle=ok|faults=none'
 readonly -a lp12_fields=(entry observed published directObserved directPublished defaultNone withLocalSome
   legacyMachine legacyPublished ioPublished defaultPublished braceForm angleForm lifecycle faults)
 readonly expected_lp12='entry=11:lp-entry|observed=11:lp-entry|published=11:lp-entry|directObserved=11:lp-entry|directPublished=11:lp-entry|defaultNone=yes|withLocalSome=yes|legacyMachine=0:|legacyPublished=0:|ioPublished=0:ok|defaultPublished=0:|braceForm=ok:0:|angleForm=ok:0:|lifecycle=ok|faults=none'
@@ -313,7 +313,7 @@ extract_row() {
   [ -s "$out" ] || setup_error "extracted row file is empty: $out"
 }
 
-# --- driver build and worktree run ------------------------------------------------------------------
+# --- driver build and current-tree run ---------------------------------------------------------------
 
 row_bin=""
 build_row_binary() {
@@ -380,7 +380,7 @@ wait_lp_line() {
   return 2
 }
 
-run_worktree_row() {
+run_current_row() {
   local row="$1"
   parser_control
   validate_markers
@@ -669,5 +669,5 @@ if [ "$scenario" = BASE ] || [[ "$scenario" == BASE-LP* ]]; then
   exit 0
 fi
 
-run_worktree_row "$scenario"
+run_current_row "$scenario"
 exit 0

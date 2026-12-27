@@ -125,6 +125,7 @@ private def trc3 : IO Unit := do
   let many := String.intercalate "," ((List.range 33).map fun i => s!"k{i}=v")
   let longVal := String.ofList (List.replicate 200 'a')
   let over512 := String.intercalate "," (["k0=", "k1=", "k2=", "k3="].map fun p => p ++ longVal)
+  let rawOver512 := String.ofList (List.replicate 510 ' ') ++ "a=1"
   let controlStr := s!"a=b{Char.ofNat 1}c"
   let reject (s : String) : String :=
     optStr (LeanIn.TraceContext.parseTracestate s)
@@ -153,6 +154,7 @@ private def trc3 : IO Unit := do
     ("rejTabInValue", reject "a=b\tc"),
     ("rejControlInValue", reject controlStr),
     ("rejOver512", reject over512),
+    ("rejRawOver512", reject rawOver512),
     ("formatRejDuplicate", optStr (LeanIn.TraceContext.formatTracestate "a=1,a=2")),
     ("combineState", combinedState),
     ("combineHi", combinedHi),

@@ -861,7 +861,7 @@ private def runPRe : IO UInt32 := do
       let _ ← pinnedIO (Event.signal entered)
       let routeVal ← (Runtime.PinnedConn.route pc).run
         (fun pc' => ⟨fun k ctx =>
-          preAbortMachine.runWithAbort pc' (pushOf e) clock controls rec
+          preAbortMachine.runWithAbort pc' ctx.«local» (pushOf e) clock controls rec
             ({ done := fun v => k (.ok v) ctx,
                fail := fun err => k (.error err) ctx } : LeanIn.Async.CompletionOf IO.Error String)
             (fun reason => do

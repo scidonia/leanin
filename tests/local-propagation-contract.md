@@ -71,9 +71,9 @@ finalizer entries, public `LeanIn.Runtime.timeoutRaw`, public `LeanIn.Runtime.Ha
 `Service.accept`/`drain`/`outstanding`, `Handler`/`Handler.machine`/`Handler.io`, both `Handler`
 construction forms, and the LP12 public `HandlerWithLocal`/`Handler.machineWithLocal`/
 `Service.handlerWithLocal` surface), and public `Local` fields (`requestId`, `deadline`, `trace`). LP1–LP11
-use only public API existing before the S4 Service changes (and before S3 for LP1–LP10), so their row source
-compiles unchanged at base `1640384ff664d64f75256c5df079621af6342efb`; LP12 is the S4 `new surface` row
-whose base observation is the absence search/build probe.
+use only public API present at base `1640384ff664d64f75256c5df079621af6342efb` (LP1–LP10 also predate the
+pinned-route changes), so their row source compiles unchanged there; LP12 is the Service local-aware
+`new surface` row whose base observation is the absence search/build probe.
 
 **Mock shape.** LP1–LP6 use deterministic single-threaded public-API driving: a hand-driven `Task.Async` step
 with public `Task.Ctx.unbound` and `Async.withLocal`, a public `Task.Item` queue
@@ -133,7 +133,7 @@ a repeated/reordered/missing/empty-field parser self-control before each run.
 | **LP8** | Pinned compiled finalizer and body await local under `route.run`, paired direct public pinned `run` control | A compiled pinned-body machine with top-level `finally do` awaits `Task.Async.«local»` in its body and in its finalizer (which appends `fin:<tag>` to a public mutex list), driven under `(route pc).run (fun pc' => Task.Async.withLocal entryLocal (lp8PinnedMachine pc' push finRoute))`; in the same row the direct public `lp8PinnedMachine.run pc push finDirect` entry is awaited through `PinnedConn.awaitLeaf`. | `entry=11:lp-entry`, `body=11:lp-entry`, `fin=fin:11:lp-entry`, paired controls `publicBody=0:`, `publicFin=fin:0:`. At base body and finalizer observe empty: `body=0:`, `fin=fin:0:` while the direct control holds `0:`/`fin:0:` (own assertion red). |
 | **LP9** | `WorkerBinding.run` caller Local inheritance with `StreamJobOwner.start` empty control | On a fresh one-worker executor with public `Runtime.startCarriers` and an owner-tid gate, a spawned task awaits `Task.Async.withLocal entryLocal (Runtime.WorkerBinding.run b Task.Async.«local»)`; the same row starts a public `Runtime.StreamJobOwner.start b 1` handler that awaits `Task.Async.local`, submits one job, awaits its ticket and drains the owner. | `entry=11:lp-entry`, `observed=11:lp-entry`, paired control `control=ok:0:`. At base `WorkerBinding.run` observes empty: `observed=0:` while the IO-entry control holds `ok:0:` (own assertion red). |
 | **LP10** | `OwnerSession.step` caller Local inheritance | On a fresh one-worker executor with public `Runtime.startCarriers` and an owner-tid gate, a public `Runtime.OwnerSession.new b 0` session executes `Runtime.OwnerSession.step session (fun s => do let l ← Task.Async.«local»; return (l, s + 1))` submitted under `Task.Async.withLocal entryLocal` from a spawned task. | `entry=11:lp-entry`, `observed=11:lp-entry`. At base the closure observes empty: `observed=0:` (own assertion red). |
-| **LP11** | Service publication Local with paired legacy/Handler controls | A fresh `Service.new` service runs a `Handler.machine` handler built from compiled `lp11Machine.run` under `Service.accept` with `Task.Async.withLocal entryLocal`; its publication awaits `Task.Async.local` and records the tag; the handler body also awaits `Task.Async.local` and records its tag. Paired controls in the same row: a context-less `Handler.io` service's publication records `localTag:result`; a context-less `Service.new` default publication records its local; direct `{ run := f }` and `⟨f⟩` `Handler` constructions run through `Service.new` and record `result:localTag`. All entries are accepted and drained through the hand-driven item queue with outstanding count 0 and no faults. | `entry=11:lp-entry`, `published=11:lp-entry`, `legacyMachine=0:`, `ioPublished=0:ok`, `defaultPublished=0:`, `braceForm=ok:0:`, `angleForm=ok:0:`, `lifecycle=ok`, `faults=none`. At base the source compiles and runs; `published=0:` instead of `11:lp-entry` while every paired control holds at `0:`/`0:ok`/`ok:0:` (own assertion red). |
+| **LP11** | Service publication Local with paired legacy/Handler controls | A fresh `Service.new` service runs a `Handler.machine` handler built from compiled `lp11Machine.run` under `Service.accept` with `Task.Async.withLocal entryLocal`; its publication awaits `Task.Async.local` and records the tag; the handler body also awaits `Task.Async.local` and records its tag. Paired controls in the same row: a context-less `Handler.io` service's publication records `localTag:result`; a context-less `Service.new` default publication records its local; direct `{ run := f }` and `⟨f⟩` `Handler` constructions run through `Service.new` and record `result:localTag`. A second fresh `Service.new` service receives two accepts under different `Task.Async.withLocal` values (`22:lp-A` then `44:lp-B`): the first accept starts the dispatcher under `22:lp-A`; after its publication completes, the second accept under `44:lp-B` must observe its own accept Local, not the dispatcher's or first entry's Local. All entries are accepted and drained through the hand-driven item queue with outstanding count 0 and no faults. | `entry=11:lp-entry`, `published=11:lp-entry`, `legacyMachine=0:`, `ioPublished=0:ok`, `defaultPublished=0:`, `braceForm=ok:0:`, `angleForm=ok:0:`, `lifecycle=ok`, `perEntryA=22:lp-A=A`, `perEntryB=44:lp-B=B`, `perEntryLifecycle=ok`, `faults=none`. At base the source compiles and runs; `published=0:`, `perEntryA=0:=A`, `perEntryB=0:=B` instead of the accept locals while every paired control holds at `0:`/`0:ok`/`ok:0:` and `perEntryLifecycle=ok` (own assertion red). |
 | **LP12** | `HandlerWithLocal` / `Handler.machineWithLocal` / `Service.newWithLocal` entry and publication Local | A fresh `Service.newWithLocal` service with `Handler.machineWithLocal` (calling compiled `lp12Machine.runWithAbort` with the supplied local) runs under `Service.accept` with `Task.Async.withLocal entryLocal`: the handler body and the publication both await `Task.Async.local`. A second `Service.newWithLocal` uses a direct `HandlerWithLocal` record construction; paired controls run legacy `Handler.machine` (body and publication `0:`), `Handler.io` publication `0:ok`, `Service.new` context-less publication `0:`, and both `{ run := f }`/`⟨f⟩` `Handler` constructions through `Service.new`. The row also reads `Service.new`'s `handlerWithLocal.isNone` and `Service.newWithLocal`'s `handlerWithLocal.isSome`, drains every service with outstanding count 0 and records no faults. | `entry=11:lp-entry`, `observed=11:lp-entry`, `published=11:lp-entry`, `directObserved=11:lp-entry`, `directPublished=11:lp-entry`, `defaultNone=yes`, `withLocalSome=yes`, `legacyMachine=0:`, `legacyPublished=0:`, `ioPublished=0:ok`, `defaultPublished=0:`, `braceForm=ok:0:`, `angleForm=ok:0:`, `lifecycle=ok`, `faults=none`. At base `1640384` none of `HandlerWithLocal`, `Handler.machineWithLocal`, `Service.handlerWithLocal`, `Service.newWithLocal` or `runWithLocal` exists: LP12 is a `new surface` with the base absence observation below, not a red assertion. |
 
 **Preservation — context-independent awaitability (not a new scenario).** No new behavior boundary is
@@ -156,9 +156,9 @@ revision: the same row source compiles and runs, and the row's own `Then` compar
 record carries an empty-local value (`0:` or `some:0:`) instead of the entry local. The paired controls in
 LP1 (`publicRun`, `publicSpawn`, `publicSpawnAwait`, `directAwaitOp`, `ctxUnbound`), LP7 (`unboundNew`,
 `unboundOp`, `publicRun`), LP8 (`publicBody`, `publicFin`), LP9 (`control`) and LP11 (`legacyMachine`,
-`ioPublished`, `defaultPublished`, `braceForm`, `angleForm`, `lifecycle`, `faults`) are asserted in the same
-records and hold at both base and worktree; they are part of the assertion-red rows rather than standalone
-control rows. No staged cut is used.
+`ioPublished`, `defaultPublished`, `braceForm`, `angleForm`, `lifecycle`, `perEntryLifecycle`, `faults`) are
+asserted in the same records and hold at both base and the current tree; they are part of the assertion-red
+rows rather than standalone control rows. No staged cut is used.
 
 LP12 is a `new surface` at `1640384`: none of `HandlerWithLocal`, `Handler.machineWithLocal`,
 `Service.handlerWithLocal`, `Service.newWithLocal` or `runWithLocal` exists. The BASE-LP12 observation runs
@@ -190,7 +190,7 @@ builds the base tree there, and runs the same row source against it (including t
 loopback client for LP7/LP8). It observes every row LP1–LP11 exiting `1` at the row's own `Then` failure
 with its record, and then runs the LP12 absence search/build probe and records `new surface` (no red
 expected). `BASE-LP11` selects the LP11 red row; `BASE-LP12` selects the LP12 absence observation;
-`BASE-LPn` selects one row against the same isolated archive. The worktree and base archive are not
+`BASE-LPn` selects one row against the same isolated archive. The current tree and base archive are not
 modified by base mode.
 
 ## Record grammar and exit status
@@ -199,7 +199,7 @@ Each row prints one line `record:localpropagation|case=LPn|key=value|...` with t
 script's `lp*_fields` arrays. Option values render `none` or `some:<value>`; `Local` values render
 `<requestId>:<trace>`; the empty local renders `0:`. The LP12 base absence observation prints
 `record:localpropagationbase|case=LP12|...` with the exact fields shown above; it is produced only by
-`BASE` and `BASE-LP12`, not by a worktree LP12 run.
+`BASE` and `BASE-LP12`, not by a current-tree LP12 run.
 
 | Status | Meaning |
 | --- | --- |
@@ -259,7 +259,7 @@ invocation with `LEANIN_LOCAL_PROPAGATION_BASE_WATCHDOG` (default 2400 seconds) 
 - LP7/LP8's loopback client connects once with a 60-second connect timeout and then waits for EOF; the
   shell's ready-line wait and the client wait are bounded setup handshakes under the external watchdog,
   not assertions or timing measurements.
-- The paired controls in LP1, LP7, LP8, LP9 and LP11 hold at both base and worktree; they are part of
+- The paired controls in LP1, LP7, LP8, LP9 and LP11 hold at both base and the current tree; they are part of
   those assertion-red rows rather than standalone control rows. LP7/LP8's only network activity is one
   same-host loopback client connecting to the public `serveGroupCarriers` listener on `127.0.0.1:0`; the
   client is a staged `$tmp/lp-client.py` script, and no external network service, live-clock assertion or

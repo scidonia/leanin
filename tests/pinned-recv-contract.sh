@@ -1199,7 +1199,7 @@ private def runCompiledStop (rec : Rec) : IO Unit := do
     let _ ← pinnedIO (Rec.put rec "stopOwnerTid" (toString ownerTid))
     let routeVal ← (Runtime.PinnedConn.route pc).run
       (fun pc' => ⟨fun k ctx =>
-        prhStopMachine.runWithAbort pc' (Runtime.sharedPush e) rec started
+        prhStopMachine.runWithAbort pc' ctx.«local» (Runtime.sharedPush e) rec started
           ({ done := fun v => k (.ok v) ctx,
              fail := fun err => k (.error err) ctx } : LeanIn.Async.CompletionOf IO.Error String)
           (fun reason => do
