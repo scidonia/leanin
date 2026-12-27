@@ -1617,7 +1617,7 @@ run_fp4() {
   local l_c_reg='- `np_owner_wait_register`: `0 -> 1` and `np_owner_wait_commit`: `0 -> 1` per receive;'
   local l_c_seal='- `np_owner_wait_seal`: total `0 -> 1` per process from `Executor.stop`;'
   local l_c_res='- a foreign-origin close-slot commit wakes through the existing inject cell (`pinnedBroadcasts` and `cv.notifyAll`) plus `runWorkerWake`, so the cross-thread/foreign commit wake path keeps that inject-cell residual;'
-  local l_c_res2='- the closed-connection arm retains its submission/registry locks: `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, `ProcessWaits.register` folded mutex family `4`, and `tryPushPinnedRaw` `2` (closed `12 -> 10` removes only the two Executor inject-cell locks);'
+  local l_c_res2='- the closed-connection arm retains its submission/registry locks: `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, and `ProcessWaits.register` folded mutex family `4`; the base `12` also included `tryPushPinnedRaw` `2`, the two Executor inject-cell locks (`onStopItem` registration and `commitStopItemCore` commit) removed on head, so head is `10`;'
   local l_c_tab='- the native table-full fallback path is covered by the native probe but is not staged as a public-boundary scenario (the serialized single-connection public receive cannot deterministically fill 16 slots);'
   local l_c_nostrict='There is no strict lock-free sequential receive claim; the native owner-close wait-slot partial removes the two Executor inject-cell locks on the normal owner-lane path only.'
   local l_c_nolossless='There is no lossless-cancelable receive promise: withdrawing the Lean registration cannot recall a native read already accepted by a loop.'

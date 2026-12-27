@@ -118,8 +118,9 @@ receive through `fastControlledRecv` with `watchContextCancel = true`.
 - `cellDelta = atomicNewDelta + refNewDelta`: head `3`, base `5`; head strictly two fewer.
 - `lean_io_basemutex_lock` on the closed-connection arm: head `10`, base `12` per fallback (head two fewer;
   the two Executor inject-cell locks are removed on the normal fallback path). Retained closed-arm residual
-  categories include `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, `ProcessWaits.register` folded
-  mutex family and `tryPushPinnedRaw` locks; the closed socket still takes
+  categories include `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, and `ProcessWaits.register` folded
+  mutex family `4`; the base `12` also counted `tryPushPinnedRaw` `2`, the two Executor inject-cell locks
+  removed on head, so head is `10`; the closed socket still takes
   `Io.recvWithdrawable -> recvRawTicket`, adding the general submission locks beyond the fallback-only live
   derivation (`5 -> 3` from the live scaffold `8 -> 6` with `3` continuation-wrapper locks), which this
   closed-connection boundary does not claim.

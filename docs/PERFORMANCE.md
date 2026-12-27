@@ -6995,7 +6995,7 @@ On the closed-connection no-controls fallback arm, `lean_io_basemutex_lock` is `
 Explicit residuals:
 
 - the `3` `Leaf.watchCancel`/`Leaf.unwatchCancel` observer-table locks remain on the live fallback (the Stage 2 native cancel-observer table is not implemented);
-- the closed-connection arm retains its submission/registry locks: `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, `ProcessWaits.register` folded mutex family `4`, and `tryPushPinnedRaw` `2` (closed `12 -> 10` removes only the two Executor inject-cell locks);
+- the closed-connection arm retains its submission/registry locks: `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, and `ProcessWaits.register` folded mutex family `4`; the base `12` also included `tryPushPinnedRaw` `2`, the two Executor inject-cell locks (`onStopItem` registration and `commitStopItemCore` commit) removed on head, so head is `10`;
 - a foreign-origin close-slot commit wakes through the existing inject cell (`pinnedBroadcasts` and `cv.notifyAll`) plus `runWorkerWake`, so the cross-thread/foreign commit wake path keeps that inject-cell residual;
 - the native table-full fallback path is covered by the native probe but is not staged as a public-boundary scenario (the serialized single-connection public receive cannot deterministically fill 16 slots);
 - downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations remain deferred.

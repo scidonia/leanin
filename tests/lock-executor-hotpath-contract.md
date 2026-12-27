@@ -934,7 +934,7 @@ working tree/index and untracked nonignored files.
   internal pinned-receive lowering update; the historical L256 value above is unchanged history);
   `LeanIn/Task/Basic.lean` `b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388`;
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;
-  `c/pinned_cell.c` `3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60`;
+  `c/pinned_cell.c` `a0a263903231f6e056ae0bf3962a7322dafa645b06725dcf9ab32d3c27565259`;
   `leanin-core/c/sync_core.c` `1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a`.
 * **Submission wakes and removed hooks.** `grep -c uv_async_send c/netuv.c` is exactly `3`; the same
   fixed-string detector finds `uv_async_send` nonempty as its positive control and, when git metadata is present,
