@@ -1130,7 +1130,7 @@ run_scope_pin() {
     "ed0fe693e3b969e3f90ac4c9e5ba332d7d04a6adf431810de41504518167637b"
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
-    "98d288e4078c983f2a0fc723fec13325d86eb317c608194fbd7128f34a1490b6"
+    "a0a263903231f6e056ae0bf3962a7322dafa645b06725dcf9ab32d3c27565259"
     "1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a"
   )
   local -a scope_forbidden=(
@@ -1750,6 +1750,8 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[tests/pinned-recv-fastpath-contract.lean]=1
     scope_allow[tests/pinned-recv-fastpath-contract.md]=1
     scope_allow[tests/pinned-recv-fastpath-contract.sh]=1
+    scope_allow[tests/pinned-owner-lane/OWN15-slot-probe.c]=1
+    scope_allow[LeanIn/Runtime/PinnedCell.lean]=1
     # P311 cooperative blocking cancellation token contract paths.
     scope_allow[tests/blocking-cancel-contract.lean]=1
     scope_allow[tests/blocking-cancel-contract.md]=1

@@ -116,38 +116,41 @@ receive through `fastControlledRecv` with `watchContextCancel = true`.
   base `3` (the same `settled` word plus separate `action` and `doneCell` words).
 - `lean_st_mk_ref` head `1` (`cleanup`), base `2` (`laneClaim` plus `cleanup`).
 - `cellDelta = atomicNewDelta + refNewDelta`: head `3`, base `5`; head strictly two fewer.
-- `lean_io_basemutex_lock` on the closed-connection arm: head and base `12` per fallback, unchanged. Observed
-  breakdown: `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, `ProcessWaits.register` `4`,
-  `tryPushPinnedRaw` `2`; the closed socket still takes `Io.recvWithdrawable -> recvRawTicket`, adding the
-  general submission locks beyond the 5-lock live fast-path residual (2 executor inject + 3 Leaf table), which
-  this closed-connection boundary does not claim.
+- `lean_io_basemutex_lock` on the closed-connection arm: head `10`, base `12` per fallback (head two fewer;
+  the two Executor inject-cell locks are removed on the normal fallback path). Retained closed-arm residual
+  categories include `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, `ProcessWaits.register` folded
+  mutex family and `tryPushPinnedRaw` locks; the closed socket still takes
+  `Io.recvWithdrawable -> recvRawTicket`, adding the general submission locks beyond the fallback-only live
+  derivation (`5 -> 3` from the live scaffold `8 -> 6` with `3` continuation-wrapper locks), which this
+  closed-connection boundary does not claim.
 - `Leaf.watchCancel` and `Leaf.unwatchCancel`: head and base each `1` (context-cancellation observer retained).
 - `Task.Cancel.watch`: head and base `0` (no `Task.Cancel.watch` introduced on this path).
 - `Std.Mutex.new`/`lean_io_basemutex_new` family: head and base `0` (no fresh mutex/condvar).
 
 **Then.** Affirmative controls first: known `IO.mkRef` control observed (`baseRefNew0 >= 1`, `headRefNew0 >= 1`);
-`headAtomicNewDelta > 0`, `headRefNewDelta > 0`, `headCellDelta > 0`; `headBasemutexLockDelta == 12`,
+`headAtomicNewDelta > 0`, `headRefNewDelta > 0`, `headCellDelta > 0`; `headBasemutexLockDelta == 10`,
 `baseBasemutexLockDelta == 12`; `headLeafWatchDelta == 1`, `baseLeafWatchDelta == 1`,
 `headLeafUnwatchDelta == 1`, `baseLeafUnwatchDelta == 1`; `fallbackCount == 1`. Then exact values and base
 relations: `headAtomicNewDelta == 2`, `headRefNewDelta == 1`, `headCellDelta == 3`;
 `headAtomicNewDelta == baseAtomicNewDelta - 1`, `headRefNewDelta == baseRefNewDelta - 1`,
 `headCellDelta == baseCellDelta - 2`; `headCellDelta == headAtomicNewDelta + headRefNewDelta` and the same sum
-on base; `headBasemutexLockDelta == baseBasemutexLockDelta`. Then absence fields:
+on base; `headBasemutexLockDelta == baseBasemutexLockDelta - 2`. Then absence fields:
 `headCancelWatchDelta == 0`, `baseCancelWatchDelta == 0`, `headMutexNewDelta == 0`, `baseMutexNewDelta == 0`.
-Then bits: `headAllocReduced == 1`, `lockResidualClosedTwelve == 1`, `lockResidualUnchanged == 1`,
+Then bits: `headAllocReduced == 1`, `lockResidualHeadTen == 1`, `lockResidualReduced == 1`,
 `leafObserverRetained == 1`, `cancelWatchAbsent == 1`, `noFreshMutex == 1`.
 
 **Record line (exact field order).**
 ```
-record:pinnedRecvFastpath|case=FP1|baseAtomicNew0=<n>|baseAtomicNew1=<n>|headAtomicNew0=<n>|headAtomicNew1=<n>|baseAtomicNewDelta=<n>|headAtomicNewDelta=<n>|baseRefNew0=<n>|baseRefNew1=<n>|headRefNew0=<n>|headRefNew1=<n>|baseRefNewDelta=<n>|headRefNewDelta=<n>|baseCellDelta=<n>|headCellDelta=<n>|baseBasemutexLockDelta=<n>|headBasemutexLockDelta=<n>|baseLeafWatchDelta=<n>|headLeafWatchDelta=<n>|baseLeafUnwatchDelta=<n>|headLeafUnwatchDelta=<n>|baseCancelWatchDelta=<n>|headCancelWatchDelta=<n>|baseMutexNewDelta=<n>|headMutexNewDelta=<n>|fallbackCount=<n>|headAllocReduced=<0|1>|lockResidualClosedTwelve=<0|1>|lockResidualUnchanged=<0|1>|leafObserverRetained=<0|1>|cancelWatchAbsent=<0|1>|noFreshMutex=<0|1>|done=1
+record:pinnedRecvFastpath|case=FP1|baseAtomicNew0=<n>|baseAtomicNew1=<n>|headAtomicNew0=<n>|headAtomicNew1=<n>|baseAtomicNewDelta=<n>|headAtomicNewDelta=<n>|baseRefNew0=<n>|baseRefNew1=<n>|headRefNew0=<n>|headRefNew1=<n>|baseRefNewDelta=<n>|headRefNewDelta=<n>|baseCellDelta=<n>|headCellDelta=<n>|baseBasemutexLockDelta=<n>|headBasemutexLockDelta=<n>|baseLeafWatchDelta=<n>|headLeafWatchDelta=<n>|baseLeafUnwatchDelta=<n>|headLeafUnwatchDelta=<n>|baseCancelWatchDelta=<n>|headCancelWatchDelta=<n>|baseMutexNewDelta=<n>|headMutexNewDelta=<n>|fallbackCount=<n>|headAllocReduced=<0|1>|lockResidualHeadTen=<0|1>|lockResidualReduced=<0|1>|leafObserverRetained=<0|1>|cancelWatchAbsent=<0|1>|noFreshMutex=<0|1>|done=1
 ```
 
 **Reachability / base observation — `red` at `ef137cc`.** The public fast-receive boundary and its fallback
 already exist at base under the same names. At base both sides measure the base slopes
 (`atomicNewDelta = 3`, `refNewDelta = 2`, `cellDelta = 5`) and `lean_io_basemutex_lock = 12` on both sides.
-After the affirmative controls pass, the scenario's own allocation assertion fails deterministically: the
-first failing clause is `headAtomicNewDelta == 2` (observed `3`), with `headCellDelta == 3` observed `5`. No
-staged cut is used. On head the same bytes exit `0` and print the one validated record line.
+After the affirmative controls pass, the scenario's own lock assertion fails deterministically at
+`headBasemutexLockDelta == 10` (observed `12`), and the allocation assertions would also observe
+`headAtomicNewDelta = 3` (want `2`) and `headCellDelta = 5` (want `3`). No staged cut is used. On head the
+same bytes exit `0` and print the one validated record line.
 
 ## FP2 — behavior/lifecycle preservation plus changed allocation
 
@@ -230,11 +233,11 @@ callgrind arm from FP1 also runs in this scenario.
    peer data is inert (`taskCancelClass=error`, `taskCancelErrKind=cancelled`, `taskCancelCount=1`,
    `taskCancelAfterLate=1`, `taskCancelTid=ownerTid`).
 3. **Observer/lock/allocation residual in the same run:** the closed-connection callgrind arm records
-   `leafWatchDelta=1`, `leafUnwatchDelta=1`, `cancelWatchDelta=0`, `closedBasemutexLockDelta=12`,
+   `leafWatchDelta=1`, `leafUnwatchDelta=1`, `cancelWatchDelta=0`, `closedBasemutexLockDelta=10`,
    `allocAtomicNewDelta=2`, `allocRefNewDelta=1`, `allocCellDelta=3`, `allocReduced=1`.
 
 **Then.** Affirmative fields first: token set, task-cancel settled once, data outcome once,
-`leafWatchDelta == 1`, `leafUnwatchDelta == 1`, `closedBasemutexLockDelta == 12`. Then absence/ordering fields:
+`leafWatchDelta == 1`, `leafUnwatchDelta == 1`, `closedBasemutexLockDelta == 10`. Then absence/ordering fields:
 `bareCancelResumeBeforeData == 0`, `bareCancelCount == 1`, `taskCancelAfterLate == 1`,
 `cancelWatchDelta == 0`. Then exact allocation fields: `allocCellDelta == 3`, `allocAtomicNewDelta == 2`,
 `allocRefNewDelta == 1`, `allocReduced == 1`.
@@ -245,8 +248,10 @@ record:pinnedRecvFastpath|case=FP3|ownerTid=<n>|bareCancelTokenSet=<0|1>|bareCan
 ```
 
 **Reachability / base observation — `red` at `ef137cc`.** The boundary exists at base. In an isolated base
-archive, the context-cancellation observer retention fields and Leaf/lock/observer fields pass and the scenario's own `Then`
-fails at `allocCellDelta == 3` (observed `5`) and `allocReduced == 1` (observed `0`). No staged cut is used. On
+archive, the context-cancellation observer retention fields and Leaf/lock/observer fields agree with the
+base baseline (`closedBasemutexLockDelta = 12`), and the scenario's own `Then` fails at
+`closedBasemutexLockDelta == 10` (observed `12`), with `allocCellDelta == 3` (observed `5`) and
+`allocReduced == 1` (observed `0`) behind it. No staged cut is used. On
 head the same bytes exit `0` and print the one validated record line. If a future change reintroduced
 `Task.Cancel.watch` on this path, `bareCancelResumeBeforeData` and/or `cancelWatchDelta` would flip and fail
 this same scenario.
@@ -256,50 +261,62 @@ this same scenario.
 **Actor.** A read-only literal detector invoked by `tests/pinned-recv-fastpath-contract.sh FP4` over the
 tracked Markdown and pin files; no Lean caller, loop, clock, network, build or test hook.
 
-**Boundary.** Tracked files `docs/PERFORMANCE.md` (P319 section and section order),
-`docs/pinned-conn.md` (appended P319 section plus existing eager-path anchors), `docs/interface.md` (existing
-public receive rows and default literal), `tests/pinned-owner-lane-contract.sh` (`OWN11` net line-count pin
-and self-control plus existing documentation literal anchors), `tests/dogfood-census-contract.sh` and
-`tests/dogfood-census-contract.md` (DC1 pinned totals, re-pin history and consistency) and
-`tests/lock-executor-hotpath-contract.sh` (SCOPE allowlist for the three P319 contract paths and
-`LeanIn/Runtime/Net.lean`).
+**Boundary.** Tracked files `docs/PERFORMANCE.md` (old P319 section, P319 continuation section and section
+order), `docs/pinned-conn.md` (updated P319 section plus existing eager-path anchors), `docs/interface.md`
+(existing public receive rows and default literal), `tests/pinned-owner-lane-contract.sh` (`OWN11`
+net line-count pin and self-control plus existing documentation literal anchors),
+`tests/dogfood-census-contract.sh` and `tests/dogfood-census-contract.md` (DC1 pinned totals, re-pin history
+and consistency) and `tests/lock-executor-hotpath-contract.sh` (SCOPE allowlist for the three P319 contract
+paths and `LeanIn/Runtime/Net.lean`).
 
 **Observable outcome.** Every claim bit is `1` only when its exact literal(s) are present in the named
-file/section; controls establish that the same detector sees the existing anchors. The P319 PERFORMANCE
-section sits after `## P302:` and before `## A255:`, with existing P295/P297/P300/P302 headings unchanged.
-`own11NetLineCount` is `wc -l LeanIn/Runtime/Net.lean`, `own11PinnedLineCount` is the OWN11 pin value
-(`10042`), and the match/self-control/document-literal bits bind the observed count, the pin, the
-`lines10042`/`linecount 10042` self-control and the existing docs anchors. Dogfood totals `M1 285`,
-`M2 312`, `M3a 854`, `M3b 593` agree between the shell and Markdown table, sum to `2044`, retain prior
-re-pin entries and record `240 -> 242` and `2037 -> 2044` in the P319 re-pin block. The lock scope
-allowlist contains all three P319 contract paths and `LeanIn/Runtime/Net.lean`. The absence detector
-requires `no strict lock-free` in both P319 sections, rejects any positive `is strictly lock-free` or
-non-negated `lock-free sequential receive` wording there, and carries the same-run positive control
+file/section; controls establish that the same detector sees the existing anchors. The old P319 PERFORMANCE
+section sits after `## P302:` and the P319 continuation section follows it immediately before `## A255:`,
+with existing P295/P297/P300/P302 headings unchanged; the continuation claims pin the full commit
+`9e7146f7218e4ba3fc99ec173ceb377660642fee` against base `e9e06d327d5d6075f378596bf64b87c8796d4ae2`, the
+closed-arm `12 -> 10` reduction, the live scaffold `8 -> 6` (fallback-only `5 -> 3` with `3`
+continuation-wrapper locks), `np_owner_wait_register`/`commit` `0 -> 1`, seal `0 -> 1`, retained `Leaf`
+observer `1/1`, `Task.Cancel.watch` `0`, `Std.Mutex.new` `0`, explicit residuals and the no-strict-lock-free,
+no-lossless and no-wall-time/ratio/threshold limits. `own11NetLineCount` is `wc -l LeanIn/Runtime/Net.lean`,
+`own11PinnedLineCount` is the OWN11 pin value (`10072`), and the match/self-control/document-literal bits bind
+the observed count, the pin, the `lines10072`/`linecount 10072` self-control and the existing docs anchors.
+Dogfood totals `M1 295`, `M2 321`, `M3a 875`, `M3b 641` agree between the shell and Markdown table, sum to
+`2132`, retain prior re-pin entries, record `240 -> 242` and `2037 -> 2044` in the historical P319 re-pin
+block, and record `295/321/875/641` and `2131 -> 2132` (with `0/0/0/1` from the FP6 fixture) in the
+2026-12-27 P319 FP6 re-pin block. The lock scope allowlist contains all three P319 contract paths and
+`LeanIn/Runtime/Net.lean`. The absence detector requires `no strict lock-free` in both PERFORMANCE P319
+sections and in the pinned-conn P319 section, rejects any positive `is strictly lock-free` or non-negated
+`lock-free sequential receive` wording there, and carries the same-run positive control
 `The eager gate is strictly lock-free` outside the P319 section of `docs/pinned-conn.md`.
 
 **Then.** Affirmative controls first: `ctlPerfP300Heading`, `ctlPerfP302Heading`, `ctlPconnEagerPath`,
-`ctlIfaceRows`, `ctlOwn11Pin`, `ctlLockFreeDetector` all `1`. Then required P319 claims: `perfP319Heading`,
+`ctlIfaceRows`, `ctlOwn11Pin`, `ctlLockFreeDetector` all `1`. Then required old P319 claims: `perfP319Heading`,
 `perfP319Provenance`, `perfP319CellFourToTwo`, `perfP319AtomicSlope`, `perfP319RefSlope`,
 `perfP319CellSlope`, `perfP319ClosedLockTwelve`, `perfP319LiveLockFive`, `perfP319LeafRetained`,
 `perfP319CancelWatchAbsent`, `perfP319MutexNewAbsent`, `perfP319RejectedWatch`, `perfP319NoLockFreeClaim`,
 `perfP319NoLosslessClaim`, `perfP319NoWallRatio`, `perfP319CancelNewDeferred`, `perfP319NoApiChange`,
-`perfP319SectionOrder`, `pconnP319Heading`, `pconnFallbackCells`, `pconnClosedLockTwelve`,
-`pconnLeafRetained`, `pconnCancelNewDeferred`, `ifacePublicRowsUnchanged`, `ifaceNoNewAwaitability` all `1`.
-Then pins and absence: `own11NetLineCount == own11PinnedLineCount`, `own11PinnedLineCount == 10042`,
-`own11LineCountMatch == 1`, `own11SelfControlMatch == 1`, `own11DocLiteralMatch == 1`,
-`dogfoodPinConsistent == 1`, `lockScopePinConsistent == 1`, `noStrictLockFreeInP319 == 1`.
+`perfP319SectionOrder`. Continuation claims: `perfP319ContinuationHeading`, `perfP319ContinuationProvenance`,
+`perfP319ContinuationClosedTen`, `perfP319ContinuationLiveDerivation`, `perfP319ContinuationOwnerWait`,
+`perfP319ContinuationResidual`, `perfP319ContinuationLimits`, `pconnP319Heading`, `pconnFallbackCells`,
+`pconnClosedLockTen`, `pconnContinuationLink`, `pconnLeafRetained`, `pconnCancelNewDeferred`,
+`ifacePublicRowsUnchanged`, `ifaceNoNewAwaitability` all `1`. Then pins and absence:
+`own11NetLineCount == own11PinnedLineCount`, `own11PinnedLineCount == 10072`, `own11LineCountMatch == 1`,
+`own11SelfControlMatch == 1`, `own11DocLiteralMatch == 1`, `dogfoodPinConsistent == 1`,
+`lockScopePinConsistent == 1`, `noStrictLockFreeInP319 == 1`.
 
 **Record line (exact field order).**
 ```
-record:pinnedRecvFastpath|case=FP4|ctlPerfP300Heading=<0|1>|ctlPerfP302Heading=<0|1>|ctlPconnEagerPath=<0|1>|ctlIfaceRows=<0|1>|ctlOwn11Pin=<0|1>|ctlLockFreeDetector=<0|1>|perfP319Heading=<0|1>|perfP319Provenance=<0|1>|perfP319CellFourToTwo=<0|1>|perfP319AtomicSlope=<0|1>|perfP319RefSlope=<0|1>|perfP319CellSlope=<0|1>|perfP319ClosedLockTwelve=<0|1>|perfP319LiveLockFive=<0|1>|perfP319LeafRetained=<0|1>|perfP319CancelWatchAbsent=<0|1>|perfP319MutexNewAbsent=<0|1>|perfP319RejectedWatch=<0|1>|perfP319NoLockFreeClaim=<0|1>|perfP319NoLosslessClaim=<0|1>|perfP319NoWallRatio=<0|1>|perfP319CancelNewDeferred=<0|1>|perfP319NoApiChange=<0|1>|perfP319SectionOrder=<0|1>|pconnP319Heading=<0|1>|pconnFallbackCells=<0|1>|pconnClosedLockTwelve=<0|1>|pconnLeafRetained=<0|1>|pconnCancelNewDeferred=<0|1>|ifacePublicRowsUnchanged=<0|1>|ifaceNoNewAwaitability=<0|1>|own11NetLineCount=<n>|own11PinnedLineCount=<n>|own11LineCountMatch=<0|1>|own11SelfControlMatch=<0|1>|own11DocLiteralMatch=<0|1>|dogfoodPinConsistent=<0|1>|lockScopePinConsistent=<0|1>|noStrictLockFreeInP319=<0|1>|done=1
+record:pinnedRecvFastpath|case=FP4|ctlPerfP300Heading=<0|1>|ctlPerfP302Heading=<0|1>|ctlPconnEagerPath=<0|1>|ctlIfaceRows=<0|1>|ctlOwn11Pin=<0|1>|ctlLockFreeDetector=<0|1>|perfP319Heading=<0|1>|perfP319Provenance=<0|1>|perfP319CellFourToTwo=<0|1>|perfP319AtomicSlope=<0|1>|perfP319RefSlope=<0|1>|perfP319CellSlope=<0|1>|perfP319ClosedLockTwelve=<0|1>|perfP319LiveLockFive=<0|1>|perfP319LeafRetained=<0|1>|perfP319CancelWatchAbsent=<0|1>|perfP319MutexNewAbsent=<0|1>|perfP319RejectedWatch=<0|1>|perfP319NoLockFreeClaim=<0|1>|perfP319NoLosslessClaim=<0|1>|perfP319NoWallRatio=<0|1>|perfP319CancelNewDeferred=<0|1>|perfP319NoApiChange=<0|1>|perfP319SectionOrder=<0|1>|perfP319ContinuationHeading=<0|1>|perfP319ContinuationProvenance=<0|1>|perfP319ContinuationClosedTen=<0|1>|perfP319ContinuationLiveDerivation=<0|1>|perfP319ContinuationOwnerWait=<0|1>|perfP319ContinuationResidual=<0|1>|perfP319ContinuationLimits=<0|1>|pconnP319Heading=<0|1>|pconnFallbackCells=<0|1>|pconnClosedLockTen=<0|1>|pconnContinuationLink=<0|1>|pconnLeafRetained=<0|1>|pconnCancelNewDeferred=<0|1>|ifacePublicRowsUnchanged=<0|1>|ifaceNoNewAwaitability=<0|1>|own11NetLineCount=<n>|own11PinnedLineCount=<n>|own11LineCountMatch=<0|1>|own11SelfControlMatch=<0|1>|own11DocLiteralMatch=<0|1>|dogfoodPinConsistent=<0|1>|lockScopePinConsistent=<0|1>|noStrictLockFreeInP319=<0|1>|done=1
 ```
 
 **Reachability / base observation — `red` at `ef137cc`.** The documentation and pin boundary exists at base
 under the same tracked files and pin contracts. At base all affirmative controls match existing P300/P302
 headings, pinned-conn eager-path anchors, interface rows, the `OWN11` pin line and the lock-free positive
-phrase, while `docs/PERFORMANCE.md` lacks the P319 heading and `docs/pinned-conn.md` lacks the P319 section;
-the scenario's own `Then` fails first on `perfP319Heading == 1` (observed `0`). No staged cut is used. On the
-head tree the same bytes exit `0` and print the one validated record line.
+phrase; the old P319 PERFORMANCE section is present at the historical P319 baseline, while the P319
+continuation heading, provenance and continuation claims are absent and the pinned-conn P319 paragraph still
+carries the historical `12`/`5` claim rather than the current `10`/`8 -> 6` continuation text; the scenario's
+own `Then` fails first on `perfP319ContinuationHeading == 1` (observed `0`). No staged cut is used. On the head
+tree the same bytes exit `0` and print the one validated record line.
 
 ## FP5 — native owner-wait slot state machine and probe
 
@@ -498,11 +515,12 @@ exit `0` and print the one validated record line.
   side on one host; it is not a wall-time, throughput, ratio or threshold claim, and callgrind serializes
   execution and models no cache hierarchy.
 - The closed-connection arm intentionally measures the fallback after `PinnedConn.close`, including the
-  `Io.recvWithdrawable -> recvRawTicket` submission locks (12 `lean_io_basemutex_lock` per fallback). The live
-  open-route scaffold measures `8 -> 6` `lean_io_basemutex_lock`; its `3` continuation-wrapper
-  `Std.Mutex.atomically` locks from `runDriving lam2` are scaffold overhead present on both sides, so the
-  fallback-only derivation is `5 -> 3` (`2` Executor inject-cell locks removed) and the `3` Leaf observer-table
-  locks remain. This makes no strict lock-free sequential receive claim.
+  `Io.recvWithdrawable -> recvRawTicket` submission locks (`12 -> 10` `lean_io_basemutex_lock` per fallback,
+  base -> head). The live open-route scaffold measures `8 -> 6` `lean_io_basemutex_lock`; its `3`
+  continuation-wrapper `Std.Mutex.atomically` locks from `runDriving lam2` are scaffold overhead present on
+  both sides, so the fallback-only derivation is `5 -> 3` (`2` Executor inject-cell locks removed) and the `3`
+  Leaf observer-table locks plus the foreign close-slot commit wake inject residual remain. This makes no
+  strict lock-free sequential receive claim.
 - No strict lock-free sequential receive claim is made: the cross-thread fast path retains its
   `Leaf.watchCancel` context-cancellation observer and the basemutex locks that observer takes.
 - Downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations are outside this path and deferred.
@@ -520,5 +538,6 @@ exit `0` and print the one validated record line.
   refusal and FP6 exercises the refusal-to-inject branch through the sealed-table post-stop episode). The live
   measurement delta isolates one deterministic live empty-buffer fallback against a zero-receive scaffold; the
   closed-arm `12 -> 10` removal leaves the Leaf observer-table locks, the closed-socket read/submission locks
-  and the foreign close-slot commit residual in place. No strict lock-free sequential receive claim is made;
+  and the foreign close-slot commit wake inject residual in place. The table-full fallback is covered by the
+  native probe, not a public-boundary scenario. No strict lock-free sequential receive claim is made;
   `Leaf.watchCancel`/`unwatchCancel` remain `1/1` and `Task.Cancel.watch` remains `0`.

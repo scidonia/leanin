@@ -3,8 +3,31 @@
 Scope: a design and feasibility note for a native lock-free primitive covering the remaining #319
 fallback locks in the sequential empty-buffer pinned receive path (`LeanIn/Runtime/Net.lean`,
 `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Leaf.lean`, `LeanIn/Sched/Executor.lean`, `c/netuv.c`,
-`c/pinned_cell.c`). This is a source-grounded engineering argument tied to the code, not an
-implemented capability and not a proof.
+`c/pinned_cell.c`). This is a source-grounded engineering argument tied to the code, not a proof;
+the Stage 0 native owner-close wait-slot state machine and the Stage 1 stop-registration-only
+partial are now implemented (see **Implemented slice status** below), while the full primitive is
+not implemented.
+
+## Implemented slice status (2026-12-27)
+
+The implemented portion is Stage 0 (the native owner-close wait-slot state machine in
+`c/pinned_cell.c` / `LeanIn/Runtime/PinnedCell.lean`: a bounded `16`-slot generation/phase table
+with register/cancel/commit/seal and sequentially consistent arbitration) and the Stage 1
+stop-registration-only partial wired into `fastControlledRecv` (`LeanIn/Runtime/Net.lean` and
+`LeanIn/Sched/Executor.lean`): the no-controls receive registers its close settlement on the owner
+lane's native wait slot and commits its single settlement through the owner FIFO append, and
+`Executor.stop` seals every worker cell's wait slots before publishing `stopping`. The normal
+owner-origin path removes the two Executor inject-cell locks on the live fallback scaffold
+(`8 -> 6`, fallback-only `5 -> 3`) and on the closed-connection arm (`12 -> 10`). The `Leaf`
+cancel observer is retained (`Leaf.watchCancel`/`Leaf.unwatchCancel` still `1/1`): the Stage 2
+native cancel-observer table is not implemented. A foreign-origin close-slot commit still uses the
+inject cell (`pinnedBroadcasts`/`cv.notifyAll`) plus `runWorkerWake`, which remains the measured
+foreign commit wake residual; the native table-full path falls back to the inject registration and
+is covered by the native probe rather than a public-boundary scenario. The historical `5` live and
+`12` closed rows in sections 2–9 are the pre-implementation design baseline; the current measured
+record and residuals are in `docs/PERFORMANCE.md` under the P319 continuation section. No full
+primitive is implemented, no strict lock-free sequential receive claim is made, and no lossless
+cancel, recall, or wall-time/ratio/threshold claim is made.
 
 ## 1. Goal, scope and non-goals
 
@@ -49,6 +72,14 @@ Non-goals:
 - No weak-memory, linearizability, progress or fairness proof.
 
 ## 2. Reconciled #319 evidence and residual sites
+
+**Historical baseline (pre-implementation).** The inline lock and cell counts in sections 2–9 are
+the design-note snapshot recorded before the Stage 0 / Stage 1 stop-registration partial landed.
+The implemented slice's measurements are in `docs/PERFORMANCE.md` under the P319 continuation
+section: the closed-connection arm is `12 -> 10`, the live scaffold is `8 -> 6` with the
+fallback-only derivation `5 -> 3`, and the `3` Leaf observer-table locks plus the foreign commit
+wake inject residual remain. The `5` live and `12` closed rows below are retained as the historical
+baseline, not the current measured result.
 
 ### 2.1 Live open-route sequential empty-buffer fallback
 

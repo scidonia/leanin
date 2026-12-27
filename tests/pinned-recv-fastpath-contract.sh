@@ -116,7 +116,7 @@ readonly -a FP1_KEYS=(
   baseCancelWatchDelta headCancelWatchDelta
   baseMutexNewDelta headMutexNewDelta
   fallbackCount
-  headAllocReduced lockResidualClosedTwelve lockResidualUnchanged
+  headAllocReduced lockResidualHeadTen lockResidualReduced
   leafObserverRetained cancelWatchAbsent noFreshMutex
   done
 )
@@ -183,8 +183,12 @@ readonly -a FP4_KEYS=(
   perfP319RejectedWatch perfP319NoLockFreeClaim perfP319NoLosslessClaim
   perfP319NoWallRatio perfP319CancelNewDeferred perfP319NoApiChange
   perfP319SectionOrder
-  pconnP319Heading pconnFallbackCells pconnClosedLockTwelve
-  pconnLeafRetained pconnCancelNewDeferred
+  perfP319ContinuationHeading perfP319ContinuationProvenance
+  perfP319ContinuationClosedTen perfP319ContinuationLiveDerivation
+  perfP319ContinuationOwnerWait perfP319ContinuationResidual
+  perfP319ContinuationLimits
+  pconnP319Heading pconnFallbackCells pconnClosedLockTen
+  pconnContinuationLink pconnLeafRetained pconnCancelNewDeferred
   ifacePublicRowsUnchanged ifaceNoNewAwaitability
   own11NetLineCount own11PinnedLineCount
   own11LineCountMatch own11SelfControlMatch own11DocLiteralMatch
@@ -200,8 +204,8 @@ readonly -a FP4_KINDS=(
   bit bit bit
   bit bit bit
   bit
-  bit bit bit
-  bit bit
+  bit bit bit bit bit bit bit
+  bit bit bit bit bit bit
   bit bit
   nat nat
   bit bit bit
@@ -598,6 +602,10 @@ record_loader_selftest() {
   printf '%s\n' "${valid/|ctlPerfP300Heading=1|ctlPerfP302Heading=1/|ctlPerfP302Heading=1|ctlPerfP300Heading=1}" \
     >"$dir/fp4_reordered"
   load_record_file_selftest_case "$dir/fp4_reordered" FP4 "reordered FP4 keys" reject
+  printf '%s\n' "${valid/|perfP319ContinuationHeading=1/}" >"$dir/fp4_continuation_missing"
+  load_record_file_selftest_case "$dir/fp4_continuation_missing" FP4 "a missing FP4 continuation key" reject
+  printf '%s\n' "${valid/|pconnContinuationLink=1/|pconnContinuationLink=2}" >"$dir/bad_fp4_cont_bit"
+  load_record_file_selftest_case "$dir/bad_fp4_cont_bit" FP4 "a non-bit FP4 continuation value" reject
 
   valid="$(build_valid_record FP5)"
   printf '%s\n' "${valid/|ctlPinnedCellNew=1/|ctlPinnedCellNew=2}" >"$dir/bad_fp5_bit"
@@ -1126,7 +1134,7 @@ run_fp1() {
   local b_r0 b_r1 h_r0 h_r1 b_r_d h_r_d
   local b_lock h_lock b_watch h_watch b_unwatch h_unwatch
   local b_cancel h_cancel b_mnew h_mnew
-  local b_cell h_cell fb head_alloc_reduced lock_closed_twelve lock_unchanged
+  local b_cell h_cell fb head_alloc_reduced lock_head_ten lock_reduced
   local leaf_retained cancel_absent no_mutex
 
   cg_get "${CG_OUT[base0]}" np_atomic_u64_new; b_a0="$CG_VALUE"
@@ -1196,10 +1204,10 @@ run_fp1() {
   fb=$((MEASURE_FALLBACKS_BY_TAG[head1] - MEASURE_FALLBACKS_BY_TAG[head0]))
   head_alloc_reduced=0
   [ "$h_cell" -eq "$((b_cell - 2))" ] && head_alloc_reduced=1
-  lock_closed_twelve=0
-  [ "$h_lock" -eq 12 ] && [ "$b_lock" -eq 12 ] && lock_closed_twelve=1
-  lock_unchanged=0
-  [ "$h_lock" -eq "$b_lock" ] && lock_unchanged=1
+  lock_head_ten=0
+  [ "$h_lock" -eq 10 ] && [ "$b_lock" -eq 12 ] && lock_head_ten=1
+  lock_reduced=0
+  [ "$h_lock" -eq "$((b_lock - 2))" ] && lock_reduced=1
   leaf_retained=0
   [ "$h_watch" -eq 1 ] && [ "$h_unwatch" -eq 1 ] && [ "$b_watch" -eq 1 ] && \
     [ "$b_unwatch" -eq 1 ] && leaf_retained=1
@@ -1222,8 +1230,8 @@ run_fp1() {
   rec="$rec|baseCancelWatchDelta=$b_cancel|headCancelWatchDelta=$h_cancel"
   rec="$rec|baseMutexNewDelta=$b_mnew|headMutexNewDelta=$h_mnew"
   rec="$rec|fallbackCount=$fb"
-  rec="$rec|headAllocReduced=$head_alloc_reduced|lockResidualClosedTwelve=$lock_closed_twelve"
-  rec="$rec|lockResidualUnchanged=$lock_unchanged"
+  rec="$rec|headAllocReduced=$head_alloc_reduced|lockResidualHeadTen=$lock_head_ten"
+  rec="$rec|lockResidualReduced=$lock_reduced"
   rec="$rec|leafObserverRetained=$leaf_retained|cancelWatchAbsent=$cancel_absent"
   rec="$rec|noFreshMutex=$no_mutex|done=1"
   printf '%s\n' "$rec" >"$tmp/fp1-record"
@@ -1235,7 +1243,7 @@ run_fp1() {
   assert_num_field_gt headAtomicNewDelta 0 "head atomic allocation slope is not positive"
   assert_num_field_gt headRefNewDelta 0 "head ref allocation slope is not positive"
   assert_num_field_gt headCellDelta 0 "head cell slope is not positive"
-  assert_num_field_eq headBasemutexLockDelta 12 "head closed-arm basemutex lock residual is not twelve"
+  assert_num_field_eq headBasemutexLockDelta 10 "head closed-arm basemutex lock residual is not ten"
   assert_num_field_eq baseBasemutexLockDelta 12 "base closed-arm basemutex lock residual is not twelve"
   assert_num_field_eq headLeafWatchDelta 1 "head Leaf.watchCancel observer is not retained once"
   assert_num_field_eq headLeafUnwatchDelta 1 "head Leaf.unwatchCancel observer is not retained once"
@@ -1257,8 +1265,8 @@ run_fp1() {
     "head cell delta is not atomic plus ref delta"
   assert_num_field_sum baseCellDelta baseAtomicNewDelta baseRefNewDelta \
     "base cell delta is not atomic plus ref delta"
-  assert_num_field_relation headBasemutexLockDelta baseBasemutexLockDelta 0 \
-    "head closed-arm basemutex lock residual differs from base"
+  assert_num_field_relation headBasemutexLockDelta baseBasemutexLockDelta -2 \
+    "head closed-arm basemutex lock residual is not two below base"
 
   # Absence fields after affirmative controls and exact allocation values.
   assert_num_field_eq headCancelWatchDelta 0 "head Task.Cancel.watch slope is not zero"
@@ -1266,8 +1274,8 @@ run_fp1() {
   assert_num_field_eq headMutexNewDelta 0 "head fresh mutex/condvar slope is not zero"
   assert_num_field_eq baseMutexNewDelta 0 "base fresh mutex/condvar slope is not zero"
   assert_num_field_eq headAllocReduced 1 "headAllocReduced is not one"
-  assert_num_field_eq lockResidualClosedTwelve 1 "lockResidualClosedTwelve is not one"
-  assert_num_field_eq lockResidualUnchanged 1 "lockResidualUnchanged is not one"
+  assert_num_field_eq lockResidualHeadTen 1 "lockResidualHeadTen is not one"
+  assert_num_field_eq lockResidualReduced 1 "lockResidualReduced is not one"
   assert_num_field_eq leafObserverRetained 1 "leafObserverRetained is not one"
   assert_num_field_eq cancelWatchAbsent 1 "cancelWatchAbsent is not one"
   assert_num_field_eq noFreshMutex 1 "noFreshMutex is not one"
@@ -1423,7 +1431,7 @@ run_fp3() {
   assert_field_same taskCancelTid ownerTid "Task.Task.cancel did not resume on the owner thread"
   assert_num_field_eq leafWatchDelta 1 "Leaf.watchCancel slope is not one"
   assert_num_field_eq leafUnwatchDelta 1 "Leaf.unwatchCancel slope is not one"
-  assert_num_field_eq closedBasemutexLockDelta 12 "closed-arm basemutex lock residual is not twelve"
+  assert_num_field_eq closedBasemutexLockDelta 10 "closed-arm basemutex lock residual is not ten"
 
   # Absence/ordering fields after affirmative controls.
   assert_num_field_eq bareCancelResumeBeforeData 0 "bare Cancel.cancel resumed the parked receive before data"
@@ -1503,9 +1511,12 @@ run_fp4() {
   done
 
   local perf_sec="$tmp/fp4-perf-p319.txt"
+  local perf_cont_sec="$tmp/fp4-perf-p319-continuation.txt"
   local pconn_sec="$tmp/fp4-pconn-p319.txt"
   local repin_sec="$tmp/fp4-dog-repin.txt"
+  local repin_new_sec="$tmp/fp4-dog-repin-new.txt"
   fp4_section "$perf" '^## P319:' "$perf_sec"
+  fp4_section "$perf" '^## P319 continuation:' "$perf_cont_sec"
   fp4_section "$pconn" '^## Cross-thread fast-receive allocation trim [(]P319[)]$' "$pconn_sec"
 
   local h_p295='## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)'
@@ -1513,6 +1524,7 @@ run_fp4() {
   local h_p300='## P300: owner-lane no-controls eager receive/settlement fast path (measured on df0a20b against f9f2456)'
   local h_p302='## P302: bounded client-Pinned internal fast paths (measured on 04014d2 against 13f76e66)'
   local h_p319='## P319: cross-thread FastRecvState fallback allocation trim (measured on ad4c04d against ef137cc)'
+  local h_p319_cont='## P319 continuation: native owner-close wait slots and stop-registration partial (measured on 9e7146f against e9e06d3)'
   local h_a255='## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)'
   local h_pconn_eager='## The owner-lane direct raw receive fast path'
   local h_pconn_p319='## Cross-thread fast-receive allocation trim (P319)'
@@ -1596,28 +1608,62 @@ run_fp4() {
   if fp4_has "$perf_sec" "$l_cancelnew"; then p_cancelnew=1; fi
   if fp4_has "$perf_sec" "$l_noapi"; then p_noapi=1; fi
 
-  local p302ln p319ln a255ln p_order=0
+  local l_c_prov='The measured runtime commit is `9e7146f7218e4ba3fc99ec173ceb377660642fee` (`9e7146f`); the measured base commit is `e9e06d327d5d6075f378596bf64b87c8796d4ae2` (`e9e06d3`).'
+  local l_c_closed='On the closed-connection no-controls fallback arm, `lean_io_basemutex_lock` is `12 -> 10` (base -> head), removing the same two Executor inject-cell locks and retaining the closed-socket `Io.recvWithdrawable -> recvRawTicket` submission locks and the `Leaf` observer locks.'
+  local l_c_live='- `lean_io_basemutex_lock`: `8 -> 6` (base -> head); the scaffold carries `3` continuation-wrapper `Std.Mutex.atomically` locks from `runDriving lam2` on both sides, so the fallback-only derivation is `(8 - 3) -> (6 - 3) = 5 -> 3`, removing the `2` Executor inject-cell locks (`onStopItem` registration and `commitStopItemCore` commit) and leaving the `3` `Leaf` observer-table locks;'
+  local l_c_leaf='- `Leaf.watchCancel` / `Leaf.unwatchCancel`: `1` / `1` on both sides (context-cancellation observer retained);'
+  local l_c_cancelwatch='- `Task.Cancel.watch`: `0` on both sides;'
+  local l_c_mutexnew='- `Std.Mutex.new` / `lean_io_basemutex_new`: `0` on both sides.'
+  local l_c_reg='- `np_owner_wait_register`: `0 -> 1` and `np_owner_wait_commit`: `0 -> 1` per receive;'
+  local l_c_seal='- `np_owner_wait_seal`: total `0 -> 1` per process from `Executor.stop`;'
+  local l_c_res='- a foreign-origin close-slot commit wakes through the existing inject cell (`pinnedBroadcasts` and `cv.notifyAll`) plus `runWorkerWake`, so the cross-thread/foreign commit wake path keeps that inject-cell residual;'
+  local l_c_res2='- the closed-connection arm retains its submission/registry locks: `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, `ProcessWaits.register` folded mutex family `4`, and `tryPushPinnedRaw` `2` (closed `12 -> 10` removes only the two Executor inject-cell locks);'
+  local l_c_tab='- the native table-full fallback path is covered by the native probe but is not staged as a public-boundary scenario (the serialized single-connection public receive cannot deterministically fill 16 slots);'
+  local l_c_nostrict='There is no strict lock-free sequential receive claim; the native owner-close wait-slot partial removes the two Executor inject-cell locks on the normal owner-lane path only.'
+  local l_c_nolossless='There is no lossless-cancelable receive promise: withdrawing the Lean registration cannot recall a native read already accepted by a loop.'
+  local l_c_callgrind='Callgrind serializes execution and models no cache hierarchy.'
+  local l_c_nowall='No wall-time, throughput, ratio or threshold claim is made.'
+  local l_c_noapi='No public API, signature, awaitability, typed-outcome or consumer semantic change is made.'
+  local l_c_cancelnew='- downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations remain deferred.'
+  local c_heading=0 c_prov=0 c_closed=0 c_live=0 c_ownerwait=0 c_res=0 c_limits=0
+  if fp4_has_exact1 "$perf" "$h_p319_cont" && \
+      [ "$(grep -c '^## P319 continuation:' "$perf" 2>/dev/null || true)" -eq 1 ]; then
+    c_heading=1
+  fi
+  if fp4_has "$perf_cont_sec" "$l_c_prov"; then c_prov=1; fi
+  if fp4_has "$perf_cont_sec" "$l_c_closed"; then c_closed=1; fi
+  if fp4_all_has "$perf_cont_sec" "$l_c_live" "$l_c_leaf" "$l_c_cancelwatch" "$l_c_mutexnew"; then c_live=1; fi
+  if fp4_all_has "$perf_cont_sec" "$l_c_reg" "$l_c_seal"; then c_ownerwait=1; fi
+  if fp4_all_has "$perf_cont_sec" "$l_c_res" "$l_c_res2" "$l_c_tab"; then c_res=1; fi
+  if fp4_all_has "$perf_cont_sec" "$l_c_nostrict" "$l_c_nolossless" "$l_c_callgrind" \
+      "$l_c_nowall" "$l_c_noapi" "$l_c_cancelnew"; then c_limits=1; fi
+
+  local p302ln p319ln p319cln a255ln p_order=0
   p302ln="$(grep -nFx -- "$h_p302" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
   p319ln="$(grep -nFx -- "$h_p319" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
+  p319cln="$(grep -nFx -- "$h_p319_cont" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
   a255ln="$(grep -nFx -- "$h_a255" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
-  if [ "$p_heading" -eq 1 ] &&
+  if [ "$p_heading" -eq 1 ] && [ "$c_heading" -eq 1 ] &&
       fp4_has_exact1 "$perf" "$h_p295" && fp4_has_exact1 "$perf" "$h_p297" &&
       fp4_has_exact1 "$perf" "$h_p300" && fp4_has_exact1 "$perf" "$h_p302" &&
       fp4_has_exact1 "$perf" "$h_a255" &&
-      is_nat "${p302ln:-}" && is_nat "${p319ln:-}" && is_nat "${a255ln:-}" &&
-      [ "$p302ln" -lt "$p319ln" ] && [ "$p319ln" -lt "$a255ln" ]; then
+      is_nat "${p302ln:-}" && is_nat "${p319ln:-}" && is_nat "${p319cln:-}" && is_nat "${a255ln:-}" &&
+      [ "$p302ln" -lt "$p319ln" ] && [ "$p319ln" -lt "$p319cln" ] &&
+      [ "$p319cln" -lt "$a255ln" ]; then
     p_order=1
   fi
 
   local l_pc_heading='## Cross-thread fast-receive allocation trim (P319)'
   local l_pc_fallback='allocates two cells — one packed claim/done atomic word plus one cleanup `IO.Ref` — instead of four (`laneClaim`, separate `action`/`doneCell` atomics and `cleanup`); the owner-lane branch keeps `laneClaim`+`cleanup` and is unchanged.'
-  local l_pc_closed='On the closed-connection callgrind arm, the record is `12` `lean_io_basemutex_lock` per fallback (including `Io.recvWithdrawable -> recvRawTicket` submission locks) while the live open-route fast path retains `5` locks, stated separately.'
+  local l_pc_closed='On the closed-connection callgrind arm, the record is `10` `lean_io_basemutex_lock` per fallback (down from `12`, including `Io.recvWithdrawable -> recvRawTicket` submission locks) while the live open-route scaffold measures `8 -> 6` locks (`3` continuation-wrapper locks constant on both sides, so the fallback-only derivation is `5 -> 3`: the two Executor inject-cell locks removed, leaving the `3` Leaf observer-table locks and the foreign close-slot commit wake inject residual), stated separately.'
+  local l_pc_link='The bounded record and explicit residuals are in [docs/PERFORMANCE.md](PERFORMANCE.md) under the [P319 continuation section](PERFORMANCE.md#p319-continuation-native-owner-close-wait-slots-and-stop-registration-partial-measured-on-9e7146f-against-e9e06d3).'
   local l_pc_leaf='The `Leaf.watchCancel`/`Leaf.unwatchCancel` context-cancellation observer remains, and no strict lock-free sequential receive claim is made.'
   local l_pc_cancelnew='Downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations are deferred; no public API or signature change is made.'
-  local pc_heading=0 pc_fallback=0 pc_closed=0 pc_leaf=0 pc_cancelnew=0
+  local pc_heading=0 pc_fallback=0 pc_closed_ten=0 pc_link=0 pc_leaf=0 pc_cancelnew=0
   if fp4_has_exact1 "$pconn" "$l_pc_heading"; then pc_heading=1; fi
   if fp4_has "$pconn_sec" "$l_pc_fallback"; then pc_fallback=1; fi
-  if fp4_has "$pconn_sec" "$l_pc_closed"; then pc_closed=1; fi
+  if fp4_has "$pconn_sec" "$l_pc_closed"; then pc_closed_ten=1; fi
+  if fp4_has "$pconn_sec" "$l_pc_link"; then pc_link=1; fi
   if fp4_has "$pconn_sec" "$l_pc_leaf"; then pc_leaf=1; fi
   if fp4_has "$pconn_sec" "$l_pc_cancelnew"; then pc_cancelnew=1; fi
 
@@ -1638,9 +1684,9 @@ run_fp4() {
 
   local own_match=0 own_self=0 own_doc=0
   if [ "$net_lines" -eq "$pin_val" ]; then own_match=1; fi
-  if [ "$pin_val" -eq 10042 ] && \
-      fp4_has "$own11" 'lines10042' && \
-      fp4_has "$own11" 'own11_check_field "$lc" linecount 10042'; then
+  if [ "$pin_val" -eq 10072 ] && \
+      fp4_has "$own11" 'lines10072' && \
+      fp4_has "$own11" 'own11_check_field "$lc" linecount 10072'; then
     own_self=1
   fi
   if [ "$c_pconn" -eq 1 ] && [ "$c_iface" -eq 1 ] && [ "$c_p300" -eq 1 ] && \
@@ -1649,7 +1695,7 @@ run_fp4() {
   fi
 
   local dog_ok=1 dog_sum=0 spec m v sh_line sh_val md_val
-  for spec in "M1:285" "M2:312" "M3a:854" "M3b:593"; do
+  for spec in "M1:295" "M2:321" "M3a:875" "M3b:641"; do
     m="${spec%%:*}"
     v="${spec##*:}"
     dog_sum=$((dog_sum + v))
@@ -1665,7 +1711,7 @@ run_fp4() {
     ' "$dogmd")"
     [ "${sh_val:-}" = "$v" ] && [ "${md_val:-}" = "$v" ] || dog_ok=0
   done
-  [ "$dog_sum" -eq 2044 ] || dog_ok=0
+  [ "$dog_sum" -eq 2132 ] || dog_ok=0
   awk '
     /^### Re-pin \(2026-12-23\) — P319 pinned receive fast-path contract fixtures census$/ { f = 1; next }
     f && /^### / { exit }
@@ -1677,6 +1723,20 @@ run_fp4() {
       ! fp4_has "$dogmd" '### Re-pin (2026-12-23) — 0.32.0 merge with P302 bounded client-Pinned fast-path contract fixtures census'; then
     dog_ok=0
   fi
+  awk '
+    /^### Re-pin \(2026-12-27\) — P319 pinned receive fast-path FP6 fixture census$/ { f = 1; next }
+    f && /^### / { exit }
+    f { print }
+  ' "$dogmd" >"$repin_new_sec"
+  if ! [ -s "$repin_new_sec" ] ||
+      ! fp4_has "$dogmd" '### Re-pin (2026-12-27) — P319 pinned receive fast-path FP6 fixture census' ||
+      ! fp4_has "$repin_new_sec" '295/321/875/641' ||
+      ! fp4_has "$repin_new_sec" '2131 -> 2132' ||
+      ! fp4_has "$repin_new_sec" 'M1 = 295`, `M2 = 321`, `M3a = 875`, `M3b = 641`' ||
+      ! fp4_has "$repin_new_sec" 'tests/pinned-recv-fastpath-contract.lean' ||
+      ! fp4_has "$repin_new_sec" '0/0/0/1'; then
+    dog_ok=0
+  fi
 
   local lock_ok=1 p
   for p in tests/pinned-recv-fastpath-contract.lean tests/pinned-recv-fastpath-contract.md \
@@ -1686,8 +1746,10 @@ run_fp4() {
 
   local no_strict=0
   if fp4_has "$perf_sec" 'no strict lock-free' && \
+      fp4_has "$perf_cont_sec" 'no strict lock-free' && \
       fp4_has "$pconn_sec" 'no strict lock-free' && \
-      fp4_lockfree_clean "$perf_sec" && fp4_lockfree_clean "$pconn_sec"; then
+      fp4_lockfree_clean "$perf_sec" && fp4_lockfree_clean "$perf_cont_sec" && \
+      fp4_lockfree_clean "$pconn_sec"; then
     no_strict=1
   fi
 
@@ -1716,9 +1778,17 @@ run_fp4() {
   fp4[perfP319CancelNewDeferred]="$p_cancelnew"
   fp4[perfP319NoApiChange]="$p_noapi"
   fp4[perfP319SectionOrder]="$p_order"
+  fp4[perfP319ContinuationHeading]="$c_heading"
+  fp4[perfP319ContinuationProvenance]="$c_prov"
+  fp4[perfP319ContinuationClosedTen]="$c_closed"
+  fp4[perfP319ContinuationLiveDerivation]="$c_live"
+  fp4[perfP319ContinuationOwnerWait]="$c_ownerwait"
+  fp4[perfP319ContinuationResidual]="$c_res"
+  fp4[perfP319ContinuationLimits]="$c_limits"
   fp4[pconnP319Heading]="$pc_heading"
   fp4[pconnFallbackCells]="$pc_fallback"
-  fp4[pconnClosedLockTwelve]="$pc_closed"
+  fp4[pconnClosedLockTen]="$pc_closed_ten"
+  fp4[pconnContinuationLink]="$pc_link"
   fp4[pconnLeafRetained]="$pc_leaf"
   fp4[pconnCancelNewDeferred]="$pc_cancelnew"
   fp4[ifacePublicRowsUnchanged]="$iface_public"
@@ -1768,9 +1838,17 @@ run_fp4() {
   assert_field_eq perfP319CancelNewDeferred 1 "the P319 deferred Task.Cancel.new claim differs"
   assert_field_eq perfP319NoApiChange 1 "the P319 no-API-change claim differs"
   assert_field_eq perfP319SectionOrder 1 "the P319 section order or existing headings differ"
+  assert_field_eq perfP319ContinuationHeading 1 "the P319 continuation PERFORMANCE heading is absent or not unique"
+  assert_field_eq perfP319ContinuationProvenance 1 "the P319 continuation provenance line differs"
+  assert_field_eq perfP319ContinuationClosedTen 1 "the P319 continuation closed-arm lock claim differs"
+  assert_field_eq perfP319ContinuationLiveDerivation 1 "the P319 continuation live slope/reduction claim differs"
+  assert_field_eq perfP319ContinuationOwnerWait 1 "the P319 continuation owner-wait slope claim differs"
+  assert_field_eq perfP319ContinuationResidual 1 "the P319 continuation residual claim differs"
+  assert_field_eq perfP319ContinuationLimits 1 "the P319 continuation limit claims differ"
   assert_field_eq pconnP319Heading 1 "the pinned-conn P319 heading is absent or not unique"
   assert_field_eq pconnFallbackCells 1 "the pinned-conn P319 cell claim differs"
-  assert_field_eq pconnClosedLockTwelve 1 "the pinned-conn P319 closed-arm lock claim differs"
+  assert_field_eq pconnClosedLockTen 1 "the pinned-conn P319 closed-arm lock claim differs"
+  assert_field_eq pconnContinuationLink 1 "the pinned-conn P319 continuation link differs"
   assert_field_eq pconnLeafRetained 1 "the pinned-conn P319 Leaf claim differs"
   assert_field_eq pconnCancelNewDeferred 1 "the pinned-conn P319 deferred cancellation claim differs"
   assert_field_eq ifacePublicRowsUnchanged 1 "the interface public receive rows or default literal changed"
@@ -1779,9 +1857,9 @@ run_fp4() {
   # Pins, consistency and absence.
   assert_num_field_relation own11NetLineCount own11PinnedLineCount 0 \
     "OWN11 pinned line count differs from LeanIn/Runtime/Net.lean"
-  assert_num_field_eq own11PinnedLineCount 10042 "OWN11 pinned line count is not 10042"
+  assert_num_field_eq own11PinnedLineCount 10072 "OWN11 pinned line count is not 10072"
   assert_field_eq own11LineCountMatch 1 "OWN11 line-count match is not one"
-  assert_field_eq own11SelfControlMatch 1 "OWN11 self-control does not use the 10042 literal"
+  assert_field_eq own11SelfControlMatch 1 "OWN11 self-control does not use the 10072 literal"
   assert_field_eq own11DocLiteralMatch 1 "OWN11 documentation literal anchors differ"
   assert_field_eq dogfoodPinConsistent 1 "dogfood census pins are inconsistent"
   assert_field_eq lockScopePinConsistent 1 "lock SCOPE allowlist is missing a P319 path"

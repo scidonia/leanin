@@ -663,9 +663,13 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D42.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 295`, `M2 = 321`, `M3a = 875`, `M3b = 640`, the page's pinned table and sum carry the
-    same four values and sum `2131` (248 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for the 2026-12-23 P323
+    `M1 = 295`, `M2 = 321`, `M3a = 875`, `M3b = 641`, the page's pinned table and sum carry the
+    same four values and sum `2132` (248 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-27 P319 pinned
+    receive fast-path FP6 fixture re-pin (`tests/pinned-recv-fastpath-contract.lean` contributes
+    `0/0/0/1` and `tests/pinned-recv-fastpath-contract.sh` contributes `0/0/0/0`; pre-P319 totals
+    `295/321/875/640` -> `295/321/875/641`, sum `2131` -> `2132`, scope files `248 -> 248`) and
+    for the 2026-12-23 P323
     filesystem-namespace contract fixtures re-pin (`tests/filesystem-namespace-contract.lean`
     contributes `4/5/1/19` and `tests/filesystem-namespace-contract.sh` contributes `0/0/0/0`;
     pre-P323 totals `291/316/874/621` -> `295/321/875/640`, sum `2102` -> `2131`,

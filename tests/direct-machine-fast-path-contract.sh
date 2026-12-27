@@ -6865,16 +6865,22 @@ EOF
     then_failed "DM6 census pin Then: census script does not pin M2=321"
   grep -Fxq 'check_equal "total M3a" "$total_m3a" 875' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M3a=875"
-  grep -Fxq 'check_equal "total M3b" "$total_m3b" 640' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3b=640"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 641' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=641"
   for needle in \
     '| M1 | 295 |' \
     '| M2 | 321 |' \
     '| M3a | 875 |' \
-    '| M3b | 640 |' \
-    'Sum of the four marker-line counts: 2131.' \
-    'M1=295 M2=321 M3a=875 M3b=640' \
-    'M1 = 295`, `M2 = 321`, `M3a = 875`, `M3b = 640`' \
+    '| M3b | 641 |' \
+    'Sum of the four marker-line counts: 2132.' \
+    'M1=295 M2=321 M3a=875 M3b=641' \
+    'M1 = 295`, `M2 = 321`, `M3a = 875`, `M3b = 641`' \
+    'tests/pinned-recv-fastpath-contract.lean' \
+    'tests/pinned-recv-fastpath-contract.sh' \
+    '0/0/0/1' \
+    '248 -> 248' \
+    '295/321/875/641' \
+    '2131 -> 2132' \
     'tests/filesystem-namespace-contract.lean' \
     'tests/filesystem-namespace-contract.sh' \
     '4/5/1/19' \
@@ -6959,7 +6965,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=295|m2=321|m3a=875|m3b=640|sum=2131|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=295|m2=321|m3a=875|m3b=641|sum=2132|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \
