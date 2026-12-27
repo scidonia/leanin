@@ -1122,13 +1122,13 @@ run_scope_pin() {
     "leanin-core/c/sync_core.c"
   )
   local -a protected_hashes=(
-    "226d041f51ded8cfa8bdf31e641d93c2a4500739c27b9056e967fc97ab7252ac"
+    "24c0103361262e94abaea5f60d09b68e67da8a0be967dbfc274f25c257c74c7d"
     "3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db"
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
     "37047948913661e4d2189b2ab06d395ab8268fd4cec11485db4378c252001c7e"
     "ed0fe693e3b969e3f90ac4c9e5ba332d7d04a6adf431810de41504518167637b"
-    "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
+    "2a0861e735edd1a238e47b1e47b54560899e15809a365217483dcfa9f0648cf4"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
     "98d288e4078c983f2a0fc723fec13325d86eb317c608194fbd7128f34a1490b6"
     "1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a"
@@ -1773,6 +1773,11 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[tests/pinned-spawn-first-step-contract.md]=1
     scope_allow[tests/pinned-spawn-first-step-contract.sh]=1
     scope_allow[tests/pinned-spawn-first-step-contract.lean]=1
+    # P329 opt-in metered task-lifecycle counters contract and protected path.
+    scope_allow[LeanIn/Task/Basic.lean]=1
+    scope_allow[tests/task-lifecycle-counters-contract.lean]=1
+    scope_allow[tests/task-lifecycle-counters-contract.md]=1
+    scope_allow[tests/task-lifecycle-counters-contract.sh]=1
     # P322 base-diff documentation paths already present at the item base dcc0bdc (absent at c4373a6).
     scope_allow[docs/notes/LeanIn_AsyncFilesystem_Design.md]=1
     scope_allow[docs/notes/LeanIn_OwnerWait_Lockfree_Design.md]=1

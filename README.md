@@ -109,6 +109,7 @@ nix develop -c lake build tcpClient     # the native TCP client, built for its f
 nix develop -c lake build capabilityTest  # the listener/connector capability fixture: CAP1 binds/accepts, CAP2 uses the stream-only surface
 
 nix develop -c bash tests/executor-contract.sh SC1    # one scenario (SC1–SC18, SC21–SC27)
+nix develop -c bash tests/task-lifecycle-counters-contract.sh TLC1  # opt-in metered task lifecycle counters: aggregate spawn/firstFire/settle, route scope/refusals, plain-vs-metered behavior and docs/pins (TLC1–TLC6)
 nix develop -c bash tests/bridge-contract.sh BT1      # one native trace scenario (BT1..BT3)
 nix develop -c bash tests/tcp-client-contract.sh TC1  # the TCP client's fixture-backed exchange (TC1–TC9)
 nix develop -c bash tests/signal-contract.sh SG1      # the per-delivery signal watcher and channel wrapper (SG1–SG7)

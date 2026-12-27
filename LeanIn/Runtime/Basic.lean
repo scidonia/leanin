@@ -182,7 +182,10 @@ every other entry's behavior as it was; `runFresh` passes `callerRootPush e`. -/
 private def firedWithShared (cancel : Task.Cancel) (e : Executor cap) (a : Task.Async α)
     (done : α → Task.Ctx → IO Unit) (shared : Task.Item → BaseIO Unit)
     (sharedAdmission : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none)
-    (i : Nat) : IO Unit :=
+    (i : Nat) : IO Unit := do
+  match cancel.lifecycle? with
+  | some lc => lc.noteFirstFire
+  | none => pure ()
   a.step done (Task.Ctx.at cancel (fun n it => (e.route n).enqueue it) shared
     (fun n it => ownerLanePush e n it)
     (Sched.Executor.ownerToken e) {} i sharedAdmission
@@ -197,7 +200,7 @@ private def firedWithShared (cancel : Task.Cancel) (e : Executor cap) (a : Task.
     -- index the item is fired with, and `Ctx.rebind` rederives it at the index the deferred item actually fires
     -- on. The lookup is built from the executor's minted token and firing index via `Executor.workerId` — never
     -- from a context's writable `worker` field.
-    (ownerIdentities e))
+    (ownerIdentities e) (e.taskLifecycle?))
 
 /-- **The fire entry for an `ofIndexed` root**: run computation `a` on the worker whose index is `i`, with that
 worker's own route and the runtime's route *table* on the `Ctx`.
@@ -280,11 +283,15 @@ a thread that owns no queue can instead use `Handle.spawn`, which takes the shar
 def spawn (e : Executor cap) (prio : Priority) (a : Task.Async α) : IO (Task.Task α) := do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
+  let cancel := Task.Cancel.withLifecycle cancel e.taskLifecycle?
   let it := Task.Item.ofIndexed (some cancel)
     (fired cancel e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v))
   match prio with
   | .high   => e.spawnLocal 0 (Task.Item.sendable it)
   | .normal => e.submitLocal 0 (Task.Item.sendable it)
+  match e.taskLifecycle? with
+  | some lc => lc.noteSpawn
+  | none => pure ()
   return ⟨cell, cancel⟩
 
 /-- The refusal `Runtime.Spawn.spawnCallerLane` reports when worker 0's pinned lane has closed admission before
@@ -316,6 +323,7 @@ def spawnCallerLaneOn (e : Executor cap) (session : Option Nat) (a : Task.Async 
     IO (Task.Task α) := do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
+  let cancel := Task.Cancel.withLifecycle cancel e.taskLifecycle?
   let it := Task.Item.ofIndexed (some cancel)
     (firedWithShared cancel e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resumeShared v)
       (callerRootPush e session)
@@ -324,7 +332,9 @@ def spawnCallerLaneOn (e : Executor cap) (session : Option Nat) (a : Task.Async 
   | .accepted =>
       -- `tryPushPinnedRaw` already ran the target lane's wake on its accepted foreign path and issued none on
       -- its owner fast path.
-      pure ()
+      match e.taskLifecycle? with
+      | some lc => lc.noteSpawn
+      | none => pure ()
   | .refused =>
       throw (.userError spawnCallerLaneClosedMessage)
   return ⟨cell, cancel⟩
@@ -362,6 +372,7 @@ def spawnOn (e : Executor cap) (worker : Nat) (a : Task.Async α) :
     return .error .invalidWorker
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
+  let cancel := Task.Cancel.withLifecycle cancel e.taskLifecycle?
   let it := Task.Item.ofIndexed (some cancel)
     (fun i => firedWithShared cancel e a
       (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v)
@@ -369,8 +380,12 @@ def spawnOn (e : Executor cap) (worker : Nat) (a : Task.Async α) :
       (some fun item => Sched.Executor.tryPushHomeRaw e worker (Task.Item.sendable item).val)
       i)
   match ← Sched.Executor.tryPushHomeRaw e worker (Task.Item.sendable it).val with
-  | .accepted => return .ok ⟨cell, cancel⟩
-  | .refused  => return .error .stoppedLane
+  | .accepted =>
+      match e.taskLifecycle? with
+      | some lc => lc.noteSpawn
+      | none => pure ()
+      return .ok ⟨cell, cancel⟩
+  | .refused => return .error .stoppedLane
 
 end Spawn
 
@@ -391,6 +406,8 @@ structure Metrics where
   parked   : Nat
   /-- Per-carrier counters, `some` only for a metered executor. -/
   carriers : Option (List Sched.CarrierCounters)
+  /-- Aggregate task lifecycle counters, `some` only for a metered executor. -/
+  lifecycle : Option Sched.TaskLifecycleCounters := none
 deriving Repr
 
 /-- **The capability handed to a thread that is not a carrier.**
@@ -431,10 +448,17 @@ push and no route consults `prio`.
 def Handle.spawn (h : Handle Task.Item cap) (_prio : Priority) (a : Task.Async α) : IO (Task.Task α) := do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
+  let cancel := Task.Cancel.withLifecycle cancel h.e.taskLifecycle?
   let it := Task.Item.ofIndexed (some cancel)
     (fired cancel h.e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v))
-  h.e.pushInjectIO (Task.Item.sendable it)
-  Sched.Executor.wakeOwnerLanes h.e
+  match ← Sched.Executor.tryPushInjectRaw h.e (Task.Item.sendable it).val with
+  | .accepted =>
+      match h.e.taskLifecycle? with
+      | some lc => lc.noteSpawn
+      | none => pure ()
+      Sched.Executor.wakeOwnerLanes h.e
+  | .refused =>
+      throw Sched.Executor.closedSharedError
   return ⟨cell, cancel⟩
 
 /- **One blocking submit's wait cell.** The outcome once the submitted computation's join cell settles, and
@@ -572,7 +596,8 @@ def Handle.submit (h : Handle Task.Item cap) (stop : Task.Task Unit) (a : Task.E
 def Handle.metrics (h : Handle α cap) [Inhabited α] : IO Metrics := do
   let (ready, parked) ← h.e.observe
   let carriers ← h.e.metrics
-  return { ready, parked, carriers }
+  let lifecycle ← h.e.lifecycleCounters
+  return { ready, parked, carriers, lifecycle }
 
 /-- The handle's own carrier count, for a client that reads the composition rather than the counters. -/
 def Handle.workerCount (h : Handle α cap) [Inhabited α] : Nat := h.e.workerCount
@@ -891,8 +916,9 @@ def Carriers.carrierSnapshots (c : Carriers cap) : IO (List CarrierLoopSnapshot)
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Carriers.metrics (c : Carriers cap) : IO Metrics := (handle c.e).metrics
 
-/-- **An executor that accumulates per-carrier counters.** `Executor.new` leaves metering off, so the default
-item path pays one test and neither a lock nor a clock read; this is the configuration the cost rows measure.
+/-- **An executor that accumulates per-carrier `fired`/`busyNanos` counters and aggregate task-lifecycle
+counters.** `Executor.new` leaves metering off, so the default item path pays one test and neither a lock nor a
+clock read; this is the configuration the cost rows measure.
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def Executor.newMetered (cap workers : Nat) : IO (Executor cap) :=
   Sched.Executor.newMetered Task.Item cap workers

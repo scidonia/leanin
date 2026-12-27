@@ -218,6 +218,56 @@ structure CarrierCounters where
   busyNanos : Nat := 0
 deriving Inhabited, Repr
 
+/-- Aggregate task lifecycle counters for one metered executor. The three fields are independent relaxed atomic
+additions read with acquire loads, so a snapshot is a sequence of readings rather than one instant; each value is a
+native 64-bit counter that wraps modulo `2^64`. No clock is read. -/
+structure TaskLifecycleCounters where
+  /-- Spawned task handles counted at admission or launch. -/
+  spawn     : Nat := 0
+  /-- Spawned tasks whose root step body was entered. -/
+  firstFire : Nat := 0
+  /-- Spawned task tokens whose first-wins settlement was recorded. -/
+  settle    : Nat := 0
+deriving Inhabited, Repr, BEq
+
+/-- **One metered executor's lifecycle counter cells.** Three native 64-bit atomics behind a private constructor:
+each note is one relaxed atomic add and wraps modulo `2^64`, a read is three independent acquire loads, and no
+operation takes a mutex or reads a clock. Allocation happens only at construction. -/
+structure TaskLifecycle where
+  private mk ::
+  private spawnCell     : LeanIn.Runtime.AtomicUInt64
+  private firstFireCell : LeanIn.Runtime.AtomicUInt64
+  private settleCell    : LeanIn.Runtime.AtomicUInt64
+
+/-- Allocate one lifecycle counter set: three zero-initialized native atomic words. -/
+def TaskLifecycle.new : IO TaskLifecycle := do
+  let spawnCell ← LeanIn.Runtime.AtomicUInt64.new 0
+  let firstFireCell ← LeanIn.Runtime.AtomicUInt64.new 0
+  let settleCell ← LeanIn.Runtime.AtomicUInt64.new 0
+  return ⟨spawnCell, firstFireCell, settleCell⟩
+
+/-- Record one counted spawn. -/
+def TaskLifecycle.noteSpawn (lc : TaskLifecycle) : IO Unit := do
+  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed lc.spawnCell (1 : UInt64)
+  pure ()
+
+/-- Record one counted first firing. -/
+def TaskLifecycle.noteFirstFire (lc : TaskLifecycle) : IO Unit := do
+  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed lc.firstFireCell (1 : UInt64)
+  pure ()
+
+/-- Record one counted settlement. -/
+def TaskLifecycle.noteSettle (lc : TaskLifecycle) : IO Unit := do
+  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed lc.settleCell (1 : UInt64)
+  pure ()
+
+/-- Read the three lifecycle counters as independent acquire loads. -/
+def TaskLifecycle.read (lc : TaskLifecycle) : IO TaskLifecycleCounters := do
+  let spawn := (← LeanIn.Runtime.AtomicUInt64.loadAcquire lc.spawnCell).toNat
+  let firstFire := (← LeanIn.Runtime.AtomicUInt64.loadAcquire lc.firstFireCell).toNat
+  let settle := (← LeanIn.Runtime.AtomicUInt64.loadAcquire lc.settleCell).toNat
+  return { spawn, firstFire, settle }
+
 namespace Executor
 
 /-- **What an executor enqueue did.** A result rather than a discarded value because the two outcomes differ to
@@ -653,6 +703,8 @@ structure Executor (α : Type) (cap : Nat) where
   /-- Whether a carrier accumulates `counters`. Off for `Executor.new`, on for a metered executor: the
   default item path pays one test of this field and neither a lock nor a clock read. -/
   private metered           : Bool
+  /-- Optional aggregate task lifecycle counters, present only on a metered executor. -/
+  private lifecycle         : Option TaskLifecycle
   /-- Per-carrier accumulators, one entry per carrier, index `i` for worker `i`. Written by a carrier when
   it starts and around each item it runs, and read by a metrics read; a read copies a few scalars per
   carrier, mutates nothing and notifies nobody; holding the counters lock can nevertheless contend with
@@ -777,6 +829,7 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            pollPendingMirror := pollPendingMirror
            injectPendingMirror := injectPendingMirror
            metered           := false
+           lifecycle         := none
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
            carrierWake       := ← IO.mkRef (none : Option (BaseIO Unit))
            homeStates        := hms
@@ -814,16 +867,28 @@ def Executor.identifies (e : Executor α cap) (who : Executor.WorkerId) (i : Nat
 /-- **Whether this executor accumulates per-carrier counters.** A read of the one flag the item path tests. -/
 def Executor.isMetered (e : Executor α cap) : Bool := e.metered
 
+/-- **This executor's optional lifecycle counter set**, present only on an executor built metered. -/
+def Executor.taskLifecycle? (e : Executor α cap) : Option TaskLifecycle := e.lifecycle
+
+/-- **Read this executor's aggregate task lifecycle counters**, or `none` for an executor built plain. The metered
+read takes three independent acquire loads and neither mutates nor notifies anything. -/
+def Executor.lifecycleCounters (e : Executor α cap) : IO (Option TaskLifecycleCounters) := do
+  match e.lifecycle with
+  | none => pure none
+  | some lc => pure (some (← TaskLifecycle.read lc))
+
 /-- **Accrue a carrier's busy time**, for the driver's own metered path: one counters section. -/
 def Executor.accrueAt (e : Executor α cap) (i : Nat) (busy : Nat) : IO Unit :=
   e.counters.atomically do
     let cs ← get
     set (countersAt i (fun c => { c with fired := c.fired + 1, busyNanos := c.busyNanos + busy }) cs)
 
-/-- **An executor that accumulates per-carrier counters.** `Executor.new` leaves metering off. -/
+/-- **An executor that accumulates per-carrier and aggregate task lifecycle counters.** `Executor.new` leaves
+metering off. -/
 def Executor.newMetered (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) := do
   let e ← Executor.new α cap workers
-  return { e with metered := true }
+  let lifecycle ← TaskLifecycle.new
+  return { e with metered := true, lifecycle := some lifecycle }
 
 /-- Worker `i`'s pool cell, taken modulo the carrier count. The executor carries the proof that its worker array
 is nonempty, so the modulo index is always in range and there is no fallback cell. -/
