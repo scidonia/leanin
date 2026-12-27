@@ -408,7 +408,13 @@ readonly -a merged_collector_paths=(
   tests/trace-context-contract.md
   tests/trace-context-contract.sh
   tests/machine-bracket-contract.sh
+  tests/machine-bracket-contract.md
   tests/machine-composition-contract.sh
+  tests/machine-composition-contract.md
+  tests/native-abort-contract.md
+  tests/vm-errors-contract.md
+  tests/async-diagnostics/unthreaded-param.lean
+  tests/pinned-recv/PR-bf-caller.lean
 )
 
 scenario="${1:-}"

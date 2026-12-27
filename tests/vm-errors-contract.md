@@ -855,7 +855,7 @@ Exit status: `1`. The temporary dump module elaborated at base (it printed every
 ```text
 "/nix/store/.links/17p45ksdx8h39gg1911gifc45p04y8d9l0zjfnnykyjf52as4n1j" has maximum number of links
 leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
-VE11 control: the detector accepted a well-formed generated dump and rejected 16 near misses: missing, mistyped or reordered abort-destination field, out-of-order state pattern bind, a third or swapped CompletionOf field, ve11Callee.run instead of runWithAbort, a runWithAbort call omitting the hidden local or substituting the caller abort, a step declaration omitting the hidden local, a public run without the unscoped seed, an applied __asyncAbort in a step, and close-tail branches jumping to catch or failing without the typed error
+VE11 control: the detector accepted a well-formed generated dump and rejected 15 near misses: missing, mistyped or reordered abort-destination field, out-of-order state pattern bind, a third or swapped CompletionOf field, ve11Callee.run instead of runWithAbort, a runWithAbort call omitting the hidden local or substituting the caller abort, a step declaration omitting the hidden local, a public run without the unscoped seed, an applied __asyncAbort in a step, and close-tail branches jumping to catch or failing without the typed error
 VE11 Then: the generated declarations do not carry the distinct abort-destination relations
   missing __asyncAbort : LeanIn.Async.AbortDestination state field
   direct call to ve11Callee.run instead of ve11Callee.runWithAbort

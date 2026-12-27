@@ -1890,7 +1890,7 @@ EOF
     setup_error "VE11: the detector accepted a close-tail branch failing without the typed error" \
       "the detector's own control, not the VE11 Then"
   fi
-  checks=16
+  checks=15
   printf 'VE11 control: the detector accepted a well-formed generated dump and rejected %s near misses: missing, mistyped or reordered abort-destination field, out-of-order state pattern bind, a third or swapped CompletionOf field, ve11Callee.run instead of runWithAbort, a runWithAbort call omitting the hidden local or substituting the caller abort, a step declaration omitting the hidden local, a public run without the unscoped seed, an applied __asyncAbort in a step, and close-tail branches jumping to catch or failing without the typed error\n' "$checks"
 }
 

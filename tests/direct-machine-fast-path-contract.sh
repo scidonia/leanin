@@ -6864,30 +6864,30 @@ EOF
   dm6_require_file "DM6 census page" "$census_md"
   grep -Fxq 'check_equal "total M1" "$total_m1" 297' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M1=297"
-  grep -Fxq 'check_equal "total M2" "$total_m2" 325' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M2=325"
+  grep -Fxq 'check_equal "total M2" "$total_m2" 329' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M2=329"
   grep -Fxq 'check_equal "total M3a" "$total_m3a" 875' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M3a=875"
   grep -Fxq 'check_equal "total M3b" "$total_m3b" 648' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M3b=648"
   for needle in \
     '| M1 | 297 |' \
-    '| M2 | 325 |' \
+    '| M2 | 329 |' \
     '| M3a | 875 |' \
     '| M3b | 648 |' \
-    'Sum of the four marker-line counts: 2145.' \
-    'M1=297 M2=325 M3a=875 M3b=648' \
-    'M1 = 297`, `M2 = 325`, `M3a = 875`, `M3b = 648`' \
+    'Sum of the four marker-line counts: 2149.' \
+    'M1=297 M2=329 M3a=875 M3b=648' \
+    'M1 = 297`, `M2 = 329`, `M3a = 875`, `M3b = 648`' \
     'tests/local-propagation-contract.lean' \
     'tests/local-propagation-contract.sh' \
     'tests/trace-context-contract.lean' \
     'tests/trace-context-contract.sh' \
-    '2/2/0/8' \
+    '2/4/0/8' \
     '250 -> 254' \
     '254 scope files' \
     '295/321/875/640' \
-    '297/325/875/648' \
-    '2131 -> 2145' \
+    '297/329/875/648' \
+    '2131 -> 2149' \
     'M1=295 M2=321 M3a=875 M3b=640' \
     'tests/filesystem-namespace-contract.lean' \
     'tests/filesystem-namespace-contract.sh' \
@@ -6973,7 +6973,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=297|m2=325|m3a=875|m3b=648|sum=2145|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=297|m2=329|m3a=875|m3b=648|sum=2149|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \
