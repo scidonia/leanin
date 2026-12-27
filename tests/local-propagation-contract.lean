@@ -3,6 +3,7 @@ module
 import LeanIn
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
+import LeanIn.Async.Service
 
 /-!
 # Local propagation contract probes
@@ -176,6 +177,55 @@ def awaitPinnedRun {α : Type} (pc : LeanIn.Runtime.PinnedConn)
   | .value r => pure r
   | .error e => throw e
   | .abort e => throw e
+
+def boolText (b : Bool) : String := if b then "yes" else "no"
+
+def setObs (m : Std.Mutex (Option String)) (v : String) : IO Unit := do
+  m.atomically do set (some v)
+
+def getObs (m : Std.Mutex (Option String)) : IO String := do
+  m.atomically do pure ((← get).getD "none")
+
+def faultTag {ε : Type} : LeanIn.Async.Service.Fault ε → String
+  | .handler _ => "handler"
+  | .publish _ => "publish"
+
+partial def pumpSinkUntil {α : Type} (sink : Sink) (cell : IO.Ref (Option α))
+    (fuel : Nat) : IO Bool := do
+  if (← cell.get).isSome then pure true
+  else
+    match fuel with
+    | 0 => pure false
+    | n + 1 =>
+        let xs ← Sink.take sink
+        if xs.isEmpty then pure (← cell.get).isSome
+        else
+          for it in xs.reverse do
+            LeanIn.Task.Item.fireWith it 0
+          pumpSinkUntil sink cell n
+
+def driveService {Req Res ε : Type} (sink : Sink) (entry : LeanIn.Task.Local)
+    (svc : LeanIn.Async.Service.Service Req Res ε) (req : Req) :
+    IO (String × Bool × Nat) := do
+  let push := Sink.push sink
+  let cancel ← LeanIn.Task.Cancel.new
+  let ctx := LeanIn.Task.Ctx.unbound cancel push
+  let acceptRef ← IO.mkRef (none : Option LeanIn.Async.Service.AcceptResult)
+  let _ ← (LeanIn.Task.Async.withLocal entry
+    (LeanIn.Async.Service.accept svc req)).step
+    (fun r _ => acceptRef.set (some r)) ctx
+  let acceptTag := match ← acceptRef.get with
+    | some (.accepted _) => "accepted"
+    | some .full => "full"
+    | some .closed => "closed"
+    | none => "none"
+  let drainRef ← IO.mkRef (none : Option Unit)
+  let _ ← (LeanIn.Task.Async.withLocal entry
+    (LeanIn.Async.Service.drain svc)).step
+    (fun _ _ => drainRef.set (some ())) ctx
+  let drained ← pumpSinkUntil sink drainRef 2048
+  let outstanding ← LeanIn.Async.Service.outstanding svc
+  pure (acceptTag, drained, outstanding)
 
 end LPCommon
 
@@ -611,5 +661,231 @@ public def main : IO UInt32 := do
     IO.eprintln s!"LP10: SETUP ERROR: {errText e}"
     return 2
 -- @row-end LP10
+
+-- @row LP11
+async def lp11Machine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (bodyCell : Std.Mutex (Option String)) : String := do
+  let l : LeanIn.Task.Local := await (LeanIn.Async.awaitOp push LeanIn.Task.Async.«local»)
+  (do bodyCell.atomically do set (some (localTag l)))
+  return "ok"
+
+public def main : IO UInt32 := do
+  try
+    let faults ← Std.Mutex.new ([] : List String)
+    let onFault : LeanIn.Async.Service.Fault IO.Error → IO Unit := fun f =>
+      faults.atomically do modify fun xs => xs ++ [faultTag f]
+    let entry := entryLocal
+    let empty : LeanIn.Task.Local := {}
+    let publishLocal (cell : Std.Mutex (Option String)) :
+        String → LeanIn.Task.EAsync IO.Error Unit := fun _res =>
+      LeanIn.Task.EAsync.ofAsync do
+        let l ← LeanIn.Task.Async.«local»
+        LeanIn.Task.Async.ofIO (setObs cell (localTag l))
+    let publishTagged (cell : Std.Mutex (Option String)) :
+        String → LeanIn.Task.EAsync IO.Error Unit := fun res =>
+      LeanIn.Task.EAsync.ofAsync do
+        let l ← LeanIn.Task.Async.«local»
+        LeanIn.Task.Async.ofIO (setObs cell (localTag l ++ res))
+    let publishFolded (cell : Std.Mutex (Option String)) :
+        String → LeanIn.Task.EAsync IO.Error Unit := fun res =>
+      LeanIn.Task.EAsync.ofAsync do
+        let l ← LeanIn.Task.Async.«local»
+        LeanIn.Task.Async.ofIO (setObs cell (res ++ ":" ++ localTag l))
+
+    let sink1 ← Sink.new
+    let bodyCell ← Std.Mutex.new (none : Option String)
+    let pubCell ← Std.Mutex.new (none : Option String)
+    let handler1 : LeanIn.Async.Service.Handler String String :=
+      LeanIn.Async.Service.Handler.machine (fun push _acc done =>
+        lp11Machine.run () push bodyCell done)
+    let svc1 ← LeanIn.Async.Service.new handler1 (publishLocal pubCell) onFault
+      (Sink.push sink1) 4
+    let (acc1, drained1, out1) ← driveService sink1 entry svc1 "main"
+    let published ← getObs pubCell
+    let legacyMachine ← getObs bodyCell
+
+    let sink2 ← Sink.new
+    let ioPubCell ← Std.Mutex.new (none : Option String)
+    let handler2 : LeanIn.Async.Service.Handler String String :=
+      LeanIn.Async.Service.Handler.io (fun _acc => pure "ok")
+    let svc2 ← LeanIn.Async.Service.new handler2 (publishTagged ioPubCell) onFault
+      (Sink.push sink2) 4
+    let (acc2, drained2, out2) ← driveService sink2 empty svc2 "io"
+    let ioPublished ← getObs ioPubCell
+
+    let sink3 ← Sink.new
+    let defaultPubCell ← Std.Mutex.new (none : Option String)
+    let handler3 : LeanIn.Async.Service.Handler String String :=
+      LeanIn.Async.Service.Handler.io (fun _acc => pure "ok")
+    let svc3 ← LeanIn.Async.Service.new handler3 (publishLocal defaultPubCell) onFault
+      (Sink.push sink3) 4
+    let (acc3, drained3, out3) ← driveService sink3 empty svc3 "default"
+    let defaultPublished ← getObs defaultPubCell
+
+    let sink4 ← Sink.new
+    let braceCell ← Std.Mutex.new (none : Option String)
+    let handler4 : LeanIn.Async.Service.Handler String String :=
+      { run := fun _push _acc done => done.done "ok" }
+    let svc4 ← LeanIn.Async.Service.new handler4 (publishFolded braceCell) onFault
+      (Sink.push sink4) 4
+    let (acc4, drained4, out4) ← driveService sink4 empty svc4 "brace"
+    let braceForm ← getObs braceCell
+
+    let sink5 ← Sink.new
+    let angleCell ← Std.Mutex.new (none : Option String)
+    let handler5 : LeanIn.Async.Service.Handler String String :=
+      ⟨fun _push _acc done => done.done "ok"⟩
+    let svc5 ← LeanIn.Async.Service.new handler5 (publishFolded angleCell) onFault
+      (Sink.push sink5) 4
+    let (acc5, drained5, out5) ← driveService sink5 empty svc5 "angle"
+    let angleForm ← getObs angleCell
+
+    let okCase (a : String) (d : Bool) (o : Nat) : Bool :=
+      a == "accepted" && d && o == 0
+    let lifecycle :=
+      if okCase acc1 drained1 out1 && okCase acc2 drained2 out2 &&
+          okCase acc3 drained3 out3 && okCase acc4 drained4 out4 &&
+          okCase acc5 drained5 out5 then "ok" else "bad"
+    let fs ← faults.atomically do get
+    let faultText := if fs.isEmpty then "none" else String.intercalate "," fs
+    emit "LP11" [("entry", localTag entry), ("published", published),
+      ("legacyMachine", legacyMachine), ("ioPublished", ioPublished),
+      ("defaultPublished", defaultPublished), ("braceForm", braceForm),
+      ("angleForm", angleForm), ("lifecycle", lifecycle), ("faults", faultText)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP11: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP11
+
+-- @row LP12
+async def lp12Machine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (bodyCell : Std.Mutex (Option String)) (payload : String) : String := do
+  let l : LeanIn.Task.Local := await (LeanIn.Async.awaitOp push LeanIn.Task.Async.«local»)
+  (do bodyCell.atomically do set (some (localTag l)))
+  return "ok:" ++ payload
+
+public def main : IO UInt32 := do
+  try
+    let faults ← Std.Mutex.new ([] : List String)
+    let onFault : LeanIn.Async.Service.Fault IO.Error → IO Unit := fun f =>
+      faults.atomically do modify fun xs => xs ++ [faultTag f]
+    let entry := entryLocal
+    let empty : LeanIn.Task.Local := {}
+    let publishLocal (cell : Std.Mutex (Option String)) :
+        String → LeanIn.Task.EAsync IO.Error Unit := fun _res =>
+      LeanIn.Task.EAsync.ofAsync do
+        let l ← LeanIn.Task.Async.«local»
+        LeanIn.Task.Async.ofIO (setObs cell (localTag l))
+    let publishTagged (cell : Std.Mutex (Option String)) :
+        String → LeanIn.Task.EAsync IO.Error Unit := fun res =>
+      LeanIn.Task.EAsync.ofAsync do
+        let l ← LeanIn.Task.Async.«local»
+        LeanIn.Task.Async.ofIO (setObs cell (localTag l ++ res))
+    let publishFolded (cell : Std.Mutex (Option String)) :
+        String → LeanIn.Task.EAsync IO.Error Unit := fun res =>
+      LeanIn.Task.EAsync.ofAsync do
+        let l ← LeanIn.Task.Async.«local»
+        LeanIn.Task.Async.ofIO (setObs cell (res ++ ":" ++ localTag l))
+
+    let sink1 ← Sink.new
+    let bodyCell ← Std.Mutex.new (none : Option String)
+    let pubCell ← Std.Mutex.new (none : Option String)
+    let handler1 : LeanIn.Async.Service.HandlerWithLocal String String :=
+      LeanIn.Async.Service.Handler.machineWithLocal
+        (fun loc push acc done =>
+          lp12Machine.runWithAbort () loc push bodyCell acc.payload.payload done
+            LeanIn.Async.AbortDestination.unscoped)
+    let svc1 ← LeanIn.Async.Service.newWithLocal handler1 (publishLocal pubCell) onFault
+      (Sink.push sink1) 4
+    let withLocalSome := boolText svc1.handlerWithLocal.isSome
+    let (acc1, drained1, out1) ← driveService sink1 entry svc1 "main"
+    let observed ← getObs bodyCell
+    let published ← getObs pubCell
+
+    let sink2 ← Sink.new
+    let bodyCellDirect ← Std.Mutex.new (none : Option String)
+    let pubCellDirect ← Std.Mutex.new (none : Option String)
+    let directHandler : LeanIn.Async.Service.HandlerWithLocal String String :=
+      { runWithLocal := fun loc push acc done =>
+          lp12Machine.runWithAbort () loc push bodyCellDirect acc.payload.payload done
+            LeanIn.Async.AbortDestination.unscoped }
+    let svc2 ← LeanIn.Async.Service.newWithLocal directHandler (publishLocal pubCellDirect) onFault
+      (Sink.push sink2) 4
+    let (acc2, drained2, out2) ← driveService sink2 entry svc2 "direct"
+    let directObserved ← getObs bodyCellDirect
+    let directPublished ← getObs pubCellDirect
+
+    let sink3 ← Sink.new
+    let legacyBody ← Std.Mutex.new (none : Option String)
+    let legacyPubCell ← Std.Mutex.new (none : Option String)
+    let handler3 : LeanIn.Async.Service.Handler String String :=
+      LeanIn.Async.Service.Handler.machine (fun push acc done =>
+        lp12Machine.run () push legacyBody acc.payload.payload done)
+    let svc3 ← LeanIn.Async.Service.new handler3 (publishLocal legacyPubCell) onFault
+      (Sink.push sink3) 4
+    let (acc3, drained3, out3) ← driveService sink3 empty svc3 "legacy"
+    let legacyMachine ← getObs legacyBody
+    let legacyPublished ← getObs legacyPubCell
+
+    let sink4 ← Sink.new
+    let ioPubCell ← Std.Mutex.new (none : Option String)
+    let handler4 : LeanIn.Async.Service.Handler String String :=
+      LeanIn.Async.Service.Handler.io (fun _acc => pure "ok")
+    let svc4 ← LeanIn.Async.Service.new handler4 (publishTagged ioPubCell) onFault
+      (Sink.push sink4) 4
+    let (acc4, drained4, out4) ← driveService sink4 empty svc4 "io"
+    let ioPublished ← getObs ioPubCell
+
+    let sink5 ← Sink.new
+    let defaultPubCell ← Std.Mutex.new (none : Option String)
+    let handler5 : LeanIn.Async.Service.Handler String String :=
+      LeanIn.Async.Service.Handler.io (fun _acc => pure "ok")
+    let svc5 ← LeanIn.Async.Service.new handler5 (publishLocal defaultPubCell) onFault
+      (Sink.push sink5) 4
+    let defaultNone := boolText svc5.handlerWithLocal.isNone
+    let (acc5, drained5, out5) ← driveService sink5 empty svc5 "default"
+    let defaultPublished ← getObs defaultPubCell
+
+    let sink6 ← Sink.new
+    let braceCell ← Std.Mutex.new (none : Option String)
+    let handler6 : LeanIn.Async.Service.Handler String String :=
+      { run := fun _push _acc done => done.done "ok" }
+    let svc6 ← LeanIn.Async.Service.new handler6 (publishFolded braceCell) onFault
+      (Sink.push sink6) 4
+    let (acc6, drained6, out6) ← driveService sink6 empty svc6 "brace"
+    let braceForm ← getObs braceCell
+
+    let sink7 ← Sink.new
+    let angleCell ← Std.Mutex.new (none : Option String)
+    let handler7 : LeanIn.Async.Service.Handler String String :=
+      ⟨fun _push _acc done => done.done "ok"⟩
+    let svc7 ← LeanIn.Async.Service.new handler7 (publishFolded angleCell) onFault
+      (Sink.push sink7) 4
+    let (acc7, drained7, out7) ← driveService sink7 empty svc7 "angle"
+    let angleForm ← getObs angleCell
+
+    let okCase (a : String) (d : Bool) (o : Nat) : Bool :=
+      a == "accepted" && d && o == 0
+    let lifecycle :=
+      if okCase acc1 drained1 out1 && okCase acc2 drained2 out2 &&
+          okCase acc3 drained3 out3 && okCase acc4 drained4 out4 &&
+          okCase acc5 drained5 out5 && okCase acc6 drained6 out6 &&
+          okCase acc7 drained7 out7 then "ok" else "bad"
+    let fs ← faults.atomically do get
+    let faultText := if fs.isEmpty then "none" else String.intercalate "," fs
+    emit "LP12" [("entry", localTag entry), ("observed", observed),
+      ("published", published), ("directObserved", directObserved),
+      ("directPublished", directPublished), ("defaultNone", defaultNone),
+      ("withLocalSome", withLocalSome), ("legacyMachine", legacyMachine),
+      ("legacyPublished", legacyPublished),
+      ("ioPublished", ioPublished), ("defaultPublished", defaultPublished),
+      ("braceForm", braceForm), ("angleForm", angleForm), ("lifecycle", lifecycle),
+      ("faults", faultText)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP12: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP12
 
 

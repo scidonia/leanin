@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 #
-# Local propagation contract: LP1–LP10 over compiled machine entries, awaited op contexts, direct calls,
+# Local propagation contract: LP1–LP12 over compiled machine entries, awaited op contexts, direct calls,
 # compiled spawn/spawnAwait and spawn+join collapse, kept callbacks/finalizers, Tier-1 timeoutRaw over an
 # op-route await, paired default-empty public entries in LP1, pinned route/finalizer local propagation
-# (LP7–LP8), and WorkerBinding.run / OwnerSession.step caller-local inheritance with paired empty controls
-# (LP9–LP10). See tests/local-propagation-contract.md.
+# (LP7–LP8), WorkerBinding.run / OwnerSession.step caller-local inheritance with paired empty controls
+# (LP9–LP10), and Service handler/publication Local propagation plus HandlerWithLocal/Service.newWithLocal
+# rows (LP11–LP12). See tests/local-propagation-contract.md.
 #
 # Select one row from the repository root:
 #
 #   nix develop -c bash tests/local-propagation-contract.sh LP1
 #   ...
-#   nix develop -c bash tests/local-propagation-contract.sh LP10
+#   nix develop -c bash tests/local-propagation-contract.sh LP12
 #
 # Base-red mode (stages an isolated archive of 1640384ff664d64f75256c5df079621af6342efb outside the
 # repository, copies these three contract files into it, builds the base tree, and runs the same row
@@ -19,7 +20,7 @@
 #   nix develop -c bash tests/local-propagation-contract.sh BASE
 #   nix develop -c bash tests/local-propagation-contract.sh BASE-LP1
 #   ...
-#   nix develop -c bash tests/local-propagation-contract.sh BASE-LP10
+#   nix develop -c bash tests/local-propagation-contract.sh BASE-LP12
 #
 # A non-pinned compiled op-route await constructs the public route value `Machine.ContextRoute`
 # (`{ «local» := __asyncLocal, push := push }` / `Machine.ContextRoute.mk __asyncLocal push`) and calls the
@@ -27,14 +28,15 @@
 # installs the route's local, while the low-priority generic compatibility instance delegates to the route's
 # push and ignores the local, and the StdAsync instance is generic over the local type.
 #
-# The Lean container tests/local-propagation-contract.lean holds a common prefix and ten delimited row
-# blocks (`-- @row LPn` / `-- @row-end LPn` for LP1–LP10). Each invocation validates the marker set, extracts
+# The Lean container tests/local-propagation-contract.lean holds a common prefix and twelve delimited row
+# blocks (`-- @row LPn` / `-- @row-end LPn` for LP1–LP12). Each invocation validates the marker set, extracts
 # the common prefix plus only the selected block with awk into a fresh mktemp file, builds LeanIn:static and
 # the native link archives if needed, compiles/link the row with `lake env lean --stdin -c` and `lake env
-# leanc`, and runs it under an external watchdog. LP1–LP10 are the red propagation rows (their own Then
-# assertion fails at base with the empty Local); LP1, LP7, LP8 and LP9 carry paired controls alongside their
-# red entry clauses. LP7 and LP8 additionally handshake with one same-host loopback Python client staged in
-# $tmp to admit their single `Runtime.serveGroupCarriers` handler connection.
+# leanc`, and runs it under an external watchdog. LP1–LP11 are the red propagation rows (their own Then
+# assertion fails at base with the empty Local); LP12 is the Service local-aware new-surface row whose base
+# observation is the absence search/build probe in BASE mode. LP1, LP7, LP8, LP9 and LP11 carry paired
+# controls alongside their red entry clauses. LP7 and LP8 additionally handshake with one same-host loopback
+# Python client staged in $tmp to admit their single `Runtime.serveGroupCarriers` handler connection.
 #
 # Exit status:
 #   0  every assertion of the selected row's Then holds (or BASE observed every expected base red)
@@ -61,13 +63,14 @@ readonly watchdog="${LEANIN_LOCAL_PROPAGATION_WATCHDOG:-120}"
 readonly build_watchdog="${LEANIN_LOCAL_PROPAGATION_BUILD_WATCHDOG:-1800}"
 readonly base_watchdog="${LEANIN_LOCAL_PROPAGATION_BASE_WATCHDOG:-2400}"
 readonly base_rev="${LEANIN_LOCAL_PROPAGATION_BASE_REV:-1640384ff664d64f75256c5df079621af6342efb}"
-readonly -a all_rows=(LP1 LP2 LP3 LP4 LP5 LP6 LP7 LP8 LP9 LP10)
+readonly -a all_rows=(LP1 LP2 LP3 LP4 LP5 LP6 LP7 LP8 LP9 LP10 LP11 LP12)
 
 case "$scenario" in
-LP1 | LP2 | LP3 | LP4 | LP5 | LP6 | LP7 | LP8 | LP9 | LP10 | BASE | BASE-LP1 | BASE-LP2 | \
-  BASE-LP3 | BASE-LP4 | BASE-LP5 | BASE-LP6 | BASE-LP7 | BASE-LP8 | BASE-LP9 | BASE-LP10) ;;
+LP1 | LP2 | LP3 | LP4 | LP5 | LP6 | LP7 | LP8 | LP9 | LP10 | LP11 | LP12 | BASE | BASE-LP1 | \
+  BASE-LP2 | BASE-LP3 | BASE-LP4 | BASE-LP5 | BASE-LP6 | BASE-LP7 | BASE-LP8 | BASE-LP9 | BASE-LP10 | \
+  BASE-LP11 | BASE-LP12) ;;
 *)
-  printf 'local-propagation-contract: SETUP ERROR: usage: %s LP1|...|LP10|BASE|BASE-LP1..BASE-LP10\n' "$0" >&2
+  printf 'local-propagation-contract: SETUP ERROR: usage: %s LP1|...|LP12|BASE|BASE-LP1..BASE-LP12\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -203,6 +206,12 @@ readonly -a lp9_fields=(entry observed control)
 readonly expected_lp9='entry=11:lp-entry|observed=11:lp-entry|control=ok:0:'
 readonly -a lp10_fields=(entry observed)
 readonly expected_lp10='entry=11:lp-entry|observed=11:lp-entry'
+readonly -a lp11_fields=(entry published legacyMachine ioPublished defaultPublished braceForm angleForm
+  lifecycle faults)
+readonly expected_lp11='entry=11:lp-entry|published=11:lp-entry|legacyMachine=0:|ioPublished=0:ok|defaultPublished=0:|braceForm=ok:0:|angleForm=ok:0:|lifecycle=ok|faults=none'
+readonly -a lp12_fields=(entry observed published directObserved directPublished defaultNone withLocalSome
+  legacyMachine legacyPublished ioPublished defaultPublished braceForm angleForm lifecycle faults)
+readonly expected_lp12='entry=11:lp-entry|observed=11:lp-entry|published=11:lp-entry|directObserved=11:lp-entry|directPublished=11:lp-entry|defaultNone=yes|withLocalSome=yes|legacyMachine=0:|legacyPublished=0:|ioPublished=0:ok|defaultPublished=0:|braceForm=ok:0:|angleForm=ok:0:|lifecycle=ok|faults=none'
 
 fields_for() {
   local row="$1"
@@ -217,6 +226,8 @@ fields_for() {
   LP8) printf '%s\n' "${lp8_fields[@]}" ;;
   LP9) printf '%s\n' "${lp9_fields[@]}" ;;
   LP10) printf '%s\n' "${lp10_fields[@]}" ;;
+  LP11) printf '%s\n' "${lp11_fields[@]}" ;;
+  LP12) printf '%s\n' "${lp12_fields[@]}" ;;
   esac
 }
 
@@ -232,6 +243,8 @@ expected_for() {
   LP8) printf '%s' "$expected_lp8" ;;
   LP9) printf '%s' "$expected_lp9" ;;
   LP10) printf '%s' "$expected_lp10" ;;
+  LP11) printf '%s' "$expected_lp11" ;;
+  LP12) printf '%s' "$expected_lp12" ;;
   esac
 }
 
@@ -442,10 +455,154 @@ run_worktree_row() {
 
 # --- base-red mode: isolated archive of 1640384 ----------------------------------------------------
 
+base_lp_search() {
+  local root="$1"
+  shift
+  grep -rnF --include='*.lean' "$@" "$root" 2>/dev/null || true
+}
+
+run_lp12_absence() {
+  local base="$base_tmp"
+  local service_lean="$base/LeanIn/Async/Service.lean"
+  [ -f "$service_lean" ] || setup_error "base archive lacks LeanIn/Async/Service.lean"
+  command -v grep >/dev/null 2>&1 || setup_error "grep is absent"
+
+  local absent_lines absent_hits
+  absent_lines="$(base_lp_search "$base/LeanIn" -e HandlerWithLocal -e machineWithLocal \
+    -e handlerWithLocal -e newWithLocal -e runWithLocal)"
+  absent_hits="$(printf '%s\n' "$absent_lines" | grep -c '^' || true)"
+  [ -n "$absent_lines" ] || absent_hits=0
+
+  local tasklocal_lines tasklocal_hits
+  tasklocal_lines="$(grep -Fn -e 'LeanIn.Task.Local' -e 'Task.Local' "$service_lean" 2>/dev/null || true)"
+  tasklocal_hits="$(printf '%s\n' "$tasklocal_lines" | grep -c '^' || true)"
+  [ -n "$tasklocal_lines" ] || tasklocal_hits=0
+  local localhandler_hits machinelocal_hits publication_empty_hits
+  localhandler_hits="$(grep -Fc -- 'structure LocalHandler' "$service_lean" || true)"
+  machinelocal_hits="$(grep -Fc -- 'def machineLocal' "$service_lean" || true)"
+  publication_empty_hits="$(grep -Fc -- '«local» := {}' "$service_lean" || true)"
+
+  local -a control_literals=(
+    'structure Handler (Req Res : Type) where'
+    'def machine (f : Runner Req Res) : Handler Req Res := ⟨f⟩'
+    'def io (f : Accepted (Request Req) → IO Res) : Handler Req Res :='
+    'def new {Req Res ε : Type} (handler : Handler Req Res)'
+  )
+  local literal lines hits control_hits=0
+  for literal in "${control_literals[@]}"; do
+    lines="$(base_lp_search "$base/LeanIn" -e "$literal")"
+    hits="$(printf '%s\n' "$lines" | grep -c '^' || true)"
+    [ -n "$lines" ] || hits=0
+    [ "$hits" -gt 0 ] ||
+      setup_error "LP12 detector-validity control failed: base source search did not find pinned declaration: $literal"
+    control_hits=$((control_hits + hits))
+  done
+
+  local olean="$base/.lake/build/lib/lean/LeanIn/Async/Service.olean"
+  local atomic_obj="$base/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+  local netuv_lib="$base/.lake/build/lib/libnetuv.a"
+  if [ ! -f "$olean" ] || [ ! -f "$atomic_obj" ] || [ ! -f "$netuv_lib" ]; then
+    (cd "$base" && timeout "$base_watchdog" lake build LeanIn.Async.Service \
+      LeanIn.Runtime.AtomicUInt64:c.o.export netuv >"$tmp/base-lp12-build.log" 2>&1) ||
+      setup_error "LP12 base absence probe build failed" "$(tail -n 30 "$tmp/base-lp12-build.log")"
+  fi
+  [ -f "$olean" ] || setup_error "LP12 base absence probe lacks LeanIn/Async/Service.olean: $olean"
+  [ -f "$atomic_obj" ] || setup_error "LP12 base probe lacks interpreter object: $atomic_obj"
+  [ -f "$netuv_lib" ] || setup_error "LP12 base probe lacks socket shim archive: $netuv_lib"
+  command -v "${CC:-cc}" >/dev/null 2>&1 || setup_error "C compiler is absent"
+  timeout 300 "${CC:-cc}" -shared -fPIC -o "$tmp/lp12-base-loader.so" \
+    "$atomic_obj" "$netuv_lib" -luv >"$tmp/lp12-base-cc.log" 2>&1 ||
+    setup_error "LP12 base probe interpreter library did not build" "$(tail -n 20 "$tmp/lp12-base-cc.log")"
+
+  cat >"$tmp/lp12-absent.lean" <<'LEAN'
+import LeanIn.Async.Service
+#check LeanIn.Async.Service.HandlerWithLocal
+#check LeanIn.Async.Service.HandlerWithLocal.runWithLocal
+#check LeanIn.Async.Service.Handler.machineWithLocal
+#check LeanIn.Async.Service.Service.handlerWithLocal
+#check LeanIn.Async.Service.newWithLocal
+LEAN
+  cat >"$tmp/lp12-control.lean" <<'LEAN'
+import LeanIn.Async.Service
+#check LeanIn.Async.Service.Handler
+#check LeanIn.Async.Service.Handler.machine
+#check LeanIn.Async.Service.Handler.io
+#check LeanIn.Async.Service.Service
+#check LeanIn.Async.Service.new
+#check LeanIn.Async.Service.LocalHandler
+#check LeanIn.Async.Service.Handler.machineLocal
+LEAN
+  local absent_status=0 control_status=0
+  (cd "$base" && timeout "$base_watchdog" lake env lean \
+    --load-dynlib="$tmp/lp12-base-loader.so" --stdin -c "$tmp/lp12-absent.c" \
+    <"$tmp/lp12-absent.lean") >"$tmp/lp12-absent.log" 2>&1 || absent_status=$?
+  [ "$absent_status" -ne 124 ] || setup_error "LP12 base absence compile probe timed out"
+  (cd "$base" && timeout "$base_watchdog" lake env lean \
+    --load-dynlib="$tmp/lp12-base-loader.so" --stdin -c "$tmp/lp12-control.c" \
+    <"$tmp/lp12-control.lean") >"$tmp/lp12-control.log" 2>&1 || control_status=$?
+  [ "$control_status" -ne 124 ] || setup_error "LP12 base control compile probe timed out"
+  [ "$control_status" -eq 0 ] ||
+    setup_error "LP12 compile detector control did not resolve existing base declarations" \
+      "$(tail -n 20 "$tmp/lp12-control.log")"
+
+  local compile_absent=no all_unknown=yes name
+  if [ "$absent_status" -eq 0 ]; then
+    compile_absent=no
+  else
+    grep -Eqi 'unknown identifier|unknown constant' "$tmp/lp12-absent.log" ||
+      setup_error "LP12 base absence compile probe failed for a non-absence reason" \
+        "$(tail -n 20 "$tmp/lp12-absent.log")"
+    for name in LeanIn.Async.Service.HandlerWithLocal \
+      LeanIn.Async.Service.HandlerWithLocal.runWithLocal \
+      LeanIn.Async.Service.Handler.machineWithLocal \
+      LeanIn.Async.Service.Service.handlerWithLocal \
+      LeanIn.Async.Service.newWithLocal; do
+      if ! grep -Ei 'unknown identifier|unknown constant' "$tmp/lp12-absent.log" |
+        grep -Fq -- "$name"; then
+        all_unknown=no
+        break
+      fi
+    done
+    [ "$all_unknown" = yes ] && compile_absent=yes
+  fi
+
+  local source_absent=no exposure_ok=no
+  [ "$absent_hits" -eq 0 ] && source_absent=yes
+  if [ "$absent_hits" -eq 0 ] && [ "$tasklocal_hits" -eq 0 ] &&
+    [ "$publication_empty_hits" -ge 1 ] && [ "$localhandler_hits" -ge 1 ] &&
+    [ "$machinelocal_hits" -ge 1 ]; then
+    exposure_ok=yes
+  fi
+
+  printf 'role=absence-evidence-source|baseRev=%s|absentNameHits=%s\n' \
+    "$base_rev" "$absent_hits" >&2
+  printf 'role=absence-evidence-compile|compileRefused=%s|unknownNames=%s\n' \
+    "$([ "$absent_status" -ne 0 ] && printf yes || printf no)" "$all_unknown" >&2
+  printf 'role=detector-validity-control-source|declarationHits=%s\n' "$control_hits" >&2
+  printf 'role=detector-validity-control-compile|compileAccepted=yes\n' >&2
+  printf 'role=equivalent-exposure-check|taskLocalHits=%s|localHandlerHits=%s|machineLocalHits=%s|publicationEmptyLocal=%s|exposureOk=%s\n' \
+    "$tasklocal_hits" "$localhandler_hits" "$machinelocal_hits" "$publication_empty_hits" "$exposure_ok" >&2
+
+  local rec="record:localpropagationbase|case=LP12|baseRev=${base_rev}|sourceAbsent=${source_absent}|compileAbsent=${compile_absent}|controlSource=present|controlCompile=resolved|exposureOk=${exposure_ok}"
+  printf '%s\n' "$rec"
+  if [ "$source_absent" = yes ] && [ "$compile_absent" = yes ] && [ "$exposure_ok" = yes ]; then
+    printf 'BASE LP12 new surface record=%s\n' "$rec"
+    return 0
+  fi
+  printf 'LP12 Then failed: base new-surface absence observation did not hold\n' >&2
+  printf '  record=[%s]\n' "$rec" >&2
+  exit 1
+}
+
 run_base_mode() {
   local -a selected=()
+  local run_absence=no
   if [ "$scenario" = BASE ]; then
-    selected=("${all_rows[@]}")
+    selected=(LP1 LP2 LP3 LP4 LP5 LP6 LP7 LP8 LP9 LP10 LP11)
+    run_absence=yes
+  elif [ "$scenario" = BASE-LP12 ]; then
+    selected=()
+    run_absence=yes
   else
     selected=("${scenario#BASE-}")
   fi
@@ -499,8 +656,11 @@ run_base_mode() {
     printf 'BASE %s red exit=1 record=%s\n' "$row" "$rec"
     printf 'BASE %s red assertion: %s\n' "$row" "$failure"
   done
+  if [ "$run_absence" = yes ]; then
+    run_lp12_absence
+  fi
   if [ "$scenario" = BASE ]; then
-    printf 'BASE observed red rows LP1-LP10 against %s\n' "$base_rev"
+    printf 'BASE observed red rows LP1-LP11 and LP12 new surface against %s\n' "$base_rev"
   fi
 }
 
