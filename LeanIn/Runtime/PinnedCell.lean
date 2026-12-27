@@ -38,8 +38,10 @@ aborted carrier is reclaimed by that finalizer alone. There is no caller-invoked
 executor drives the normal teardown through `carrierShift`/`stop` (`drainAfterStop`), the benchmark harness
 exercises that explicit path, and the shell finalizer covers teardown a carrier never reaches.
 
-**FFI representation.** A borrowed `@& PinnedCell` argument is a Lean object pointer and the queued payload is an
-owned reference moved into C. The boolean-shaped results are `UInt64` (`0`/`1`) rather than Lean `Bool`, and
+**FFI representation.** A borrowed `@& PinnedCell` argument is a Lean object pointer. `pushOwner`,
+`tryPushForeign` and `pushAfterClose` take an owned payload reference moved into C; the owner-wait registration
+and commit take a borrowed `@&` payload (C retains its own reference with `lean_inc` on success and leaves the
+borrow untouched on refusal). The boolean-shaped results are `UInt64` (`0`/`1`) rather than Lean `Bool`, and
 `BaseIO` results are the raw value while `new` uses Lean's IO-result envelope, matching
 `LeanIn.Runtime.AtomicUInt64`'s conventions. This module is internal: it is not re-exported by `LeanIn`, and the
 only callers are the executor and the benchmark executable.
@@ -109,8 +111,42 @@ registered settlements, so a later foreign submission is refused under the same 
 /-- **The idempotent, lock-protected destroy.** Under the submission mutex detaches the owner queue, the inbound
 foreign queue and the owner-only backlog, clears readiness and depth, and leaves a tombstone; then releases every
 detached reference exactly once outside the mutex and frees the native queue resources. Called by the owner after
-its final drain, and by the shell finalizer when a carrier never reached owner teardown. -/
+its final drain, and by the shell finalizer when a carrier never reached owner teardown. The bounded owner-close
+wait-slot table is closed and tombstoned before the queue section, releasing its remaining registered payloads
+exactly once outside every lock. -/
 @[extern "np_pinned_cell_destroy"] opaque destroy (cell : @& PinnedCell) : BaseIO Unit
+
+/-- **Register a bounded owner-close wait slot.** The item is borrowed: the caller keeps its reference in every
+case, so a fallback can reuse it. On success C retains its own reference (`lean_inc` for a non-scalar), marks the
+retained reference multi-threaded, and stores it before publication. Returns `0` when the cell is closing or
+destroyed, the table is full, or its generation bound is reached; on refusal nothing is retained, marked or
+dropped. A nonzero return is a slot id with bit 63 set and the generation and slot index packed in the lower
+bits, distinguishable from an inject stop-hook id. -/
+@[extern "np_owner_wait_register"] opaque registerWait {α : Type} (cell : @& PinnedCell) (item : @& α) :
+  BaseIO UInt64
+
+/-- **Claim a registered wait slot once.** The item is borrowed: the caller keeps its reference in every case.
+`ownerOrigin` is nonzero for the lock-free owner-FIFO append and zero for the close-path foreign append
+(submission mutex, readiness release store). Returns `1` when the owner-origin append accepted, `2` when the
+foreign-origin append accepted (the caller runs the notify/wake outside C), and `0` when refused for a stale,
+wrong-phase, sealed, closing or destroyed id. On acceptance the registered payload is released exactly once
+outside locks and C retains its own reference to the new item (`lean_inc` for a non-scalar), marks that retained
+reference multi-threaded and appends it (or drops that retained reference on a destroy tombstone). On refusal the
+borrowed new item is untouched. -/
+@[extern "np_owner_wait_commit"] opaque commitWait {α : Type} (cell : @& PinnedCell) (id : UInt64)
+  (item : @& α) (ownerOrigin : UInt64) : BaseIO UInt64
+
+/-- **Retire an unclaimed wait registration.** Returns `1` when the live registration was claimed and its payload
+released exactly once outside locks, and `0` for a stale, wrong-phase, sealed, closing or destroyed id without
+touching the slot or its payload. -/
+@[extern "np_owner_wait_cancel"] opaque cancelWait (cell : @& PinnedCell) (id : UInt64) : BaseIO UInt64
+
+/-- **Seal the wait-slot table.** Sets the table closing with a sequentially consistent handshake so later
+registrations refuse and fall back, waits for in-flight registration, commit and cancel operations to leave,
+claims every registered slot and pushes its closed payload through the close-path foreign append, and waits for
+every claimed push to retire before returning the count of slots this call pushed. Repeated seals after sealing
+push nothing new, and a destroyed cell returns `0`. No Lean callback runs under a native lock. -/
+@[extern "np_owner_wait_seal"] opaque sealWait (cell : @& PinnedCell) : BaseIO UInt64
 
 end PinnedCell
 

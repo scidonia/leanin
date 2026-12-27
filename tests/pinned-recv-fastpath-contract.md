@@ -23,6 +23,8 @@ nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP1
 nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP2
 nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP3
 nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP4
+nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP5
+nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP5-base
 ```
 
 FP1 measures the closed-connection no-controls fallback arm at `N=0` and `N=1` on both an isolated base
@@ -35,9 +37,14 @@ public-API-only behavior caller, whose single recorded line the shell validates 
 pure-text read-only documentation and pins detector: it builds nothing, runs no Lean caller, clock or
 network, and checks the tracked P319 documentation claims, existing affirmative anchors, OWN11 line-count
 pin and self-control, dogfood and lock-scope pin consistency, and the lock-free absence detector with a
-same-run positive control.
+same-run positive control. FP5 compiles a temporary `-DPINNED_CELL_TEST` object of `c/pinned_cell.c` and the
+standalone C fixture `tests/pinned-owner-lane/OWN15-slot-probe.c` in scratch, links one executable with
+`leanc` against libuv (no `lake build` and no Lean library build), and validates the single `case=FP5`
+record; FP5-base extracts base `1640384f` with `git archive` into external `mktemp` scratch and prints the
+absence-evidence, detector-validity-control and equivalent-exposure observation lines.
 
-The shell accepts `FP1`, `FP2`, `FP3` and `FP4`; only `FP4` runs without a build tree.
+The shell accepts `FP1`, `FP2`, `FP3`, `FP4`, `FP5` and `FP5-base`; `FP4` is pure text and `FP5`/`FP5-base`
+compile only temporary native objects in scratch.
 
 `LEANIN_PINNED_RECV_FASTPATH_SCRATCH=<dir>` retains the raw `.cg` files, measurement logs and parsed totals
 outside the repository. `LEANIN_PINNED_RECV_FASTPATH_BUILD_WATCHDOG`,
@@ -47,7 +54,9 @@ callgrind runs and the behavior caller; a watchdog expiry is a setup error (exit
 Exit status: `0` when the scenario's record holds; `1` when the scenario's own `Then` fails; `2` on a setup
 error (usage, missing repository file or built tree, build/compile/link failure, peer/route/caller failure,
 watchdog timeout, missing/repeated/extra/reordered/malformed record or field, malformed or missing callgrind
-output, unresolved callgrind function id, or record-loader self-test failure).
+output, unresolved callgrind function id, or record-loader self-test failure). For `FP5-base`, only setup
+failures (archive extraction, missing tool, compiling the base test object or probe scaffolding, watchdog
+timeout) exit `2`; a failed base observation relation exits `1` after printing all three role lines.
 
 ## Common mock and fake shape
 
@@ -286,6 +295,115 @@ phrase, while `docs/PERFORMANCE.md` lacks the P319 heading and `docs/pinned-conn
 the scenario's own `Then` fails first on `perfP319Heading == 1` (observed `0`). No staged cut is used. On the
 head tree the same bytes exit `0` and print the one validated record line.
 
+## FP5 — native owner-wait slot state machine and probe
+
+**Actor.** A standalone native C main (`tests/pinned-owner-lane/OWN15-slot-probe.c`) compiled in `mktemp`
+scratch together with a temporary `-DPINNED_CELL_TEST` object of `c/pinned_cell.c` and linked with `leanc`
+against libuv (`-luv`). It calls `lean_initialize_runtime_module()` before allocating anything Lean, drives the
+real production exports `np_owner_wait_register`/`np_owner_wait_commit`/`np_owner_wait_cancel`/
+`np_owner_wait_seal` plus the `np_pinned_cell_*` cell operations and the read-only `np_owner_wait_test_*` probes,
+and defines one counted external payload class. No Lean `LeanIn` library build, Lean caller, receive path,
+network, clock or external service is involved. The shell boundary is the fixture invocation, its exit status
+and its single `record:pinnedRecvFastpath|case=FP5|...|done=1` line.
+
+**Boundary.** The native owner-close wait-slot table exposed by the `np_owner_wait_*` production exports and the
+`np_owner_wait_test_*` read-only probes, on fresh `np_pinned_cell_new` cells, with one probe-owned counted
+external payload class whose finalizer increments an atomic counter and, for one sentinel tag, calls
+`np_pinned_cell_close` on the live cell.
+
+**Observable outcome.** Deterministic sequences cover register/cancel/ABA slot reuse, id-decode refusals,
+owner-origin and foreign-origin commits, seal, table-full fallback, explicit destroy teardown/tombstone,
+shell-finalizer teardown, and a reentrant finalizer proving release runs without the submission mutex held;
+bounded concurrent sequences cover two-way commit-vs-commit, commit-vs-cancel, per-round commit-vs-seal across
+all 16 slots (64 rounds), dual seal, and a 4-thread register/commit/cancel stress (1024 attempts) ending in seal
+and drain. Every accepted slot registration ends in exactly one winner (commit, cancel or seal), every queued
+item is taken exactly once with a unique tag, every payload finalizes exactly once, and every refusal leaves
+the caller borrow and slot untouched.
+
+**Then.** Affirmative controls first: `ctlPinnedCellNew == 1`, `ctlPinnedCellQueue == 1`,
+`ctlFinalizerCounter == 1`, `probeCapacity == 16`, `probeOobMax == 1`. Then exact deterministic state-machine
+fields: `regIdOk == 1`, `regSlot < 16`, `regGen >= 1`, `regPhase == 2`, `regResidual == 1`, `regMt == 1`,
+`regRc == 2`, `regFinalizedBeforeDrop == 0`, `cancelResult == 1`, `cancelResidual == 0`, `cancelPhase == 0`,
+`cancelGenKept == 1`, `cancelRcAfterCell == 1`, `cancelFinalizedBeforeCallerDrop == 0`,
+`cancelFinalizedAfterCallerDrop == 1`, `repeatCancel == 0`, `repeatCancelResidual == 0`, `reuseSameSlot == 1`,
+`reuseGenDelta == 1`, `staleCommitRefused == 0`, `staleCancelRefused == 0`, `reusePhase == 2`, `reuseRc == 2`,
+`reuseMt == 1`, `reuseCancelResult == 1`, `decodeRefusedCount == 8`, `decodeSlotUnchanged == 1`,
+`decodeAfterCancelCommit == 0`, `decodeCancelResult == 1`, `commitOwnerResult == 1`, `commitOwnerDepth == 1`,
+`commitOwnerReady == 0`, `commitOwnerPhase == 0`, `commitOwnerResidual == 0`, `commitOldFinalizedBefore == 0`,
+`commitOldFinalizedAfter == 1`, `commitNewMt == 1`, `commitNewRc == 2`,
+`commitNewFinalizedBeforeTake == 0`, `commitRepeatResult == 0`, `commitRepeatRc == 2`, `commitRepeatMt == 1`,
+`commitTakenCount == 1`, `commitTakenTagMatches == 1`, `commitSecondTakeNone == 1`,
+`commitNewFinalizedDelta == 1`, `commitForeignResult == 2`, `commitForeignReady == 1`,
+`commitForeignDepth == 1`, `commitForeignPhase == 0`, `commitForeignOldFinalizedDelta == 1`,
+`commitForeignNewMt == 1`, `commitForeignNewRc == 2`, `commitForeignTakenTagMatches == 1`,
+`commitForeignFinalizedDelta == 1`, `sealResultCount == 2`, `sealClosing == 1`, `sealResidual == 0`,
+`sealAllEmpty == 1`, `sealReady == 1`, `sealDepth == 2`, `sealRepeatCount == 0`, `sealRepeatDepth == 2`,
+`sealRefuseRegister == 0`, `sealRefusePayloadMt == 0`, `sealRefusePayloadRc == 1`, `sealCommitOld == 0`,
+`sealCancelOld == 0`, `sealTakenCount == 2`, `sealTakenBothTags == 1`, `sealThirdTakeNone == 1`,
+`sealFinalizedDelta == 2`, `fullRegistered == 16`, `fullDistinctSlots == 16`, `fullResidual == 16`,
+`fullExtraResult == 0`, `fullExtraMt == 0`, `fullExtraRc == 1`, `fullExtraFinalizedBeforeDrop == 0`,
+`fullCancelAccepted == 16`, `fullResidualAfterCancel == 0`, `fullFinalizedAfterCancel == 16`,
+`fullExtraFinalizedAfterDrop == 1`, `fullReuseResultNonzero == 1`, `fullReuseCancel == 1`,
+`fullReuseFinalized == 1`, `teardownLiveRegistered == 2`, `teardownDestroyed == 1`, `teardownClosing == 1`,
+`teardownResidual == 0`, `teardownTombstones == 16`, `teardownFinalizedBeforeDestroy == 0`,
+`teardownFinalizedAfterDestroy == 2`, `teardownLateRegister == 0`, `teardownLateRegisterMt == 0`,
+`teardownLateRegisterRc == 1`, `teardownLateCommit == 0`, `teardownLateCancel == 0`,
+`teardownLateSeal == 0`, `teardownRepeatDestroyDelta == 0`, `teardownShellDropDelta == 0`,
+`shellLiveRegisterOk == 1`, `shellDropFinalizedDelta == 1`, `reentrantCommitClose == 1`,
+`reentrantTakenNewTag == 1`, `raceCommitWinnerCount == 1`, `raceCommitLoserResult == 0`,
+`raceCommitDepth == 1`, `raceCommitLoserMt == 0`, `raceCommitLoserRc == 1`,
+`raceCommitTakenMatchesWinner == 1`, `raceCommitSecondTakeNone == 1`, `raceCommitFinalizedDelta == 3`,
+`raceCancelTakenMatches == 1`, `raceCancelRegisteredFinalizedDelta == 1`, `raceCancelFinalizedDelta == 2`,
+`raceSealRounds == 64`, `raceSealRegisteredTotal == 1024`, `raceSealQueueTotal == 1024`,
+`raceSealTakenTotal == 1024`, `raceSealUniqueTaken == 1024`, `raceSealAllocatedTotal == 2048`,
+`raceSealFinalizedTotal == 2048`, `raceSealLosersUntouched == 1`, `raceSealBadRounds == 0`,
+`raceSealHangFree == 1`, `dualSealSum == 16`, `dualSealDepth == 16`, `dualSealTakenCount == 16`,
+`dualSealUniqueTags == 16`, `dualSealFinalized == 16`, `dualSealResidual == 0`, `dualSealClosing == 1`,
+`dualSealThirdTakeNone == 1`, `stressRounds == 1024`, `stressRefusalsUntouched == 1`, `stressHangFree == 1`.
+Then concurrent relations: `raceCancelCommitResult + raceCancelCancelResult == 1`,
+`raceCancelDepth == raceCancelCommitResult`, `raceCancelNewRc == 1 + raceCancelCommitResult`,
+`raceCancelNewMt == raceCancelCommitResult`, `raceSealCommitWinsTotal + raceSealSealWinsTotal == 1024`,
+`stressRegistered + stressRegisterFailures == 1024`,
+`stressRegistered == stressCommits + stressCancels + stressLeftRegistered`,
+`stressSealed == stressLeftRegistered`, `stressQueued == stressCommits + stressSealed`,
+`stressTaken == stressQueued`, `stressUniqueTaken == stressQueued`,
+`stressAllocated == stressRounds + stressCommits`, `stressFinalized == stressAllocated`,
+`stressRegistered > 0`.
+
+**Record line (exact field order).**
+```
+record:pinnedRecvFastpath|case=FP5|ctlPinnedCellNew=<0|1>|ctlPinnedCellQueue=<0|1>|ctlFinalizerCounter=<0|1>|probeCapacity=<n>|probeOobMax=<0|1>|regIdOk=<0|1>|regSlot=<n>|regGen=<n>|regPhase=<n>|regResidual=<n>|regMt=<n>|regRc=<n>|regFinalizedBeforeDrop=<n>|cancelResult=<n>|cancelResidual=<n>|cancelPhase=<n>|cancelGenKept=<0|1>|cancelRcAfterCell=<n>|cancelFinalizedBeforeCallerDrop=<n>|cancelFinalizedAfterCallerDrop=<n>|repeatCancel=<n>|repeatCancelResidual=<n>|reuseSameSlot=<0|1>|reuseGenDelta=<n>|staleCommitRefused=<n>|staleCancelRefused=<n>|reusePhase=<n>|reuseRc=<n>|reuseMt=<n>|reuseCancelResult=<n>|decodeRefusedCount=<n>|decodeSlotUnchanged=<0|1>|decodeAfterCancelCommit=<n>|decodeCancelResult=<n>|commitOwnerResult=<n>|commitOwnerDepth=<n>|commitOwnerReady=<n>|commitOwnerPhase=<n>|commitOwnerResidual=<n>|commitOldFinalizedBefore=<n>|commitOldFinalizedAfter=<n>|commitNewMt=<n>|commitNewRc=<n>|commitNewFinalizedBeforeTake=<n>|commitRepeatResult=<n>|commitRepeatRc=<n>|commitRepeatMt=<n>|commitTakenCount=<n>|commitTakenTagMatches=<0|1>|commitSecondTakeNone=<0|1>|commitNewFinalizedDelta=<n>|commitForeignResult=<n>|commitForeignReady=<n>|commitForeignDepth=<n>|commitForeignPhase=<n>|commitForeignOldFinalizedDelta=<n>|commitForeignNewMt=<n>|commitForeignNewRc=<n>|commitForeignTakenTagMatches=<0|1>|commitForeignFinalizedDelta=<n>|sealResultCount=<n>|sealClosing=<n>|sealResidual=<n>|sealAllEmpty=<0|1>|sealReady=<n>|sealDepth=<n>|sealRepeatCount=<n>|sealRepeatDepth=<n>|sealRefuseRegister=<n>|sealRefusePayloadMt=<n>|sealRefusePayloadRc=<n>|sealCommitOld=<n>|sealCancelOld=<n>|sealTakenCount=<n>|sealTakenBothTags=<0|1>|sealThirdTakeNone=<0|1>|sealFinalizedDelta=<n>|fullRegistered=<n>|fullDistinctSlots=<n>|fullResidual=<n>|fullExtraResult=<n>|fullExtraMt=<n>|fullExtraRc=<n>|fullExtraFinalizedBeforeDrop=<n>|fullCancelAccepted=<n>|fullResidualAfterCancel=<n>|fullFinalizedAfterCancel=<n>|fullExtraFinalizedAfterDrop=<n>|fullReuseResultNonzero=<0|1>|fullReuseCancel=<n>|fullReuseFinalized=<n>|teardownLiveRegistered=<n>|teardownDestroyed=<n>|teardownClosing=<n>|teardownResidual=<n>|teardownTombstones=<n>|teardownFinalizedBeforeDestroy=<n>|teardownFinalizedAfterDestroy=<n>|teardownLateRegister=<n>|teardownLateRegisterMt=<n>|teardownLateRegisterRc=<n>|teardownLateCommit=<n>|teardownLateCancel=<n>|teardownLateSeal=<n>|teardownRepeatDestroyDelta=<n>|teardownShellDropDelta=<n>|shellLiveRegisterOk=<0|1>|shellDropFinalizedDelta=<n>|reentrantCommitClose=<0|1>|reentrantTakenNewTag=<0|1>|raceCommitWinnerCount=<n>|raceCommitLoserResult=<n>|raceCommitDepth=<n>|raceCommitLoserMt=<n>|raceCommitLoserRc=<n>|raceCommitTakenMatchesWinner=<0|1>|raceCommitSecondTakeNone=<0|1>|raceCommitFinalizedDelta=<n>|raceCancelCommitResult=<n>|raceCancelCancelResult=<n>|raceCancelDepth=<n>|raceCancelTakenMatches=<0|1>|raceCancelNewRc=<n>|raceCancelNewMt=<n>|raceCancelRegisteredFinalizedDelta=<n>|raceCancelFinalizedDelta=<n>|raceSealRounds=<n>|raceSealRegisteredTotal=<n>|raceSealCommitWinsTotal=<n>|raceSealSealWinsTotal=<n>|raceSealQueueTotal=<n>|raceSealTakenTotal=<n>|raceSealUniqueTaken=<n>|raceSealAllocatedTotal=<n>|raceSealFinalizedTotal=<n>|raceSealLosersUntouched=<0|1>|raceSealBadRounds=<n>|raceSealHangFree=<0|1>|dualSealSum=<n>|dualSealDepth=<n>|dualSealTakenCount=<n>|dualSealUniqueTags=<n>|dualSealFinalized=<n>|dualSealResidual=<n>|dualSealClosing=<n>|dualSealThirdTakeNone=<0|1>|stressRounds=<n>|stressRegistered=<n>|stressRegisterFailures=<n>|stressCommits=<n>|stressCancels=<n>|stressLeftRegistered=<n>|stressSealed=<n>|stressQueued=<n>|stressTaken=<n>|stressUniqueTaken=<n>|stressAllocated=<n>|stressFinalized=<n>|stressRefusalsUntouched=<0|1>|stressHangFree=<0|1>|done=1
+```
+
+**Reachability / base observation — `new surface` at `1640384f`.** The intended external boundary
+(`np_owner_wait_*` production exports and `np_owner_wait_test_*` probes in `c/pinned_cell.c`, plus
+`registerWait`/`commitWait`/`cancelWait`/`sealWait` externs in `LeanIn/Runtime/PinnedCell.lean`) is absent at
+base under every name. `FP5-base` extracts base `1640384f` with `git archive` into external `mktemp` scratch
+and prints three role lines:
+
+- `base|rev=1640384f|role=absence-evidence|...`: `grep -rn` over base `c/pinned_cell.c`,
+  `LeanIn/Runtime/PinnedCell.lean`, `LeanIn/Sched/Executor.lean` and `LeanIn/Runtime/Net.lean` for
+  `np_owner_wait_|owner_wait_|np_owner_wait_test_` returns exit `1` and `0` lines; a compile+link probe
+  referencing `np_owner_wait_register` and `np_owner_wait_test_capacity` against the base
+  `-DPINNED_CELL_TEST` object is refused by the linker with a nonzero status and `undefined` references to both
+  names.
+- `base|rev=1640384f|role=detector-validity-control|...`: the same search locates the existing cell
+  constructor in base `c/pinned_cell.c` via its `NP_CELL(new)` macro spelling (the literal
+  `np_pinned_cell_new` is absent from that C source because the production symbol is formed by `NP_CELL(...)`,
+  so `cPinnedCellNewMatches` counts `NP_CELL(new)`), `PinnedCell`/`np_pinned_cell_new` in base
+  `LeanIn/Runtime/PinnedCell.lean`, `PinnedCell` in base `LeanIn/Sched/Executor.lean`, and
+  `PinnedEnv`/`onStopItem` in base `LeanIn/Runtime/Net.lean`; the same compile+link invocation shape
+  referencing the exported `np_pinned_cell_new` symbol links and its executable exits `0`.
+- `base|rev=1640384f|role=equivalent-exposure|...`: base already exposes the existing PinnedCell queue/close/
+  owner-read and stop-registration boundaries under other names (`NP_CELL(new)`/`push_owner`/`push_after_close`/
+  `take`/`close`/`destroy` in base `c/pinned_cell.c`; `np_pinned_cell_*` operations in base
+  `LeanIn/Runtime/PinnedCell.lean`; `onStopItem`/`commitStopItemCore` and `PinnedEnv`/`onStopItem` stop
+  registration in base Executor/Net) while the owner-wait slot-table exposure count is `0` under any of the
+  searched alternative names.
+
+No staged cut or waiver is used; this is a recorded `new surface`, and the approved contract is accepted only
+when pinned green on the final Item 1 bytes.
+
 ## Limits
 
 - The callgrind evidence is deterministic symbol **call-count** evidence from single fresh `N=0`/`N=1` runs per
@@ -303,3 +421,6 @@ head tree the same bytes exit `0` and print the one validated record line.
 - The owner-lane `watchContextCancel = false` path is unchanged.
 - FP4 is pure text and does not build controls, run a caller or read a clock; it checks the pinned literals
   and the existing `OWN11`/dogfood/lock-scope consistency only, not the separately run DC1 and SCOPE scenarios.
+- FP5 is a native-only probe of the owner-wait slot state machine and its bounded concurrent arbitration; it
+  exercises no Lean `LeanIn` library caller, receive path, clock, network or external service, and makes no
+  callgrind, wall-time or throughput claim. The watchdog only bounds a hang (timeout is a setup error `2`).

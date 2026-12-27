@@ -13,6 +13,8 @@
 #   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP2
 #   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP3
 #   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP4
+#   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP5
+#   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP5-base
 #
 # FP1 measures the closed-connection no-controls recvWithPinned fallback arm at N=0 and N=1 on
 # both the isolated base archive of ef137cc and the current head tree, in fresh Valgrind callgrind
@@ -22,7 +24,10 @@
 # validated record line. FP4 is a pure-text read-only detector over the tracked P319 docs and pin
 # files; it builds nothing, runs no caller, clock or network, and checks the required claims,
 # affirmative controls, OWN11 line-count pin and self-control, dogfood/lock-scope pins and the
-# lock-free absence detector with a same-run positive control.
+# lock-free absence detector with a same-run positive control. FP5 compiles the native owner-wait slot probe
+# (tests/pinned-owner-lane/OWN15-slot-probe.c) with a temporary -DPINNED_CELL_TEST object of c/pinned_cell.c and
+# asserts the strict single-line record; FP5-base extracts base 1640384f into external mktemp scratch and prints
+# the absence-evidence, detector-validity-control and equivalent-exposure observation lines.
 #
 # Base archive for head FP1: when LEANIN_PINNED_RECV_FASTPATH_BASE_REPO names an isolated base
 # checkout it is used directly; otherwise, in a git checkout that contains ef137cc, `git archive`
@@ -43,15 +48,17 @@ cd "$repo_root" || {
 }
 
 readonly base_commit="ef137ccf2d1094b676d24a6b7203f97bfd24a287"
+readonly fp5_base_commit="1640384ff664d64f75256c5df079621af6342efb"
+readonly fp5_base_short="1640384f"
 readonly scenario="${1:-}"
 readonly build_watchdog="${LEANIN_PINNED_RECV_FASTPATH_BUILD_WATCHDOG:-1800}"
 readonly measure_watchdog="${LEANIN_PINNED_RECV_FASTPATH_MEASURE_WATCHDOG:-600}"
 readonly run_watchdog="${LEANIN_PINNED_RECV_FASTPATH_WATCHDOG:-300}"
 
 case "$scenario" in
-  FP1 | FP2 | FP3 | FP4) ;;
+  FP1 | FP2 | FP3 | FP4 | FP5 | FP5-base) ;;
   *)
-    printf 'setup error: usage: %s FP1|FP2|FP3|FP4\n' "$0" >&2
+    printf 'setup error: usage: %s FP1|FP2|FP3|FP4|FP5|FP5-base\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -196,6 +203,69 @@ readonly -a FP4_KINDS=(
   done
 )
 
+readonly -a FP5_KEYS=(
+  ctlPinnedCellNew ctlPinnedCellQueue ctlFinalizerCounter probeCapacity probeOobMax
+  regIdOk regSlot regGen regPhase regResidual regMt regRc regFinalizedBeforeDrop
+  cancelResult cancelResidual cancelPhase cancelGenKept cancelRcAfterCell
+  cancelFinalizedBeforeCallerDrop cancelFinalizedAfterCallerDrop repeatCancel repeatCancelResidual
+  reuseSameSlot reuseGenDelta staleCommitRefused staleCancelRefused reusePhase reuseRc reuseMt
+  reuseCancelResult
+  decodeRefusedCount decodeSlotUnchanged decodeAfterCancelCommit decodeCancelResult
+  commitOwnerResult commitOwnerDepth commitOwnerReady commitOwnerPhase commitOwnerResidual
+  commitOldFinalizedBefore commitOldFinalizedAfter
+  commitNewMt commitNewRc commitNewFinalizedBeforeTake commitRepeatResult commitRepeatRc
+  commitRepeatMt commitTakenCount commitTakenTagMatches commitSecondTakeNone commitNewFinalizedDelta
+  commitForeignResult commitForeignReady commitForeignDepth commitForeignPhase
+  commitForeignOldFinalizedDelta commitForeignNewMt commitForeignNewRc commitForeignTakenTagMatches
+  commitForeignFinalizedDelta
+  sealResultCount sealClosing sealResidual sealAllEmpty sealReady sealDepth sealRepeatCount
+  sealRepeatDepth
+  sealRefuseRegister sealRefusePayloadMt sealRefusePayloadRc sealCommitOld sealCancelOld
+  sealTakenCount sealTakenBothTags sealThirdTakeNone sealFinalizedDelta
+  fullRegistered fullDistinctSlots fullResidual fullExtraResult fullExtraMt fullExtraRc
+  fullExtraFinalizedBeforeDrop fullCancelAccepted fullResidualAfterCancel fullFinalizedAfterCancel
+  fullExtraFinalizedAfterDrop fullReuseResultNonzero fullReuseCancel fullReuseFinalized
+  teardownLiveRegistered teardownDestroyed teardownClosing teardownResidual teardownTombstones
+  teardownFinalizedBeforeDestroy teardownFinalizedAfterDestroy teardownLateRegister
+  teardownLateRegisterMt teardownLateRegisterRc teardownLateCommit teardownLateCancel
+  teardownLateSeal teardownRepeatDestroyDelta teardownShellDropDelta
+  shellLiveRegisterOk shellDropFinalizedDelta reentrantCommitClose reentrantTakenNewTag
+  raceCommitWinnerCount raceCommitLoserResult raceCommitDepth raceCommitLoserMt raceCommitLoserRc
+  raceCommitTakenMatchesWinner raceCommitSecondTakeNone raceCommitFinalizedDelta
+  raceCancelCommitResult raceCancelCancelResult raceCancelDepth raceCancelTakenMatches
+  raceCancelNewRc raceCancelNewMt raceCancelRegisteredFinalizedDelta raceCancelFinalizedDelta
+  raceSealRounds raceSealRegisteredTotal raceSealCommitWinsTotal raceSealSealWinsTotal
+  raceSealQueueTotal raceSealTakenTotal raceSealUniqueTaken raceSealAllocatedTotal
+  raceSealFinalizedTotal raceSealLosersUntouched raceSealBadRounds raceSealHangFree
+  dualSealSum dualSealDepth dualSealTakenCount dualSealUniqueTags dualSealFinalized dualSealResidual
+  dualSealClosing dualSealThirdTakeNone
+  stressRounds stressRegistered stressRegisterFailures stressCommits stressCancels
+  stressLeftRegistered stressSealed stressQueued stressTaken stressUniqueTaken stressAllocated
+  stressFinalized stressRefusalsUntouched stressHangFree
+  done
+)
+readonly -a FP5_KINDS=(
+  bit bit bit nat bit
+  bit nat nat nat nat nat nat nat
+  nat nat nat bit nat nat nat nat nat
+  bit nat nat nat nat nat nat nat
+  nat bit nat nat
+  nat nat nat nat nat nat nat
+  nat nat nat nat nat nat nat bit bit nat
+  nat nat nat nat nat nat nat bit nat
+  nat nat nat bit nat nat nat nat
+  nat nat nat nat nat nat bit bit nat
+  nat nat nat nat nat nat nat nat nat nat nat bit nat nat
+  nat nat nat nat nat nat nat nat nat nat nat nat nat nat nat
+  bit nat bit bit
+  nat nat nat nat nat bit bit nat
+  nat nat nat bit nat nat nat nat
+  nat nat nat nat nat nat nat nat nat bit nat bit
+  nat nat nat nat nat nat nat bit
+  nat nat nat nat nat nat nat nat nat nat nat nat bit bit
+  done
+)
+
 declare -A REC_VAL=()
 RECORD_LINE=""
 
@@ -219,6 +289,7 @@ load_record_file() {
     FP2) keys=("${FP2_KEYS[@]}"); kinds=("${FP2_KINDS[@]}") ;;
     FP3) keys=("${FP3_KEYS[@]}"); kinds=("${FP3_KINDS[@]}") ;;
     FP4) keys=("${FP4_KEYS[@]}"); kinds=("${FP4_KINDS[@]}") ;;
+    FP5) keys=("${FP5_KEYS[@]}"); kinds=("${FP5_KINDS[@]}") ;;
     *) setup_error "unknown record case id: $case_id" ;;
   esac
   [ "${#tokens[@]}" -eq "$((2 + ${#keys[@]}))" ] ||
@@ -361,6 +432,7 @@ build_valid_record() {
     FP2) keys=("${FP2_KEYS[@]}"); kinds=("${FP2_KINDS[@]}") ;;
     FP3) keys=("${FP3_KEYS[@]}"); kinds=("${FP3_KINDS[@]}") ;;
     FP4) keys=("${FP4_KEYS[@]}"); kinds=("${FP4_KINDS[@]}") ;;
+    FP5) keys=("${FP5_KEYS[@]}"); kinds=("${FP5_KINDS[@]}") ;;
   esac
   rec="record:pinnedRecvFastpath|case=$case_id"
   for i in "${!keys[@]}"; do
@@ -382,7 +454,7 @@ record_loader_selftest() {
   local dir="$tmp/selftest" valid rc
   mkdir -p "$dir" || setup_error "cannot create the record-loader self-test directory"
 
-  for case_id in FP1 FP2 FP3 FP4; do
+  for case_id in FP1 FP2 FP3 FP4 FP5; do
     valid="$(build_valid_record "$case_id")"
     printf '%s\n' "$valid" >"$dir/valid_$case_id"
     load_record_file_selftest_case "$dir/valid_$case_id" "$case_id" "a well-formed $case_id record" accept
@@ -473,6 +545,19 @@ record_loader_selftest() {
   printf '%s\n' "${valid/|ctlPerfP300Heading=1|ctlPerfP302Heading=1/|ctlPerfP302Heading=1|ctlPerfP300Heading=1}" \
     >"$dir/fp4_reordered"
   load_record_file_selftest_case "$dir/fp4_reordered" FP4 "reordered FP4 keys" reject
+
+  valid="$(build_valid_record FP5)"
+  printf '%s\n' "${valid/|ctlPinnedCellNew=1/|ctlPinnedCellNew=2}" >"$dir/bad_fp5_bit"
+  load_record_file_selftest_case "$dir/bad_fp5_bit" FP5 "a non-bit FP5 value" reject
+  printf '%s\n' "${valid/|probeCapacity=1/|probeCapacity=abc}" >"$dir/bad_fp5_nat"
+  load_record_file_selftest_case "$dir/bad_fp5_nat" FP5 "a non-decimal FP5 counter" reject
+  printf '%s\n' "${valid/|probeCapacity=1/}" >"$dir/fp5_missing"
+  load_record_file_selftest_case "$dir/fp5_missing" FP5 "a missing FP5 key" reject
+  printf '%s\n' "${valid/|done=1/|extra=1|done=1}" >"$dir/fp5_extra"
+  load_record_file_selftest_case "$dir/fp5_extra" FP5 "an extra FP5 key" reject
+  printf '%s\n' "${valid/|ctlPinnedCellNew=1|ctlPinnedCellQueue=1/|ctlPinnedCellQueue=1|ctlPinnedCellNew=1}" \
+    >"$dir/fp5_reordered"
+  load_record_file_selftest_case "$dir/fp5_reordered" FP5 "reordered FP5 keys" reject
   ( assert_num_field_eq ownerTid 0 "selftest wrong count" ) >/dev/null 2>&1
   rc=$?
   [ "$rc" -eq 1 ] ||
@@ -1513,6 +1598,442 @@ run_fp4() {
   exit 0
 }
 
+# ---------------------------------------------------------------------------
+# Scenario FP5 — native owner-wait slot state-machine probe
+# ---------------------------------------------------------------------------
+fp5_build_probe() {
+  local src_tree="$1" tag="$2"
+  command -v lean >/dev/null 2>&1 || setup_error "lean is not on PATH; run this script through the dev shell"
+  command -v leanc >/dev/null 2>&1 || setup_error "leanc is not on PATH; run this script through the dev shell"
+  local cc="${CC:-cc}"
+  command -v "$cc" >/dev/null 2>&1 || setup_error "C compiler '$cc' is not on PATH"
+  local inc
+  inc="$(lean --print-prefix)/include"
+  [ -f "$src_tree/c/pinned_cell.c" ] || setup_error "$tag tree lacks c/pinned_cell.c: $src_tree"
+  [ -f "$src_tree/tests/pinned-owner-lane/OWN15-slot-probe.c" ] ||
+    setup_error "$tag tree lacks the OWN15-slot-probe.c fixture"
+  local cell_o="$tmp/${tag}-fp5-pinned_cell_test.o"
+  local probe_o="$tmp/${tag}-fp5-probe.o"
+  local exe="$tmp/${tag}-fp5-probe"
+  bounded_build "$cc" -O2 -fPIC -pthread -DPINNED_CELL_TEST -I"$inc" -c \
+    -o "$cell_o" "$src_tree/c/pinned_cell.c" >"$tmp/${tag}-fp5-cell.log" 2>&1 ||
+    setup_error "the $tag pinned_cell.c test object did not compile" \
+      "$(tail -n 30 "$tmp/${tag}-fp5-cell.log")"
+  bounded_build "$cc" -O2 -fPIC -pthread -I"$inc" -c \
+    -o "$probe_o" "$src_tree/tests/pinned-owner-lane/OWN15-slot-probe.c" \
+    >"$tmp/${tag}-fp5-probe.log" 2>&1 ||
+    setup_error "the $tag FP5 probe did not compile" \
+      "$(tail -n 30 "$tmp/${tag}-fp5-probe.log")"
+  bounded_build leanc -O2 -pthread -o "$exe" "$probe_o" "$cell_o" -luv \
+    >"$tmp/${tag}-fp5-link.log" 2>&1 ||
+    setup_error "the $tag FP5 probe did not link" \
+      "$(tail -n 30 "$tmp/${tag}-fp5-link.log")"
+  [ -x "$exe" ] || setup_error "the $tag FP5 probe executable was not produced"
+  printf '%s' "$exe"
+}
+
+run_fp5() {
+  local exe
+  exe="$(fp5_build_probe "$repo_root" head)"
+  timeout --kill-after=10 "$run_watchdog" "$exe" >"$tmp/fp5-record.log" 2>"$tmp/fp5-record.err"
+  local rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    setup_error "the FP5 probe did not finish within ${run_watchdog}s" \
+      "$(tail -n 20 "$tmp/fp5-record.log" 2>/dev/null)" \
+      "$(tail -n 20 "$tmp/fp5-record.err" 2>/dev/null)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    setup_error "the FP5 probe exited $rc" \
+      "$(tail -n 30 "$tmp/fp5-record.log" 2>/dev/null)" \
+      "$(tail -n 30 "$tmp/fp5-record.err" 2>/dev/null)"
+  fi
+  load_record_file "$tmp/fp5-record.log" FP5
+  if [ -n "$scratch_dir" ]; then
+    mkdir -p "$scratch_dir" || setup_error "cannot create scratch retention directory: $scratch_dir"
+    cp "$tmp/fp5-record.log" "$tmp/fp5-record.err" "$tmp/head-fp5-cell.log" \
+      "$tmp/head-fp5-probe.log" "$tmp/head-fp5-link.log" "$scratch_dir/" ||
+      setup_error "cannot retain FP5 scratch files"
+  fi
+
+  # Affirmative controls first, then deterministic state-machine fields.
+  while read -r key want; do
+    assert_num_field_eq "$key" "$want" "FP5 field $key"
+  done <<'FP5_EXACT_EOF'
+ctlPinnedCellNew 1
+ctlPinnedCellQueue 1
+ctlFinalizerCounter 1
+probeCapacity 16
+probeOobMax 1
+regIdOk 1
+regPhase 2
+regResidual 1
+regMt 1
+regRc 2
+regFinalizedBeforeDrop 0
+cancelResult 1
+cancelResidual 0
+cancelPhase 0
+cancelGenKept 1
+cancelRcAfterCell 1
+cancelFinalizedBeforeCallerDrop 0
+cancelFinalizedAfterCallerDrop 1
+repeatCancel 0
+repeatCancelResidual 0
+reuseSameSlot 1
+reuseGenDelta 1
+staleCommitRefused 0
+staleCancelRefused 0
+reusePhase 2
+reuseRc 2
+reuseMt 1
+reuseCancelResult 1
+decodeRefusedCount 8
+decodeSlotUnchanged 1
+decodeAfterCancelCommit 0
+decodeCancelResult 1
+commitOwnerResult 1
+commitOwnerDepth 1
+commitOwnerReady 0
+commitOwnerPhase 0
+commitOwnerResidual 0
+commitOldFinalizedBefore 0
+commitOldFinalizedAfter 1
+commitNewMt 1
+commitNewRc 2
+commitNewFinalizedBeforeTake 0
+commitRepeatResult 0
+commitRepeatRc 2
+commitRepeatMt 1
+commitTakenCount 1
+commitTakenTagMatches 1
+commitSecondTakeNone 1
+commitNewFinalizedDelta 1
+commitForeignResult 2
+commitForeignReady 1
+commitForeignDepth 1
+commitForeignPhase 0
+commitForeignOldFinalizedDelta 1
+commitForeignNewMt 1
+commitForeignNewRc 2
+commitForeignTakenTagMatches 1
+commitForeignFinalizedDelta 1
+sealResultCount 2
+sealClosing 1
+sealResidual 0
+sealAllEmpty 1
+sealReady 1
+sealDepth 2
+sealRepeatCount 0
+sealRepeatDepth 2
+sealRefuseRegister 0
+sealRefusePayloadMt 0
+sealRefusePayloadRc 1
+sealCommitOld 0
+sealCancelOld 0
+sealTakenCount 2
+sealTakenBothTags 1
+sealThirdTakeNone 1
+sealFinalizedDelta 2
+fullRegistered 16
+fullDistinctSlots 16
+fullResidual 16
+fullExtraResult 0
+fullExtraMt 0
+fullExtraRc 1
+fullExtraFinalizedBeforeDrop 0
+fullCancelAccepted 16
+fullResidualAfterCancel 0
+fullFinalizedAfterCancel 16
+fullExtraFinalizedAfterDrop 1
+fullReuseResultNonzero 1
+fullReuseCancel 1
+fullReuseFinalized 1
+teardownLiveRegistered 2
+teardownDestroyed 1
+teardownClosing 1
+teardownResidual 0
+teardownTombstones 16
+teardownFinalizedBeforeDestroy 0
+teardownFinalizedAfterDestroy 2
+teardownLateRegister 0
+teardownLateRegisterMt 0
+teardownLateRegisterRc 1
+teardownLateCommit 0
+teardownLateCancel 0
+teardownLateSeal 0
+teardownRepeatDestroyDelta 0
+teardownShellDropDelta 0
+shellLiveRegisterOk 1
+shellDropFinalizedDelta 1
+reentrantCommitClose 1
+reentrantTakenNewTag 1
+raceCommitWinnerCount 1
+raceCommitLoserResult 0
+raceCommitDepth 1
+raceCommitLoserMt 0
+raceCommitLoserRc 1
+raceCommitTakenMatchesWinner 1
+raceCommitSecondTakeNone 1
+raceCommitFinalizedDelta 3
+raceCancelTakenMatches 1
+raceCancelRegisteredFinalizedDelta 1
+raceCancelFinalizedDelta 2
+raceSealRounds 64
+raceSealRegisteredTotal 1024
+raceSealQueueTotal 1024
+raceSealTakenTotal 1024
+raceSealUniqueTaken 1024
+raceSealAllocatedTotal 2048
+raceSealFinalizedTotal 2048
+raceSealLosersUntouched 1
+raceSealBadRounds 0
+raceSealHangFree 1
+dualSealSum 16
+dualSealDepth 16
+dualSealTakenCount 16
+dualSealUniqueTags 16
+dualSealFinalized 16
+dualSealResidual 0
+dualSealClosing 1
+dualSealThirdTakeNone 1
+stressRounds 1024
+stressRefusalsUntouched 1
+stressHangFree 1
+FP5_EXACT_EOF
+
+  local reg_slot
+  reg_slot="$(rec_get regSlot)"
+  [ "$reg_slot" -lt 16 ] ||
+    assertion_failed "FP5 field regSlot is not below 16 (field regSlot=$reg_slot)"
+  assert_num_field_ge regGen 1 "FP5 field regGen is below one"
+
+  local a b c d
+  a="$(rec_get raceCancelCommitResult)"
+  b="$(rec_get raceCancelCancelResult)"
+  [ "$((a + b))" -eq 1 ] ||
+    assertion_failed "FP5 race cancel winner bits do not sum to one (commit=$a, cancel=$b)"
+  assert_field_same raceCancelDepth raceCancelCommitResult \
+    "FP5 race cancel depth does not match the commit winner bit"
+  assert_num_field_relation raceCancelNewRc raceCancelCommitResult 1 \
+    "FP5 race cancel new item rc is not one plus the commit winner bit"
+  assert_field_same raceCancelNewMt raceCancelCommitResult \
+    "FP5 race cancel new item MT does not match the commit winner bit"
+
+  a="$(rec_get raceSealCommitWinsTotal)"
+  b="$(rec_get raceSealSealWinsTotal)"
+  [ "$((a + b))" -eq 1024 ] ||
+    assertion_failed "FP5 race seal commit and seal wins do not sum to 1024 (commit=$a, seal=$b)"
+
+  a="$(rec_get stressRegistered)"
+  b="$(rec_get stressRegisterFailures)"
+  [ "$((a + b))" -eq 1024 ] ||
+    assertion_failed "FP5 stress registered plus register failures is not 1024 (registered=$a, failures=$b)"
+  a="$(rec_get stressRegistered)"
+  b="$(rec_get stressCommits)"
+  c="$(rec_get stressCancels)"
+  d="$(rec_get stressLeftRegistered)"
+  [ "$a" -eq "$((b + c + d))" ] ||
+    assertion_failed "FP5 stress registered is not commits plus cancels plus left registered (registered=$a, commits=$b, cancels=$c, left=$d)"
+  assert_field_same stressSealed stressLeftRegistered \
+    "FP5 stress sealed count does not match left registered"
+  assert_num_field_sum stressQueued stressCommits stressSealed \
+    "FP5 stress queued depth is not commits plus sealed"
+  assert_field_same stressTaken stressQueued \
+    "FP5 stress taken count does not match queued depth"
+  assert_field_same stressUniqueTaken stressQueued \
+    "FP5 stress unique taken tags do not match queued depth"
+  assert_num_field_sum stressAllocated stressRounds stressCommits \
+    "FP5 stress allocated count is not rounds plus commits"
+  assert_field_same stressFinalized stressAllocated \
+    "FP5 stress finalized count does not match allocated"
+  assert_num_field_gt stressRegistered 0 "FP5 stress registered no attempts"
+
+  printf '%s\n' "$RECORD_LINE"
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Scenario FP5-base — new-surface absence observation at base 1640384f
+# ---------------------------------------------------------------------------
+fp5_grep_count() {
+  local file="$1" pattern="$2" n
+  n="$(grep -cE -- "$pattern" "$file" 2>/dev/null || true)"
+  is_nat "$n" || n=0
+  printf '%s' "$n"
+}
+
+run_fp5_base() {
+  command -v lean >/dev/null 2>&1 || setup_error "lean is not on PATH; run this script through the dev shell"
+  command -v leanc >/dev/null 2>&1 || setup_error "leanc is not on PATH; run this script through the dev shell"
+  local cc="${CC:-cc}"
+  command -v "$cc" >/dev/null 2>&1 || setup_error "C compiler '$cc' is not on PATH"
+  local inc
+  inc="$(lean --print-prefix)/include"
+  if ! git -C "$repo_root" cat-file -e "${fp5_base_commit}^{commit}" 2>/dev/null; then
+    setup_error "the repository does not contain base commit $fp5_base_commit for FP5-base"
+  fi
+  local base="$tmp/fp5-base"
+  mkdir -p "$base" || setup_error "cannot create the FP5-base extraction directory"
+  git -C "$repo_root" archive "$fp5_base_commit" | tar -x -C "$base" ||
+    setup_error "could not extract base revision $fp5_base_commit into $base"
+  local f
+  for f in c/pinned_cell.c LeanIn/Runtime/PinnedCell.lean LeanIn/Sched/Executor.lean \
+      LeanIn/Runtime/Net.lean; do
+    [ -f "$base/$f" ] || setup_error "the base archive lacks required file: $f"
+  done
+
+  local base_cell_o="$tmp/fp5-base-pinned_cell_test.o"
+  bounded_build "$cc" -O2 -fPIC -pthread -DPINNED_CELL_TEST -I"$inc" -c \
+    -o "$base_cell_o" "$base/c/pinned_cell.c" >"$tmp/fp5-base-cell.log" 2>&1 ||
+    setup_error "the base pinned_cell.c test object did not compile" \
+      "$(tail -n 30 "$tmp/fp5-base-cell.log")"
+
+  local base_fail=0
+
+  # (a) absence evidence: source search and link refusal on the same base object.
+  local search_out search_rc search_lines
+  search_out="$(cd "$base" && grep -rnE 'np_owner_wait_|owner_wait_|np_owner_wait_test_' \
+    c/pinned_cell.c LeanIn/Runtime/PinnedCell.lean LeanIn/Sched/Executor.lean \
+    LeanIn/Runtime/Net.lean 2>&1)"
+  search_rc=$?
+  search_lines=0
+  [ -n "$search_out" ] &&
+    search_lines="$(printf '%s\n' "$search_out" | wc -l | tr -d '[:space:]')"
+
+  cat >"$tmp/fp5-absence-probe.c" <<'FP5_ABSENCE_PROBE_C'
+#include <lean/lean.h>
+#include <stdint.h>
+extern uint64_t np_owner_wait_register(b_lean_obj_arg, lean_object *);
+extern uint64_t np_owner_wait_test_capacity(void);
+uint64_t (*volatile fp5_ref_register)(b_lean_obj_arg, lean_object *) = np_owner_wait_register;
+uint64_t (*volatile fp5_ref_capacity)(void) = np_owner_wait_test_capacity;
+int main(void) { return (fp5_ref_register == 0 || fp5_ref_capacity == 0) ? 1 : 0; }
+FP5_ABSENCE_PROBE_C
+  local abs_o="$tmp/fp5-absence-probe.o"
+  local abs_exe="$tmp/fp5-absence-probe"
+  bounded_build "$cc" -O2 -fPIC -pthread -I"$inc" -c -o "$abs_o" \
+    "$tmp/fp5-absence-probe.c" >"$tmp/fp5-absence-probe-compile.log" 2>&1 ||
+    setup_error "the FP5 absence probe did not compile" \
+      "$(tail -n 30 "$tmp/fp5-absence-probe-compile.log")"
+  bounded_build leanc -O2 -pthread -o "$abs_exe" "$abs_o" "$base_cell_o" -luv \
+    >"$tmp/fp5-absence-link.log" 2>&1
+  local abs_link_rc=$?
+  local undef_register=0 undef_capacity=0 link_refused=0
+  if grep -Eqi 'undefined' "$tmp/fp5-absence-link.log"; then
+    grep -q 'np_owner_wait_register' "$tmp/fp5-absence-link.log" && undef_register=1
+    grep -q 'np_owner_wait_test_capacity' "$tmp/fp5-absence-link.log" && undef_capacity=1
+  fi
+  if [ "$abs_link_rc" -ne 0 ] && [ "$undef_register" -eq 1 ] && [ "$undef_capacity" -eq 1 ]; then
+    link_refused=1
+  fi
+  printf 'base|rev=%s|role=absence-evidence|searchRc=%s|searchLines=%s|linkRc=%s|linkRefused=%s|undefinedRegister=%s|undefinedCapacity=%s|done=1\n' \
+    "$fp5_base_short" "$search_rc" "$search_lines" "$abs_link_rc" "$link_refused" \
+    "$undef_register" "$undef_capacity"
+  if [ "$search_rc" -ne 1 ] || [ "$search_lines" -ne 0 ] || [ "$abs_link_rc" -eq 0 ] ||
+      [ "$link_refused" -ne 1 ]; then
+    base_fail=1
+  fi
+
+  # (b) detector-validity control on the same grep and compile/link/run invocation shape.
+  local c_new lean_new lean_pc exec_pc net_env net_onstop
+  c_new="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(new\)')"
+  lean_new="$(fp5_grep_count "$base/LeanIn/Runtime/PinnedCell.lean" 'np_pinned_cell_new')"
+  lean_pc="$(fp5_grep_count "$base/LeanIn/Runtime/PinnedCell.lean" 'PinnedCell')"
+  exec_pc="$(fp5_grep_count "$base/LeanIn/Sched/Executor.lean" 'PinnedCell')"
+  net_env="$(fp5_grep_count "$base/LeanIn/Runtime/Net.lean" 'PinnedEnv')"
+  net_onstop="$(fp5_grep_count "$base/LeanIn/Runtime/Net.lean" 'onStopItem')"
+
+  cat >"$tmp/fp5-control-probe.c" <<'FP5_CONTROL_PROBE_C'
+#include <lean/lean.h>
+extern void lean_initialize_runtime_module(void);
+extern lean_object *np_pinned_cell_new(void);
+extern lean_object *np_pinned_cell_destroy(b_lean_obj_arg);
+int main(void) {
+  lean_initialize_runtime_module();
+  lean_object *r = np_pinned_cell_new();
+  if (r == 0 || lean_is_scalar(r) || !lean_io_result_is_ok(r)) {
+    if (r != 0) lean_dec(r);
+    return 1;
+  }
+  lean_object *cell = (lean_object *)lean_io_result_take_value(r);
+  (void)np_pinned_cell_destroy(cell);
+  lean_dec(cell);
+  return 0;
+}
+FP5_CONTROL_PROBE_C
+  local ctl_o="$tmp/fp5-control-probe.o"
+  local ctl_exe="$tmp/fp5-control-probe"
+  local ctl_compile_rc=0 ctl_link_rc=127 ctl_run_rc=127
+  bounded_build "$cc" -O2 -fPIC -pthread -I"$inc" -c -o "$ctl_o" \
+    "$tmp/fp5-control-probe.c" >"$tmp/fp5-control-compile.log" 2>&1
+  ctl_compile_rc=$?
+  if [ "$ctl_compile_rc" -ne 0 ]; then
+    setup_error "the FP5 control probe did not compile" \
+      "$(tail -n 30 "$tmp/fp5-control-compile.log")"
+  fi
+  bounded_build leanc -O2 -pthread -o "$ctl_exe" "$ctl_o" "$base_cell_o" -luv \
+    >"$tmp/fp5-control-link.log" 2>&1
+  ctl_link_rc=$?
+  if [ "$ctl_link_rc" -eq 0 ] && [ -x "$ctl_exe" ]; then
+    timeout --kill-after=10 "$run_watchdog" "$ctl_exe" \
+      >"$tmp/fp5-control-run.log" 2>"$tmp/fp5-control-run.err"
+    ctl_run_rc=$?
+    if [ "$ctl_run_rc" -eq 124 ] || [ "$ctl_run_rc" -eq 137 ]; then
+      setup_error "the FP5 control probe did not finish within ${run_watchdog}s" \
+        "$(tail -n 20 "$tmp/fp5-control-run.err" 2>/dev/null)"
+    fi
+  fi
+  printf 'base|rev=%s|role=detector-validity-control|cPinnedCellNewMatches=%s|leanPinnedCellNewMatches=%s|leanPinnedCellMatches=%s|executorPinnedCellMatches=%s|netPinnedEnvMatches=%s|netOnStopItemMatches=%s|controlCompileRc=%s|controlLinkRc=%s|controlRunRc=%s|done=1\n' \
+    "$fp5_base_short" "$c_new" "$lean_new" "$lean_pc" "$exec_pc" "$net_env" "$net_onstop" \
+    "$ctl_compile_rc" "$ctl_link_rc" "$ctl_run_rc"
+  if [ "$c_new" -lt 1 ] || [ "$lean_new" -lt 1 ] || [ "$lean_pc" -lt 1 ] ||
+      [ "$exec_pc" -lt 1 ] || [ "$net_env" -lt 1 ] || [ "$net_onstop" -lt 1 ] ||
+      [ "$ctl_compile_rc" -ne 0 ] || [ "$ctl_link_rc" -ne 0 ] || [ "$ctl_run_rc" -ne 0 ]; then
+    base_fail=1
+  fi
+
+  # (c) equivalent exposure under other names and zero owner-wait slot-table exposure.
+  local c_new_eq c_push_owner c_push_after c_take c_close c_destroy
+  local lean_ops exec_onstop exec_commit
+  c_new_eq="$c_new"
+  c_push_owner="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(push_owner\)')"
+  c_push_after="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(push_after_close\)')"
+  c_take="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(take\)')"
+  c_close="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(close\)')"
+  c_destroy="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(destroy\)')"
+  lean_ops="$(fp5_grep_count "$base/LeanIn/Runtime/PinnedCell.lean" 'np_pinned_cell_')"
+  exec_onstop="$(fp5_grep_count "$base/LeanIn/Sched/Executor.lean" 'onStopItem')"
+  exec_commit="$(fp5_grep_count "$base/LeanIn/Sched/Executor.lean" 'commitStopItemCore')"
+  local exp_out exp_count=0
+  exp_out="$(cd "$base" && grep -rEin 'owner_?wait|ownerWait|OwnerWait|wait_?slot|WaitSlot|waitSlot|wait_?table|WaitTable' \
+    c/pinned_cell.c LeanIn/Runtime/PinnedCell.lean LeanIn/Sched/Executor.lean \
+    LeanIn/Runtime/Net.lean 2>&1 || true)"
+  [ -n "$exp_out" ] &&
+    exp_count="$(printf '%s\n' "$exp_out" | wc -l | tr -d '[:space:]')"
+  is_nat "$exp_count" || exp_count=0
+  local eq_boundary=0
+  if [ "$c_new_eq" -ge 1 ] && [ "$c_push_owner" -ge 1 ] && [ "$c_push_after" -ge 1 ] &&
+      [ "$c_take" -ge 1 ] && [ "$c_close" -ge 1 ] && [ "$c_destroy" -ge 1 ] &&
+      [ "$lean_ops" -ge 1 ] && [ "$exec_onstop" -ge 1 ] && [ "$exec_commit" -ge 1 ] &&
+      [ "$net_env" -ge 1 ] && [ "$net_onstop" -ge 1 ] && [ "$exp_count" -eq 0 ]; then
+    eq_boundary=1
+  fi
+  printf 'base|rev=%s|role=equivalent-exposure|cNewMatches=%s|cPushOwnerMatches=%s|cPushAfterCloseMatches=%s|cTakeMatches=%s|cCloseMatches=%s|cDestroyMatches=%s|leanPinnedCellOpsMatches=%s|executorOnStopItemMatches=%s|executorCommitStopItemCoreMatches=%s|netPinnedEnvMatches=%s|netOnStopItemMatches=%s|slotWaitTableExposureCount=%s|equivalentBoundary=%s|done=1\n' \
+    "$fp5_base_short" "$c_new_eq" "$c_push_owner" "$c_push_after" "$c_take" "$c_close" \
+    "$c_destroy" "$lean_ops" "$exec_onstop" "$exec_commit" "$net_env" "$net_onstop" \
+    "$exp_count" "$eq_boundary"
+  if [ "$eq_boundary" -ne 1 ]; then
+    base_fail=1
+  fi
+
+  if [ -n "$scratch_dir" ]; then
+    mkdir -p "$scratch_dir" || setup_error "cannot create scratch retention directory: $scratch_dir"
+    cp "$tmp/fp5-base-cell.log" "$tmp/fp5-absence-link.log" "$tmp/fp5-control-link.log" \
+      "$scratch_dir/" 2>/dev/null || true
+  fi
+  exit "$base_fail"
+}
+
 tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
 trap 'rm -rf "$tmp"' EXIT
 scratch_dir="${LEANIN_PINNED_RECV_FASTPATH_SCRATCH:-}"
@@ -1527,4 +2048,6 @@ case "$scenario" in
   FP2) run_fp2 ;;
   FP3) run_fp3 ;;
   FP4) run_fp4 ;;
+  FP5) run_fp5 ;;
+  FP5-base) run_fp5_base ;;
 esac

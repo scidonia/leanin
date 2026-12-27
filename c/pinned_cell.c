@@ -60,6 +60,16 @@ typedef struct pinned_node {
   struct pinned_node *next;
 } pinned_node;
 
+/* A bounded per-cell table of owner-close wait registrations. Each slot owns at most one registered payload and
+   is claimed through a single atomic phase/generation word; the table is retained for the cell's lifetime and
+   tombstoned at teardown. */
+#define NP_OWNER_WAIT_SLOT_COUNT 16
+
+typedef struct {
+  _Atomic(uint64_t) state;
+  lean_object *payload;
+} owner_wait_slot_t;
+
 typedef struct {
   /* The submission mutex: foreign append, inbound foreign detach, admission and teardown. The owner queue and
      the owner-only backlog never take it. */
@@ -88,6 +98,10 @@ typedef struct {
      tombstone is atomic because the owner's lock-free take and push read it without that mutex. */
   uint64_t closed;
   _Atomic(uint64_t) destroyed;
+  /* Bounded owner-close wait-slot table and its closing/active-operation handshake. The slot array is embedded so
+     no request allocates or frees it; the cell finalizer frees it with the struct after quiescence. */
+  owner_wait_slot_t owner_wait_slots[NP_OWNER_WAIT_SLOT_COUNT];
+  _Atomic(uint64_t) owner_wait_gate;
 } pinned_cell_t;
 
 #ifdef PINNED_CELL_BENCH_ONLY
@@ -170,7 +184,14 @@ static void pinned_cell_release_list(pinned_node *node) {
   }
 }
 
+#ifndef PINNED_CELL_BENCH_ONLY
+static void pinned_cell_owner_wait_teardown(pinned_cell_t *cell);
+#endif
+
 static void pinned_cell_teardown(pinned_cell_t *cell) {
+#ifndef PINNED_CELL_BENCH_ONLY
+  pinned_cell_owner_wait_teardown(cell);
+#endif
   pinned_cell_lock(cell);
   if (atomic_load_explicit(&cell->destroyed, memory_order_acquire)) {
     uv_mutex_unlock(&cell->lock);
@@ -247,6 +268,13 @@ static lean_object *pinned_cell_alloc(void) {
   atomic_init(&cell->depth, 0);
   atomic_init(&cell->taken, 0);
   atomic_init(&cell->destroyed, 0);
+#ifndef PINNED_CELL_BENCH_ONLY
+  atomic_init(&cell->owner_wait_gate, 0);
+  for (uint64_t i = 0; i < NP_OWNER_WAIT_SLOT_COUNT; i++) {
+    atomic_init(&cell->owner_wait_slots[i].state, 0);
+    cell->owner_wait_slots[i].payload = NULL;
+  }
+#endif
   if (uv_mutex_init(&cell->lock) != 0) {
     free(cell);
     return NULL;
@@ -266,9 +294,8 @@ LEAN_EXPORT lean_object *NP_CELL(new)(void) {
 }
 
 /* The owner's private append: no mutex, and the payload is marked on the owner's own thread immediately before
-   it is queued. Published as `BaseIO`, so the caller receives the raw `Unit` object. */
-LEAN_EXPORT lean_object *NP_CELL(push_owner)(b_lean_obj_arg cell_arg, lean_object *item) {
-  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+   it is queued. Shared by the exported push and the owner-origin wait-slot commit. */
+static void pinned_cell_push_owner_item(pinned_cell_t *cell, lean_object *item) {
   /* Refused by drop on a tombstone, matching `try_push_foreign`'s refusal: `destroy` ends the cell's
      serving lifetime and leaves a tombstone that makes every later take return none, and it releases every
      queued reference once, so an item appended now could never be served. Consume the item's owned
@@ -276,12 +303,17 @@ LEAN_EXPORT lean_object *NP_CELL(push_owner)(b_lean_obj_arg cell_arg, lean_objec
      mutation. A late push onto a tombstone is the race the destroy contract defines, not a swallowed error. */
   if (atomic_load_explicit(&cell->destroyed, memory_order_acquire)) {
     lean_dec(item);
-    return lean_box(0);
+    return;
   }
   lean_mark_mt(item);
   NP_CELL_SAMPLE_PUSH(item);
   pinned_node_push(&cell->owner_head, &cell->owner_tail, item);
   atomic_fetch_add_explicit(&cell->depth, 1, memory_order_relaxed);
+}
+
+LEAN_EXPORT lean_object *NP_CELL(push_owner)(b_lean_obj_arg cell_arg, lean_object *item) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  pinned_cell_push_owner_item(cell, item);
   return lean_box(0);
 }
 
@@ -306,9 +338,8 @@ LEAN_EXPORT uint64_t NP_CELL(try_push_foreign)(b_lean_obj_arg cell_arg, lean_obj
 
 /* A close-path settlement: the caller has already decided the item is accepted (the stop section holds the
    registration arbitration), so this appends under the same `lock` and publishes readiness, without consulting
-   admission. */
-LEAN_EXPORT lean_object *NP_CELL(push_after_close)(b_lean_obj_arg cell_arg, lean_object *item) {
-  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+   admission. Shared by the exported push, a foreign-origin wait-slot commit and a seal push. */
+static void pinned_cell_push_after_close_item(pinned_cell_t *cell, lean_object *item) {
   pinned_cell_lock(cell);
   /* Refused by drop on a tombstone, in `try_push_foreign`'s refusal order: unlock first, then consume the
      item's owned reference exactly once, appending and mutating nothing. The arbitration's acceptance
@@ -318,13 +349,18 @@ LEAN_EXPORT lean_object *NP_CELL(push_after_close)(b_lean_obj_arg cell_arg, lean
   if (atomic_load_explicit(&cell->destroyed, memory_order_acquire)) {
     uv_mutex_unlock(&cell->lock);
     lean_dec(item);
-    return lean_box(0);
+    return;
   }
   lean_mark_mt(item);
   pinned_node_push(&cell->foreign_head, &cell->foreign_tail, item);
   atomic_fetch_add_explicit(&cell->depth, 1, memory_order_relaxed);
   atomic_store_explicit(&cell->ready, 1, memory_order_release);
   uv_mutex_unlock(&cell->lock);
+}
+
+LEAN_EXPORT lean_object *NP_CELL(push_after_close)(b_lean_obj_arg cell_arg, lean_object *item) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  pinned_cell_push_after_close_item(cell, item);
   return lean_box(0);
 }
 
@@ -671,6 +707,387 @@ LEAN_EXPORT lean_object *np_pinned_test_backlog_at(b_lean_obj_arg cell_arg, uint
 #endif /* PINNED_CELL_TEST */
 
 #ifndef PINNED_CELL_BENCH_ONLY
+
+/* ---------------------------------------------------------------------------------------------------------
+   Native owner-close wait slots, exported under `np_owner_wait_*`.
+
+   Every slot carries a 64-bit atomic word packing a 59-bit generation in bits 4..62 and a 4-bit phase in bits
+   0..3. A slot starts EMPTY at generation zero; registration claims an EMPTY slot with a sequentially
+   consistent compare-exchange to REGISTERING at generation + 1, retains its own reference to the borrowed
+   payload (`lean_inc` for a non-scalar), marks that retained reference multi-threaded, stores it, and publishes
+   REGISTERED with a sequentially consistent store. Commit, cancel and seal arbitrate with sequentially
+   consistent compare-exchanges on that word, so exactly one operation can claim a live registration and a
+   stale id whose generation no longer matches is refused. Slot reuse advances the generation; a slot whose
+   generation reaches the 59-bit bound refuses further registration rather than wrap.
+
+   The returned id sets bit 63 and packs the generation in bits 4..62 and the slot index in bits 0..3, so it is
+   nonzero and cannot collide with an inject stop-hook id below 2^63. A commit/cancel/seal that observes the
+   table closing or destroyed refuses before touching a slot.
+
+   The table-level atomic gate packs the closing bit (63), destroyed bit (62), active regular-operation count
+   (bits 0..30) and active-seal count (bits 31..61). Regular operations enter only while closing and destroyed
+   are clear; seal sets closing and counts itself in one compare-exchange; teardown sets closing and destroyed
+   and waits for both active counts to drain without holding any lock. That handshake is what makes a later
+   registration refuse, lets seal wait for in-flight commits to finish their queue push, and keeps teardown
+   from releasing a payload an operation still owns. No Lean callback or release runs under a native lock.
+   --------------------------------------------------------------------------------------------------------- */
+
+#define NP_OWNER_WAIT_PHASE_BITS 4
+#define NP_OWNER_WAIT_PHASE_MASK ((1ULL << NP_OWNER_WAIT_PHASE_BITS) - 1)
+#define NP_OWNER_WAIT_GEN_BITS 59
+#define NP_OWNER_WAIT_GEN_MASK ((1ULL << NP_OWNER_WAIT_GEN_BITS) - 1)
+#define NP_OWNER_WAIT_ID_TAG (1ULL << 63)
+#define NP_OWNER_WAIT_GATE_CLOSING (1ULL << 63)
+#define NP_OWNER_WAIT_GATE_DESTROYED (1ULL << 62)
+#define NP_OWNER_WAIT_GATE_ACTIVE_BITS 31
+#define NP_OWNER_WAIT_GATE_ACTIVE_MASK ((1ULL << NP_OWNER_WAIT_GATE_ACTIVE_BITS) - 1)
+#define NP_OWNER_WAIT_GATE_SEAL_SHIFT NP_OWNER_WAIT_GATE_ACTIVE_BITS
+#define NP_OWNER_WAIT_GATE_SEAL_BITS 31
+#define NP_OWNER_WAIT_GATE_SEAL_MASK \
+  (((1ULL << NP_OWNER_WAIT_GATE_SEAL_BITS) - 1) << NP_OWNER_WAIT_GATE_SEAL_SHIFT)
+#define NP_OWNER_WAIT_GATE_SEAL_ONE (1ULL << NP_OWNER_WAIT_GATE_SEAL_SHIFT)
+
+enum {
+  NP_OWNER_WAIT_PHASE_EMPTY = 0,
+  NP_OWNER_WAIT_PHASE_REGISTERING = 1,
+  NP_OWNER_WAIT_PHASE_REGISTERED = 2,
+  NP_OWNER_WAIT_PHASE_COMMITTED = 3,
+  NP_OWNER_WAIT_PHASE_CANCELLED = 4,
+  NP_OWNER_WAIT_PHASE_SEALED = 5,
+  NP_OWNER_WAIT_PHASE_TOMBSTONE = 6
+};
+
+static uint64_t owner_wait_make_state(uint64_t generation, uint64_t phase) {
+  return (generation << NP_OWNER_WAIT_PHASE_BITS) | phase;
+}
+
+static uint64_t owner_wait_state_generation(uint64_t state) {
+  return (state >> NP_OWNER_WAIT_PHASE_BITS) & NP_OWNER_WAIT_GEN_MASK;
+}
+
+static uint64_t owner_wait_state_phase(uint64_t state) {
+  return state & NP_OWNER_WAIT_PHASE_MASK;
+}
+
+static bool owner_wait_decode_id(uint64_t id, uint64_t *index, uint64_t *generation) {
+  if (id == 0 || (id & NP_OWNER_WAIT_ID_TAG) == 0) return false;
+  uint64_t slot_index = id & NP_OWNER_WAIT_PHASE_MASK;
+  uint64_t slot_generation =
+      (id >> NP_OWNER_WAIT_PHASE_BITS) & NP_OWNER_WAIT_GEN_MASK;
+  if (slot_index >= NP_OWNER_WAIT_SLOT_COUNT || slot_generation == 0) return false;
+  *index = slot_index;
+  *generation = slot_generation;
+  return true;
+}
+
+static bool owner_wait_try_enter(pinned_cell_t *cell) {
+  uint64_t gate = atomic_load_explicit(&cell->owner_wait_gate, memory_order_seq_cst);
+  for (;;) {
+    if (gate & (NP_OWNER_WAIT_GATE_CLOSING | NP_OWNER_WAIT_GATE_DESTROYED)) return false;
+    if ((gate & NP_OWNER_WAIT_GATE_ACTIVE_MASK) == NP_OWNER_WAIT_GATE_ACTIVE_MASK) return false;
+    uint64_t next = gate + 1;
+    if (atomic_compare_exchange_weak_explicit(&cell->owner_wait_gate, &gate, next,
+                                              memory_order_seq_cst, memory_order_seq_cst))
+      return true;
+  }
+}
+
+static void owner_wait_leave(pinned_cell_t *cell) {
+  atomic_fetch_sub_explicit(&cell->owner_wait_gate, 1, memory_order_seq_cst);
+}
+
+/* Set closing and count this seal in one sequentially consistent compare-exchange, so teardown either observes
+   this seal active or sets destroyed first and refuses the seal. */
+static bool owner_wait_seal_enter(pinned_cell_t *cell) {
+  uint64_t gate = atomic_load_explicit(&cell->owner_wait_gate, memory_order_seq_cst);
+  uint64_t seal_max = (1ULL << NP_OWNER_WAIT_GATE_SEAL_BITS) - 1;
+  for (;;) {
+    if (gate & NP_OWNER_WAIT_GATE_DESTROYED) return false;
+    if (((gate & NP_OWNER_WAIT_GATE_SEAL_MASK) >> NP_OWNER_WAIT_GATE_SEAL_SHIFT) == seal_max)
+      return false;
+    uint64_t next =
+        (gate | NP_OWNER_WAIT_GATE_CLOSING) + NP_OWNER_WAIT_GATE_SEAL_ONE;
+    if (atomic_compare_exchange_weak_explicit(&cell->owner_wait_gate, &gate, next,
+                                              memory_order_seq_cst, memory_order_seq_cst))
+      return true;
+  }
+}
+
+static void owner_wait_seal_leave(pinned_cell_t *cell) {
+  atomic_fetch_sub_explicit(&cell->owner_wait_gate, NP_OWNER_WAIT_GATE_SEAL_ONE,
+                            memory_order_seq_cst);
+}
+
+static void pinned_cell_owner_wait_teardown(pinned_cell_t *cell) {
+  atomic_fetch_or_explicit(&cell->owner_wait_gate,
+                           NP_OWNER_WAIT_GATE_CLOSING | NP_OWNER_WAIT_GATE_DESTROYED,
+                           memory_order_seq_cst);
+  for (;;) {
+    uint64_t gate = atomic_load_explicit(&cell->owner_wait_gate, memory_order_seq_cst);
+    if ((gate & (NP_OWNER_WAIT_GATE_ACTIVE_MASK | NP_OWNER_WAIT_GATE_SEAL_MASK)) == 0) break;
+  }
+  lean_object *drop[NP_OWNER_WAIT_SLOT_COUNT];
+  uint64_t drop_count = 0;
+  for (uint64_t i = 0; i < NP_OWNER_WAIT_SLOT_COUNT; i++) {
+    owner_wait_slot_t *slot = &cell->owner_wait_slots[i];
+    for (;;) {
+      uint64_t state = atomic_load_explicit(&slot->state, memory_order_seq_cst);
+      uint64_t phase = owner_wait_state_phase(state);
+      uint64_t generation = owner_wait_state_generation(state);
+      if (phase == NP_OWNER_WAIT_PHASE_REGISTERED) {
+        uint64_t tombstone =
+            owner_wait_make_state(generation, NP_OWNER_WAIT_PHASE_TOMBSTONE);
+        if (atomic_compare_exchange_strong_explicit(&slot->state, &state, tombstone,
+                                                    memory_order_seq_cst, memory_order_seq_cst)) {
+          lean_object *item = slot->payload;
+          slot->payload = NULL;
+          if (item != NULL) drop[drop_count++] = item;
+          break;
+        }
+        continue;
+      }
+      if (phase == NP_OWNER_WAIT_PHASE_EMPTY) {
+        uint64_t tombstone =
+            owner_wait_make_state(generation, NP_OWNER_WAIT_PHASE_TOMBSTONE);
+        if (atomic_compare_exchange_strong_explicit(&slot->state, &state, tombstone,
+                                                    memory_order_seq_cst, memory_order_seq_cst))
+          break;
+        continue;
+      }
+      if (phase == NP_OWNER_WAIT_PHASE_TOMBSTONE) break;
+      /* Any other phase belongs to an operation the active count already drained; wait for its retirement. */
+    }
+  }
+  for (uint64_t i = 0; i < drop_count; i++) lean_dec(drop[i]);
+}
+
+/* The payload argument is borrowed: on success C retains its own reference (`lean_inc` for a non-scalar),
+   marks the retained reference multi-threaded, and stores it in the claimed slot before the REGISTERED
+   publication. On refusal (closing, destroyed, full, generation bound or seal refusal) C neither retains, marks
+   nor drops the borrow, so the caller keeps its reference for a fallback. */
+LEAN_EXPORT uint64_t np_owner_wait_register(b_lean_obj_arg cell_arg, lean_object *payload) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  if (!owner_wait_try_enter(cell)) return 0;
+  uint64_t chosen = NP_OWNER_WAIT_SLOT_COUNT;
+  uint64_t chosen_generation = 0;
+  for (uint64_t i = 0; i < NP_OWNER_WAIT_SLOT_COUNT; i++) {
+    owner_wait_slot_t *slot = &cell->owner_wait_slots[i];
+    for (;;) {
+      uint64_t state = atomic_load_explicit(&slot->state, memory_order_seq_cst);
+      if (owner_wait_state_phase(state) != NP_OWNER_WAIT_PHASE_EMPTY) break;
+      uint64_t generation = owner_wait_state_generation(state);
+      if (generation >= NP_OWNER_WAIT_GEN_MASK) break;
+      uint64_t next_generation = generation + 1;
+      uint64_t registering =
+          owner_wait_make_state(next_generation, NP_OWNER_WAIT_PHASE_REGISTERING);
+      if (atomic_compare_exchange_weak_explicit(&slot->state, &state, registering,
+                                                memory_order_seq_cst, memory_order_seq_cst)) {
+        chosen = i;
+        chosen_generation = next_generation;
+        break;
+      }
+    }
+    if (chosen != NP_OWNER_WAIT_SLOT_COUNT) break;
+  }
+  if (chosen == NP_OWNER_WAIT_SLOT_COUNT) {
+    owner_wait_leave(cell);
+    return 0;
+  }
+  owner_wait_slot_t *slot = &cell->owner_wait_slots[chosen];
+  if (!lean_is_scalar(payload)) {
+    lean_mark_mt(payload);
+    lean_inc(payload);
+  }
+  slot->payload = payload;
+  atomic_store_explicit(&slot->state,
+                        owner_wait_make_state(chosen_generation, NP_OWNER_WAIT_PHASE_REGISTERED),
+                        memory_order_seq_cst);
+  owner_wait_leave(cell);
+  return NP_OWNER_WAIT_ID_TAG |
+         (chosen_generation << NP_OWNER_WAIT_PHASE_BITS) | chosen;
+}
+
+/* Commit claims the live registration exactly once. The new item argument is borrowed: on acceptance C retains
+   its own reference (`lean_inc` for a non-scalar), marks the retained reference multi-threaded and appends it
+   through the owner FIFO (ownerOrigin != 0, return 1) or the close-path foreign append (ownerOrigin == 0,
+   return 2, readiness published so the caller can run its wake outside C), releasing the registered payload
+   once outside any lock. On refusal it returns 0 and leaves both the slot and the borrowed new item untouched,
+   so the caller keeps its reference. */
+LEAN_EXPORT uint64_t np_owner_wait_commit(b_lean_obj_arg cell_arg, uint64_t id, lean_object *item,
+                                          uint64_t ownerOrigin) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  if (!owner_wait_try_enter(cell)) return 0;
+  uint64_t index = 0;
+  uint64_t generation = 0;
+  if (!owner_wait_decode_id(id, &index, &generation)) {
+    owner_wait_leave(cell);
+    return 0;
+  }
+  owner_wait_slot_t *slot = &cell->owner_wait_slots[index];
+  uint64_t expected = owner_wait_make_state(generation, NP_OWNER_WAIT_PHASE_REGISTERED);
+  uint64_t committed = owner_wait_make_state(generation, NP_OWNER_WAIT_PHASE_COMMITTED);
+  if (!atomic_compare_exchange_strong_explicit(&slot->state, &expected, committed,
+                                               memory_order_seq_cst, memory_order_seq_cst)) {
+    owner_wait_leave(cell);
+    return 0;
+  }
+  lean_object *old = slot->payload;
+  slot->payload = NULL;
+  if (!lean_is_scalar(item)) {
+    lean_mark_mt(item);
+    lean_inc(item);
+  }
+  if (ownerOrigin != 0) {
+    pinned_cell_push_owner_item(cell, item);
+  } else {
+    pinned_cell_push_after_close_item(cell, item);
+  }
+  atomic_store_explicit(&slot->state,
+                        owner_wait_make_state(generation, NP_OWNER_WAIT_PHASE_EMPTY),
+                        memory_order_seq_cst);
+  if (old != NULL) lean_dec(old);
+  owner_wait_leave(cell);
+  return ownerOrigin != 0 ? 1 : 2;
+}
+
+/* Cancel retires an unclaimed registration and releases its payload once; stale, wrong-phase, closing,
+   sealed or destroyed operations return 0 without touching the slot or any payload. */
+LEAN_EXPORT uint64_t np_owner_wait_cancel(b_lean_obj_arg cell_arg, uint64_t id) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  if (!owner_wait_try_enter(cell)) return 0;
+  uint64_t index = 0;
+  uint64_t generation = 0;
+  if (!owner_wait_decode_id(id, &index, &generation)) {
+    owner_wait_leave(cell);
+    return 0;
+  }
+  owner_wait_slot_t *slot = &cell->owner_wait_slots[index];
+  uint64_t expected = owner_wait_make_state(generation, NP_OWNER_WAIT_PHASE_REGISTERED);
+  uint64_t cancelled = owner_wait_make_state(generation, NP_OWNER_WAIT_PHASE_CANCELLED);
+  if (!atomic_compare_exchange_strong_explicit(&slot->state, &expected, cancelled,
+                                               memory_order_seq_cst, memory_order_seq_cst)) {
+    owner_wait_leave(cell);
+    return 0;
+  }
+  lean_object *old = slot->payload;
+  slot->payload = NULL;
+  atomic_store_explicit(&slot->state,
+                        owner_wait_make_state(generation, NP_OWNER_WAIT_PHASE_EMPTY),
+                        memory_order_seq_cst);
+  if (old != NULL) lean_dec(old);
+  owner_wait_leave(cell);
+  return 1;
+}
+
+/* Seal closes the table, waits for in-flight regular operations to leave, claims every REGISTERED slot and
+   pushes its payload through the close-path foreign append, then waits for every claimed push (including a
+   concurrent seal's) to retire before returning the count this call pushed. No lock is held while waiting. */
+LEAN_EXPORT uint64_t np_owner_wait_seal(b_lean_obj_arg cell_arg) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  if (!owner_wait_seal_enter(cell)) return 0;
+  for (;;) {
+    uint64_t gate = atomic_load_explicit(&cell->owner_wait_gate, memory_order_seq_cst);
+    if ((gate & NP_OWNER_WAIT_GATE_ACTIVE_MASK) == 0) break;
+  }
+  uint64_t sealed_count = 0;
+  for (uint64_t i = 0; i < NP_OWNER_WAIT_SLOT_COUNT; i++) {
+    owner_wait_slot_t *slot = &cell->owner_wait_slots[i];
+    for (;;) {
+      uint64_t state = atomic_load_explicit(&slot->state, memory_order_seq_cst);
+      uint64_t phase = owner_wait_state_phase(state);
+      uint64_t generation = owner_wait_state_generation(state);
+      if (phase == NP_OWNER_WAIT_PHASE_REGISTERED) {
+        uint64_t sealed_state =
+            owner_wait_make_state(generation, NP_OWNER_WAIT_PHASE_SEALED);
+        if (atomic_compare_exchange_strong_explicit(&slot->state, &state, sealed_state,
+                                                    memory_order_seq_cst, memory_order_seq_cst)) {
+          lean_object *item = slot->payload;
+          slot->payload = NULL;
+          if (item != NULL) pinned_cell_push_after_close_item(cell, item);
+          atomic_store_explicit(&slot->state,
+                                owner_wait_make_state(generation, NP_OWNER_WAIT_PHASE_EMPTY),
+                                memory_order_seq_cst);
+          sealed_count++;
+          break;
+        }
+        continue;
+      }
+      if (phase == NP_OWNER_WAIT_PHASE_EMPTY || phase == NP_OWNER_WAIT_PHASE_TOMBSTONE) break;
+      /* A claimed slot (from another seal, or a pre-closing operation that is counted active) is waited on until
+         it retires before moving past it. */
+    }
+  }
+  for (;;) {
+    bool pending = false;
+    for (uint64_t i = 0; i < NP_OWNER_WAIT_SLOT_COUNT; i++) {
+      uint64_t state = atomic_load_explicit(&cell->owner_wait_slots[i].state, memory_order_seq_cst);
+      uint64_t phase = owner_wait_state_phase(state);
+      if (phase != NP_OWNER_WAIT_PHASE_EMPTY && phase != NP_OWNER_WAIT_PHASE_TOMBSTONE) {
+        pending = true;
+        break;
+      }
+    }
+    if (!pending) break;
+  }
+  owner_wait_seal_leave(cell);
+  return sealed_count;
+}
+
+#ifdef PINNED_CELL_TEST
+/* Read-only probes for the owner-wait table, compiled only with -DPINNED_CELL_TEST in non-bench builds. Each
+   takes a borrowed cell, allocates and mutates nothing, takes no lock, and returns UINT64_MAX for an
+   out-of-range slot index. `residual` counts slots still in a live phase (not EMPTY or TOMBSTONE). */
+LEAN_EXPORT uint64_t np_owner_wait_test_capacity(void) {
+  return NP_OWNER_WAIT_SLOT_COUNT;
+}
+
+LEAN_EXPORT uint64_t np_owner_wait_test_state(b_lean_obj_arg cell_arg, uint64_t index) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  if (index >= NP_OWNER_WAIT_SLOT_COUNT) return UINT64_MAX;
+  return atomic_load_explicit(&cell->owner_wait_slots[index].state, memory_order_seq_cst);
+}
+
+LEAN_EXPORT uint64_t np_owner_wait_test_phase(b_lean_obj_arg cell_arg, uint64_t index) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  if (index >= NP_OWNER_WAIT_SLOT_COUNT) return UINT64_MAX;
+  return owner_wait_state_phase(
+      atomic_load_explicit(&cell->owner_wait_slots[index].state, memory_order_seq_cst));
+}
+
+LEAN_EXPORT uint64_t np_owner_wait_test_generation(b_lean_obj_arg cell_arg, uint64_t index) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  if (index >= NP_OWNER_WAIT_SLOT_COUNT) return UINT64_MAX;
+  return owner_wait_state_generation(
+      atomic_load_explicit(&cell->owner_wait_slots[index].state, memory_order_seq_cst));
+}
+
+LEAN_EXPORT uint64_t np_owner_wait_test_closing(b_lean_obj_arg cell_arg) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  return (atomic_load_explicit(&cell->owner_wait_gate, memory_order_seq_cst) &
+          NP_OWNER_WAIT_GATE_CLOSING) != 0
+      ? 1
+      : 0;
+}
+
+LEAN_EXPORT uint64_t np_owner_wait_test_destroyed(b_lean_obj_arg cell_arg) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  return (atomic_load_explicit(&cell->owner_wait_gate, memory_order_seq_cst) &
+          NP_OWNER_WAIT_GATE_DESTROYED) != 0
+      ? 1
+      : 0;
+}
+
+LEAN_EXPORT uint64_t np_owner_wait_test_residual(b_lean_obj_arg cell_arg) {
+  pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
+  uint64_t residual = 0;
+  for (uint64_t i = 0; i < NP_OWNER_WAIT_SLOT_COUNT; i++) {
+    uint64_t state = atomic_load_explicit(&cell->owner_wait_slots[i].state, memory_order_seq_cst);
+    uint64_t phase = owner_wait_state_phase(state);
+    if (phase != NP_OWNER_WAIT_PHASE_EMPTY && phase != NP_OWNER_WAIT_PHASE_TOMBSTONE) residual++;
+  }
+  return residual;
+}
+#endif /* PINNED_CELL_TEST */
 
 /* ---------------------------------------------------------------------------------------------------------
    The owner-lane non-multi-threaded mutable cell, exported under `np_owner_lane_cell_*`.
