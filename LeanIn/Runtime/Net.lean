@@ -431,6 +431,8 @@ private structure PinnedEnv where
   environment builds names the same executor as the runtime context it was derived from, rather than only the
   same worker index — another executor's worker `0` is a different owner. -/
   executorToken : Sched.Executor.OwnerToken
+  /-- The metered executor's task lifecycle counter set, `none` when the owner's executor is plain. -/
+  lifecycle : Option Sched.TaskLifecycle := none
   /-- The owner's foreign-safe lane enqueue, callable off-owner. It sets readiness and broadcasts to a parked
   owner, and it delivers the completion of a `Pinned.awaitShared` crossing, whose resolver may be on another
   executor with the same worker number. -/
@@ -1439,7 +1441,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     (onStopItem onStopItemStrict : Task.Item → BaseIO (Option Nat))
     (commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
-    (cancelStop : Nat → IO Unit) : IO PinnedConn := do
+    (cancelStop : Nat → IO Unit) (lifecycle : Option Sched.TaskLifecycle := none) : IO PinnedConn := do
   let wakeSlot ← WakeSlot.new
   let closedFlag ← AtomicUInt64.new 0
   let explicitCloseFlag ← AtomicUInt64.new 0
@@ -1453,6 +1455,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
   pure ((PinnedConn.spec).ofImpl ⟨c, {
     owner := owner
     executorToken := executorToken
+    lifecycle := lifecycle
     cleanupPush := cleanupPush
     ownerPush := ownerPush
     admissionPush := admissionPush
@@ -1673,11 +1676,23 @@ def spawn {α : Type} (a : Pinned α) : Pinned (PinnedTask α) :=
     else
       let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error α)))
       let cancel ← Task.Cancel.new
+      let cancel := Task.Cancel.withLifecycle cancel env.lifecycle
       let child : Task.Task (Except IO.Error α) := ⟨cell, cancel⟩
       let item := Task.Item.ofIndexed (some cancel) (fun i =>
-        if i != env.owner then Task.settleCompleted child env.ownerPush (.error (.userError "Pinned.spawn: the connection owner's lane fired the child's first step on a foreign worker index, so the child was not run; spawn from the connection's owner lane and let that lane admit the child")) else (Pinned.run a env).step (fun v ctx' => Task.settleCompleted child ctx'.resume v) { ctx.rebind i with cancel := cancel })
+        if i != env.owner then
+          Task.settleCompleted child env.ownerPush (.error (.userError "Pinned.spawn: the connection owner's lane fired the child's first step on a foreign worker index, so the child was not run; spawn from the connection's owner lane and let that lane admit the child"))
+        else do
+          match env.lifecycle with
+          | some lc => lc.noteFirstFire
+          | none => pure ()
+          (Pinned.run a env).step (fun v ctx' => Task.settleCompleted child ctx'.resume v)
+            { ctx.rebind i with cancel := cancel, lifecycle := env.lifecycle })
       match ← env.admissionPush item with
-      | .accepted => k (.ok (PinnedTask.ofHandle child env.owner env.executorToken env.admissionPush env.routeLive)) ctx
+      | .accepted =>
+          match env.lifecycle with
+          | some lc => lc.noteSpawn
+          | none => pure ()
+          k (.ok (PinnedTask.ofHandle child env.owner env.executorToken env.admissionPush env.routeLive)) ctx
       | .refused => k (.error (.userError "Pinned.spawn: the connection owner's executor stopped accepting pinned work before the child's first step was enqueued, so the child was not started; start the child while the owner admits pinned work or handle the refusal through the pinned error channel")) ctx⟩
 /-- **Await a child this connection started.** The guard runs before any await: the step's opaque firing-lane
 identity (executor token plus normalized worker index, from `Ctx.currentOwnerLane?`) must name both this
@@ -1871,7 +1886,7 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
                 -- settlement.
                 let _ ← env.commitStopOwner stopId (resultItem r)
                 pure ())
-                ({ ctx.rebind i with cancel := bodyCancel }))
+                ({ ctx.rebind i with cancel := bodyCancel, lifecycle := env.lifecycle }))
           match ← env.pinnedPush worker bodyItem with
           | .accepted => pure ()
           | .refused =>
@@ -4280,6 +4295,7 @@ private def buildOpCtx (pc : PinnedConn) (cancel : Task.Cancel)
         ownerState := none
         ownerWake := some env.pinnedPush
         executorToken := some env.executorToken
+        lifecycle := env.lifecycle
         worker := env.owner
         workerKnown := true
         «local» := {} }
@@ -5228,9 +5244,15 @@ local completion would strand it there.
 def spawnShared (e : Executor cap) (a : Task.Async α) : IO (Task.Task α) := do
   let cell ← Task.Join.new
   let cancel ← Task.Cancel.new
+  let cancel := Task.Cancel.withLifecycle cancel e.taskLifecycle?
   let it := Task.Item.ofIndexed (some cancel)
     (fired cancel e a (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resumeShared v))
-  e.pushInjectIO (Task.Item.sendable it)
+  match ← Sched.Executor.tryPushInjectRaw e (Task.Item.sendable it).val with
+  | .accepted =>
+      match e.taskLifecycle? with
+      | some lc => lc.noteSpawn
+      | none => pure ()
+  | .refused => throw Sched.Executor.closedSharedError
   return ⟨cell, cancel⟩
 
 /-- **Wait for the program a route drives on carriers it already started, then release them.** The caller does
@@ -5566,6 +5588,7 @@ private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Optio
     | some h => Task.settleCompleted h (sharedPush e) (.body (.error err))
     | none => pure ()
   let bodyToken ← pinnedEntryIO (Task.Cancel.freshCleanup onRawThrow)
+  let bodyToken := Task.Cancel.withLifecycle bodyToken e.taskLifecycle?
   let bodyHandle : Task.Task (PinnedEntryBodyOutcome α) := ⟨bodyCell, bodyToken⟩
   pinnedEntryIO (bodyRef.set (some bodyHandle))
   let watcherToken ← pinnedEntryIO Task.Cancel.new
@@ -5573,6 +5596,7 @@ private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Optio
   let env : PinnedEnv :=
     { owner := target
       executorToken := token
+      lifecycle := e.taskLifecycle?
       cleanupPush := pinnedForeignPush e target
       ownerPush := pinnedOwnerPush e target
       admissionPush := pinnedForeignAdmissionPush e target
@@ -5607,6 +5631,10 @@ private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Optio
           (some fun it => Sched.Executor.tryPushInjectRaw e (Task.Item.sendable it).val)
           (some capTarget)
           (ownerIdentities e)
+          (e.taskLifecycle?)
+      match e.taskLifecycle? with
+      | some lc => lc.noteFirstFire
+      | none => pure ()
       (Pinned.run body env).step
         (fun r _ => Task.settleCompleted bodyHandle (sharedPush e) (.body r))
         bodyCtx)
@@ -5635,6 +5663,11 @@ private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Optio
       pinnedEntryIO (capTarget.cancel stopId)
       throw .stoppedLane
   | .accepted =>
+      (match e.taskLifecycle? with
+       | some lc => do
+           let _ ← pinnedEntryIO lc.noteSpawn
+           pure ()
+       | none => pure ())
       pure (PinnedEntry.ofImpl
         { entryCell := entryCell
           bodyHandle := bodyHandle
@@ -5815,10 +5848,11 @@ private def pinnedInstallAccepted (e : Executor cap) (c : Conn) :
     (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
-    (fun id => Sched.Executor.OwnerStop.cancel cap id))
+    (fun id => Sched.Executor.OwnerStop.cancel cap id) (e.taskLifecycle?))
   let env : PinnedEnv :=
     { owner := worker
       executorToken := token
+      lifecycle := e.taskLifecycle?
       cleanupPush := pinnedForeignPush e worker
       ownerPush := pinnedOwnerPush e worker
       admissionPush := pinnedForeignAdmissionPush e worker
@@ -6033,7 +6067,7 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
     (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
-    (fun id => Sched.Executor.OwnerStop.cancel cap id))
+    (fun id => Sched.Executor.OwnerStop.cancel cap id) (e.taskLifecycle?))
   pure pc
 
 /-- **The outcome of one outbound pinned connection episode.** Two arms, not a boolean: a consumer's retry
@@ -6142,10 +6176,11 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
     (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
-    (fun id => Sched.Executor.OwnerStop.cancel cap id))
+    (fun id => Sched.Executor.OwnerStop.cancel cap id) (e.taskLifecycle?))
   let env : PinnedEnv :=
     { owner := worker
       executorToken := token
+      lifecycle := e.taskLifecycle?
       cleanupPush := pinnedForeignPush e worker
       ownerPush := pinnedOwnerPush e worker
       admissionPush := pinnedForeignAdmissionPush e worker
@@ -6802,12 +6837,20 @@ private def spawnGroupPinned {α : Type} (e : Executor cap) (worker : Nat)
       | some h => Task.settleCompleted h (sharedPush e) outcome
       | none => pure ()
     let cancel ← Task.Cancel.freshCleanup handler
+    let cancel := Task.Cancel.withLifecycle cancel e.taskLifecycle?
     let h : Task.Task α := ⟨cell, cancel⟩
     taskRef.set (some h)
     let it := Task.Item.ofIndexed (some cancel)
-      (fun i => a.step (fun v ctx' => Task.settleCompleted h ctx'.resume v)
-        { ctx.rebind i with cancel := cancel })
+      (fun i => do
+        match e.taskLifecycle? with
+        | some lc => lc.noteFirstFire
+        | none => pure ()
+        a.step (fun v ctx' => Task.settleCompleted h ctx'.resume v)
+          { ctx.rebind i with cancel := cancel, lifecycle := e.taskLifecycle? })
     pinnedOwnerPush e worker it
+    match e.taskLifecycle? with
+    | some lc => lc.noteSpawn
+    | none => pure ()
     k h ctx⟩
 
 /-- Spawn a group shared body on the shared inject with the same step-failure handling as `spawnGroupPinned`. -/
@@ -6821,11 +6864,17 @@ private def spawnGroupShared {α : Type} (e : Executor cap) (a : Task.Async α)
     | some h => Task.settleCompleted h (sharedPush e) outcome
     | none => pure ()
   let cancel ← Task.Cancel.freshCleanup handler
+  let cancel := Task.Cancel.withLifecycle cancel e.taskLifecycle?
   let h : Task.Task α := ⟨cell, cancel⟩
   taskRef.set (some h)
   let it := Task.Item.ofIndexed (some cancel)
     (fired cancel e a (fun v ctx => Task.settleCompleted h ctx.resumeShared v))
-  e.pushInjectIO (Task.Item.sendable it)
+  match ← Sched.Executor.tryPushInjectRaw e (Task.Item.sendable it).val with
+  | .accepted =>
+      match e.taskLifecycle? with
+      | some lc => lc.noteSpawn
+      | none => pure ()
+  | .refused => throw Sched.Executor.closedSharedError
   return h
 
 /-- The pinned body launch for the group route: install the accepting worker's delivery route before the first
@@ -6861,12 +6910,13 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
         (Sched.Executor.OwnerStop.registerStrict cap)
         (Sched.Executor.OwnerStop.commit cap)
         (Sched.Executor.OwnerStop.commitOwner cap)
-        (fun id => Sched.Executor.OwnerStop.cancel cap id))
+        (fun id => Sched.Executor.OwnerStop.cancel cap id) (e.taskLifecycle?))
       Task.EAsync.ofAsync (spawnGroupPinned e worker
         (Pinned.run
           (PinnedConn.serve (groupReportPinned e group drain worker body) pc)
           { owner := worker
             executorToken := Sched.Executor.ownerToken e
+            lifecycle := e.taskLifecycle?
             cleanupPush := pinnedForeignPush e worker
             ownerPush := pinnedOwnerPush e worker
             admissionPush := pinnedForeignAdmissionPush e worker
@@ -7917,7 +7967,7 @@ private def servePinnedLaunch (e : Executor cap) (group : GroupListeners)
   | .ok installed =>
       let wrapped := PinnedConn.serve
         (groupReportPinnedServing e group installed.worker body) installed.pc
-      let baseCtx : Task.Ctx := stepCtx.rebind installed.worker
+      let baseCtx : Task.Ctx := { stepCtx.rebind installed.worker with lifecycle := e.taskLifecycle? }
       let terminalClaimed ← monadLift (Std.Mutex.new (false : Bool))
       let cell ← monadLift (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
       let taskRef ← monadLift
@@ -7943,15 +7993,22 @@ private def servePinnedLaunch (e : Executor cap) (group : GroupListeners)
         else
           throw err
       let cancel ← monadLift (Task.Cancel.freshCleanup onRaw)
+      let cancel := Task.Cancel.withLifecycle cancel e.taskLifecycle?
       let h : Task.Task (Except IO.Error Unit) := ⟨cell, cancel⟩
       let seedTask : IO Unit := do taskRef.set (some h)
       monadLift seedTask
       let committed := servePinnedBodyLaunched e session cap id slot terminalClaimed
         (Pinned.run wrapped installed.env)
-      let item := Task.Item.ofIndexed (some cancel)
-        (fun i => committed.step (fun r ctx' => Task.settleCompleted h ctx'.resume r)
-          { baseCtx.rebind i with cancel := cancel })
+      let item := Task.Item.ofIndexed (some cancel) (fun i => do
+        match e.taskLifecycle? with
+        | some lc => lc.noteFirstFire
+        | none => pure ()
+        committed.step (fun r ctx' => Task.settleCompleted h ctx'.resume r)
+          { baseCtx.rebind i with cancel := cancel, lifecycle := e.taskLifecycle? })
       monadLift (pinnedOwnerPush e installed.worker item)
+      match e.taskLifecycle? with
+      | some lc => monadLift lc.noteSpawn
+      | none => pure ()
       pure (.ok ())
 
 /-- `servePinned`'s program on the caller's loop: the shared serving core with pinned admission tagging, the
@@ -9387,6 +9444,7 @@ private structure WorkerBindingImpl where
   ownerStopAt : Nat → Sched.Executor.OwnerStop Task.Item
   stopCap : Sched.Executor.OwnerStop Task.Item
   ownerIdentities : Nat → Option Sched.Executor.WorkerId
+  lifecycle : Option Sched.TaskLifecycle
   stopped : IO Bool
 
 private def workerBindingImplFor {cap : Nat} (e : Executor cap) (worker : Nat) :
@@ -9402,12 +9460,13 @@ private def workerBindingImplFor {cap : Nat} (e : Executor cap) (worker : Nat) :
   ownerStopAt := fun i => Sched.Executor.ownerStop e (Sched.Executor.workerId e i)
   stopCap := Sched.Executor.ownerStop e (Sched.Executor.workerId e worker)
   ownerIdentities := LeanIn.Runtime.ownerIdentities e
+  lifecycle := e.taskLifecycle?
   stopped := e.isStopping
 
 private def bindingRootCtx (impl : WorkerBindingImpl) (cancel : Task.Cancel) (i : Nat) :
     Task.Ctx :=
   Task.Ctx.at cancel impl.routeAt impl.homePush impl.ownerWakeAt impl.token {}
-    i (some impl.homeAdmission) (some (impl.ownerStopAt i)) impl.ownerIdentities
+    i (some impl.homeAdmission) (some (impl.ownerStopAt i)) impl.ownerIdentities impl.lifecycle
 
 private def bindingOwnsCtx (impl : WorkerBindingImpl) (ctx : Task.Ctx) : BaseIO Bool := do
   match ctx.currentOwnerLane? with
