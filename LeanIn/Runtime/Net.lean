@@ -4174,7 +4174,8 @@ pure accessor `PinnedConn.route`; its function fields carry the owner-lane opera
 without adding a new effect verb or awaitability class. The stop verbs and pushes are the connection
 environment's recorded owner-lane verbs, the closed error is the one `Pinned.await`, `Pinned.sleep` and
 `PinnedConn.awaitLeaf` report, and the context builders produce the operation context of a compiled body from the
-per-run bound owner-lane context. -/
+per-run bound owner-lane context, with the supplied or bound ambient `Local` carried into the operation
+context. -/
 structure PinnedConnRoute where
   /-- **Run a body on the connection's owner lane.** The calling step's opaque firing-lane identity must name
   this connection's owner lane (the executor token and normalized worker index together; an absent identity or
@@ -4207,23 +4208,26 @@ structure PinnedConnRoute where
   /-- Foreign-safe push onto a chosen worker's pinned lane of this connection's executor, reporting the
   executor's admission decision. -/
   pinnedPush : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
-  /-- Allocate a fresh cancel token and build the operation context with the given source push. -/
+  /-- Allocate a fresh cancel token and build the operation context with the given source push. The ambient
+  `Local` is the per-run bound context's `«local»` when one is bound, otherwise empty. -/
   newOpCtx : (push : Task.Item → BaseIO Unit) → IO Task.Ctx
   /-- Build the operation context under the given cancel token with the given source push. `resume`, `routeAt`
-  and `resumeShared` all relay the source push; the ambient `Local` is empty. When a per-run owner-lane context
-  is bound, its owner identity state, settlement capability, executor token, worker and owner-wake table are
-  carried; without one, the context carries the connection environment's executor token, owner worker and
-  foreign-safe pinned-lane table with no identity state or settlement capability. -/
+  and `resumeShared` all relay the source push; the ambient `Local` is the per-run bound context's `«local»`
+  when one is bound, otherwise empty. When a per-run owner-lane context is bound, its owner identity state,
+  settlement capability, executor token, worker and owner-wake table are carried; without one, the context
+  carries the connection environment's executor token, owner worker and foreign-safe pinned-lane table with no
+  identity state or settlement capability. -/
   opCtx : (cancel : Task.Cancel) → (push : Task.Item → BaseIO Unit) → Task.Ctx
   /-- **Await an operation and deliver its outcome on the owner lane.** Registers the closed settlement item
   under this connection's owner stop before starting the operation: a refused registration settles the awaiting
   body once inline with `closedError`, while a live registration lets the stop section settle it on the owner
   lane. With a live registration the operation context is built from the per-run bound owner-lane context with a
-  fresh cancel token, empty ambient `Local` and the source push as its internal route, and the operation's
-  completion commits the caller's continuation as an item on the owner lane through the stop registration; a
-  refused commit means the stop owns settlement, so no caller code runs on the completing carrier. A synchronous
-  start failure retires the registration and rethrows. -/
-  awaitOp : {α : Type} → (push : Task.Item → BaseIO Unit) → (op : Task.Async α) →
+  fresh cancel token, the supplied `localCtx` as its ambient `Local`, and the source push as its internal route,
+  and the operation's completion commits the caller's continuation as an item on the owner lane through the stop
+  registration; a refused commit means the stop owns settlement, so no caller code runs on the completing
+  carrier. A synchronous start failure retires the registration and rethrows. -/
+  awaitOp : {α : Type} → (localCtx : LeanIn.Task.Local) →
+    (push : Task.Item → BaseIO Unit) → (op : Task.Async α) →
     (k : α → IO Unit) → (fail : IO.Error → IO Unit) → (abort : IO.Error → IO Unit) → IO Unit
   /-- **Run a one-continuation start whose completion returns to the owner lane.** Registers the closed
   settlement item before calling `start`: a refused registration invokes `abort` with `closedError` inline once,
@@ -4253,11 +4257,12 @@ structure PinnedConnEagerAwaitPlan where
 namespace PinnedConn
 
 /-- Build the operation context for an awaited operation of a compiled pinned body. The source push replaces
-every scheduling route; the owner identity and owner-wake table come from the per-run bound context when one is
-present, and otherwise from the connection environment's recorded owner worker and foreign-safe pinned-lane
-table without claiming a firing identity or a settlement capability. -/
+every scheduling route and the supplied `localCtx` is the ambient `Local`; the owner identity and owner-wake
+table come from the per-run bound context when one is present (preserving its bound identity, stop capability,
+executor token and wake table), and otherwise from the connection environment's recorded owner worker and
+foreign-safe pinned-lane table without claiming a firing identity or a settlement capability. -/
 private def buildOpCtx (pc : PinnedConn) (cancel : Task.Cancel)
-    (push : Task.Item → BaseIO Unit) : Task.Ctx :=
+    (push : Task.Item → BaseIO Unit) (localCtx : LeanIn.Task.Local) : Task.Ctx :=
   let env := PinnedConn.envOf pc
   match PinnedConn.boundCtx? pc with
   | some bound =>
@@ -4269,7 +4274,7 @@ private def buildOpCtx (pc : PinnedConn) (cancel : Task.Cancel)
         resumeSharedAdmission := none
         worker := env.owner
         workerKnown := true
-        «local» := {} }
+        «local» := localCtx }
   | none =>
       { cancel := cancel
         resume := push
@@ -4282,7 +4287,14 @@ private def buildOpCtx (pc : PinnedConn) (cancel : Task.Cancel)
         executorToken := some env.executorToken
         worker := env.owner
         workerKnown := true
-        «local» := {} }
+        «local» := localCtx }
+
+/-- The compatibility local for the `opCtx`/`newOpCtx` fields: the per-run bound context's ambient `Local`
+when one is bound, otherwise empty. `awaitOp` takes its local explicitly from the compiled pinned body. -/
+private def compatLocal (pc : PinnedConn) : LeanIn.Task.Local :=
+  match PinnedConn.boundCtx? pc with
+  | some bound => bound.«local»
+  | none => {}
 
 /-- The closed settlement item a pinned await helper registers: on the owner lane it reports the stable
 closed error through the awaiting body's abort destination. -/
@@ -4299,9 +4311,10 @@ private def commitCallerItem (pc : PinnedConn) (stopId : Nat) (act : IO Unit) : 
   pure ()
 
 /-- Implementation of `PinnedConnRoute.awaitOp`: register the closed settlement before starting the operation,
-build the operation context from the per-run bound owner-lane context, and commit the continuation to the owner
-lane on completion. -/
-private def pinnedAwaitOp {α : Type} (pc : PinnedConn) (push : Task.Item → BaseIO Unit)
+build the operation context from the per-run bound owner-lane context and the supplied local, and commit the
+continuation to the owner lane on completion. -/
+private def pinnedAwaitOp {α : Type} (pc : PinnedConn) (localCtx : LeanIn.Task.Local)
+    (push : Task.Item → BaseIO Unit)
     (op : Task.Async α) (k : α → IO Unit) (_fail : IO.Error → IO Unit)
     (abort : IO.Error → IO Unit) : IO Unit := do
   let env := PinnedConn.envOf pc
@@ -4310,7 +4323,7 @@ private def pinnedAwaitOp {α : Type} (pc : PinnedConn) (push : Task.Item → Ba
   | some stopId =>
       try
         let cancel ← Task.Cancel.new
-        let opCtx := PinnedConn.buildOpCtx pc cancel push
+        let opCtx := PinnedConn.buildOpCtx pc cancel push localCtx
         op.step (fun v _ => commitCallerItem pc stopId (k v)) opCtx
       catch e =>
         env.cancelStop stopId
@@ -4374,11 +4387,13 @@ def route (pc : PinnedConn) : PinnedConnRoute :=
     pinnedPush := env.pinnedPush
     newOpCtx := fun push => do
       let cancel ← Task.Cancel.new
-      pure (PinnedConn.buildOpCtx pc cancel push)
-    opCtx := fun cancel push => PinnedConn.buildOpCtx pc cancel push
-    awaitOp := fun {α : Type} (push : Task.Item → BaseIO Unit) (op : Task.Async α)
+      pure (PinnedConn.buildOpCtx pc cancel push (PinnedConn.compatLocal pc))
+    opCtx := fun cancel push =>
+      PinnedConn.buildOpCtx pc cancel push (PinnedConn.compatLocal pc)
+    awaitOp := fun {α : Type} (localCtx : LeanIn.Task.Local)
+        (push : Task.Item → BaseIO Unit) (op : Task.Async α)
         (k : α → IO Unit) (fail : IO.Error → IO Unit) (abort : IO.Error → IO Unit) =>
-      pinnedAwaitOp (α := α) pc push op k fail abort
+      pinnedAwaitOp (α := α) pc localCtx push op k fail abort
     commitStart := fun {α : Type} (abort : IO.Error → IO Unit)
         (start : (α → IO Unit) → IO Unit) (k : α → IO Unit) =>
       pinnedCommitStart (α := α) pc abort start k
@@ -4408,11 +4423,12 @@ when the two name the same connection episode (equal private identity), the cont
 connection's gate is open does `run` settle buffered bytes or repeatable end of stream inline on the owner lane,
 calling `k` with `.ok (some (some bytes))` or `.ok (some none)`; an identity mismatch, declined take, non-default
 controls or closed gate runs the existing compiled `PinnedConnRoute.awaitOp` path through `carried` with the
-operation built on `pc` unchanged. The fallback route and operation are constructed only when a fallback branch
-is taken; an eager success evaluates only the gate, the buffered read and `k`. The eager success creates no
-cancellation token, stop hook, cancel watch, join cell or pinned item. -/
+operation built on `pc` and the supplied `localCtx` as that operation's ambient `Local`. The fallback route and
+operation are constructed only when a fallback branch is taken; an eager success evaluates only the gate, the
+buffered read and `k`. The eager success creates no cancellation token, stop hook, cancel watch, join cell or
+pinned item. -/
 def awaitEagerRecvWith? (carried : PinnedConn) (pc : PinnedConn) (clock : Clock)
-    (controls : PinnedRecvControls)
+    (controls : PinnedRecvControls) (localCtx : LeanIn.Task.Local)
     (push : Task.Item → BaseIO Unit)
     (k : Except LeanIn.Net.Error (Option (Option ByteArray)) → IO Unit)
     (fail : IO.Error → IO Unit) (abort : IO.Error → IO Unit) : PinnedConnEagerAwaitPlan :=
@@ -4429,13 +4445,13 @@ def awaitEagerRecvWith? (carried : PinnedConn) (pc : PinnedConn) (clock : Clock)
               markReadinessHalfClosed pc
               k (.ok (some none))
           | .declined =>
-            (PinnedConn.route carried).awaitOp push
+            (PinnedConn.route carried).awaitOp localCtx push
               (PinnedConn.recvWith? pc clock controls) k fail abort
       else
-        (PinnedConn.route carried).awaitOp push
+        (PinnedConn.route carried).awaitOp localCtx push
           (PinnedConn.recvWith? pc clock controls) k fail abort
     else
-      (PinnedConn.route carried).awaitOp push
+      (PinnedConn.route carried).awaitOp localCtx push
         (PinnedConn.recvWith? pc clock controls) k fail abort⟩
 
 /-- Internal compiler-lowering helper only, not a consumer API or awaitability surface: one pure-headed plan
@@ -4443,12 +4459,12 @@ for an awaited `PinnedConn.recvAsync` on the evaluated connection `pc` in a pinn
 when the two name the same connection episode (equal private identity) and the carried connection's gate is
 open does `run` settle buffered bytes or repeatable end of stream inline on the owner lane, calling `k` with
 `.ok (some bytes)` or `.ok none`; an identity mismatch, declined take or closed gate runs the existing compiled
-`PinnedConnRoute.awaitOp` path through `carried` with the operation built on `pc` unchanged. The fallback route
-and operation are constructed only when a fallback branch is taken; an eager success evaluates only the gate,
-the buffered read and `k`. The eager success creates no cancellation token, stop hook, cancel watch, mutex,
-condition variable, join cell or pinned item. -/
+`PinnedConnRoute.awaitOp` path through `carried` with the operation built on `pc` and the supplied `localCtx` as
+that operation's ambient `Local`. The fallback route and operation are constructed only when a fallback branch is
+taken; an eager success evaluates only the gate, the buffered read and `k`. The eager success creates no
+cancellation token, stop hook, cancel watch, mutex, condition variable, join cell or pinned item. -/
 def awaitEagerRecvAsync (carried : PinnedConn) (pc : PinnedConn) (size : UInt64)
-    (push : Task.Item → BaseIO Unit)
+    (localCtx : LeanIn.Task.Local) (push : Task.Item → BaseIO Unit)
     (k : Except LeanIn.Net.Error (Option ByteArray) → IO Unit)
     (fail : IO.Error → IO Unit) (abort : IO.Error → IO Unit) : PinnedConnEagerAwaitPlan :=
   ⟨do
@@ -4463,11 +4479,11 @@ def awaitEagerRecvAsync (carried : PinnedConn) (pc : PinnedConn) (size : UInt64)
               markReadinessHalfClosed pc
               k (.ok none)
           | .declined =>
-            (PinnedConn.route carried).awaitOp push (PinnedConn.recvAsync pc size) k fail abort
+            (PinnedConn.route carried).awaitOp localCtx push (PinnedConn.recvAsync pc size) k fail abort
       else
-        (PinnedConn.route carried).awaitOp push (PinnedConn.recvAsync pc size) k fail abort
+        (PinnedConn.route carried).awaitOp localCtx push (PinnedConn.recvAsync pc size) k fail abort
     else
-      (PinnedConn.route carried).awaitOp push (PinnedConn.recvAsync pc size) k fail abort⟩
+      (PinnedConn.route carried).awaitOp localCtx push (PinnedConn.recvAsync pc size) k fail abort⟩
 
 end PinnedConn
 
@@ -9404,9 +9420,11 @@ private def workerBindingImplFor {cap : Nat} (e : Executor cap) (worker : Nat) :
   ownerIdentities := LeanIn.Runtime.ownerIdentities e
   stopped := e.isStopping
 
-private def bindingRootCtx (impl : WorkerBindingImpl) (cancel : Task.Cancel) (i : Nat) :
-    Task.Ctx :=
-  Task.Ctx.at cancel impl.routeAt impl.homePush impl.ownerWakeAt impl.token {}
+/-- Build the bound worker's root context at firing index `i`. `localCtx` is the submitting step's
+ambient `Local`; it defaults to `{}` for context-less callers such as `StreamJobOwner.start`. -/
+private def bindingRootCtx (impl : WorkerBindingImpl) (cancel : Task.Cancel) (i : Nat)
+    (localCtx : LeanIn.Task.Local := {}) : Task.Ctx :=
+  Task.Ctx.at cancel impl.routeAt impl.homePush impl.ownerWakeAt impl.token localCtx
     i (some impl.homeAdmission) (some (impl.ownerStopAt i)) impl.ownerIdentities
 
 private def bindingOwnsCtx (impl : WorkerBindingImpl) (ctx : Task.Ctx) : BaseIO Bool := do
@@ -9518,8 +9536,9 @@ def requireCurrent (b : WorkerBinding) :
 
 /-- **Run an existing computation rooted on the bound worker's home lane.** The root item is enqueued through the
 worker's home admission with the same root/context/home-push protocol as `Runtime.Spawn.spawnOn`: the first
-step, child tasks and continuations carry that worker's local and home routes, and a mismatched or manual firing
-names its own firing index rather than forging the bound worker. A refused admission returns `.stoppedLane`
+step, child tasks and continuations carry the submitting step's ambient `Local` (`ctx.«local»`) and that
+worker's home routes, and a mismatched or manual firing names its own firing index rather than forging the bound
+worker. A refused admission returns `.stoppedLane`
 before enqueuing and runs no body; accepted work drains on stop.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def run {α : Type} (b : WorkerBinding) (a : Task.Async α) :
@@ -9533,7 +9552,7 @@ def run {α : Type} (b : WorkerBinding) (a : Task.Async α) :
       let cancel : Task.Cancel ← Task.Cancel.new
       let item : Task.Item :=
         Task.Item.ofIndexed (some cancel) (fun i => do
-          let rootCtx := bindingRootCtx impl cancel i
+          let rootCtx := bindingRootCtx impl cancel i ctx.«local»
           a.step (fun v ctx' => do
             let _ ← Task.Join.resolveFirst? cell ctx'.resume (.ok v)
             pure ()) rootCtx)
@@ -9693,7 +9712,8 @@ def new {σ : Type} (b : WorkerBinding) (initial : σ) :
 
 /-- **Submit one stateful step onto the session's owner lane from any lane.** The step is admitted in FIFO order;
 a refused admission (closed session or stopped lane) returns `.stoppedLane` and runs `f` zero times. Accepted
-steps run on the bound worker's owner lane, install the returned state there and drain after close/stop.
+steps run on the bound worker's owner lane, install the returned state there and drain after close/stop; the
+kicked root context carries the submitting step's ambient `Local` (`ctx.«local»`).
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def step {σ α : Type} (s : OwnerSession σ) (f : σ → Task.Async (α × σ)) :
     Task.Async (Except WorkerPlacementRefusal α) :=
@@ -9713,7 +9733,7 @@ def step {σ α : Type} (s : OwnerSession σ) (f : σ → Task.Async (α × σ))
         set { c with nextId := id + 1, pending := c.pending ++ [req] }
         let kickItem : Task.Item :=
           Task.Item.ofIndexed (some cancel) (fun i => do
-            let rootCtx := bindingRootCtx impl.binding cancel i
+            let rootCtx := bindingRootCtx impl.binding cancel i ctx.«local»
             OwnerSession.kick impl rootCtx)
         match ← liftM (impl.binding.homeAdmission kickItem) with
         | .accepted => pure (.ok ())
@@ -9955,7 +9975,8 @@ namespace StreamJobOwner
 with the existing capacity validation (zero capacity keeps `StreamMailbox.new`'s typed `IO.Error.userError`),
 attaches its strict owner wake to the binding's exact worker home-lane push with no shared fallback stored,
 registers the binding's owner-stop hook to close admission gracefully on the owner lane, and enqueues the drain
-loop on that worker. A stopping binding or refused home admission cancels the mailbox and returns
+loop on that worker. This IO entry has no submitting step context, so the drain loop's root context uses the
+default empty `Local` (`{}`). A stopping binding or refused home admission cancels the mailbox and returns
 `.stoppedLane` with no loop or job admitted.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def start {α β : Type} (b : WorkerBinding) (capacity : Nat)

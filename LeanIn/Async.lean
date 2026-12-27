@@ -579,8 +579,9 @@ def finallyEntry {ε α : Type}
 
 The owner-lane counterpart of `finallyEntry` for a pinned-body machine (`c : PinnedConn`): the finalizer's first
 item is dispatched through `(PinnedConn.route c).admissionPush` under a context built by `route.opCtx` with a
-fresh cleanup token, so its awaits and user effects run on the connection's owner lane through the pinned-body
-lowering; the ordinary-completion waiter resumes on that same owner lane. Internal delivery and child callbacks
+fresh cleanup token and the entry `ctx.«local»` as its ambient `Local`, so its awaits and user effects run on the
+connection's owner lane through the pinned-body lowering; the ordinary-completion waiter resumes on that same
+owner lane. Internal delivery and child callbacks
 may still run on the completing carrier, while caller-visible effects of the pinned body and its finalizer run on
 the owner lane. A refused owner-lane admission accounts the counted slot with a failure rather than leaving the
 cancellation publication waiting.
@@ -598,7 +599,7 @@ def finallyEntryPinned {ε α : Type}
     let _ ← route.admissionPush item
     pure ()
   finallyEntryCore body fin k abortDest ctx ownPush fun act fresh complete => do
-    let cleanupCtx := route.opCtx fresh ownPush
+    let cleanupCtx := { route.opCtx fresh ownPush with «local» := ctx.«local» }
     let item := LeanIn.Task.Item.ofDeferred cleanupCtx act
     match ← route.admissionPush item with
     | .accepted => pure ()

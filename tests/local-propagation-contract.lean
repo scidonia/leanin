@@ -1,6 +1,8 @@
 module
 
 import LeanIn
+import LeanIn.Runtime.Net
+import LeanIn.Sched.Executor
 
 /-!
 # Local propagation contract probes
@@ -116,6 +118,64 @@ def emit (caseName : String) (fields : List (String × String)) : IO Unit := do
   let body := fields.foldl (fun acc (k, v) => acc ++ "|" ++ k ++ "=" ++ v) ""
   IO.println s!"record:localpropagation|case={caseName}{body}"
   (← IO.getStdout).flush
+
+def say (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+structure Event where
+  state : Std.Mutex Bool
+  cv : Std.Condvar
+
+def Event.new : IO Event := do
+  pure { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+def Event.signal (ev : Event) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+def Event.wait (ev : Event) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+def refusalTag : LeanIn.Runtime.WorkerPlacementRefusal → String
+  | .invalidWorker => "invalidWorker"
+  | .foreignWorker => "foreignWorker"
+  | .stoppedLane => "stoppedLane"
+
+def waitOwnerTid {cap : Nat} (c : LeanIn.Runtime.Carriers cap) (worker : Nat) : IO Unit := do
+  let mut found := false
+  let mut fuel := 30000
+  while !found && 0 < fuel do
+    fuel := fuel - 1
+    let obs ← LeanIn.Runtime.Carriers.loopObservations c
+    match obs.find? (fun o => o.workerIndex == worker) with
+    | some o =>
+        match o.ownerTid with
+        | some _ => found := true
+        | none => IO.sleep 1
+    | none => IO.sleep 1
+  if !found then
+    throw (IO.userError s!"carrier worker {worker} did not record an owner tid")
+
+def spawnBodyWait {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
+    (body : LeanIn.Task.Async Unit) : IO Unit := do
+  let done ← Event.new
+  let wrap : LeanIn.Task.Async Unit := do
+    body
+    LeanIn.Task.Async.ofIO (Event.signal done)
+  match ← LeanIn.Runtime.Spawn.spawnOn e worker wrap with
+  | .ok _ => Event.wait done
+  | .error r => throw (IO.userError s!"spawnOn refused: {refusalTag r}")
+
+def awaitPinnedRun {α : Type} (pc : LeanIn.Runtime.PinnedConn)
+    (start : (Except IO.Error α → IO Unit) → IO Unit) :
+    LeanIn.Runtime.Pinned (Except IO.Error α) := do
+  match ← LeanIn.Runtime.PinnedConn.awaitLeaf pc
+    (fun resume => start (fun r => resume (.value r))) with
+  | .value r => pure r
+  | .error e => throw e
+  | .abort e => throw e
 
 end LPCommon
 
@@ -306,5 +366,250 @@ public def main : IO UInt32 := do
     IO.eprintln s!"LP6: SETUP ERROR: {errText e}"
     return 2
 -- @row-end LP6
+
+-- @row LP7
+async def lp7PinnedMachine (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Local := do
+  let l : LeanIn.Task.Local := await (LeanIn.Async.awaitOp push LeanIn.Task.Async.«local»)
+  return l
+
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let hooks ← Runtime.Hooks.new
+    let push := Runtime.sharedPush e
+    let observedCell ← Std.Mutex.new (none : Option String)
+    let unboundNewCell ← Std.Mutex.new (none : Option String)
+    let unboundOpCell ← Std.Mutex.new (none : Option String)
+    let publicRunCell ← Std.Mutex.new (none : Option String)
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      let addrText := match addr with
+        | .v4 a => s!"127.0.0.1:{a.port}"
+        | .v6 _ => "127.0.0.1:0"
+      say s!"lp|ready={addrText}"
+    let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+      let route := Runtime.PinnedConn.route pc
+      let _ ← Runtime.PinnedConn.liftIO do
+        let newCtx ← route.newOpCtx push
+        unboundNewCell.atomically do set (some (localTag newCtx.«local»))
+        let cancel ← LeanIn.Task.Cancel.new
+        let opCtx := route.opCtx cancel push
+        unboundOpCell.atomically do set (some (localTag opCtx.«local»))
+      let res ← route.run (fun pc' =>
+        LeanIn.Task.Async.withLocal entryLocal (lp7PinnedMachine pc' push))
+      let observed := match res with
+        | .ok l => localTag l
+        | .error err => "error:" ++ errText err
+      let _ ← Runtime.PinnedConn.liftIO do
+        observedCell.atomically do set (some observed)
+      let publicRes ← awaitPinnedRun pc (fun finish =>
+        lp7PinnedMachine.run pc push
+          ({ done := fun l => finish (.ok l), fail := fun err => finish (.error err) } :
+            LeanIn.Async.CompletionOf IO.Error LeanIn.Task.Local))
+      let publicTag := match publicRes with
+        | .ok l => localTag l
+        | .error err => "error:" ++ errText err
+      let _ ← Runtime.PinnedConn.liftIO do
+        publicRunCell.atomically do set (some publicTag)
+      pure ()
+    let _ ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true announce handler
+    let observed := match ← observedCell.atomically do pure (← get) with
+      | some s => s
+      | none => "none"
+    let unboundNew := match ← unboundNewCell.atomically do pure (← get) with
+      | some s => s
+      | none => "none"
+    let unboundOp := match ← unboundOpCell.atomically do pure (← get) with
+      | some s => s
+      | none => "none"
+    let publicRun := match ← publicRunCell.atomically do pure (← get) with
+      | some s => s
+      | none => "none"
+    emit "LP7" [("entry", localTag entryLocal), ("observed", observed),
+      ("unboundNew", unboundNew), ("unboundOp", unboundOp), ("publicRun", publicRun)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP7: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP7
+
+-- @row LP8
+async def lp8PinnedMachine (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (finSeen : Std.Mutex (List String)) :
+    LeanIn.Task.Local := do
+  finally do
+    let l : LeanIn.Task.Local := await (LeanIn.Async.awaitOp push LeanIn.Task.Async.«local»)
+    (do finSeen.atomically do modify fun xs => xs ++ ["fin:" ++ localTag l])
+    return ()
+  let l : LeanIn.Task.Local := await (LeanIn.Async.awaitOp push LeanIn.Task.Async.«local»)
+  return l
+
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let hooks ← Runtime.Hooks.new
+    let push := Runtime.sharedPush e
+    let bodyCell ← Std.Mutex.new (none : Option String)
+    let finCell ← Std.Mutex.new (none : Option String)
+    let publicBodyCell ← Std.Mutex.new (none : Option String)
+    let publicFinCell ← Std.Mutex.new (none : Option String)
+    let finRoute ← Std.Mutex.new ([] : List String)
+    let finDirect ← Std.Mutex.new ([] : List String)
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      let addrText := match addr with
+        | .v4 a => s!"127.0.0.1:{a.port}"
+        | .v6 _ => "127.0.0.1:0"
+      say s!"lp|ready={addrText}"
+    let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+      let route := Runtime.PinnedConn.route pc
+      let res ← route.run (fun pc' =>
+        LeanIn.Task.Async.withLocal entryLocal (lp8PinnedMachine pc' push finRoute))
+      let body := match res with
+        | .ok l => localTag l
+        | .error err => "error:" ++ errText err
+      let finXs ← Runtime.PinnedConn.liftIO (finRoute.atomically do get)
+      let _ ← Runtime.PinnedConn.liftIO do
+        bodyCell.atomically do set (some body)
+        finCell.atomically do set (some (String.intercalate "," finXs))
+      let publicRes ← awaitPinnedRun pc (fun finish =>
+        lp8PinnedMachine.run pc push finDirect
+          ({ done := fun l => finish (.ok l), fail := fun err => finish (.error err) } :
+            LeanIn.Async.CompletionOf IO.Error LeanIn.Task.Local))
+      let publicBody := match publicRes with
+        | .ok l => localTag l
+        | .error err => "error:" ++ errText err
+      let publicFinXs ← Runtime.PinnedConn.liftIO (finDirect.atomically do get)
+      let _ ← Runtime.PinnedConn.liftIO do
+        publicBodyCell.atomically do set (some publicBody)
+        publicFinCell.atomically do set (some (String.intercalate "," publicFinXs))
+      pure ()
+    let _ ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true announce handler
+    let body := match ← bodyCell.atomically do pure (← get) with
+      | some s => s
+      | none => "none"
+    let fin := match ← finCell.atomically do pure (← get) with
+      | some s => s
+      | none => "none"
+    let publicBody := match ← publicBodyCell.atomically do pure (← get) with
+      | some s => s
+      | none => "none"
+    let publicFin := match ← publicFinCell.atomically do pure (← get) with
+      | some s => s
+      | none => "none"
+    emit "LP8" [("entry", localTag entryLocal), ("body", body), ("fin", fin),
+      ("publicBody", publicBody), ("publicFin", publicFin)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP8: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP8
+
+-- @row LP9
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let c ← Runtime.startCarriers e 1
+    waitOwnerTid c 0
+    match ← Runtime.WorkerBinding.forWorker e 0 with
+    | .error r => throw (IO.userError s!"LP9: WorkerBinding.forWorker refused: {refusalTag r}")
+    | .ok b =>
+        let observedCell ← Std.Mutex.new (none : Option String)
+        let controlCell ← Std.Mutex.new (none : Option String)
+        let done ← Event.new
+        let body : LeanIn.Task.Async Unit := do
+          let readLocal : LeanIn.Task.Async LeanIn.Task.Local := LeanIn.Task.Async.«local»
+          let runRes ← LeanIn.Task.Async.withLocal entryLocal
+            (Runtime.WorkerBinding.run b readLocal)
+          let observed := match runRes with
+            | .ok l => localTag l
+            | .error r => "refused:" ++ refusalTag r
+          LeanIn.Task.Async.ofIO do
+            observedCell.atomically do set (some observed)
+          let startR ← LeanIn.Task.Async.ofIO (do
+            let handler : Runtime.StreamMailbox.Job String String →
+                LeanIn.Task.Async (Except IO.Error String) := fun _ => do
+              let l ← LeanIn.Task.Async.«local»
+              return .ok (localTag l)
+            Runtime.StreamJobOwner.start b 1 handler)
+          match startR with
+          | .error r =>
+              LeanIn.Task.Async.ofIO do
+                controlCell.atomically do set (some ("refused:" ++ refusalTag r))
+          | .ok owner =>
+              let subR ← Runtime.StreamJobOwner.submit owner "job"
+              match subR with
+              | .submitted ticket =>
+                  let ticketR ← Runtime.StreamMailbox.Ticket.await ticket
+                  LeanIn.Task.Async.ofIO do
+                    let control := match ticketR with
+                      | .ok s => "ok:" ++ s
+                      | .error err => "error:" ++ errText err
+                    controlCell.atomically do set (some control)
+                    Runtime.StreamJobOwner.close owner
+              | .full =>
+                  LeanIn.Task.Async.ofIO do
+                    controlCell.atomically do set (some "full")
+                    Runtime.StreamJobOwner.close owner
+              | .closed =>
+                  LeanIn.Task.Async.ofIO do
+                    controlCell.atomically do set (some "closed")
+              let _ ← Runtime.StreamJobOwner.awaitDone owner
+              pure ()
+          LeanIn.Task.Async.ofIO (Event.signal done)
+        spawnBodyWait e 0 body
+        let observed := match ← observedCell.atomically do pure (← get) with
+          | some s => s
+          | none => "none"
+        let control := match ← controlCell.atomically do pure (← get) with
+          | some s => s
+          | none => "none"
+        Runtime.Carriers.stop c
+        Runtime.Carriers.join c
+        emit "LP9" [("entry", localTag entryLocal), ("observed", observed), ("control", control)]
+        return 0
+  catch e =>
+    IO.eprintln s!"LP9: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP9
+
+-- @row LP10
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let c ← Runtime.startCarriers e 1
+    waitOwnerTid c 0
+    match ← Runtime.WorkerBinding.forWorker e 0 with
+    | .error r => throw (IO.userError s!"LP10: WorkerBinding.forWorker refused: {refusalTag r}")
+    | .ok b =>
+        match ← Runtime.OwnerSession.new b (0 : Nat) with
+        | .error r => throw (IO.userError s!"LP10: OwnerSession.new refused: {refusalTag r}")
+        | .ok session =>
+            let observedCell ← Std.Mutex.new (none : Option String)
+            let done ← Event.new
+            let body : LeanIn.Task.Async Unit := do
+              let stepTask : LeanIn.Task.Async (Except Runtime.WorkerPlacementRefusal LeanIn.Task.Local) :=
+                LeanIn.Task.Async.withLocal entryLocal
+                  (Runtime.OwnerSession.step session (fun s => do
+                    let l ← LeanIn.Task.Async.«local»
+                    return (l, s + 1)))
+              let res ← stepTask
+              LeanIn.Task.Async.ofIO do
+                let observed := match res with
+                  | .ok l => localTag l
+                  | .error r => "refused:" ++ refusalTag r
+                observedCell.atomically do set (some observed)
+                Event.signal done
+            spawnBodyWait e 0 body
+            let observed := match ← observedCell.atomically do pure (← get) with
+              | some s => s
+              | none => "none"
+            Runtime.Carriers.stop c
+            Runtime.Carriers.join c
+            emit "LP10" [("entry", localTag entryLocal), ("observed", observed)]
+            return 0
+  catch e =>
+    IO.eprintln s!"LP10: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP10
 
 
