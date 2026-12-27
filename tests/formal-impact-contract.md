@@ -142,7 +142,7 @@ contract](lane-handoff-core-contract.md) and the [pinned receive contract](pinne
 
 Every production `LEAN_EXPORT` primitive extracted from the seven C seam files and every
 Lean extern in the production seam files has exactly one row and one surface. The
-production extraction has 282 C primitives and 274 Lean externs in 282 registry rows.
+production extraction has 286 C primitives and 278 Lean externs in 286 registry rows.
 Guarded test and benchmark probe exports do not appear. The unguarded test-driver
 export `np_uv_pipe_test_configure_next_pair` in `c/netuv.c` is registered under
 `loop-ffi` with no Lean production source; the other C-only primitives
@@ -237,6 +237,10 @@ remains in `c/netuv.c`.
 | `np_owner_lane_cell_new` | `c/pinned_cell.c` | `LeanIn/Runtime/OwnerLaneCell.lean` | `ownership` |
 | `np_owner_lane_cell_set` | `c/pinned_cell.c` | `LeanIn/Runtime/OwnerLaneCell.lean` | `ownership` |
 | `np_owner_lane_cell_swap` | `c/pinned_cell.c` | `LeanIn/Runtime/OwnerLaneCell.lean` | `ownership` |
+| `np_owner_wait_cancel` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `owner-stop-close-drain` |
+| `np_owner_wait_commit` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `owner-stop-close-drain` |
+| `np_owner_wait_register` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `owner-stop-close-drain` |
+| `np_owner_wait_seal` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `owner-stop-close-drain` |
 | `np_pinned_cell_close` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `owner-stop-close-drain` |
 | `np_pinned_cell_depth` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `ownership` |
 | `np_pinned_cell_destroy` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `owner-stop-close-drain` |
@@ -544,8 +548,8 @@ declarations and one or more resolving contract anchors; the union of mapped obl
 equals the eight declared `ObligationId` constructors and agrees with
 `obligationRegister`; every relative link resolves from this page; the registry has one
 row per primitive with exactly one surface id and its C source (or `none`), Lean source
-(or `none`) matching the extracted source sets; the guard-aware extraction yields 282
-production C primitives, 274 Lean externs and 282 registry rows and agrees exactly side
+(or `none`) matching the extracted source sets; the guard-aware extraction yields 286
+production C primitives, 278 Lean externs and 286 registry rows and agrees exactly side
 by side and as a union; the closure scan finds no extern outside the production seam
 files; the affirmative control holds; the test-guarded acceptance control is accepted
 without registering its export; each negative self-control is rejected by the same

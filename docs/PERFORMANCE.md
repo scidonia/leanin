@@ -6961,6 +6961,47 @@ On the closed-connection no-controls fallback arm, callgrind slopes per fallback
 
 **Limits.** There is no strict lock-free sequential receive claim; the cross-thread fast path retains its `Leaf.watchCancel` observer and the basemutex locks that observer takes. There is no lossless-cancelable receive promise: withdrawing the Lean registration cannot recall a native read already accepted by a loop. Callgrind serializes execution and models no cache hierarchy. No wall-time, throughput, ratio or threshold claim is made. Downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations remain outside this path and deferred. No public API, signature, awaitability, typed-outcome or consumer semantic change is made. The owner-lane `watchContextCancel = false` path is unchanged.
 
+## P319 continuation: native owner-close wait slots and stop-registration partial (measured on 9e7146f against e9e06d3)
+
+### P319 continuation.1 Provenance, commands and host snapshot
+
+The measured runtime commit is `9e7146f7218e4ba3fc99ec173ceb377660642fee` (`9e7146f`); the measured base commit is `e9e06d327d5d6075f378596bf64b87c8796d4ae2` (`e9e06d3`). Host snapshot collected on 2026-12-27 UTC on shared host `guanyin`, Linux `6.18.71` x86_64, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs, Lean 4.35.0 and valgrind 3.27.1; recorded 1/5/15-minute load averages `8.53/8.33/8.32`.
+
+Exact commands; each callgrind arm runs fresh processes and the behavior caller runs its public-API episodes:
+
+```bash
+nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP1
+nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP3
+nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP6
+```
+
+Base-red and head observations: on isolated base `e9e06d3`, FP6 exits 1 at its own live measurement assertion `headLiveLockDelta=8` (want 6) after all behavior and affirmative control fields pass; on head `9e7146f` the same contract bytes exit 0 with one validated record line. FP1 and FP3 pin the closed-connection arm at `lean_io_basemutex_lock` `12` on base and `10` on head.
+
+### P319 continuation.2 Staged scope, measured slopes and residuals
+
+The implemented slice is Stage 0 (native owner-close wait-slot state machine in `c/pinned_cell.c` and `LeanIn/Runtime/PinnedCell.lean`: a bounded `16`-slot generation/phase table with register/cancel/commit/seal and sequentially consistent arbitration) plus the stop-registration-only partial in `LeanIn/Sched/Executor.lean` and `LeanIn/Runtime/Net.lean`: `fastControlledRecv` registers its close settlement on the owner lane's native wait slot and commits its single settlement through the owner FIFO append, with the inject `onStopItem`/`commitStopItemCore` path as fallback; `Executor.stop` seals every worker cell's wait slots before it publishes `stopping`. Eager and ready owner-lane receive and send paths are untouched.
+
+On the live open-route no-controls fallback scaffold, callgrind slopes per receive are:
+
+- `lean_io_basemutex_lock`: `8 -> 6` (base -> head); the scaffold carries `3` continuation-wrapper `Std.Mutex.atomically` locks from `runDriving lam2` on both sides, so the fallback-only derivation is `(8 - 3) -> (6 - 3) = 5 -> 3`, removing the `2` Executor inject-cell locks (`onStopItem` registration and `commitStopItemCore` commit) and leaving the `3` `Leaf` observer-table locks;
+- `np_owner_wait_register`: `0 -> 1` and `np_owner_wait_commit`: `0 -> 1` per receive;
+- `np_owner_wait_seal`: total `0 -> 1` per process from `Executor.stop`;
+- `Leaf.watchCancel` / `Leaf.unwatchCancel`: `1` / `1` on both sides (context-cancellation observer retained);
+- `Task.Cancel.watch`: `0` on both sides;
+- `Std.Mutex.new` / `lean_io_basemutex_new`: `0` on both sides.
+
+On the closed-connection no-controls fallback arm, `lean_io_basemutex_lock` is `12 -> 10` (base -> head), removing the same two Executor inject-cell locks and retaining the closed-socket `Io.recvWithdrawable -> recvRawTicket` submission locks and the `Leaf` observer locks.
+
+Explicit residuals:
+
+- the `3` `Leaf.watchCancel`/`Leaf.unwatchCancel` observer-table locks remain on the live fallback (the Stage 2 native cancel-observer table is not implemented);
+- the closed-connection arm retains its submission/registry locks: `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, and `ProcessWaits.register` folded mutex family `4`; the base `12` also included `tryPushPinnedRaw` `2`, the two Executor inject-cell locks (`onStopItem` registration and `commitStopItemCore` commit) removed on head, so head is `10`;
+- a foreign-origin close-slot commit wakes through the existing inject cell (`pinnedBroadcasts` and `cv.notifyAll`) plus `runWorkerWake`, so the cross-thread/foreign commit wake path keeps that inject-cell residual;
+- the native table-full fallback path is covered by the native probe but is not staged as a public-boundary scenario (the serialized single-connection public receive cannot deterministically fill 16 slots);
+- downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations remain deferred.
+
+There is no strict lock-free sequential receive claim; the native owner-close wait-slot partial removes the two Executor inject-cell locks on the normal owner-lane path only. There is no lossless-cancelable receive promise: withdrawing the Lean registration cannot recall a native read already accepted by a loop. Callgrind serializes execution and models no cache hierarchy. No wall-time, throughput, ratio or threshold claim is made. No public API, signature, awaitability, typed-outcome or consumer semantic change is made.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method

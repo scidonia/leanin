@@ -396,6 +396,10 @@ readonly -a merged_collector_paths=(
   tests/task-lifecycle-counters-contract.lean
   tests/task-lifecycle-counters-contract.md
   tests/task-lifecycle-counters-contract.sh
+  # P319 owner-wait slice and v0.34.2 release-note paths.
+  LeanIn/Runtime/PinnedCell.lean
+  tests/pinned-owner-lane/OWN15-slot-probe.c
+  docs/releases/0.34.2.md
   # P322 base-diff documentation paths already present at the item base dcc0bdc (absent at EL8 base 56fa140).
   docs/notes/LeanIn_AsyncFilesystem_Design.md
   docs/notes/LeanIn_OwnerWait_Lockfree_Design.md

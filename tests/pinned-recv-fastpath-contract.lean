@@ -218,6 +218,76 @@ private def runMeasure (n : Nat) : IO UInt32 := do
   (← IO.getStdout).flush
   pure 0
 
+-- Live open-route measurement: one owner-lane root spawns child A then child B in owner-FIFO order.
+-- Child A either returns without receive (N=0) or arms one default recvWithPinned on the empty socket
+-- (N=1); child B writes the 8-byte payload only after child A has armed/suspended. No close or extra gate is
+-- used; the N=1 - N=0 delta isolates one live open-route no-controls fallback receive.
+private def runLiveMeasure (n : Nat) : IO UInt32 := do
+  let port ← peerStart
+  if port == 0 then
+    throw (IO.userError "pinnedRecvFastpathMeasure: live peer listener did not bind")
+  let controlRef ← IO.mkRef (0 : Nat)
+  let _ ← controlRef.get
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let addr := Runtime.loopback port.toUInt16
+  let resultCell ← Std.Mutex.new (none : Option (Except String Nat))
+  let body : Runtime.PinnedConn → Runtime.Pinned (Except IO.Error Nat) := fun pc => do
+    let childA : Runtime.Pinned Nat := do
+      if n == 0 then
+        pure 0
+      else
+        let r ← Runtime.PinnedConn.recvWithPinned pc clock
+          { size := 8, deadline := none, stop := none }
+        match r with
+        | .ok (some (some b)) =>
+            if b.size == 8 && hexBytes b == "6c6976652d6f6b21" then pure 1
+            else throw (IO.userError "pinnedRecvFastpathMeasure: live receive returned unexpected bytes")
+        | .ok (some none) => throw (IO.userError "pinnedRecvFastpathMeasure: live receive returned eof")
+        | .ok none => throw (IO.userError "pinnedRecvFastpathMeasure: live receive returned none")
+        | .error _ => throw (IO.userError "pinnedRecvFastpathMeasure: live receive returned error")
+    let childB : Runtime.Pinned Unit := do
+      let w ← Runtime.PinnedConn.liftIO (α := UInt32) (peerWrite 0 "live-ok!")
+      if w != 1 then
+        throw (IO.userError "pinnedRecvFastpathMeasure: live peer write failed")
+      pure ()
+    let ta ← Runtime.Pinned.spawn childA
+    let tb ← Runtime.Pinned.spawn childB
+    let got ← Runtime.Pinned.await ta
+    let _ ← Runtime.Pinned.await tb
+    pure (.ok got)
+  let caller : LeanIn.Task.Async Unit := do
+    let ctxTok ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+    let ctx := mkCtx e ctxTok
+    let cell ← LeanIn.Task.Join.new (α := Except Runtime.Io.ConnectFailure
+      (Runtime.PinnedBodyExit Nat))
+    (Runtime.connectPinned e addr (5000 : UInt32) body).step
+      (fun res _ => do
+        let _ ← LeanIn.Task.Join.resolveFirst? cell (Runtime.sharedPush e) res
+        pure ()) ctx
+    let res ← awaitJoin cell
+    LeanIn.Task.Async.ofIO do
+      resultCell.atomically do
+        match res with
+        | .ok (.done got) => set (some (Except.ok got : Except String Nat))
+        | .ok (.lost err) => set (some (Except.error (errorText err) : Except String Nat))
+        | .error _ => set (some (Except.error "live-measure connect refused" : Except String Nat))
+    LeanIn.Task.Async.ofIO (Sched.Executor.stop e)
+    pure ()
+  Runtime.runFresh e caller
+  let _ ← peerClose 0
+  let resultOpt ← resultCell.atomically do pure (← get)
+  let got ← match resultOpt with
+    | some (.ok got) => pure got
+    | some (.error msg) => throw (IO.userError msg)
+    | none => throw (IO.userError "pinnedRecvFastpathMeasure: no live result recorded")
+  if got != n then
+    throw (IO.userError s!"pinnedRecvFastpathMeasure: live receives {got}, expected {n}")
+  IO.println s!"pinnedRecvFastpathMeasure|mode=live|n={n}|receives={got}|errors=0|done=1"
+  (← IO.getStdout).flush
+  pure 0
+
 -- Shared behavior record helpers.
 private def putShapeFull (rec : Rec) (pfx : String) (size : Nat) (r : NetRecvShape) : IO Unit := do
   let (cls, hex, len) :=
@@ -697,12 +767,337 @@ private def runFP3 (leafWatch leafUnwatch cancelWatch lockDelta allocAtomic allo
   emitRecord rec "FP3" fp3Keys
   pure 0
 
+private def fp6Keys : List String := [
+  "ownerTid",
+  "liveFallbackCount", "closedFallbackCount",
+  "baseLiveLockDelta", "headLiveLockDelta",
+  "headLiveLeafWatchDelta", "headLiveLeafUnwatchDelta", "headLiveCancelWatchDelta",
+  "headLiveMutexNewDelta",
+  "baseLiveOwnerWaitRegisterDelta", "headLiveOwnerWaitRegisterDelta",
+  "baseLiveOwnerWaitCommitDelta", "headLiveOwnerWaitCommitDelta",
+  "baseLiveOwnerWaitSealTotal", "headLiveOwnerWaitSealTotal",
+  "baseClosedLockDelta", "headClosedLockDelta",
+  "headClosedLeafWatchDelta", "headClosedLeafUnwatchDelta", "headClosedCancelWatchDelta",
+  "headClosedMutexNewDelta",
+  "baseClosedOwnerWaitRegisterDelta", "headClosedOwnerWaitRegisterDelta",
+  "baseClosedOwnerWaitCommitDelta", "headClosedOwnerWaitCommitDelta",
+  "liveClass", "liveHex", "liveLen", "liveCount", "liveTid",
+  "lateHex", "lateLen", "lateCount", "lateTid",
+  "splitFirstHex", "splitFirstLen", "splitRestHex", "splitRestLen",
+  "splitFirstCount", "splitRestCount",
+  "cancelClass", "cancelErrKind", "cancelCount", "cancelAfterLate", "cancelTid",
+  "closeClass", "closeErrKind", "closeCount", "closeAfterLate", "closeTid",
+  "firstWinClass", "firstWinHex", "firstWinLen", "firstWinCount", "firstWinAfterClose",
+  "withqClass", "withqHex", "withqLen", "withqCount", "withqTid",
+  "postStopClass", "postStopErrKind", "postStopCount", "postStopStopping", "postStopTid",
+  "done"]
+
+private def fp6Defaults : List (String × String) := [
+  ("ownerTid", "0"), ("liveFallbackCount", "0"), ("closedFallbackCount", "0"),
+  ("baseLiveLockDelta", "0"), ("headLiveLockDelta", "0"),
+  ("headLiveLeafWatchDelta", "0"), ("headLiveLeafUnwatchDelta", "0"),
+  ("headLiveCancelWatchDelta", "0"), ("headLiveMutexNewDelta", "0"),
+  ("baseLiveOwnerWaitRegisterDelta", "0"), ("headLiveOwnerWaitRegisterDelta", "0"),
+  ("baseLiveOwnerWaitCommitDelta", "0"), ("headLiveOwnerWaitCommitDelta", "0"),
+  ("baseLiveOwnerWaitSealTotal", "0"), ("headLiveOwnerWaitSealTotal", "0"),
+  ("baseClosedLockDelta", "0"), ("headClosedLockDelta", "0"),
+  ("headClosedLeafWatchDelta", "0"), ("headClosedLeafUnwatchDelta", "0"),
+  ("headClosedCancelWatchDelta", "0"), ("headClosedMutexNewDelta", "0"),
+  ("baseClosedOwnerWaitRegisterDelta", "0"), ("headClosedOwnerWaitRegisterDelta", "0"),
+  ("baseClosedOwnerWaitCommitDelta", "0"), ("headClosedOwnerWaitCommitDelta", "0"),
+  ("liveClass", "none"), ("liveHex", ""), ("liveLen", "0"), ("liveCount", "0"), ("liveTid", "0"),
+  ("lateHex", ""), ("lateLen", "0"), ("lateCount", "0"), ("lateTid", "0"),
+  ("splitFirstHex", ""), ("splitFirstLen", "0"), ("splitRestHex", ""), ("splitRestLen", "0"),
+  ("splitFirstCount", "0"), ("splitRestCount", "0"),
+  ("cancelClass", "none"), ("cancelErrKind", "none"), ("cancelCount", "0"),
+  ("cancelAfterLate", "0"), ("cancelTid", "0"),
+  ("closeClass", "none"), ("closeErrKind", "none"), ("closeCount", "0"),
+  ("closeAfterLate", "0"), ("closeTid", "0"),
+  ("firstWinClass", "none"), ("firstWinHex", ""), ("firstWinLen", "0"), ("firstWinCount", "0"),
+  ("firstWinAfterClose", "0"),
+  ("withqClass", "none"), ("withqHex", ""), ("withqLen", "0"), ("withqCount", "0"), ("withqTid", "0"),
+  ("postStopClass", "none"), ("postStopErrKind", "none"), ("postStopCount", "0"),
+  ("postStopStopping", "0"), ("postStopTid", "0"), ("done", "1")]
+
+private def runFP6
+    (liveFallback closedFallback baseLiveLock headLiveLock
+     headLiveLeafWatch headLiveLeafUnwatch headLiveCancelWatch headLiveMutexNew
+     baseLiveOWRegister headLiveOWRegister baseLiveOWCommit headLiveOWCommit
+     baseLiveOWSeal headLiveOWSeal
+     baseClosedLock headClosedLock headClosedLeafWatch headClosedLeafUnwatch
+     headClosedCancelWatch headClosedMutexNew
+     baseClosedOWRegister headClosedOWRegister baseClosedOWCommit headClosedOWCommit : Nat) :
+    IO UInt32 := do
+  let port ← peerStart
+  if port == 0 then
+    throw (IO.userError "pinnedRecvFastpath FP6: peer listener did not bind")
+  let addr := Runtime.loopback port.toUInt16
+  let rec ← Rec.new fp6Defaults
+  Rec.put rec "liveFallbackCount" (toString liveFallback)
+  Rec.put rec "closedFallbackCount" (toString closedFallback)
+  Rec.put rec "baseLiveLockDelta" (toString baseLiveLock)
+  Rec.put rec "headLiveLockDelta" (toString headLiveLock)
+  Rec.put rec "headLiveLeafWatchDelta" (toString headLiveLeafWatch)
+  Rec.put rec "headLiveLeafUnwatchDelta" (toString headLiveLeafUnwatch)
+  Rec.put rec "headLiveCancelWatchDelta" (toString headLiveCancelWatch)
+  Rec.put rec "headLiveMutexNewDelta" (toString headLiveMutexNew)
+  Rec.put rec "baseLiveOwnerWaitRegisterDelta" (toString baseLiveOWRegister)
+  Rec.put rec "headLiveOwnerWaitRegisterDelta" (toString headLiveOWRegister)
+  Rec.put rec "baseLiveOwnerWaitCommitDelta" (toString baseLiveOWCommit)
+  Rec.put rec "headLiveOwnerWaitCommitDelta" (toString headLiveOWCommit)
+  Rec.put rec "baseLiveOwnerWaitSealTotal" (toString baseLiveOWSeal)
+  Rec.put rec "headLiveOwnerWaitSealTotal" (toString headLiveOWSeal)
+  Rec.put rec "baseClosedLockDelta" (toString baseClosedLock)
+  Rec.put rec "headClosedLockDelta" (toString headClosedLock)
+  Rec.put rec "headClosedLeafWatchDelta" (toString headClosedLeafWatch)
+  Rec.put rec "headClosedLeafUnwatchDelta" (toString headClosedLeafUnwatch)
+  Rec.put rec "headClosedCancelWatchDelta" (toString headClosedCancelWatch)
+  Rec.put rec "headClosedMutexNewDelta" (toString headClosedMutexNew)
+  Rec.put rec "baseClosedOwnerWaitRegisterDelta" (toString baseClosedOWRegister)
+  Rec.put rec "headClosedOwnerWaitRegisterDelta" (toString headClosedOWRegister)
+  Rec.put rec "baseClosedOwnerWaitCommitDelta" (toString baseClosedOWCommit)
+  Rec.put rec "headClosedOwnerWaitCommitDelta" (toString headClosedOWCommit)
+
+  let curE ← Std.Mutex.new (none : Option Exec)
+  let hc1 ← Runtime.HarnessClock.new
+  let hc2 ← Runtime.HarnessClock.new
+  let hc3 ← Runtime.HarnessClock.new
+  let hc4 ← Runtime.HarnessClock.new
+  let hc5 ← Runtime.HarnessClock.new
+  let hc6 ← Runtime.HarnessClock.new
+  let hc7 ← Runtime.HarnessClock.new
+  let c1 := Runtime.HarnessClock.clock hc1
+  let c2 := Runtime.HarnessClock.clock hc2
+  let c3 := Runtime.HarnessClock.clock hc3
+  let c4 := Runtime.HarnessClock.clock hc4
+  let c5 := Runtime.HarnessClock.clock hc5
+  let c6 := Runtime.HarnessClock.clock hc6
+  let c7 := Runtime.HarnessClock.clock hc7
+  let tok1 ← LeanIn.Task.Cancel.new
+  let tok2 ← LeanIn.Task.Cancel.new
+  let tok3 ← LeanIn.Task.Cancel.new
+  let cell3 ← LeanIn.Task.Join.new (α := Unit)
+  let handle3 : LeanIn.Task.Task Unit := LeanIn.Task.Task.mk cell3 tok3
+  let tok4 ← LeanIn.Task.Cancel.new
+  let tok5 ← LeanIn.Task.Cancel.new
+  let tok6 ← LeanIn.Task.Cancel.new
+  let tok7 ← LeanIn.Task.Cancel.new
+
+  let s1 ← Event.new; let fence1 ← Event.new; let liveDone ← Event.new; let ep1 ← Event.new
+  let s2 ← Event.new; let ep2 ← Event.new
+  let s3 ← Event.new; let fence3 ← Event.new
+  let cancel3Done ← Event.new; let afterLate3 ← Event.new; let ep3 ← Event.new
+  let s4 ← Event.new; let fence4 ← Event.new
+  let close4Done ← Event.new; let afterLate4 ← Event.new; let ep4 ← Event.new
+  let s5 ← Event.new; let data5Done ← Event.new; let afterClose5 ← Event.new; let ep5 ← Event.new
+  let s6 ← Event.new; let ep6 ← Event.new
+  let s7 ← Event.new; let ep7 ← Event.new
+
+  let background : IO Unit := do
+    Rec.put rec "ownerTid" (toString (← tidNow))
+    -- Episode 1: live single receive, armed and fenced, then late data.
+    runPinnedEpisode curE addr tok1 (fun pc => do
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        Event.signal s1
+        pure ())
+      let r1 ← recvDefault pc c1 64
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        putClassHexLen rec "live" r1
+        Rec.put rec "liveTid" (toString (← tidNow))
+        Event.signal liveDone
+        pure ())
+      let r2 ← recvDefault pc c1 64
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        putBytesOnly rec "late" r2
+        Rec.put rec "lateTid" (toString (← tidNow))
+        Event.signal ep1
+        pure ())
+      pure (.ok ()))
+    -- Episode 2: no-loss remainder.
+    runPinnedEpisode curE addr tok2 (fun pc => do
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        Event.signal s2
+        pure ())
+      let r1 ← recvDefault pc c2 8
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        putBytesOnly rec "splitFirst" r1
+        pure ())
+      let r2 ← recvDefault pc c2 64
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        putBytesOnly rec "splitRest" r2
+        Event.signal ep2
+        pure ())
+      pure (.ok ()))
+    -- Episode 3: parked caller ctx.cancel token cancelled by Task.Task.cancel.
+    runPinnedEpisode curE addr tok3 (fun pc => do
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        Event.signal s3
+        pure ())
+      let r ← recvDefault pc c3 64
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        putOutcomeErr rec "cancel" r
+        Rec.put rec "cancelTid" (toString (← tidNow))
+        Event.signal cancel3Done
+        Event.wait afterLate3
+        Event.signal ep3
+        pure ())
+      pure (.ok ()))
+    -- Episode 4: owner close wins; late peer data is inert.
+    let closeOutcome ← runPinnedEpisode curE addr tok4 (fun pc => do
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        Event.signal s4
+        pure ())
+      let r ← recvDefault pc c4 64
+      pure (.ok r))
+    putOutcomeErr rec "close" closeOutcome
+    Rec.put rec "closeTid" (toString (← tidNow))
+    Event.signal close4Done
+    Event.wait afterLate4
+    Event.signal ep4
+    -- Episode 5: read wins before owner stop; no second result.
+    runPinnedEpisode curE addr tok5 (fun pc => do
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        Event.signal s5
+        pure ())
+      let r ← recvDefault pc c5 64
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        putClassHexLen rec "firstWin" r
+        Event.signal data5Done
+        Event.wait afterClose5
+        Event.signal ep5
+        pure ())
+      pure (.ok ()))
+    -- Episode 6: recvWith? owner-lane control through PinnedConn.route.run.
+    runPinnedEpisode curE addr tok6 (fun pc => do
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        Event.signal s6
+        pure ())
+      let r ← runRouteWith pc c6 { size := 64, deadline := none, stop := none }
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        let putClass := fun (cls hex len : String) => do
+          Rec.put rec "withqClass" cls
+          Rec.put rec "withqHex" hex
+          Rec.put rec "withqLen" len
+          let _ ← bump rec "withqCount" 1
+          pure ()
+        match r with
+        | .ok (.ok shape) =>
+            match shape with
+            | some (some b) => putClass "data" (hexBytes b) (toString b.size)
+            | some none => putClass "eof" "" "0"
+            | none => putClass "none" "" "0"
+        | .ok (.error _) | .error _ => putClass "error" "" "0"
+        Rec.put rec "withqTid" (toString (← tidNow))
+        Event.signal ep6
+        pure ())
+      pure (.ok ()))
+    -- Episode 7: admitted-lane post-stop receive through the sealed-table fallback.
+    let postStopOutcome ← runPinnedEpisode curE addr tok7 (fun pc => do
+      let _ ← Runtime.PinnedConn.liftIO (α := Unit) (do
+        Event.signal s7
+        let e ← currentExec curE
+        LeanIn.Task.Cancel.cancel tok7
+        Sched.Executor.stop e
+        Rec.put rec "postStopStopping" (boolBit (← Sched.Executor.isStopping e))
+        pure ())
+      let r ← recvDefault pc c7 64
+      pure (.ok r))
+    putOutcomeErr rec "postStop" postStopOutcome
+    Rec.put rec "postStopTid" (toString (← tidNow))
+    Event.signal ep7
+
+  let task ← IO.asTask background _root_.Task.Priority.dedicated
+
+  -- Episode 1
+  Event.wait s1
+  let e1 ← currentExec curE
+  pushFence e1 fence1
+  Event.wait fence1
+  let w ← peerWrite 0 "live-ok!"
+  if w != 1 then throw (IO.userError "FP6: peer write live failed")
+  Event.wait liveDone
+  let w ← peerWrite 0 "late!"
+  if w != 1 then throw (IO.userError "FP6: peer write late failed")
+  Event.wait ep1
+  let _ ← peerClose 0
+
+  -- Episode 2
+  Event.wait s2
+  let w ← peerWrite 1 "0123456789abcdefghij"
+  if w != 1 then throw (IO.userError "FP6: peer write split failed")
+  Event.wait ep2
+  let _ ← peerClose 1
+
+  -- Episode 3
+  Event.wait s3
+  let e3 ← currentExec curE
+  pushFence e3 fence3
+  Event.wait fence3
+  LeanIn.Task.Task.cancel handle3 (Runtime.sharedPush e3) ()
+  Event.wait cancel3Done
+  let w ← peerWrite 2 "late!"
+  if w != 1 then throw (IO.userError "FP6: peer write late cancel failed")
+  let cancelCount ← Rec.finding rec "cancelCount"
+  Rec.put rec "cancelAfterLate" cancelCount
+  Event.signal afterLate3
+  Event.wait ep3
+  let _ ← peerClose 2
+
+  -- Episode 4
+  Event.wait s4
+  let e4 ← currentExec curE
+  pushFence e4 fence4
+  Event.wait fence4
+  Sched.Executor.stop e4
+  Event.wait close4Done
+  let w ← peerWrite 3 "late!"
+  if w != 1 then throw (IO.userError "FP6: peer write late close failed")
+  let closeCount ← Rec.finding rec "closeCount"
+  Rec.put rec "closeAfterLate" closeCount
+  Event.signal afterLate4
+  Event.wait ep4
+  let _ ← peerClose 3
+
+  -- Episode 5
+  Event.wait s5
+  let w ← peerWrite 4 "first-win"
+  if w != 1 then throw (IO.userError "FP6: peer write first-win failed")
+  Event.wait data5Done
+  let e5 ← currentExec curE
+  Sched.Executor.stop e5
+  let firstWinCount ← Rec.finding rec "firstWinCount"
+  Rec.put rec "firstWinAfterClose" firstWinCount
+  Event.signal afterClose5
+  Event.wait ep5
+  let _ ← peerClose 4
+
+  -- Episode 6
+  Event.wait s6
+  let w ← peerWrite 5 "withq-ok"
+  if w != 1 then throw (IO.userError "FP6: peer write withq failed")
+  Event.wait ep6
+  let _ ← peerClose 5
+
+  -- Episode 7
+  Event.wait s7
+  Event.wait ep7
+  let _ ← peerClose 6
+
+  match ← IO.wait task with
+  | .ok () => pure ()
+  | .error err => throw (IO.userError s!"FP6: background episodes failed: {errorText err}")
+  emitRecord rec "FP6" fp6Keys
+  pure 0
+
 public def main (args : List String) : IO UInt32 := do
   let run : IO UInt32 := do
     match args with
     | ["measure", nStr] =>
         let n ← parseNatArg nStr
         runMeasure n
+    | ["measure-live", nStr] =>
+        let n ← parseNatArg nStr
+        runLiveMeasure n
     | ["FP2", a, r, c, red] =>
         let a ← parseNatArg a
         let r ← parseNatArg r
@@ -719,8 +1114,36 @@ public def main (args : List String) : IO UInt32 := do
         let c ← parseNatArg c
         let red ← parseBitArg red
         runFP3 lw lu cw lk a r c red
+    | ["FP6", a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16,
+       a17, a18, a19, a20, a21, a22, a23, a24] =>
+        let a1 ← parseNatArg a1
+        let a2 ← parseNatArg a2
+        let a3 ← parseNatArg a3
+        let a4 ← parseNatArg a4
+        let a5 ← parseNatArg a5
+        let a6 ← parseNatArg a6
+        let a7 ← parseNatArg a7
+        let a8 ← parseNatArg a8
+        let a9 ← parseNatArg a9
+        let a10 ← parseNatArg a10
+        let a11 ← parseNatArg a11
+        let a12 ← parseNatArg a12
+        let a13 ← parseNatArg a13
+        let a14 ← parseNatArg a14
+        let a15 ← parseNatArg a15
+        let a16 ← parseNatArg a16
+        let a17 ← parseNatArg a17
+        let a18 ← parseNatArg a18
+        let a19 ← parseNatArg a19
+        let a20 ← parseNatArg a20
+        let a21 ← parseNatArg a21
+        let a22 ← parseNatArg a22
+        let a23 ← parseNatArg a23
+        let a24 ← parseNatArg a24
+        runFP6 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20
+          a21 a22 a23 a24
     | _ =>
-        IO.eprintln "usage: pinned-recv-fastpath-contract measure <N> | FP2 <a> <r> <c> <bit> | FP3 <lw> <lu> <cw> <lock> <a> <r> <c> <bit>"
+        IO.eprintln "usage: pinned-recv-fastpath-contract measure <N> | measure-live <N> | FP2 <a> <r> <c> <bit> | FP3 <lw> <lu> <cw> <lock> <a> <r> <c> <bit> | FP6 <24 measurement values>"
         pure 2
   try
     run
