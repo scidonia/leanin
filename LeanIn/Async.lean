@@ -23,7 +23,12 @@ analysis** decides which variables each state carries as fields (those bound bef
 suspension). The first parameter `(c : Conn)` is the connection — a constant step parameter; **every further
 parameter is a threaded field**: state 0 carries it, and `recurse` passes its current value back to state 0, so
 a value the body never rebinds (a config, a handler, a clock) keeps its value across iterations, and one the
-body rebinds (a protocol machine) advances — there is no split to get silently wrong.
+body rebinds (a protocol machine) advances — there is no split to get silently wrong. Every generated state
+runner (`step`, the private raw-specialized helpers, `runWithAbort`, `spawnWithAbort`,
+`spawnAwaitWithAbort`, and the kept callback/finalizer families) also takes a hidden fixed
+`__asyncLocal : LeanIn.Task.Local` immediately after the connection; it is not a state field and is never
+copied through `St`. The public entry `name` seeds it from `ctx.«local»`, while public `run`/`spawn`/`spawnAwait`
+keep their signatures and seed it empty; compiled calls pass the caller's `__asyncLocal`.
 
 Grammar:
 - `let x := await (e)` / `await (e)` — a suspension.
@@ -58,14 +63,15 @@ Grammar:
   `<parent>.<name>.St`, `<parent>.<name>.step`, `<parent>.<name>.run` with the captured enclosing
   authored parameters in state 0 and direct `R → IO Unit` / `ε → IO Unit` continuations in place of a
   `CompletionOf` cell; the invocation calls `<parent>.<name>.run` directly with the connection, the
-  current values of its captures, the done and fail continuations, and the enclosing `__asyncAbort`.
-  Kept callbacks are emitted in dependency order.
+  caller's `__asyncLocal`, the current values of its captures, the done and fail continuations, and the
+  enclosing `__asyncAbort`. Kept callbacks are emitted in dependency order.
 - `finally do B` — a finalizer declaration, a top-level item of an `async def` body (at most one; never
   inside control flow, a callback or another finalizer), declaring the finalizer for the whole enclosing
   body. It captures only the carried connection and used authored parameters in authored order, shares
   the enclosing declaration's raise type, and cannot invoke enclosing callbacks. It compiles to a kept
-  family `<parent>.finally.St`/`.step`/`.run` with direct continuations `Unit → IO Unit`, `ε → IO Unit`
-  and `AbortDestination`, emitted before the enclosing declarations. When present, `runWithAbort` wraps
+  family `<parent>.finally.St`/`.step`/`.run` with the hidden `__asyncLocal : LeanIn.Task.Local` after the
+  connection and direct continuations `Unit → IO Unit`, `ε → IO Unit` and `AbortDestination`, emitted
+  before the enclosing declarations. When present, `runWithAbort` wraps
   the body's done/fail/abort through `finallyDirect`, so `run`, `spawnWithAbort`, `spawnAwaitWithAbort`
   and machine-call awaits all run the finalizer before delivering or aborting, and the entry `name`
   registers counted cleanup through `finallyEntry` (shared route) or `finallyEntryPinned` (`PinnedConn`
@@ -79,12 +85,18 @@ uses scopes or explicit cancellation.
 
 Every generated state threads the internal completion field `__asyncDone : CompletionOf ε R` and the
 internal abort destination `__asyncAbort : LeanIn.Async.AbortDestination` beside the authored parameters.
-The abort destination is distinct from the typed `fail` channel and is never mapped into `ε`; the public
-`run` seeds it with `AbortDestination.unscoped`, while a direct machine-call await invokes the callee's
-generated internal `runWithAbort` with the caller's `__asyncAbort`, and a compiled `spawn`/`spawnAwait`
-call invokes the generated internal `spawnWithAbort`/`spawnAwaitWithAbort` with the caller's
-`__asyncAbort` as the final argument (the public `spawn`/`spawnAwait` keep their signatures and seed
-`AbortDestination.unscoped` for direct callers). A transport failure delivered by an awaited
+The hidden `__asyncLocal` parameter stays outside the state: the generated internal runners and kept
+callback/finalizer families carry it immediately after the connection, seeding the entry from `ctx.«local»`,
+public `run`/`spawn`/`spawnAwait` from `{}`, and a compiled machine call/spawn/spawn-await/collapse/callback from
+the caller's `__asyncLocal`. A compiled op-route await lowers to
+`Machine.awaitOp (Machine.ContextRoute.mk __asyncLocal push) op …` (or the pinned route's local-first
+`awaitOp`), so the awaited operation observes that local. The abort destination is distinct from the typed
+`fail` channel and is never mapped
+into `ε`; the public `run` seeds it with `AbortDestination.unscoped`, while a direct machine-call await invokes
+the callee's generated internal `runWithAbort` with the caller's `__asyncLocal` and `__asyncAbort`, and a
+compiled `spawn`/`spawnAwait` call invokes the generated internal `spawnWithAbort`/`spawnAwaitWithAbort` with
+the caller's `__asyncLocal` and `__asyncAbort` (the public `spawn`/`spawnAwait` keep their signatures and seed
+the empty local and `AbortDestination.unscoped` for direct callers). A transport failure delivered by an awaited
 `LeanIn.Async.Op.read`/`Op.send`/`Op.sendAll` operation (`some (.error e)` for `read`, `.error e` for
 `send`/`sendAll`) invokes the state's `__asyncAbort` directly, bypassing every typed catch handler and
 `CompletionOf.fail`; a successful or stalled result continues through the generated continuation with the
@@ -102,9 +114,10 @@ families. A kept callback compiles to a separate family `<parent>.<name>.St`/`.s
 visibility follows the enclosing declaration; its constructors and fields are internal layout. Kept
 callbacks are emitted in dependency order, and a callback body may invoke another declared callback
 acyclically via `await (callback <name>)`. State 0 of a kept family carries the captured enclosing
-authored parameters in authored order (the carried connection stays the step parameter; unused
-parameters are dropped), then the direct continuations `__asyncDone : R → IO Unit`,
-`__asyncFail : ε → IO Unit` and `__asyncAbort : LeanIn.Async.AbortDestination`. No `CompletionOf`
+  authored parameters in authored order (the carried connection stays the step parameter and the hidden
+  `__asyncLocal : LeanIn.Task.Local` follows it; unused parameters are dropped), then the direct
+  continuations `__asyncDone : R → IO Unit`, `__asyncFail : ε → IO Unit` and
+  `__asyncAbort : LeanIn.Async.AbortDestination`. No `CompletionOf`
 value is constructed at the callback's entry or its call site, and a kept family has no `name` entry,
 `spawn`, `spawnAwait` or `runWithAbort`. Capture is limited to the enclosing declaration's authored
 parameters (a local binding is refused), and each callback's captures are closed over the callbacks it
@@ -137,7 +150,8 @@ terms once and attempts the public synchronous ready operation in-step (`Channel
 `Mutex.tryLock`, `Semaphore.tryAcquire`): a ready outcome (`sent`/`value`/`closed`, `closed`, or `true`)
 continues directly with the typed result and no suspension registration, while `full`/`empty`/`false`
 falls back to the existing blocking wrapper (`Channel.send`/`recv`, `Mutex.lock`, `Semaphore.acquire`)
-through `Machine.awaitOp` or, in a pinned body, `(LeanIn.Runtime.PinnedConn.route c).awaitOp`. A pinned
+through `Machine.awaitOp (Machine.ContextRoute.mk __asyncLocal push)` or, in a pinned body, the local-first
+`(LeanIn.Runtime.PinnedConn.route c).awaitOp`. A pinned
 body's ready branch continues inline on its current owner-lane step. An awaited `LeanIn.Runtime.select`
 `arm arms` spelled as the op operand of either `awaitOp` form is recognized through the same existing
 generic operand path (no new top-level classifier pattern or effect-naming group): it binds its push, arm
@@ -146,8 +160,9 @@ arms, continues directly with the first ready cell's mapped value, and skips `.t
 becomes ready only through its executor-delivered fire (an earlier timer therefore does not beat an
 already-resolved later cell); `.submitted` and `.deadline` arms are also skipped by the synchronous scan
 and handled by the fallback. When no cell arm is ready it falls back to the existing
-`Runtime.select` wrapper on the same bound locals through `Machine.awaitOp` or, in a pinned body,
-`(LeanIn.Runtime.PinnedConn.route c).awaitOp`; the ready scan registers, withdraws and claims nothing,
+`Runtime.select` wrapper on the same bound locals through `Machine.awaitOp (Machine.ContextRoute.mk
+__asyncLocal push)` or, in a pinned body, the local-first `(LeanIn.Runtime.PinnedConn.route c).awaitOp`; the
+ready scan registers, withdraws and claims nothing,
 while the fallback preserves first-completion claim, loser withdrawal, producer retention, cancellation,
 timer retirement, deadline retirement and owner-lane commit. Limits: `selectRaw` is unchanged (no public `RawCell`
 readiness probe is added), standalone timer lowering is not implemented (#220 NO-GO; a timer arm exists
@@ -190,7 +205,8 @@ commits the caller's continuation through that registration onto the connection 
 refused commit so no caller code runs on the completing carrier; internal delivery work, child steps and child
 completion callbacks may run on the completing carrier. Non-pinned machines use the plain lowering without
 route helpers: ready channel/sync/select continuations run inline on the current step, a not-ready
-channel/sync/select falls back through `Machine.awaitOp` to the existing wrapper, an immediate single-use
+channel/sync/select falls back through `Machine.awaitOp (Machine.ContextRoute.mk __asyncLocal push)` to the
+existing wrapper, an immediate single-use
 spawn+join collapses to `spawnAwaitWithAbort` with no completion cell, and every retained spawn+join keeps
 `spawnWithAbort` plus `RawCell.await` (resuming inline on the resolving thread).
 An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
@@ -255,14 +271,18 @@ registration and wake path unchanged but delivers its continuation to the servic
 This direct-caller form carries no failure channel: a raw `IO.Error` thrown by `op.step` or by an item pushed
 through its context routes keeps propagating to the carrier that ran it (the direct-caller limit). The
 compiled lowering of both awaiting spellings — `LeanIn.Async.awaitOp push op` and the backend-neutral
-`LeanIn.Async.Machine.awaitOp push op` — emits `LeanIn.Async.Machine.awaitOp push op resume fail` for a
-non-pinned body. Its `LeanIn.Async.Machine.Awaitable` instance for the executor inject and a `Task.Async` is the
-guarded instance below, which routes a synchronous `op.step` throw, a throw from an item under the awaited
-context token, and a throw from any item pushed through the awaited context routes (`resume`, `routeAt`,
-`resumeShared`) once into the machine's failure channel `fail`. A pinned-body machine lowers its op-route awaits
-through `(LeanIn.Runtime.PinnedConn.route c).awaitOp`, which builds the operation context from the bound
-owner-lane context and keeps raw-throw propagation (the pinned-route limit). `LeanIn.Async.StdAsync` supplies
-the instance whose route is `Unit` and whose computation is a `Std.Async.Async`. The resume value is `op`'s
+`LeanIn.Async.Machine.awaitOp push op` — emits
+`LeanIn.Async.Machine.awaitOp (LeanIn.Async.Machine.ContextRoute.mk __asyncLocal push) op resume fail` for a
+non-pinned body, threading the state runner's hidden local through the route value. Its guarded
+`LeanIn.Async.Machine.Awaitable` instance for the context route and a `Task.Async` routes a synchronous
+`op.step` throw, a throw from an item under the awaited context token, and a throw from any item pushed
+through the awaited context routes (`resume`, `routeAt`, `resumeShared`) once into the machine's failure
+channel `fail`; the plain-route `Awaitable` instance delegates with an empty local (`{ local := {}, push :=
+push }`) for direct/compat `Machine.awaitOp` callers. A pinned-body machine lowers its op-route awaits
+through the local-first `(LeanIn.Runtime.PinnedConn.route c).awaitOp`, which builds the operation context from
+the bound owner-lane context and the supplied local and keeps raw-throw propagation (the pinned-route limit).
+`LeanIn.Async.StdAsync` supplies the instance whose route is `Unit` and whose computation is a
+`Std.Async.Async` (generic over the local type). The resume value is `op`'s
 result type. The compiler knows it for two channel operations spelled as `op`: a send
 (`LeanIn.Task.Sync.Channel.send ch v`, qualified or with the namespace open) yields `SendResult`, and a
 receive (`Channel.recv ch`) yields `RecvResult α` when `ch` is a threaded parameter whose declared type is
@@ -282,56 +302,64 @@ Cancellation is the operation's own: the stop handle a transport operation takes
 This form creates the computation's token, but nothing outside can reach it, and it does not cancel a
 computation that ignores its stop handle.
 
-The computation runs with an **empty ambient `Local`**. A machine body has no firing context of its own, so a
-request id, deadline or trace a caller installed on the computation that started the machine is not visible
-inside the operation. An operation that needs one takes it as a parameter, which is also how the transport
-operations take their stop handle. A compiled pinned-body machine — its carried connection parameter's declared
-type resolving to `LeanIn.Runtime.PinnedConn` — does not lower through this direct form: its op-route awaits
-lower through `(LeanIn.Runtime.PinnedConn.route c).awaitOp`, which builds the operation context from the bound
-owner-lane context and commits the caller's continuation onto the connection owner lane. Non-pinned compiled
-machines run under an ownerless context with empty `Local`, `ownerWake := none`, `executorToken := none`, and
-routes that wrap every item pushed through `resume`, `routeAt` and `resumeShared` with the awaited-item guard;
-direct callers of this function use `Ctx.unbound` with the source push and keep raw-throw propagation.
-A non-pinned compiled machine's awaited computation runs under that ownerless operation context, so the
-task-op worker and owner-lane observations (`Task.Async.currentOwnerLane?`, `Task.Async.worker?`) answer `none`
-there; a `PinnedConn`-carried pinned body lowers through `(PinnedConn.route c).awaitOp` with the bound
-connection owner-lane context and observes that lane.
+This direct public function runs with an **empty ambient `Local`**: it uses `Ctx.unbound`, which has `{}`, and
+keeps raw-throw propagation. A machine body, by contrast, carries its entry `Local` in the hidden
+`__asyncLocal` runner parameter; compiled lowering emits `Machine.awaitOp (Machine.ContextRoute.mk
+__asyncLocal push)` for non-pinned bodies, whose guarded `Awaitable` instance installs `route.local` in its
+ownerless operation context.
+A compiled pinned-body machine — its carried connection parameter's declared type resolving to
+`LeanIn.Runtime.PinnedConn` — does not lower through this direct form: its op-route awaits lower through the
+local-first `(LeanIn.Runtime.PinnedConn.route c).awaitOp`, which builds the operation context with the supplied
+local from the bound owner-lane context and commits the caller's continuation onto the connection owner lane.
+Non-pinned compiled machines run under an ownerless context with the runner's hidden `Local`, `ownerWake :=
+none`, `executorToken := none`, and routes that wrap every item pushed through `resume`, `routeAt` and
+`resumeShared` with the awaited-item guard. A non-pinned compiled machine's awaited computation runs under that
+ownerless operation context, so the task-op worker and owner-lane observations (`Task.Async.currentOwnerLane?`,
+`Task.Async.worker?`) answer `none` there; a `PinnedConn`-carried pinned body lowers through
+`(PinnedConn.route c).awaitOp` with the bound connection owner-lane context and observes that lane.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def awaitOp {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
     (op : LeanIn.Task.Async α) (resume : α → IO Unit) : IO Unit := do
   let cancel ← LeanIn.Task.Cancel.new
   op.step (fun v _ => resume v) (LeanIn.Task.Ctx.unbound cancel push)
 
-/-- The LeanIn backend of the neutral awaiting form: the route is the executor's inject and the pending
-computation a `Task.Async`, started under an ownerless operation context whose `resume`, `routeAt` and
-`resumeShared` routes wrap every item they push. The continuation receives the computation's own result (a
-`Task.EAsync`'s `Except` stays in the value). A raw `IO.Error` thrown by the computation's synchronous step, by
-an item scheduled under the await context token, or by any item pushed through those awaited context routes is
-routed once to the machine's failure channel `fail`: the operation's token is minted through
-`Cancel.freshCleanup` with a step-failure handler (`Item.fireWith` sets that token first, so later queued steps
-of the awaited item set are skipped), a synchronous `op.step` throw is caught, sets the token, and invokes
-`fail` once, and each wrapped item action catches a raw throw at the route boundary before `Item.fireWith`'s
-token-handler catch, sets the awaited token, and enters the same arbitration. The wrapped item keeps its own
-`cancel` field, so `Item.fireWith` skips a cancelled item before the wrapped action runs. The first terminal
-outcome — result or failure — wins, so a throw after the result was delivered, or after failure was already
-delivered, is rethrown rather than delivering `fail` twice, and a result arriving after failure is dropped.
-Normal completion, typed failure, transport abort and cancellation all resume through the continuation
-unchanged, and a throw from `resume` itself is rethrown to the caller rather than converted to `fail`.
+/-- The LeanIn backend of the neutral awaiting form on a `Machine.ContextRoute LeanIn.Task.Local
+(LeanIn.Task.Item → BaseIO Unit)`: `route.push` is the executor's inject and `route.local` is installed as
+the ambient `Local` of the ownerless operation context. The pending computation is a `Task.Async`, started
+under that ownerless operation context whose `resume`, `routeAt` and `resumeShared` routes wrap every item
+they push. The continuation receives the computation's own result (a `Task.EAsync`'s `Except` stays in the
+value). A raw `IO.Error` thrown by the computation's synchronous step, by an item scheduled under the await
+context token, or by any item pushed through those awaited context routes is routed once to the machine's
+failure channel `fail`: the operation's token is minted through `Cancel.freshCleanup` with a step-failure
+handler (`Item.fireWith` sets that token first, so later queued steps of the awaited item set are skipped), a
+synchronous `op.step` throw is caught, sets the token, and invokes `fail` once, and each wrapped item action
+catches a raw throw at the route boundary before `Item.fireWith`'s token-handler catch, sets the awaited
+token, and enters the same arbitration. The wrapped item keeps its own `cancel` field, so `Item.fireWith`
+skips a cancelled item before the wrapped action runs. The first terminal outcome — result or failure — wins,
+so a throw after the result was delivered, or after failure was already delivered, is rethrown rather than
+delivering `fail` twice, and a result arriving after failure is dropped. Normal completion, typed failure,
+transport abort and cancellation all resume through the continuation unchanged, and a throw from `resume`
+itself is rethrown to the caller rather than converted to `fail`.
 
 Explicit limits remain outside this guard: a raw throw raised inline inside a callback invoked by an item whose
 route or token belongs to another context and which was not pushed through these awaited context routes; direct
 public `LeanIn.Async.awaitOp`; the pinned `PinnedConnRoute.awaitOp`; and hand-written `Task.Async.spawn`,
 `Async.finallyWith` and `Process.withSpawn` bodies.
 
-**Operation-context observation.** A non-pinned compiled machine's awaited computation runs under an
-ownerless operation context built directly (the same fields as `Ctx.unbound`: empty `Local`, no owner wake,
-no executor token and no recorded worker), so the task-op worker and owner-lane observations
-(`Task.Async.currentOwnerLane?`, `Task.Async.worker?`) answer `none` when awaited through this instance. A
-`PinnedConn`-carried pinned body does not use this instance: its op-route awaits lower through
-`(PinnedConn.route c).awaitOp` with the bound connection owner-lane context and observe that lane. -/
+**Operation-context observation.** The ownerless operation context carries `route.local` (`«local» :=
+route.local`), no owner wake, no executor token and no recorded worker, so the task-op worker and owner-lane
+observations (`Task.Async.currentOwnerLane?`, `Task.Async.worker?`) answer `none` when awaited through this
+instance while the awaited computation observes the machine's hidden `Local` when compiled lowering wraps
+`Machine.ContextRoute.mk __asyncLocal push`. The plain-route `Awaitable` instance below delegates here with an
+empty local (`{ local := {}, push := push }`), preserving the context-less compatibility behavior. A
+`PinnedConn`-carried pinned body does not use either instance: its op-route awaits lower through
+`(PinnedConn.route c).awaitOp` with the supplied local and the bound connection owner-lane context and observe
+that lane. -/
 instance {α : Type} :
-    Machine.Awaitable (LeanIn.Task.Item → BaseIO Unit) (LeanIn.Task.Async α) α where
-  await := fun push op resume fail => do
+    Machine.Awaitable (Machine.ContextRoute LeanIn.Task.Local (LeanIn.Task.Item → BaseIO Unit))
+      (LeanIn.Task.Async α) α where
+  await := fun route op resume fail => do
+    let push := route.push
     -- The delivery state: one atomic word, `0` pending and nonzero once a terminal outcome is claimed.
     -- `fetchAddRelaxed` returns the prior value, so exactly one caller — the first terminal outcome among the
     -- result, the token's step-failure handler, the route-item guard and the synchronous catch — observes `0`
@@ -355,17 +383,17 @@ instance {α : Type} :
               fail e
             else
               throw e }
-    let route : LeanIn.Task.Item → BaseIO Unit := fun it => push (wrapItem it)
-    -- The ownerless operation context, built as one literal: the awaited routes wrap every pushed item, and no
-    -- owner lane, executor token, worker or ambient local is recorded.
+    let wrappedRoute : LeanIn.Task.Item → BaseIO Unit := fun it => push (wrapItem it)
+    -- The ownerless operation context, built as one literal: the awaited routes wrap every pushed item,
+    -- `route.local` is the ambient Local, and no owner lane, executor token or worker is recorded.
     let ctx : LeanIn.Task.Ctx :=
       { cancel := cancel
-        resume := route
-        routeAt := fun _ => route
-        resumeShared := route
+        resume := wrappedRoute
+        routeAt := fun _ => wrappedRoute
+        resumeShared := wrappedRoute
         ownerWake := none
         executorToken := none
-        «local» := {}
+        «local» := route.local
         workerKnown := false }
     try
       op.step (fun v _ => do
@@ -376,6 +404,16 @@ instance {α : Type} :
         fail e
       else
         throw e
+
+/-- The direct-route LeanIn awaiting instance: delegates to the context-route instance above with an empty
+ambient `Local`, preserving the existing context-less behavior for direct `Machine.awaitOp push op` callers
+and custom routes. -/
+instance {α : Type} :
+    Machine.Awaitable (LeanIn.Task.Item → BaseIO Unit) (LeanIn.Task.Async α) α where
+  await := fun push op resume fail =>
+    Machine.Awaitable.await
+      (ρ := Machine.ContextRoute LeanIn.Task.Local (LeanIn.Task.Item → BaseIO Unit))
+      { «local» := {}, push := push } op resume fail
 
 /-- A compiled machine body's terminal outcome as observed by `finallyDirect`/`finallyEntry`: a value, a typed
 failure in the family's raise type, or a transport abort. -/
@@ -600,6 +638,10 @@ private meta def dropLastComponent? : Name → Option Name
 
 /-- The internal state field carrying a machine's abort destination. -/
 private meta def asyncAbortField : Name := `__asyncAbort
+
+/-- The hidden fixed local parameter name on generated runners and state helpers (`LeanIn.Task.Local`),
+never a state field. -/
+private meta def asyncLocalField : Name := `__asyncLocal
 
 /-- The machine's result type `R` of a generated `spawnAwait` declaration, read from the sibling spawn's
 own type `IO (LeanIn.Runtime.RawCell (Except ε R))` — the `Except`'s second argument. -/
@@ -1298,8 +1340,9 @@ private meta partial def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
       let given := String.intercalate " " (ids.map fun i => i.getId.toString)
       Macro.throwError s!"async: callback invocation `callback {given}` takes no arguments — await `(callback <name>)` only; captures are implicit parameters"
   -- The awaiting forms for a pending computation owned by another package. Both spellings lower to the
-  -- backend-neutral `Machine.awaitOp`: the `Awaitable` instance for the route and computation chooses the
-  -- backend, so a body written with either name runs on the LeanIn executor or on `Std.Async`. The resume
+  -- backend-neutral `Machine.awaitOp` on a `Machine.ContextRoute.mk __asyncLocal push` route value: the
+  -- `Awaitable` instance for the route and computation chooses the backend (with the compatibility fallback),
+  -- so a body written with either name runs on the LeanIn executor or on `Std.Async`. The resume
   -- value is the computation's own result type: for a channel receive or send the classifier learns it from
   -- the operation, and for any other computation it is unknown unless a field it binds is ascribed.
   | `(LeanIn.Async.Machine.awaitOp $push $op) => do
@@ -2264,14 +2307,15 @@ raw-effect machine with specialized helpers, the jump calls the target state's p
 the connection and field values, constructing no `St`. -/
 private meta def jumpTerm (ctx : Ctx) (idx : Nat) (args : List Name) : MacroM Term := do
   let c := mkIdent ctx.conn
+  let localId := mkIdent asyncLocalField
   let argTs := args.toArray.map (fun a => (mkIdent a : Term))
   if ctx.rawSpecialize then
     let helper := stateStepIdent ctx.name idx
-    `($helper $c $argTs*)
+    `($helper $c $localId $argTs*)
   else
     let step := mkIdent (ctx.name ++ `step)
     let cn := stIdent ctx.name idx
-    if argTs.isEmpty then `($step $c $cn) else `($step $c ($cn $argTs*))
+    if argTs.isEmpty then `($step $c $localId $cn) else `($step $c $localId ($cn $argTs*))
 
 /-- The `recurse` jump: back to state 0 with the threaded parameters' current values. -/
 private meta def recurseTerm (ctx : Ctx) : MacroM Term :=
@@ -2287,15 +2331,24 @@ private meta def freshFailArg (route : CatchRoute) : Name :=
 /-- Jump to the active catch handler, passing the caught error expression and the handler's live fields. -/
 private meta def jumpToCatch (ctx : Ctx) (route : CatchRoute) (err : Term) : MacroM Term := do
   let c := mkIdent ctx.conn
+  let localId := mkIdent asyncLocalField
   let args : List Term := err :: route.fields.map (fun n => (mkIdent n : Term))
   let argTs := args.toArray
   if ctx.rawSpecialize then
     let helper := stateStepIdent ctx.name route.idx
-    `($helper $c $argTs*)
+    `($helper $c $localId $argTs*)
   else
     let step := mkIdent (ctx.name ++ `step)
     let cn := stIdent ctx.name route.idx
-    `($step $c ($cn $argTs*))
+    `($step $c $localId ($cn $argTs*))
+
+/-- Insert the hidden local `__asyncLocal` immediately after a machine call's connection argument (the
+first argument), so a generated runner receives `(c) (local : LeanIn.Task.Local) …`. -/
+private meta def insertLocalAfterConn (args : List Term) : MacroM (List Term) := do
+  let localTerm : Term := ⟨mkIdent asyncLocalField⟩
+  match args with
+  | c :: rest => pure (c :: localTerm :: rest)
+  | [] => Macro.throwError "async: internal: machine call has no connection argument to thread the hidden local after"
 
 /-- The binding a join's result variable gets: a `RawCell.await h` whose operand is the in-scope cell of a
 typed spawn inherits `Except ε R` from that spawn; any other join keeps use-inference. -/
@@ -2384,16 +2437,17 @@ private meta def wrapTermLets (bindings : List (Ident × Term)) (body : Term) : 
   pure t
 
 /-- The wrapper fallback for an awaited channel, sync or select operation whose in-step ready attempt
-found it not ready: the existing blocking wrapper on the already-bound push and wrapper op, through the
-neutral `Machine.awaitOp` or a pinned body's owner-lane route `awaitOp`. -/
+found it not ready: the existing blocking wrapper on the already-bound push and wrapper op, through
+`Machine.awaitOp (Machine.ContextRoute.mk __asyncLocal push)` or a pinned body's owner-lane route `awaitOp`. -/
 private meta def awaitFallbackTerm (ctx : Ctx) (fail : Term) (k : Term) (pushId : Ident)
     (op : Term) : MacroM Term := do
+  let localId := mkIdent asyncLocalField
   if ctx.pinnedBody then
     let abortId := mkIdent asyncAbortField
     let cId := mkIdent ctx.conn
-    `((LeanIn.Runtime.PinnedConn.route $cId).awaitOp $pushId $op $k $fail $abortId)
+    `((LeanIn.Runtime.PinnedConn.route $cId).awaitOp $localId $pushId $op $k $fail $abortId)
   else
-    `(LeanIn.Async.Machine.awaitOp $pushId $op $k $fail)
+    `(LeanIn.Async.Machine.awaitOp (LeanIn.Async.Machine.ContextRoute.mk $localId $pushId) $op $k $fail)
 
 /-- The internal lowering exception for an awaited pinned receive in a compiled pinned body:
 bind the push and receive operands once and emit the pure-headed eager-await helper call for the carried
@@ -2405,6 +2459,7 @@ private meta def pinnedEagerAwaitTerm (ctx : Ctx) (eff : Eff) (k : Term) : Compi
   let fail ← ioFailTerm ctx
   let cId := mkIdent ctx.conn
   let abortId := mkIdent asyncAbortField
+  let localId := mkIdent asyncLocalField
   let pushId ← freshTermIdent ctx
   match eff with
   | .pinnedRecvWithOp push pc clock controls =>
@@ -2412,13 +2467,13 @@ private meta def pinnedEagerAwaitTerm (ctx : Ctx) (eff : Eff) (k : Term) : Compi
     let clockId ← freshTermIdent ctx
     let controlsId ← freshTermIdent ctx
     let body ←
-      `((LeanIn.Runtime.PinnedConn.awaitEagerRecvWith? $cId $pcId $clockId $controlsId $pushId $k $fail $abortId).run)
+      `((LeanIn.Runtime.PinnedConn.awaitEagerRecvWith? $cId $pcId $clockId $controlsId $localId $pushId $k $fail $abortId).run)
     wrapTermLets [(pushId, push), (pcId, pc), (clockId, clock), (controlsId, controls)] body
   | .pinnedRecvAsyncOp push pc size =>
     let pcId ← freshTermIdent ctx
     let sizeId ← freshTermIdent ctx
     let body ←
-      `((LeanIn.Runtime.PinnedConn.awaitEagerRecvAsync $cId $pcId $sizeId $pushId $k $fail $abortId).run)
+      `((LeanIn.Runtime.PinnedConn.awaitEagerRecvAsync $cId $pcId $sizeId $localId $pushId $k $fail $abortId).run)
     wrapTermLets [(pushId, push), (pcId, pc), (sizeId, size)] body
   | _ => Macro.throwError "async: internal: not a pinned eager receive operation"
 
@@ -2529,7 +2584,8 @@ private meta def timeoutStartTerm (ctx : Ctx) (body : Eff) : CompileM Term := do
     let argTs := args.toArray
     `(fun k => $fn $argTs* k)
   | .runMachineResult callee withAbort args =>
-    let argTs := args.toArray
+    let args' ← insertLocalAfterConn args
+    let argTs := args'.toArray
     let r ← `(%machineRunResult $(mkIdent callee))
     let elem ← `(Except $(ctx.raiseTy) $r)
     let abortId := mkIdent asyncAbortField
@@ -2538,7 +2594,8 @@ private meta def timeoutStartTerm (ctx : Ctx) (body : Eff) : CompileM Term := do
         LeanIn.Async.CompletionOf $(ctx.raiseTy) $r)
       $abortId)
   | .spawnAwait push withAbort args res => do
-    let argTs := args.toArray
+    let args' ← insertLocalAfterConn args
+    let argTs := args'.toArray
     let elem ← `(Except $(ctx.raiseTy) $res)
     let abortId := mkIdent asyncAbortField
     if ctx.pinnedBody then
@@ -2558,12 +2615,13 @@ private meta def timeoutStartTerm (ctx : Ctx) (body : Eff) : CompileM Term := do
       $abortId)
   | .awaitOp push op =>
     let fail ← ioFailTerm ctx
+    let localId := mkIdent asyncLocalField
     if ctx.pinnedBody then
       let abortId := mkIdent asyncAbortField
       let cId := mkIdent ctx.conn
-      `(fun k => (LeanIn.Runtime.PinnedConn.route $cId).awaitOp $push $op k $fail $abortId)
+      `(fun k => (LeanIn.Runtime.PinnedConn.route $cId).awaitOp $localId $push $op k $fail $abortId)
     else
-      `(fun k => LeanIn.Async.Machine.awaitOp $push $op k $fail)
+      `(fun k => LeanIn.Async.Machine.awaitOp (LeanIn.Async.Machine.ContextRoute.mk $localId $push) $op k $fail)
   | .pinnedRecvWithOp .. | .pinnedRecvAsyncOp .. =>
     -- The internal lowering exception inside a timeout body: keep the continuation binder fresh and the
     -- operand bindings inside the lambda, applying `run` to the pure plan; the helper falls back to the
@@ -2667,12 +2725,13 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let bv := bnd.getD `v
     let k ← annot bv
     let fail ← ioFailTerm ctx
+    let localId := mkIdent asyncLocalField
     if ctx.pinnedBody then
       let abortId := mkIdent asyncAbortField
       let cId := mkIdent ctx.conn
-      `((LeanIn.Runtime.PinnedConn.route $cId).awaitOp $push $op $k $fail $abortId)
+      `((LeanIn.Runtime.PinnedConn.route $cId).awaitOp $localId $push $op $k $fail $abortId)
     else
-      `(LeanIn.Async.Machine.awaitOp $push $op $k $fail)
+      `(LeanIn.Async.Machine.awaitOp (LeanIn.Async.Machine.ContextRoute.mk $localId $push) $op $k $fail)
   | .chanRecvOp .. | .chanSendOp .. | .mutexLockOp .. | .semaphoreAcquireOp .. =>
     -- Attempt the public synchronous ready operation in-step on operands bound once; ready outcomes
     -- continue directly with the typed result, and a not-ready outcome falls back to the existing
@@ -2699,7 +2758,8 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     `($fn $argTs* $k)
   | .runMachineResult _ withAbort args =>
     let bv := bnd.getD `v
-    let argTs := args.toArray
+    let args' ← insertLocalAfterConn args
+    let argTs := args'.toArray
     let k ← annot bv
     let fail ← typedFailTerm ctx
     let abortId := mkIdent asyncAbortField
@@ -2714,7 +2774,8 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     -- A pinned-body machine wraps the child completion so both its done and typed-fail continuations commit
     -- onto the connection owner lane, while the child's inherited abort destination stays unchanged.
     let bv := bnd.getD `v
-    let argTs := args.toArray
+    let args' ← insertLocalAfterConn args
+    let argTs := args'.toArray
     let k ← annot bv
     let fail ← typedFailTerm ctx
     let abortId := mkIdent asyncAbortField
@@ -2742,13 +2803,15 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let capArgs := captures.toArray.map (fun (p, _) => (captureArgIdent ctx p : Term))
     let target := mkIdent ((ctx.parent ++ cb ++ `run).eraseMacroScopes)
     let abortId := mkIdent asyncAbortField
-    `($target $cId $capArgs* $k $fail $abortId)
+    let localId := mkIdent asyncLocalField
+    `($target $cId $localId $capArgs* $k $fail $abortId)
   | .spawn push withAbort _ args _ =>
     -- A spawned machine: the spawner allocates the completion cell, pushes the machine's first step onto
     -- the executor through the app's own inject, and hands the cell back as the handle. Nothing suspends
     -- here — the handle is a value, and the join is the suspension. The child starts through the generated
     -- with-abort runner with the caller's destination appended; the cell is not resolved on an abort.
-    let argTs := args.toArray
+    let args' ← insertLocalAfterConn args
+    let argTs := args'.toArray
     let abortId := mkIdent asyncAbortField
     match bnd with
     | some bv =>
@@ -3195,7 +3258,8 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
             | some bv, none => `(fun ($(mkIdent bv) : $res) => $cont)
             | none, some t => `(fun (_ : $t) => $cont)
             | none, none => `(fun (_ : $res) => $cont)
-          let argTs := args.toArray
+          let args' ← insertLocalAfterConn args
+          let argTs := args'.toArray
           let abortId := mkIdent asyncAbortField
           let body ← if ctx.pinnedBody then do
               let cId := mkIdent ctx.conn
@@ -3568,7 +3632,7 @@ elab_rules : command
   let declDisplay := declNameFull.toString
   let cbBodies : List (Name × List Item) := cbDecls.map (fun cb => (cb.name, cb.body))
   let taken : List Name :=
-    authoredNames ++ [connName] ++ threaded ++
+    authoredNames ++ [connName, asyncLocalField] ++ threaded ++
       (parentItems.flatMap itemIdents) ++
       (cbDecls.flatMap fun cb => syntaxIdents cb.resTy.raw ++ cb.body.flatMap itemIdents) ++
       (finDecls.flatMap fun fd => fd.body.flatMap itemIdents)
@@ -3785,7 +3849,7 @@ elab_rules : command
       let patTerm ← if pats.isEmpty then `(.$cn) else `(.$cn $pats*)
       `(matchAltExpr| | $patTerm => $(st.body)))
     let cbStepCmd ← `($[$vis?:visibility]? partial def $cbStepn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-        ($(mkIdent c.getId) : $cty) : $cbSn → IO Unit :=
+        ($(mkIdent c.getId) : $cty) ($(mkIdent asyncLocalField) : LeanIn.Task.Local) : $cbSn → IO Unit :=
       fun st => match st with
         $cbAlts:matchAlt*)
     Lean.Elab.Command.elabCommand cbStepCmd
@@ -3795,9 +3859,10 @@ elab_rules : command
     let capArgs := sig.captures.toArray.map (fun (x, _) => (mkIdent x : Term))
     let cbS0App ← `($(stIdent cbFull 0) $capArgs* $(mkIdent doneName) $(mkIdent failName) $(mkIdent abortName))
     let cbRunCmd ← `($[$vis?:visibility]? def $cbRunn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-        ($(mkIdent c.getId) : $cty) $capBinders* ($(mkIdent doneName) : $doneDirectTy)
+        ($(mkIdent c.getId) : $cty) ($(mkIdent asyncLocalField) : LeanIn.Task.Local) $capBinders*
+        ($(mkIdent doneName) : $doneDirectTy)
         ($(mkIdent failName) : $failDirectTy) ($(mkIdent abortName) : $abortTy) : IO Unit :=
-      $cbStepn $(mkIdent c.getId) $cbS0App)
+      $cbStepn $(mkIdent c.getId) $(mkIdent asyncLocalField) $cbS0App)
     Lean.Elab.Command.elabCommand cbRunCmd
   -- Emit the finalizer family before the enclosing declarations, in the style of a kept callback family:
   -- captures in authored order, then the direct done/fail/abort continuations.
@@ -3818,7 +3883,7 @@ elab_rules : command
       let patTerm ← if pats.isEmpty then `(.$cn) else `(.$cn $pats*)
       `(matchAltExpr| | $patTerm => $(st.body)))
     let finStepCmd ← `($[$vis?:visibility]? partial def $finStepn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-        ($(mkIdent c.getId) : $cty) : $finSn → IO Unit :=
+        ($(mkIdent c.getId) : $cty) ($(mkIdent asyncLocalField) : LeanIn.Task.Local) : $finSn → IO Unit :=
       fun st => match st with
         $finAlts:matchAlt*)
     Lean.Elab.Command.elabCommand finStepCmd
@@ -3828,9 +3893,10 @@ elab_rules : command
     let finCapArgs := finCaptures.toArray.map (fun (x, _) => (mkIdent x : Term))
     let finS0App ← `($(stIdent finFull 0) $finCapArgs* $(mkIdent doneName) $(mkIdent failName) $(mkIdent abortName))
     let finRunCmd ← `($[$vis?:visibility]? def $finRunn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-        ($(mkIdent c.getId) : $cty) $finCapBinders* ($(mkIdent doneName) : $finDoneTy)
+        ($(mkIdent c.getId) : $cty) ($(mkIdent asyncLocalField) : LeanIn.Task.Local) $finCapBinders*
+        ($(mkIdent doneName) : $finDoneTy)
         ($(mkIdent failName) : $finFailTy) ($(mkIdent abortName) : $abortTy) : IO Unit :=
-      $finStepn $(mkIdent c.getId) $finS0App)
+      $finStepn $(mkIdent c.getId) $(mkIdent asyncLocalField) $finS0App)
     Lean.Elab.Command.elabCommand finRunCmd
   let ctors ← allStates.toArray.mapM (fun st => do
     let binders ← st.fields.toArray.mapM (fun (f, ty) => `(bracketedBinder| ($(mkIdent f) : $ty)))
@@ -3846,7 +3912,7 @@ elab_rules : command
       let binders ← st.fields.toArray.mapM (fun (f, ty) => `(bracketedBinder| ($(mkIdent f) : $ty)))
       let helper := stateStepIdent ctx.name st.idx
       `(private partial def $helper:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-          ($(mkIdent c.getId) : $cty) $binders* : IO Unit :=
+          ($(mkIdent c.getId) : $cty) ($(mkIdent asyncLocalField) : LeanIn.Task.Local) $binders* : IO Unit :=
         $(st.body)))
     let helpersCmd ← `(mutual
       $helperCmds:command*
@@ -3859,11 +3925,12 @@ elab_rules : command
     let body ← if rawSpecializeOn then
         let helper := stateStepIdent ctx.name st.idx
         let cId := mkIdent c.getId
-        if pats.isEmpty then `($helper $cId) else `($helper $cId $pats*)
+        let localId := mkIdent asyncLocalField
+        if pats.isEmpty then `($helper $cId $localId) else `($helper $cId $localId $pats*)
       else pure st.body
     `(matchAltExpr| | $patTerm => $body))
   let stepCmd ← `($[$vis?:visibility]? partial def $stepn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-      ($(mkIdent c.getId) : $cty) : $sn → IO Unit :=
+      ($(mkIdent c.getId) : $cty) ($(mkIdent asyncLocalField) : LeanIn.Task.Local) : $sn → IO Unit :=
     fun st => match st with
       $matchAlts:matchAlt*)
   Lean.Elab.Command.elabCommand stepCmd
@@ -3885,25 +3952,28 @@ elab_rules : command
   let finDoneId := mkIdent wFinDone
   let finFailId := mkIdent wFinFail
   let finAbortId := mkIdent wFinAbort
+  let emptyLocal : Term ← `(({} : LeanIn.Task.Local))
   let bodyStartArgs : Array Term :=
     authoredArgs ++ [(bodyDoneId : Term), (bodyAbortId : Term)]
-  let bodyStartCall ← `($stepn $(mkIdent c.getId) ($(stIdent n.getId 0) $bodyStartArgs*))
+  let bodyStartCall ← `($stepn $(mkIdent c.getId) $(mkIdent asyncLocalField) ($(stIdent n.getId 0) $bodyStartArgs*))
   let bodyLambda ← `(fun ($bodyDoneId : LeanIn.Async.CompletionOf $raiseTy $res)
       ($bodyAbortId : $abortTy) => $bodyStartCall)
   let finTarget := mkIdent ((declId ++ `finally ++ `run).eraseMacroScopes)
   let finCapArgsFor := finCaptures.toArray.map (fun (x, _) => (mkIdent x : Term))
   let finLambda ← `(fun ($finDoneId : Unit → IO Unit) ($finFailId : $raiseTy → IO Unit)
       ($finAbortId : $abortTy) =>
-    $finTarget $(mkIdent c.getId) $finCapArgsFor* $finDoneId $finFailId $finAbortId)
+    $finTarget $(mkIdent c.getId) $(mkIdent asyncLocalField) $finCapArgsFor* $finDoneId $finFailId $finAbortId)
   if let some _ := finStates? then
-    -- With a finalizer, `runWithAbort` wraps body/fail/abort through `finallyDirect`; public `run` seeds
-    -- the unscoped destination by calling it.
+    -- With a finalizer, `runWithAbort` wraps body/fail/abort through `finallyDirect`, forwarding its hidden
+    -- local to the body step and the finalizer runner; public `run` seeds the empty local and the unscoped
+    -- destination by calling it.
     let directBody ← `(LeanIn.Async.finallyDirect $bodyLambda $finLambda $doneId $abortId)
     let runWithAbortCmd ← `($[$vis?:visibility]? def $runWithAbortn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-        ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit :=
+        ($(mkIdent c.getId) : $cty) ($(mkIdent asyncLocalField) : LeanIn.Task.Local) $params*
+        ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit :=
       $directBody)
     Lean.Elab.Command.elabCommand runWithAbortCmd
-    let publicCall ← `($runWithAbortn $(mkIdent c.getId) $authoredArgs* $doneId $unscoped)
+    let publicCall ← `($runWithAbortn $(mkIdent c.getId) $emptyLocal $authoredArgs* $doneId $unscoped)
     let runCmd ← `($[$vis?:visibility]? def $runn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
         ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) : IO Unit :=
       $publicCall)
@@ -3913,15 +3983,16 @@ elab_rules : command
     let publicS0 ← `($(stIdent n.getId 0) $publicS0Args*)
     let runCmd ← `($[$vis?:visibility]? def $runn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
         ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) : IO Unit :=
-      $stepn $(mkIdent c.getId) $publicS0)
+      $stepn $(mkIdent c.getId) $emptyLocal $publicS0)
     Lean.Elab.Command.elabCommand runCmd
-    -- The generated internal runner carrying the caller's abort destination; the public `run` above seeds
-    -- the default unscoped destination.
+    -- The generated internal runner carrying the caller's hidden local and abort destination; the public
+    -- `run` above keeps its signature and seeds the empty local and the default unscoped destination.
     let withAbortS0Args : Array Term := (s0BaseArgs ++ [(abortId : Term)]).toArray
     let withAbortS0 ← `($(stIdent n.getId 0) $withAbortS0Args*)
     let runWithAbortCmd ← `($[$vis?:visibility]? def $runWithAbortn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-        ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit :=
-      $stepn $(mkIdent c.getId) $withAbortS0)
+        ($(mkIdent c.getId) : $cty) ($(mkIdent asyncLocalField) : LeanIn.Task.Local) $params*
+        ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit :=
+      $stepn $(mkIdent c.getId) $(mkIdent asyncLocalField) $withAbortS0)
     Lean.Elab.Command.elabCommand runWithAbortCmd
   -- The generated internal spawn runners carrying the caller's abort destination: a compiled
   -- `spawn`/`spawnAwait` call targets these and passes the caller state's `__asyncAbort` as the final
@@ -3936,7 +4007,7 @@ elab_rules : command
   let spawnWithAbortBody ← `(do
     let $cellName ← LeanIn.Runtime.RawCell.new
     ($pushId (LeanIn.Task.Item.ofAction
-      ($runWithAbortn $(mkIdent c.getId) $ids*
+      ($runWithAbortn $(mkIdent c.getId) $(mkIdent asyncLocalField) $ids*
         ({ done := fun v => LeanIn.Runtime.RawCell.resolve $cellName (.ok v),
            fail := fun e => LeanIn.Runtime.RawCell.resolve $cellName (.error e) } :
           LeanIn.Async.CompletionOf $raiseTy $res)
@@ -3944,16 +4015,18 @@ elab_rules : command
     pure $cellName)
   let spawnWithAbortCmd ← `($[$vis?:visibility]? def $spawnWithAbortn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
     ($pushId : LeanIn.Task.Item → BaseIO Unit)
-    ($(mkIdent c.getId) : $cty) $binders* ($abortId : $abortTy) :
+    ($(mkIdent c.getId) : $cty) ($(mkIdent asyncLocalField) : LeanIn.Task.Local) $binders*
+    ($abortId : $abortTy) :
       IO (LeanIn.Runtime.RawCell (Except $raiseTy $res)) := $spawnWithAbortBody)
   Lean.Elab.Command.elabCommand spawnWithAbortCmd
   let spawnAwaitWithAbortn := mkIdent ((n.getId ++ `spawnAwaitWithAbort).eraseMacroScopes)
   let spawnAwaitWithAbortBody ← `(do
     ($pushId (LeanIn.Task.Item.ofAction
-      ($runWithAbortn $(mkIdent c.getId) $ids* $doneId $abortId))))
+      ($runWithAbortn $(mkIdent c.getId) $(mkIdent asyncLocalField) $ids* $doneId $abortId))))
   let spawnAwaitWithAbortCmd ← `($[$vis?:visibility]? def $spawnAwaitWithAbortn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
     ($pushId : LeanIn.Task.Item → BaseIO Unit)
-    ($(mkIdent c.getId) : $cty) $binders* ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit := $spawnAwaitWithAbortBody)
+    ($(mkIdent c.getId) : $cty) ($(mkIdent asyncLocalField) : LeanIn.Task.Local) $binders*
+    ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit := $spawnAwaitWithAbortBody)
   Lean.Elab.Command.elabCommand spawnAwaitWithAbortCmd
   -- The authored entry declaration: ordinary parameters, a result, and compiler-owned completion.
   if let some _ := finStates? then
@@ -3963,10 +4036,17 @@ elab_rules : command
     let wEntryCtx := freshSyntheticName (entryTaken ++ [wEntryK]) "ctx"
     let kId := mkIdent wEntryK
     let ctxId := mkIdent wEntryCtx
+    let ctxLocal : Term ← `(($ctxId).«local»)
+    let entryBodyStart ← `($stepn $(mkIdent c.getId) $ctxLocal ($(stIdent n.getId 0) $bodyStartArgs*))
+    let entryBodyLambda ← `(fun ($bodyDoneId : LeanIn.Async.CompletionOf $raiseTy $res)
+        ($bodyAbortId : $abortTy) => $entryBodyStart)
+    let entryFinLambda ← `(fun ($finDoneId : Unit → IO Unit) ($finFailId : $raiseTy → IO Unit)
+        ($finAbortId : $abortTy) =>
+      $finTarget $(mkIdent c.getId) $ctxLocal $finCapArgsFor* $finDoneId $finFailId $finAbortId)
     let entryCall ← if pinnedBody then
-      `(LeanIn.Async.finallyEntryPinned $(mkIdent c.getId) $bodyLambda $finLambda $kId $unscoped $ctxId)
+      `(LeanIn.Async.finallyEntryPinned $(mkIdent c.getId) $entryBodyLambda $entryFinLambda $kId $unscoped $ctxId)
     else
-      `(LeanIn.Async.finallyEntry $bodyLambda $finLambda $kId $unscoped $ctxId)
+      `(LeanIn.Async.finallyEntry $entryBodyLambda $entryFinLambda $kId $unscoped $ctxId)
     let publicCmd ← `($[$vis?:visibility]? def $n:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
         ($(mkIdent c.getId) : $cty) $params* : LeanIn.Task.EAsync $raiseTy $res :=
       ⟨fun $kId $ctxId => $entryCall⟩)
@@ -3974,9 +4054,9 @@ elab_rules : command
   else
     let publicCmd ← `($[$vis?:visibility]? def $n:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
         ($(mkIdent c.getId) : $cty) $params* : LeanIn.Task.EAsync $raiseTy $res :=
-      ⟨fun k ctx => $runn $(mkIdent c.getId) $authoredArgs*
+      ⟨fun k ctx => $runWithAbortn $(mkIdent c.getId) ((ctx).«local») $authoredArgs*
         ({ done := fun v => k (.ok v) ctx, fail := fun e => k (.error e) ctx } :
-          LeanIn.Async.CompletionOf $raiseTy $res)⟩)
+          LeanIn.Async.CompletionOf $raiseTy $res) $unscoped⟩)
     Lean.Elab.Command.elabCommand publicCmd
   if let some d := doc? then
     let declared := declaredName (← Lean.getEnv) (ctx.ns ++ n.getId)
@@ -3984,7 +4064,7 @@ elab_rules : command
   -- The spawner: the completion cell holds the machine's `Except`, and both channels resolve it. A direct
   -- caller keeps the public signature and seeds `AbortDestination.unscoped` through the with-abort runner.
   let spawnn := mkIdent ((n.getId ++ `spawn).eraseMacroScopes)
-  let body ← `($spawnWithAbortn $pushId $(mkIdent c.getId) $ids* LeanIn.Async.AbortDestination.unscoped)
+  let body ← `($spawnWithAbortn $pushId $(mkIdent c.getId) $emptyLocal $ids* LeanIn.Async.AbortDestination.unscoped)
   let spawnCmd ← `($[$vis?:visibility]? def $spawnn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
     ($pushId : LeanIn.Task.Item → BaseIO Unit)
     ($(mkIdent c.getId) : $cty) $binders* :
@@ -3992,9 +4072,10 @@ elab_rules : command
   Lean.Elab.Command.elabCommand spawnCmd
   -- The spawn-awaiter: the child starts through the executor's inject and its terminal step calls the
   -- caller's own completion inline on its completing thread — no cell in the resume path. A direct caller
-  -- keeps the public signature and seeds `AbortDestination.unscoped` through the with-abort runner.
+  -- keeps the public signature and seeds the empty local and `AbortDestination.unscoped` through the
+  -- with-abort runner.
   let spawnAwaitn := mkIdent ((n.getId ++ `spawnAwait).eraseMacroScopes)
-  let spawnAwaitBody ← `($spawnAwaitWithAbortn $pushId $(mkIdent c.getId) $ids* $doneId LeanIn.Async.AbortDestination.unscoped)
+  let spawnAwaitBody ← `($spawnAwaitWithAbortn $pushId $(mkIdent c.getId) $emptyLocal $ids* $doneId LeanIn.Async.AbortDestination.unscoped)
   let spawnAwaitCmd ← `($[$vis?:visibility]? def $spawnAwaitn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
     ($pushId : LeanIn.Task.Item → BaseIO Unit)
     ($(mkIdent c.getId) : $cty) $binders* ($doneId : $doneTy) : IO Unit := $spawnAwaitBody)
