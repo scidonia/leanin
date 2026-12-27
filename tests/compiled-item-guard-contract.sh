@@ -660,7 +660,7 @@ private def runAbortControl (rec : Rec) : IO Unit := do
               set (if errorText reason == abortPayload then "yes" else "no")
             k () ctx
           else pure ()
-        cigAbortParent.runWithAbort () push ops typedCounter comp abort⟩
+        cigAbortParent.runWithAbort () ({} : LeanIn.Task.Local) push ops typedCounter comp abort⟩
   try
     let _ ← LeanIn.Runtime.runFresh e program
     pure ()

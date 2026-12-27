@@ -661,23 +661,28 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     load range, 60 records over 5 interleaved cycles, `--iterations 1000 --repeats 1`, no
     thresholds/ratios/fixed-worker claim and raw stream not committed under `bench/results/`. The
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
-    unrenumbered, and the register's last-entry sentence names D42.
+    unrenumbered, and the register's last-entry sentence names D43.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 297`, `M2 = 321`, `M3a = 879`, `M3b = 666`, the page's pinned table and sum carry the
-    same four values and sum `2163` (254 scope files), the live `## DC1` Then states the same four
+    `M1 = 299`, `M2 = 329`, `M3a = 879`, `M3b = 674`, the page's pinned table and sum carry the
+    same four values and sum `2181` (258 scope files), the live `## DC1` Then states the same four
     values, and the page retains the old-to-new provenance history for the 2026-12-27 merged census
     of the task-lifecycle-counters contract fixtures re-pin
     (`tests/task-lifecycle-counters-contract.lean` contributes `1/0/0/12` and
-    `tests/task-lifecycle-counters-contract.sh` contributes `0/0/0/1`) and the cross-carrier IoSource
+    `tests/task-lifecycle-counters-contract.sh` contributes `0/0/0/1`), the cross-carrier IoSource
     wake contract fixtures re-pin (`tests/iowake-multicarrier-contract.lean` contributes `1/0/0/12`
     and `tests/iowake-multicarrier-contract.sh` contributes `0/0/4/0`, a combined contribution of
-    `1/0/4/12`), and the P319 pinned receive fast-path fixture re-pin
+    `1/0/4/12`), the P319 pinned receive fast-path fixture re-pin
     (`tests/pinned-recv-fastpath-contract.lean` contributes `0/0/0/1` and
-    `tests/pinned-recv-fastpath-contract.sh` contributes `0/0/0/0`; together `2/0/4/26`; old totals
-    `295/321/875/640` -> `297/321/879/666`, sum `2131` -> `2163`, scope `250 -> 254` files; the
-    withdrawn branch figures `296/321/875/653` sum `2145`, 252 files; `296/321/879/652` sum `2148`,
-    252 files and `295/321/875/641` sum `2132`, 248 files are superseded; prior P323 note records
-    `248`) and for the 2026-12-23 P323
+    `tests/pinned-recv-fastpath-contract.sh` contributes `0/0/0/0`), and the P327 local-propagation
+    and context fixtures re-pin (`tests/local-propagation-contract.lean` contributes `2/4/0/8`,
+    `tests/local-propagation-contract.sh` contributes `0/1/0/0`, `tests/trace-context-contract.lean`
+    and `.sh` contribute `0/0/0/0`, `tests/machine-bracket-contract.sh` contributes `0/1/0/0` and
+    `tests/vm-errors-contract.sh` contributes `0/2/0/0`, combined `2/8/0/8`; total contribution
+    `4/8/4/34`; old totals `295/321/875/640` -> `299/329/879/674`, sum `2131` -> `2181`, scope
+    `250 -> 258` files; withdrawn branch figures `296/321/875/653` sum `2145`, 252 files;
+    `296/321/879/652` sum `2148`, 252 files; `295/321/875/641` sum `2132`, 248 files; and
+    `297/329/875/648` sum `2149`, 254 files are superseded; prior P323 note records `248`) and for
+    the 2026-12-23 P323
     filesystem-namespace contract fixtures re-pin (`tests/filesystem-namespace-contract.lean`
     contributes `4/5/1/19` and `tests/filesystem-namespace-contract.sh` contributes `0/0/0/0`;
     pre-P323 totals `291/316/874/621` -> `295/321/875/640`, sum `2102` -> `2131`,

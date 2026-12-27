@@ -34,14 +34,26 @@ stand.
 
 **Publication.** A handler's result is not published by the handler: the shell starts the supplied `publish`
 computation and done-counts the entry only after that computation completes. A publish failure goes to the
-fault channel and still done-counts. The publication's result is committed through the same owner-stop
-registration the entry's local continuations use, so a carrier that closes admission before the result is
-delivered settles the entry — once — through a closed terminal instead of leaving it outstanding, and a
-publication completion that arrives after that settlement is ignored. A handler failure goes to the fault
-channel and done-counts without publishing an answer.
+fault channel and still done-counts. The publication's step context carries the entry's accept
+`LeanIn.Task.Local` (carried into the firing step's context; an entry accepted from a synthetic or unbound
+context keeps the default empty `{}`), so a compiled publication
+observes the entry local while keeping its shared routes and direct-caller raw-throw semantics. The
+publication's result is committed through the same owner-stop registration the entry's local continuations
+use, so a carrier that closes admission before the result is delivered settles the entry — once — through a
+closed terminal instead of leaving it outstanding, and a publication completion that arrives after that
+settlement is ignored. A handler failure goes to the fault channel and done-counts without publishing an
+answer.
+
+**Per-entry accept `Local`.** `accept` reads the accepting step's ambient `LeanIn.Task.Local` and records it in the
+`Handoff`. The dispatcher spawns each entry under `LeanIn.Task.Async.withLocal h.«local»`, so the entry firing
+step's context carries the accepting step's local (`ctx.«local»`), which the local-aware handler route receives and
+which the publication step context carries. `Handler.machine`/`Handler.io` and `Service.new` still ignore the
+entry local (a compiled `Handler.machine` body seeds `{}`), so they remain default-empty unless a local-aware
+route installs it. An entry accepted from a synthetic or unbound context carries the default empty `{}`.
 
 **Initial entry placement is best effort.** The dispatcher starts each accepted request's handler machine with
-`LeanIn.Task.Async.spawn`, which enqueues the child's first step through the *receiving step's* local route: the
+`LeanIn.Task.Async.spawn` under the entry's accept local, which enqueues the child's first step through the
+*receiving step's* local route: the
 new task takes that carrier's LIFO slot, and a task the slot already held is displaced into that worker's ring.
 A thief can take a ring item, but not the slot. If a slot remains occupied when its LIFO polling allowance expires,
 the executor flushes it to the shared inject, where an ordinary take by any carrier may consume it. Thus an entry
@@ -60,9 +72,14 @@ delivered settles the accepted entry through its failure channel instead of drop
 follows the carrier that actually fires the entry, not a worker selected for it: it is continuation affinity,
 and it neither pins the entry's first step nor repairs the best-effort placement above.
 
-**Two handler constructors, and a second service.** `Handler.machine` takes the generated `run` shape with the
+**Handler shapes and the second service.** `Handler` keeps its single `run` field, so both `{ run := f }` and
+`⟨f⟩` construction remain source-compatible; `Handler.machine` takes the generated `run` shape with the
 executor's inject supplied — a compiled machine on the **shared-resume** path: its own continuations resume on
-whichever carrier completes a pending computation. `Handler.io` is the compatibility bridge: the `IO` action
+whichever carrier completes a pending computation. `HandlerWithLocal` is the distinct additive local-aware
+shared-resume route: `Handler.machineWithLocal` builds it and `Service.newWithLocal` installs it, so its body
+receives the entry's accept `LeanIn.Task.Local` (and publication step contexts carry the same local). Ordinary
+`Handler.machine`/`Handler.io` and `Service.new` ignore the entry local and stay default-empty. `Handler.io`
+is the compatibility bridge: the `IO` action
 runs as the body of the entry's first executor step on whichever carrier
 takes it: the dispatcher can run it from its local LIFO slot; a thief can take
 it from the ring after displacement; and any carrier can take it from the shared
@@ -78,8 +95,10 @@ path, and report failures through the same fault channel.
 **The affine service.** `Handler.machineLocal` builds a `LocalHandler` instead: a body that is handed the
 entry's capability when it fires, and that resumes its own continuations through `Local.onOwner`.
 `Service.newLocal` builds that handler into a separate `LocalService`, which runs every entry on that route and
-shares the ordinary service's lifecycle. A `LocalHandler` is not a `Handler` and a `LocalService` is not a
-`Service`: the affine path is entered by choosing them, so a caller that builds `Handler.machine` or
+shares the ordinary service's lifecycle. The affine `Local` is the separate `Service.Local` carrier capability
+(not `LeanIn.Task.Local`); the entry's ambient `LeanIn.Task.Local` reaches only the shared-resume
+`HandlerWithLocal` route and publication contexts. A `LocalHandler` is not a `Handler` and a `LocalService` is
+not a `Service`: the affine path is entered by choosing them, so a caller that builds `Handler.machine` or
 `Service.new` — or that accepts through `Service.accept` — stays on the shared-resume path and is **not**
 affine.
 -/
@@ -179,6 +198,8 @@ cancellation the shell tracks. The handler never sees this pairing. -/
 structure Handoff (Req : Type) where
   entry : Entry
   accepted : Accepted (Request Req)
+  /-- The accepting step's ambient `LeanIn.Task.Local`, installed on the entry firing step's context. -/
+  «local» : LeanIn.Task.Local := {}
 
 /-- The failure an accepted entry reports when its owner executor closed admission before its local
 continuation was delivered: the registration was answered `none`, so there is no owner lane left to resume on
@@ -601,11 +622,22 @@ abbrev Runner (Req Res : Type) :=
 
 /-- A handler: a compiled machine's runner, or the `IO` bridge, on the **shared-resume** path. The structure
 has this one field and no others, so both `{ run := f }` and `⟨f⟩` construct it; the affine path is a
-`LocalHandler`, which only `Service.newLocal` accepts. -/
+`LocalHandler`, which only `Service.newLocal` accepts. The local-aware shared-resume route is the distinct
+`HandlerWithLocal` (`Handler.machineWithLocal` / `Service.newWithLocal`), so this one-field shape and both
+constructors stay source-compatible. -/
 structure Handler (Req Res : Type) where
   /-- Run one entry. Non-affine: a continuation of the handler resumes on whichever carrier completes its
   pending computation. -/
   run : Runner Req Res
+
+/-- **A local-aware handler on the shared-resume path.** Its body receives the entry's accept
+`LeanIn.Task.Local` (carried into the firing step's context) together with the executor's inject (`Runner`'s
+first argument), the accepted request and the completion; it resumes on whichever carrier completes its pending
+computation, like `Handler`. Kept distinct from the one-field `Handler` so ordinary `{ run := f }` and `⟨f⟩`
+construction remains unchanged. -/
+structure HandlerWithLocal (Req Res : Type) where
+  /-- Run one entry with the entry's accept `Local`. -/
+  runWithLocal : LeanIn.Task.Local → Runner Req Res
 
 /-- **A handler on the affine path.** The body is handed the entry's capability when it fires and resumes its
 own continuations through `Local.onOwner`, so they stay on that carrier. Built by `Handler.machineLocal` and
@@ -620,8 +652,17 @@ namespace Handler
 /-- **A compiled machine handler on the shared-resume path.** `f` calls the machine's generated `run`, passing
 the shell's inject and closing over the carried value and parameters; the machine's `Completion.done`/`fail`
 are the shell's. Its own continuations resume on whichever thread completes its pending computations, which is
-why this route is not affine; `Handler.machineLocal` is. -/
+why this route is not affine; `Handler.machineLocal` is. This ordinary route carries no entry `Local`: a
+compiled machine's public `run` seeds `{}`, so use `Handler.machineWithLocal` with `Service.newWithLocal` when
+an awaited operation must observe the entry firing `Local`. -/
 def machine (f : Runner Req Res) : Handler Req Res := ⟨f⟩
+
+/-- **A local-aware compiled machine handler on the shared-resume path.** `f` receives the entry firing step's
+ambient `Local` and builds the runner from it — typically closing over a compiled machine's generated internal
+runner (`runWithAbort c local params done AbortDestination.unscoped`) so the hidden local seeds its state and
+awaited ops, or running a hand-written `Task.Async` under the supplied local. Build it into a `Service` with
+`Service.newWithLocal`; ordinary `Handler.machine`/`Handler.io` and `Service.new` stay default-empty. -/
+def machineWithLocal (f : LeanIn.Task.Local → Runner Req Res) : HandlerWithLocal Req Res := ⟨f⟩
 
 /-- **A compiled machine handler on the affine path.** The body is handed the capability the shell minted from
 the entry's first fired step, and awaits through `LeanIn.Async.awaitOp push (Local.onOwner l op)` so that its
@@ -634,7 +675,8 @@ the carrier that fires it until it returns: on the dispatcher's carrier the disp
 until it returns, so admission backs up behind the dispatch queue's capacity, and a carrier that runs a stolen,
 displaced entry blocks on it too. It is not interrupted by cancellation; a successful `Entry.cancel` settles the
 entry's unit immediately, so drain may return while this synchronous action is still running. A thrown `IO.Error`
-is delivered to the handler's failure channel. -/
+is delivered to the handler's failure channel. This ordinary route carries no entry `Local`: use
+`Handler.machineWithLocal` with `Service.newWithLocal` when a handler must observe the entry firing `Local`. -/
 def io (f : Accepted (Request Req) → IO Res) : Handler Req Res :=
   ⟨fun _push acc done => do
     let r : Except IO.Error Res ←
@@ -654,10 +696,17 @@ shared inject, so the body's `Local.onOwner` delivers through it. It is what the
 private def LocalHandler.shared {Req Res : Type} (h : LocalHandler Req Res) : Handler Req Res :=
   ⟨fun push acc done => h.run (Local.ofPush push) push acc done⟩
 
-/-- **The service shell.** Created by `new`; `accept` submits a request, `drain` stops accepting and waits for
-every accepted handler and its publication, and `Entry.cancel` retires one accepted entry early. -/
+/-- **The service shell.** Created by `new` or `newWithLocal`; `accept` submits a request, `drain` stops
+accepting and waits for every accepted handler and its publication, and `Entry.cancel` retires one accepted
+entry early. -/
 structure Service (Req Res ε : Type) where
+  /-- The ordinary one-field handler. Entries use this runner when `handlerWithLocal` is `none`; its
+  continuations resume on whichever carrier completes the pending computation. -/
   handler : Handler Req Res
+  /-- The additive local-aware handler route, set by `Service.newWithLocal`: when present, entries pass the
+  accepting step's `Local` (carried into the firing step's context) to `runWithLocal`. `Service.new` leaves it
+  `none`. -/
+  handlerWithLocal : Option (HandlerWithLocal Req Res) := none
   publish : Res → LeanIn.Task.EAsync ε Unit
   onFault : Fault ε → IO Unit
   push : LeanIn.Task.Item → BaseIO Unit
@@ -770,20 +819,23 @@ private def finishPublishFail {Req Res ε : Type} (s : Service Req Res ε) (e : 
   let _ ← settle s e
   s.onFault (.handler err)
 
-/-- A handler result: claim the publishing phase, then route the publication's result through the entry's
-owner-stop registration. `stop` is the firing step's capability, captured when the dispatcher started the
-entry. With a capability, a close either queues the result on the owner's lane or leaves the stop section's
-closed terminal as the entry's one settlement, and the publication's own internal awaits keep the shared route
-they have always had while only its result is routed through the registration. A step without a capability is
+/-- A handler result: claim the publishing phase, then route the publication's result through the entry's owner-stop registration. `stop` is the firing step's capability, captured when the dispatcher started the
+entry, and `localCtx` is the entry's accept `Local` (carried into the firing step's context). With a capability,
+a close either queues the
+result on the owner's lane or leaves the stop section's closed terminal as the entry's one settlement, and the
+publication's own internal awaits keep the shared route they have always had with the publication step context
+carrying `localCtx`, while only its result is routed through the registration. A step without a capability is
 genuinely synthetic here: `runEntry` refuses one that names an executor before any handler body runs, and the
-synthetic context keeps the shared publication route. A synchronous failure there settles through the same
-terminal when the completion has not run yet — its phase is already `.publishing` — while a throw from the
-completion's own reporting after it started is surfaced to its caller rather than replaced by a second
-terminal. A result for a cancelled entry is dropped. On the capability path, a synchronous failure before the
-result callback runs retires the registration and settles the entry as a publish-phase failure, while a throw
-after the callback has started is surfaced to its caller rather than replaced by a second terminal. -/
+synthetic context keeps the shared publication route and carries `localCtx` (the synthetic default `{}` when no
+entry local was installed). A synchronous failure there settles through the same terminal when the completion
+has not run yet — its phase is already `.publishing` — while a throw from the completion's own reporting after
+it started is surfaced to its caller rather than replaced by a second terminal. A result for a cancelled entry
+is dropped. On the capability path, a synchronous failure before the result callback runs retires the
+registration and settles the entry as a publish-phase failure, while a throw after the callback has started is
+surfaced to its caller rather than replaced by a second terminal. -/
 private def finishOk {Req Res ε : Type} (s : Service Req Res ε) (e : Entry)
-    (stop : Option (LeanIn.Sched.Executor.OwnerStop LeanIn.Task.Item)) (res : Res) : IO Unit := do
+    (stop : Option (LeanIn.Sched.Executor.OwnerStop LeanIn.Task.Item))
+    (localCtx : LeanIn.Task.Local) (res : Res) : IO Unit := do
   let claim ← e.state.modifyGet fun st =>
     match st.phase with
     | .running => (true, { st with phase := .publishing })
@@ -798,12 +850,17 @@ private def finishOk {Req Res ε : Type} (s : Service Req Res ε) (e : Entry)
       -- is already `.publishing`, so this terminal — not a later completion — done-counts the unit.
       let callbackStarted ← IO.mkRef false
       try
-        LeanIn.Async.awaitOp s.push (s.publish res) (fun r => do
+        -- Build the same direct/unbound publication context as `LeanIn.Async.awaitOp` and install the entry
+        -- firing local, preserving direct-caller raw-throw propagation and the existing try/catch semantics.
+        let cancel ← LeanIn.Task.Cancel.new
+        let pubCtx : LeanIn.Task.Ctx :=
+          { LeanIn.Task.Ctx.unbound cancel s.push with «local» := localCtx }
+        (s.publish res).step (fun r _ => do
           -- Mark before `finishPublish` claims the phase: a throw from the completion's own reporting after
           -- that claim belongs to its caller, not to a second terminal here. An asynchronous completion runs
           -- after this section and is not caught by it.
           callbackStarted.set true
-          finishPublish s e r)
+          finishPublish s e r) pubCtx
       catch err =>
         if ← callbackStarted.get then
           -- The completion already ran; its terminal is not ours to replace, so surface the throw.
@@ -822,8 +879,9 @@ private def finishOk {Req Res ε : Type} (s : Service Req Res ε) (e : Entry)
           finishPublishFail s e publishClosedError
       | some id =>
           -- The publication's own step context: a mixed computation has no carrier, so its internal awaits
-          -- keep the shared route the service has always given them. Its result is ours, committed through
-          -- the registration above; the closed item is the other settlement the runtime may select.
+          -- keep the shared route the service has always given them and carry the entry firing local. Its
+          -- result is ours, committed through the registration above; the closed item is the other
+          -- settlement the runtime may select.
           let cancel ← LeanIn.Task.Cancel.new
           let ctx : LeanIn.Task.Ctx :=
             { cancel := cancel
@@ -832,7 +890,7 @@ private def finishOk {Req Res ε : Type} (s : Service Req Res ε) (e : Entry)
               resumeShared := s.push
               ownerWake := none
               executorToken := none
-              «local» := {} }
+              «local» := localCtx }
           let callbackStarted ← IO.mkRef false
           try
             (s.publish res).step (fun r _ => do
@@ -858,10 +916,17 @@ private def finishOk {Req Res ε : Type} (s : Service Req Res ε) (e : Entry)
               LeanIn.Sched.Executor.OwnerStop.cancel stop id
               finishPublishFail s e err
 
-/-- The ordinary launcher: the handler's own runner, which ignores the firing context. -/
+/-- The ordinary launcher: when the service carries a `HandlerWithLocal` (`Service.newWithLocal`), the
+handler's local-aware runner receives the entry firing step's ambient `Local` (the accepting step's local,
+carried through the entry's `Handoff`); otherwise the one-field `Handler.run` runs unchanged and ignores the
+firing context (so `Handler.machine`/`Handler.io` and `Service.new` keep their default-empty behavior). An entry
+accepted from a synthetic/unbound context carries the default empty `{}` local. -/
 private def legacyLaunch {Req Res ε : Type} (s : Service Req Res ε) :
     LeanIn.Task.Ctx → EscapeTable → Runner Req Res :=
-  fun _ _ => s.handler.run
+  fun ctx _ =>
+    match s.handlerWithLocal with
+    | some h => h.runWithLocal ctx.«local»
+    | none => s.handler.run
 
 /-- The affine launcher: the entry's `Local` is minted from the firing step's recorded owner
 (`Ctx.ownerWake?`) — the carrier's foreign-safe pinned-lane push — and, for a step the runtime built, from that
@@ -927,7 +992,7 @@ private def runEntry {Req Res ε : Type} (s : Service Req Res ε)
     let completion : LeanIn.Async.Completion Res :=
       { done := fun res => do
           completionStarted.set true
-          finishOk s e ctx.ownerStop res
+          finishOk s e ctx.ownerStop ctx.«local» res
         fail := fun err => do
           completionStarted.set true
           finishFail s e err }
@@ -967,7 +1032,8 @@ private partial def loop {Req Res ε : Type} (s : Service Req Res ε)
     (launch : LeanIn.Task.Ctx → EscapeTable → Runner Req Res) : LeanIn.Task.Async Unit := do
   match ← LeanIn.Task.Sync.Channel.recv s.accepted with
   | .value h =>
-      let _ ← LeanIn.Task.Async.spawn (runEntry s launch h.accepted h.entry)
+      let _ ← LeanIn.Task.Async.spawn
+        (LeanIn.Task.Async.withLocal h.«local» (runEntry s launch h.accepted h.entry))
       loop s launch
   | .closed => return ()
   | .empty =>
@@ -998,6 +1064,7 @@ inductive AcceptResult where
 /-- The lifecycle body of `accept`, parameterized by the route the dispatcher dispatches through. -/
 private def acceptWith {Req Res ε : Type} (s : Service Req Res ε)
     (launch : LeanIn.Task.Ctx → EscapeTable → Runner Req Res) (req : Req) : LeanIn.Task.Async AcceptResult := do
+  let entryLocal ← LeanIn.Task.Async.local
   let built ← LeanIn.Task.Async.ofIO do
     let id ← s.ids.modifyGet fun n => (n, n + 1)
     let cell ← LeanIn.Task.Join.new (α := Unit)
@@ -1007,7 +1074,7 @@ private def acceptWith {Req Res ε : Type} (s : Service Req Res ε)
     let link ← Std.Mutex.new ({} : EntryLink)
     let entry : Entry := ⟨id, stop, state, link⟩
     let accepted : Accepted (Request Req) := ⟨{ payload := req, stop := stop }⟩
-    return (entry, Handoff.mk entry accepted)
+    return (entry, { entry := entry, accepted := accepted, «local» := entryLocal })
   let entry := built.1
   match ← LeanIn.Task.Async.ofIO
       (LeanIn.Runtime.Drain.admit s.gate (do
@@ -1046,18 +1113,21 @@ def start {Req Res ε : Type} (s : Service Req Res ε) :
   startWith s (legacyLaunch s)
 
 /-- **Accept a request.** The unit is counted before the handoff, so a queued request is outstanding work. The
-handoff is a non-parking send: a full dispatch queue reports `full` and a draining service reports `closed`, and
-both roll the unit back. Neither path suspends between counting and the handoff, so a cancelled accepting
-computation cannot leave a counted request that was never handed over. A successful accept starts the dispatcher
-if it is not running. This is the ordinary service's shared-resume path; a `LocalService` accepts its own
-through `LocalService.accept`. -/
+accepting step's ambient `LeanIn.Task.Local` is recorded with the handoff and installed as the entry firing
+step's local. The handoff is a non-parking send: a full dispatch queue reports `full` and a draining service
+reports `closed`, and both roll the unit back. Neither path suspends between counting and the handoff, so a
+cancelled accepting computation cannot leave a counted request that was never handed over. A successful accept
+starts the dispatcher if it is not running. This is the ordinary service's shared-resume path; a `LocalService`
+accepts its own through `LocalService.accept`. -/
 def accept {Req Res ε : Type} (s : Service Req Res ε) (req : Req) : LeanIn.Task.Async AcceptResult :=
   acceptWith s (legacyLaunch s) req
 
 /-- Build a service. `cap` is the dispatch channel's capacity; zero is refused by the channel. `publish` is the
 response publication, counted with the handler that produced its result; `onFault` receives handler and
-publication failures. Every entry runs on the shared-resume path: a body that must resume on its own carrier is
-an affine handler, built into a `LocalService` by `Service.newLocal`. -/
+publication failures. Every entry runs on the shared-resume path through `handler.run` with no entry `Local`
+(`handlerWithLocal` stays `none`); build a `Handler.machineWithLocal` handler into a service with
+`Service.newWithLocal` when a handler must observe the entry firing `Local`. A body that must resume on its own
+carrier is an affine handler, built into a `LocalService` by `Service.newLocal`. -/
 def new {Req Res ε : Type} (handler : Handler Req Res)
     (publish : Res → LeanIn.Task.EAsync ε Unit) (onFault : Fault ε → IO Unit)
     (push : LeanIn.Task.Item → BaseIO Unit) (cap : Nat) : IO (Service Req Res ε) := do
@@ -1071,6 +1141,20 @@ def new {Req Res ε : Type} (handler : Handler Req Res)
     ids := ← IO.mkRef 0
     started := ← IO.mkRef false
     gate := ← LeanIn.Runtime.Drain.new }
+
+/-- **Build a service with a local-aware shared-resume handler.** Like `Service.new`, but the handler is a
+`HandlerWithLocal` (`Handler.machineWithLocal`): every entry's runner receives the accepting step's ambient
+`LeanIn.Task.Local` (carried into the entry firing step's context), and the publication step context carries
+the same local. The `handler` field holds a
+default-empty wrapper (`{}` local) for the shared-resume shape, while `handlerWithLocal` carries the local-aware
+route; ordinary `Service.new` and `Handler.machine`/`Handler.io` stay default-empty. -/
+def newWithLocal {Req Res ε : Type} (handler : HandlerWithLocal Req Res)
+    (publish : Res → LeanIn.Task.EAsync ε Unit) (onFault : Fault ε → IO Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) (cap : Nat) : IO (Service Req Res ε) := do
+  let wrapper : Handler Req Res :=
+    { run := fun p acc done => handler.runWithLocal {} p acc done }
+  let s ← new wrapper publish onFault push cap
+  return { s with handlerWithLocal := some handler }
 
 /-- **Drain.** Stop accepting, let the dispatcher process what was already queued, and wait until every
 accepted handler and every response publication has finished. An entry cancelled before its answer was

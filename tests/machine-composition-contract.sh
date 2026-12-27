@@ -641,7 +641,11 @@ mc3_dump_ok() {
   # 2. Callback step: same raise instances and signature, direct `__asyncDone`/`__asyncFail`
   #    applications on the return and throw branches (not `.done`/`.fail` fields).
   case "$cb_step_flat" in
-    "def McDump.mcHost.inspect.step : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → McDump.mcHost.inspect.St → IO Unit :="*) ;;
+    "def McDump.mcHost.inspect.step : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → Task.Local → McDump.mcHost.inspect.St → IO Unit :="*) ;;
+    *) return 1 ;;
+  esac
+  case "$cb_step_flat" in
+    *"fun [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] c __asyncLocal st =>"*) ;;
     *) return 1 ;;
   esac
   case "$cb_step_flat" in
@@ -658,15 +662,15 @@ mc3_dump_ok() {
 
   # 3. Callback run: direct continuation parameters and the state-0 application in field order.
   case "$cb_run_flat" in
-    "def McDump.mcHost.inspect.run : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → Nat → Bool → McDump.McRecorder → (Task.Item → BaseIO Unit) → (Nat → IO Unit) → (McDump.McSessionError → IO Unit) → Async.AbortDestination → IO Unit :="*) ;;
+    "def McDump.mcHost.inspect.run : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → Task.Local → Nat → Bool → McDump.McRecorder → (Task.Item → BaseIO Unit) → (Nat → IO Unit) → (McDump.McSessionError → IO Unit) → Async.AbortDestination → IO Unit :="*) ;;
     *) return 1 ;;
   esac
   case "$cb_run_flat" in
-    *"c alpha beta rec push __asyncDone __asyncFail __asyncAbort =>"*) ;;
+    *"c __asyncLocal alpha beta rec push __asyncDone __asyncFail __asyncAbort =>"*) ;;
     *) return 1 ;;
   esac
   case "$cb_run_flat" in
-    *"McDump.mcHost.inspect.step c (McDump.mcHost.inspect.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)"*) ;;
+    *"McDump.mcHost.inspect.step c __asyncLocal (McDump.mcHost.inspect.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)"*) ;;
     *) return 1 ;;
   esac
 
@@ -696,21 +700,22 @@ mc3_dump_ok() {
   callee="McDump.mcHost.inspect.run"
   local -a args=()
   mapfile -t args < <(mc_call_args "$arm_flat" "$callee" || true)
-  [ "${#args[@]}" -eq 8 ] || return 1
+  [ "${#args[@]}" -eq 9 ] || return 1
   [ "${args[0]}" = "c" ] || return 1
-  [ "${args[1]}" = "alpha" ] || return 1
-  [ "${args[2]}" = "beta" ] || return 1
-  [ "${args[3]}" = "rec" ] || return 1
-  [ "${args[4]}" = "push" ] || return 1
-  case "${args[5]}" in
+  [ "${args[1]}" = "__asyncLocal" ] || return 1
+  [ "${args[2]}" = "alpha" ] || return 1
+  [ "${args[3]}" = "beta" ] || return 1
+  [ "${args[4]}" = "rec" ] || return 1
+  [ "${args[5]}" = "push" ] || return 1
+  case "${args[6]}" in
     "(fun "*"=>"*"__asyncDone.done "*) ;;
     *) return 1 ;;
   esac
-  case "${args[6]}" in
+  case "${args[7]}" in
     "(fun "*"=>"*"__asyncDone.fail "*) ;;
     *) return 1 ;;
   esac
-  [ "${args[7]}" = "__asyncAbort" ] || return 1
+  [ "${args[8]}" = "__asyncAbort" ] || return 1
   case "$arm_flat" in
     *"McDump.mcHost.inspect.run "*) ;;
     *) return 1 ;;
@@ -730,11 +735,11 @@ mc3_surface_ok() {
     *) return 1 ;;
   esac
   case "$flat" in
-    *"McDump.mcHost.inspect.step [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] (c : Unit) : McDump.mcHost.inspect.St → IO Unit"*) ;;
+    *"McDump.mcHost.inspect.step [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] (c : Unit) (__asyncLocal : Task.Local) : McDump.mcHost.inspect.St → IO Unit"*) ;;
     *) return 1 ;;
   esac
   case "$flat" in
-    *"McDump.mcHost.inspect.run [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] (c : Unit) (alpha : Nat) (beta : Bool) (rec : McDump.McRecorder) (push : Task.Item → BaseIO Unit) (__asyncDone : Nat → IO Unit) (__asyncFail : McDump.McSessionError → IO Unit) (__asyncAbort : Async.AbortDestination) : IO Unit"*) ;;
+    *"McDump.mcHost.inspect.run [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] (c : Unit) (__asyncLocal : Task.Local) (alpha : Nat) (beta : Bool) (rec : McDump.McRecorder) (push : Task.Item → BaseIO Unit) (__asyncDone : Nat → IO Unit) (__asyncFail : McDump.McSessionError → IO Unit) (__asyncAbort : Async.AbortDestination) : IO Unit"*) ;;
     *) return 1 ;;
   esac
 }
@@ -746,26 +751,26 @@ inductive McDump.mcHost.inspect.St : Type
 number of parameters: 0
 constructors:
 McDump.mcHost.inspect.St.s0 : Nat → Bool → McDump.McRecorder → (Task.Item → BaseIO Unit) → (Nat → IO Unit) → (McDump.McSessionError → IO Unit) → Async.AbortDestination → McDump.mcHost.inspect.St
-def McDump.mcHost.inspect.step : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → McDump.mcHost.inspect.St → IO Unit :=
-fun [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] c st =>
+def McDump.mcHost.inspect.step : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → Task.Local → McDump.mcHost.inspect.St → IO Unit :=
+fun [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] c __asyncLocal st =>
   match st with
   | McDump.mcHost.inspect.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort =>
-    Async.Machine.awaitOp push (Task.Async.ofIO (rec.note "inspect")) (fun _marked => if beta = true then __asyncDone alpha else __asyncFail McDump.McSessionError.sessionRefused) fun e => __asyncFail (Runtime.IntoRaise.ofIOError e)
-def McDump.mcHost.inspect.run : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → Nat → Bool → McDump.McRecorder → (Task.Item → BaseIO Unit) → (Nat → IO Unit) → (McDump.McSessionError → IO Unit) → Async.AbortDestination → IO Unit :=
-fun [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] c alpha beta rec push __asyncDone __asyncFail __asyncAbort =>
-  McDump.mcHost.inspect.step c (McDump.mcHost.inspect.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)
+    Async.Machine.awaitOp { «local» := __asyncLocal, push := push } (Task.Async.ofIO (rec.note "inspect")) (fun _marked => if beta = true then __asyncDone alpha else __asyncFail McDump.McSessionError.sessionRefused) fun e => __asyncFail (Runtime.IntoRaise.ofIOError e)
+def McDump.mcHost.inspect.run : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → Task.Local → Nat → Bool → McDump.McRecorder → (Task.Item → BaseIO Unit) → (Nat → IO Unit) → (McDump.McSessionError → IO Unit) → Async.AbortDestination → IO Unit :=
+fun [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] c __asyncLocal alpha beta rec push __asyncDone __asyncFail __asyncAbort =>
+  McDump.mcHost.inspect.step c __asyncLocal (McDump.mcHost.inspect.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)
 inductive McDump.mcHost.St : Type
 number of parameters: 0
 constructors:
 McDump.mcHost.St.s0 : Nat → String → Bool → McDump.McRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf McDump.McSessionError Nat → Async.AbortDestination → McDump.mcHost.St
-def McDump.mcHost.step : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → McDump.mcHost.St → IO Unit :=
-fun [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] c st =>
+def McDump.mcHost.step : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → Task.Local → McDump.mcHost.St → IO Unit :=
+fun [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] c __asyncLocal st =>
   match st with
   | McDump.mcHost.St.s0 alpha unused beta rec push __asyncDone __asyncAbort =>
-    McDump.mcHost.inspect.run c alpha beta rec push (fun v => do __asyncDone.done v pure ()) (fun e => __asyncDone.fail e) __asyncAbort
+    McDump.mcHost.inspect.run c __asyncLocal alpha beta rec push (fun v => do __asyncDone.done v pure ()) (fun e => __asyncDone.fail e) __asyncAbort
 def McDump.mcHost.run : [Runtime.IntoRaise McDump.McSessionError] → [Runtime.OutOfRaise McDump.McSessionError] → Unit → Nat → String → Bool → McDump.McRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf McDump.McSessionError Nat → IO Unit :=
 fun [Runtime.IntoRaise McDump.McSessionError] [Runtime.OutOfRaise McDump.McSessionError] c alpha unused beta rec push __asyncDone =>
-  McDump.mcHost.step c (McDump.mcHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)
+  McDump.mcHost.step c { } (McDump.mcHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)
 EOF
 )"
   mc3_dump_ok "$good" ||
@@ -787,7 +792,7 @@ EOF
     setup_error "MC3: the dump detector accepted the connection or unused parameter as a state field" \
       "the detector's own control, not the MC3 Then"
   fi
-  near="${good/McDump.mcHost.inspect.step c (McDump/McDump.mcHost.inspect.step CompletionOf c (McDump}"
+  near="${good/McDump.mcHost.inspect.step c __asyncLocal (McDump/McDump.mcHost.inspect.step CompletionOf c __asyncLocal (McDump}"
   if mc3_dump_ok "$near"; then
     setup_error "MC3: the dump detector accepted CompletionOf in a callback declaration" \
       "the detector's own control, not the MC3 Then"
@@ -867,8 +872,8 @@ check_mc3() {
       '#check McDump.mcHost.inspect.step' \
       '#check McDump.mcHost.inspect.run' \
       'example : Type := McDump.mcHost.inspect.St' \
-      'example : Unit → McDump.mcHost.inspect.St → IO Unit := McDump.mcHost.inspect.step' \
-      'example : Unit → Nat → Bool → McDump.McRecorder → (LeanIn.Task.Item → BaseIO Unit) →' \
+      'example : Unit → LeanIn.Task.Local → McDump.mcHost.inspect.St → IO Unit := McDump.mcHost.inspect.step' \
+      'example : Unit → LeanIn.Task.Local → Nat → Bool → McDump.McRecorder → (LeanIn.Task.Item → BaseIO Unit) →' \
       '    (Nat → IO Unit) → (McDump.McSessionError → IO Unit) → LeanIn.Async.AbortDestination → IO Unit :=' \
       '  McDump.mcHost.inspect.run'
   } >"$surface_file"

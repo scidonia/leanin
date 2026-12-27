@@ -1141,13 +1141,13 @@ if [ "$scenario" = "OWN11" ]; then
     own11_check_field "$stale" absent_control 'old stale phrase' 'control phrase present'
     own11_expect_rc "stale-absence control rejects a present stale phrase" 1 "$?"
 
-    lc="$dir/lines10131"
-    awk 'BEGIN { for (i = 1; i <= 10131; i++) print i }' >"$lc"
-    own11_check_field "$lc" linecount 10131
-    own11_expect_rc "line-count control accepts 10131 lines" 0 "$?"
-    awk 'BEGIN { for (i = 1; i <= 10130; i++) print i }' >"$dir/lines10130"
-    own11_check_field "$dir/lines10130" linecount 10131
-    own11_expect_rc "line-count control rejects 10130 lines" 1 "$?"
+    lc="$dir/lines10152"
+    awk 'BEGIN { for (i = 1; i <= 10152; i++) print i }' >"$lc"
+    own11_check_field "$lc" linecount 10152
+    own11_expect_rc "line-count control accepts 10152 lines" 0 "$?"
+    awk 'BEGIN { for (i = 1; i <= 10151; i++) print i }' >"$dir/lines10151"
+    own11_check_field "$dir/lines10151" linecount 10152
+    own11_expect_rc "line-count control rejects 10151 lines" 1 "$?"
 
     local netctl="$dir/netctl"
     printf 'def sendOnDeliverRoute\n' >"$netctl"
@@ -1296,7 +1296,7 @@ netEagerNoPerSend	LeanIn/Runtime/Net.lean	fq	no per-send stop registration/mutex
 netFallbackWh7	LeanIn/Runtime/Net.lean	fq	falls back to the existing shim-owned copy path (WH7 unchanged)
 netNoZeroCopyAsyncBorrow	LeanIn/Runtime/Net.lean	fq	no general zero-copy or async-borrow promise
 netStaleAbsent	LeanIn/Runtime/Net.lean	absent_control	no native zero-copy or borrowed-writev malloc avoidance in this change	def sendOnDeliverRoute
-netLineCount	LeanIn/Runtime/Net.lean	linecount	10131
+netLineCount	LeanIn/Runtime/Net.lean	linecount	10152
 perfP295Heading	docs/PERFORMANCE.md	fxq	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
 perfP295HeadingUnique	docs/PERFORMANCE.md	count1	## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)
 perfP295Order	docs/PERFORMANCE.md	perforder	ordering P280<P292<O290<P295<P297<A255<sec21<sec22

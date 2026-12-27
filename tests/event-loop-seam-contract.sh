@@ -406,6 +406,28 @@ readonly -a merged_collector_paths=(
   docs/releases/0.33.0.md
   docs/releases/0.34.0.md
   docs/releases/0.34.1.md
+  # P327 hidden Local propagation, ContextRoute, TraceContext and Service local-aware handler paths.
+  LeanIn/Async/Machine.lean
+  LeanIn/Async/Service.lean
+  LeanIn/Async/StdAsync.lean
+  LeanIn/Net/Process.lean
+  LeanIn/Task/Basic.lean
+  LeanIn/TraceContext.lean
+  docs/design/08-service.md
+  tests/local-propagation-contract.lean
+  tests/local-propagation-contract.md
+  tests/local-propagation-contract.sh
+  tests/trace-context-contract.lean
+  tests/trace-context-contract.md
+  tests/trace-context-contract.sh
+  tests/machine-bracket-contract.sh
+  tests/machine-bracket-contract.md
+  tests/machine-composition-contract.sh
+  tests/machine-composition-contract.md
+  tests/native-abort-contract.md
+  tests/vm-errors-contract.md
+  tests/async-diagnostics/unthreaded-param.lean
+  tests/pinned-recv/PR-bf-caller.lean
 )
 
 scenario="${1:-}"

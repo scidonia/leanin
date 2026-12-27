@@ -104,7 +104,7 @@ readonly -a bc8_fields=(shutdownDoesNotInterrupt shutdownThenRequest queuedDurin
   queuedDuringShutdownOutcome runningOutcomeAfterRelease shutdownReturned tokenAfterSettleRequest
   tokenAfterSettleIsInterrupted watchAfterSettle watchAfterSettleRuns)
 readonly -a bc9_fields=(interfaceRows interfacePresent guideLifecycle guideOwnership guideSettlement
-  guideLimits guideFuse design06 design13 decisionsD13Note d42Last readme agents censusMatch
+  guideLimits guideFuse design06 design13 decisionsD13Note d43Last readme agents censusMatch
   cig4Match dm6Match md7Match el8Match processFree localPathFree affirmative nearMiss)
 readonly -a base_fields=(compileAbsent sourceAbsent docAbsent controlCompile controlSource controlDoc)
 
@@ -116,7 +116,7 @@ readonly expected_bc5='record:blockingcancel|case=BC5|eSuccessOutcome=ok:11|eThr
 readonly expected_bc6='record:blockingcancel|case=BC6|preCancelWatch=1|requestBeforeRelease=alreadyRequested|isInterruptedAfterCancel=yes|handleSettledBeforeRelease=yes|actionReleased=yes|actionCompleted=1|requestAfterRelease=settled|shutdownReturned=yes|continuationSkipped=yes|normalCompletionInterrupted=no|normalCompletionRequest=settled'
 readonly expected_bc7='record:blockingcancel|case=BC7|hooksPendingBefore=0|spawnBlockingEOutcome=ok:41|spawnBlockingOutcome=ok:42|hooksExistingPeak=1|submitOutcome=ok:7|submitThrowOutcome=error:blocking-direct-action-error|submitRefusalMessage=BlockingPool.submitContinuation:_the_pool_is_shutting_down|fifoOrder=abc|drainOnStopRan=yes|directOutcome=ok:31|directContinuationCount=1|directCancelSkipContinuationCount=0|directHooksPending=0|tokenCoexistOutcome=ok:5|hooksPendingAfter=0'
 readonly expected_bc8='record:blockingcancel|case=BC8|shutdownDoesNotInterrupt=no|shutdownThenRequest=accepted|queuedDuringShutdownActRuns=0|queuedDuringShutdownOutcome=error:interrupted|runningOutcomeAfterRelease=error:interrupted|shutdownReturned=yes|tokenAfterSettleRequest=settled|tokenAfterSettleIsInterrupted=yes|watchAfterSettle=none|watchAfterSettleRuns=0'
-readonly expected_bc9='record:blockingcancel|case=BC9|interfaceRows=7|interfacePresent=ok|guideLifecycle=ok|guideOwnership=ok|guideSettlement=ok|guideLimits=ok|guideFuse=ok|design06=ok|design13=ok|decisionsD13Note=ok|d42Last=ok|readme=ok|agents=ok|censusMatch=ok|cig4Match=ok|dm6Match=ok|md7Match=ok|el8Match=ok|processFree=ok|localPathFree=ok|affirmative=ok|nearMiss=rejected'
+readonly expected_bc9='record:blockingcancel|case=BC9|interfaceRows=7|interfacePresent=ok|guideLifecycle=ok|guideOwnership=ok|guideSettlement=ok|guideLimits=ok|guideFuse=ok|design06=ok|design13=ok|decisionsD13Note=ok|d43Last=ok|readme=ok|agents=ok|censusMatch=ok|cig4Match=ok|dm6Match=ok|md7Match=ok|el8Match=ok|processFree=ok|localPathFree=ok|affirmative=ok|nearMiss=rejected'
 readonly expected_base='record:blockingcancelbase|case=BASE|compileAbsent=yes|sourceAbsent=yes|docAbsent=yes|controlCompile=resolved|controlSource=present|controlDoc=present'
 
 tokens() {
@@ -256,7 +256,7 @@ validate_value() {
     return 0
     ;;
   interfacePresent | guideLifecycle | guideOwnership | guideSettlement | guideLimits | guideFuse | \
-    design06 | design13 | decisionsD13Note | d42Last | readme | agents | censusMatch | cig4Match | \
+    design06 | design13 | decisionsD13Note | d43Last | readme | agents | censusMatch | cig4Match | \
     dm6Match | md7Match | el8Match | processFree | localPathFree | affirmative)
     case "$val" in ok | no | missing) return 0 ;; *) return 1 ;; esac
     ;;
@@ -954,10 +954,10 @@ run_bc9() {
   if grep -Fq -- '#311' "$decisions" && bc9_has_phrase "$decisions" 'BlockingToken|cooperative.*(cancel|interrupt)'; then
     decisions_note="ok"
   fi
-  local d42_last="missing"
-  if grep -Fq -- "D42 is this register's last entry" "$decisions" &&
-    ! grep -Eq '^### D4[3-9]|^### D[5-9][0-9]' "$decisions"; then
-    d42_last="ok"
+  local d43_last="missing"
+  if grep -Fq -- "D43 is this register's last entry" "$decisions" &&
+    ! grep -Eq '^### D4[4-9]|^### D[5-9][0-9]' "$decisions"; then
+    d43_last="ok"
   fi
 
   local readme_v="missing"
@@ -1099,7 +1099,7 @@ NOTE
     near_miss_v="rejected"
   fi
 
-  local line="record:blockingcancel|case=BC9|interfaceRows=${interface_rows}|interfacePresent=${interface_present}|guideLifecycle=${guide_lifecycle}|guideOwnership=${guide_ownership}|guideSettlement=${guide_settlement}|guideLimits=${guide_limits}|guideFuse=${guide_fuse}|design06=${design06_v}|design13=${design13_v}|decisionsD13Note=${decisions_note}|d42Last=${d42_last}|readme=${readme_v}|agents=${agents_v}|censusMatch=${census_match}|cig4Match=${cig4_match}|dm6Match=${dm6_match}|md7Match=${md7_match}|el8Match=${el8_match}|processFree=${process_free_field}|localPathFree=${local_path_free_field}|affirmative=${affirmative_v}|nearMiss=${near_miss_v}"
+  local line="record:blockingcancel|case=BC9|interfaceRows=${interface_rows}|interfacePresent=${interface_present}|guideLifecycle=${guide_lifecycle}|guideOwnership=${guide_ownership}|guideSettlement=${guide_settlement}|guideLimits=${guide_limits}|guideFuse=${guide_fuse}|design06=${design06_v}|design13=${design13_v}|decisionsD13Note=${decisions_note}|d43Last=${d43_last}|readme=${readme_v}|agents=${agents_v}|censusMatch=${census_match}|cig4Match=${cig4_match}|dm6Match=${dm6_match}|md7Match=${md7_match}|el8Match=${el8_match}|processFree=${process_free_field}|localPathFree=${local_path_free_field}|affirmative=${affirmative_v}|nearMiss=${near_miss_v}"
   local prefix="record:blockingcancel|case=BC9|"
   prefix_matches "$line" "$prefix" || setup_error "BC9 record does not carry its prefix"
   local body="${line#"$prefix"}"

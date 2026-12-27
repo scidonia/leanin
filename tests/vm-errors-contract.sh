@@ -1316,6 +1316,10 @@ ve11_run_ok() {
     *"__asyncDone =>"*) ;;
     *) return 1 ;;
   esac
+  case "$body" in
+    *".step "*" { } "*) ;;
+    *) return 1 ;;
+  esac
   ve11_state0_args_ok "$m" "$body" "__asyncDone" "LeanIn.Async.AbortDestination.unscoped"
 }
 
@@ -1405,7 +1409,7 @@ ve11_st_step_ok() {
 # typed completion record whose fail slot jumps to the catch state carrying the typed error and the
 # caller's completion and abort fields, and passes the caller's __asyncAbort as the final argument.
 ve11_caller_step_ok() {
-  local step="$1" arm body target rec done_part fail_part err expr c
+  local step="$1" arm body target rec done_part fail_part err expr c local_arg
   local -a args=()
   arm="$(ve11_arm s0 "$step")"
   [ -n "$arm" ] || return 1
@@ -1419,12 +1423,14 @@ ve11_caller_step_ok() {
     *) return 1 ;;
   esac
   mapfile -t args < <(ve11_call_args "$target" "$body") || return 1
-  [ "${#args[@]}" -eq 3 ] || return 1
+  [ "${#args[@]}" -eq 4 ] || return 1
   c="${args[0]}"
   [[ "$c" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
   [ "$c" != "__asyncAbort" ] && [ "$c" != "__asyncDone" ] || return 1
-  [ "${args[2]}" = "__asyncAbort" ] || return 1
-  rec="${args[1]}"
+  local_arg="${args[1]}"
+  [ "$local_arg" = "__asyncLocal" ] || return 1
+  [ "${args[3]}" = "__asyncAbort" ] || return 1
+  rec="${args[2]}"
   case "$rec" in
     "{ done := "*" }"*) ;;
     *) return 1 ;;
@@ -1452,7 +1458,7 @@ ve11_caller_step_ok() {
   [[ "$err" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
   [ "$err" != "__asyncDone" ] && [ "$err" != "__asyncAbort" ] || return 1
   if printf '%s\n' "$expr" | grep -Eq '__asyncDone[.]fail'; then return 1; fi
-  printf '%s\n' "$expr" | grep -Eq "^VmErrorsProbeVE11[.]ve11Caller[.]step([.]_unsafe_rec)? [A-Za-z_][A-Za-z0-9_]* \(VmErrorsProbeVE11[.]ve11Caller[.]St[.]s1 ${err} __asyncDone __asyncAbort\)\$"
+  printf '%s\n' "$expr" | grep -Eq "^VmErrorsProbeVE11[.]ve11Caller[.]step([.]_unsafe_rec)? [A-Za-z_][A-Za-z0-9_]* __asyncLocal \(VmErrorsProbeVE11[.]ve11Caller[.]St[.]s1 ${err} __asyncDone __asyncAbort\)\$"
 }
 
 # ve11_throw_step_ok <step-block> — ve11ThrowInTry state 0 jumps to its catch state carrying
@@ -1463,7 +1469,7 @@ ve11_throw_step_ok() {
   [ -n "$arm" ] || return 1
   body="$(ve11_arm_body "$arm")" || return 1
   if printf '%s\n' "$body" | grep -Eq '__asyncDone[.]fail'; then return 1; fi
-  printf '%s\n' "$body" | grep -Eq "^VmErrorsProbeVE11[.]ve11ThrowInTry[.]step([.]_unsafe_rec)? [A-Za-z_][A-Za-z0-9_]* \(VmErrorsProbeVE11[.]ve11ThrowInTry[.]St[.]s1 VmErrorsProbeVE11[.]SessionError[.]failed __asyncDone __asyncAbort\)\$"
+  printf '%s\n' "$body" | grep -Eq "^VmErrorsProbeVE11[.]ve11ThrowInTry[.]step([.]_unsafe_rec)? [A-Za-z_][A-Za-z0-9_]* __asyncLocal \(VmErrorsProbeVE11[.]ve11ThrowInTry[.]St[.]s1 VmErrorsProbeVE11[.]SessionError[.]failed __asyncDone __asyncAbort\)\$"
 }
 
 # ve11_close_step_ok <step-block> — both close-tail branches fail directly with the typed
@@ -1489,6 +1495,20 @@ ve11_close_step_ok() {
   esac
 }
 
+ve11_step_local_ok() { # <machine> <step-block> <conn-type>
+  local m="$1" block="$2" conn_ty="$3" flat
+  flat="$(ve11_flat "$block")"
+  [ -n "$flat" ] || return 1
+  case "$flat" in
+    *"→ $conn_ty → LeanIn.Task.Local → VmErrorsProbeVE11.$m.St → IO Unit :="*) ;;
+    *) return 1 ;;
+  esac
+  case "$flat" in
+    *"__asyncLocal"*) ;;
+    *) return 1 ;;
+  esac
+}
+
 # ve11_dump_ok <dump> — the generated-declaration detector for the VE11 relations.
 ve11_dump_ok() {
   local dump="$1" comp st step run m
@@ -1509,6 +1529,7 @@ ve11_dump_ok() {
     run="$(ve11_run_block "$m" "$dump")"
     [ -n "$st" ] && [ -n "$step" ] && [ -n "$run" ] || return 1
     ve11_st_step_ok "$m" "$st" "$step" || return 1
+    ve11_step_local_ok "$m" "$step" "${conn[$m]}" || return 1
     ve11_run_ok "$m" "$run" "${conn[$m]}" || return 1
     ve11_abort_usage_ok "$step" || return 1
     ve11_abort_usage_ok "$run" || return 1
@@ -1574,15 +1595,20 @@ ve11_run_with_abort_ok() {
   sig="${sigbody%% := *}"
   body="${sigbody#* := }"
   mapfile -t parts < <(ve11_parts "$sig")
-  [ "${#parts[@]}" -eq 6 ] || return 1
+  [ "${#parts[@]}" -eq 7 ] || return 1
   [ "${parts[0]}" = "[LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError]" ] || return 1
   [ "${parts[1]}" = "[LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]" ] || return 1
   [ "${parts[2]}" = "$conn_ty" ] || return 1
-  [ "${parts[3]}" = "$done_ty" ] || return 1
-  [ "${parts[4]}" = "LeanIn.Async.AbortDestination" ] || return 1
-  [ "${parts[5]}" = "IO Unit" ] || return 1
+  [ "${parts[3]}" = "LeanIn.Task.Local" ] || return 1
+  [ "${parts[4]}" = "$done_ty" ] || return 1
+  [ "${parts[5]}" = "LeanIn.Async.AbortDestination" ] || return 1
+  [ "${parts[6]}" = "IO Unit" ] || return 1
   case "$body" in
-    *"__asyncDone __asyncAbort =>"*) ;;
+    *"__asyncLocal __asyncDone __asyncAbort =>"*) ;;
+    *) return 1 ;;
+  esac
+  case "$body" in
+    *".step "*"__asyncLocal "*) ;;
     *) return 1 ;;
   esac
   case "$body" in
@@ -1616,7 +1642,7 @@ ve11_surface_ok() {
       ve11ThrowInTry) conn_binder="(u : Unit)" ;;
       *) conn_binder="(c : Unit)" ;;
     esac
-    check="VmErrorsProbeVE11.$m.runWithAbort [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] $conn_binder (__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit) (__asyncAbort : LeanIn.Async.AbortDestination) : IO Unit"
+    check="VmErrorsProbeVE11.$m.runWithAbort [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] $conn_binder (__asyncLocal : LeanIn.Task.Local) (__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit) (__asyncAbort : LeanIn.Async.AbortDestination) : IO Unit"
     rec="$(ve11_check_record "VmErrorsProbeVE11.$m.runWithAbort" "$out")"
     [ "$rec" = "$check" ] || return 1
     block="$(ve11_block "^(private )?def VmErrorsProbeVE11[.]${m}[.]runWithAbort([ ]|\$)" "$out")"
@@ -1647,9 +1673,9 @@ number of parameters: 0
 constructors:
 VmErrorsProbeVE11.ve11Callee.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11Callee.St
 def VmErrorsProbeVE11.ve11Callee.@STEP@ : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
-  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11Callee.St → IO Unit :=
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → LeanIn.Task.Local → VmErrorsProbeVE11.ve11Callee.St → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
-    c st =>
+    c __asyncLocal st =>
   match st with
   | VmErrorsProbeVE11.ve11Callee.St.s0 __asyncDone __asyncAbort => do
     __asyncDone.fail VmErrorsProbeVE11.SessionError.failed
@@ -1659,7 +1685,7 @@ def VmErrorsProbeVE11.ve11Callee.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE
     Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
     c __asyncDone =>
-  VmErrorsProbeVE11.ve11Callee.@STEP@ c
+  VmErrorsProbeVE11.ve11Callee.@STEP@ c { }
     (VmErrorsProbeVE11.ve11Callee.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
 inductive VmErrorsProbeVE11.ve11Caller.St : Type
 number of parameters: 0
@@ -1667,9 +1693,9 @@ constructors:
 VmErrorsProbeVE11.ve11Caller.St.s1 : VmErrorsProbeVE11.SessionError → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11Caller.St
 VmErrorsProbeVE11.ve11Caller.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11Caller.St
 partial def VmErrorsProbeVE11.ve11Caller.@STEP@._unsafe_rec : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
-  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11Caller.St → IO Unit :=
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → LeanIn.Task.Local → VmErrorsProbeVE11.ve11Caller.St → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
-    c st =>
+    c __asyncLocal st =>
   match st with
   | VmErrorsProbeVE11.ve11Caller.St.s1 __asyncErr1 __asyncDone __asyncAbort =>
     let _observed := __asyncErr1;
@@ -1677,13 +1703,13 @@ fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.Ou
     __asyncDone.done ()
     pure ()
   | VmErrorsProbeVE11.ve11Caller.St.s0 __asyncDone __asyncAbort =>
-    VmErrorsProbeVE11.ve11Callee.runWithAbort c
+    VmErrorsProbeVE11.ve11Callee.runWithAbort c __asyncLocal
       {
         done := fun v => do
           __asyncDone.done ()
           pure (),
         fail := fun __asyncFail1 =>
-          VmErrorsProbeVE11.ve11Caller.@STEP@._unsafe_rec c
+          VmErrorsProbeVE11.ve11Caller.@STEP@._unsafe_rec c __asyncLocal
             (VmErrorsProbeVE11.ve11Caller.St.s1 __asyncFail1 __asyncDone __asyncAbort) }
       __asyncAbort
 def VmErrorsProbeVE11.ve11Caller.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
@@ -1691,7 +1717,7 @@ def VmErrorsProbeVE11.ve11Caller.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE
     Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
     c __asyncDone =>
-  VmErrorsProbeVE11.ve11Caller.@STEP@ c
+  VmErrorsProbeVE11.ve11Caller.@STEP@ c { }
     (VmErrorsProbeVE11.ve11Caller.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
 inductive VmErrorsProbeVE11.ve11ThrowInTry.St : Type
 number of parameters: 0
@@ -1699,9 +1725,9 @@ constructors:
 VmErrorsProbeVE11.ve11ThrowInTry.St.s1 : VmErrorsProbeVE11.SessionError → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11ThrowInTry.St
 VmErrorsProbeVE11.ve11ThrowInTry.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11ThrowInTry.St
 partial def VmErrorsProbeVE11.ve11ThrowInTry.@STEP@._unsafe_rec : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
-  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11ThrowInTry.St → IO Unit :=
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → LeanIn.Task.Local → VmErrorsProbeVE11.ve11ThrowInTry.St → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
-    u st =>
+    u __asyncLocal st =>
   match st with
   | VmErrorsProbeVE11.ve11ThrowInTry.St.s1 __asyncErr1 __asyncDone __asyncAbort =>
     let _observed := __asyncErr1;
@@ -1709,14 +1735,14 @@ fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.Ou
     __asyncDone.done ()
     pure ()
   | VmErrorsProbeVE11.ve11ThrowInTry.St.s0 __asyncDone __asyncAbort =>
-    VmErrorsProbeVE11.ve11ThrowInTry.@STEP@._unsafe_rec u
+    VmErrorsProbeVE11.ve11ThrowInTry.@STEP@._unsafe_rec u __asyncLocal
       (VmErrorsProbeVE11.ve11ThrowInTry.St.s1 VmErrorsProbeVE11.SessionError.failed __asyncDone __asyncAbort)
 def VmErrorsProbeVE11.ve11ThrowInTry.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
   [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
     Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
     u __asyncDone =>
-  VmErrorsProbeVE11.ve11ThrowInTry.@STEP@ u
+  VmErrorsProbeVE11.ve11ThrowInTry.@STEP@ u { }
     (VmErrorsProbeVE11.ve11ThrowInTry.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
 inductive VmErrorsProbeVE11.ve11CloseTail.St : Type
 number of parameters: 0
@@ -1725,9 +1751,9 @@ VmErrorsProbeVE11.ve11CloseTail.St.s1 : VmErrorsProbeVE11.SessionError → LeanI
 VmErrorsProbeVE11.ve11CloseTail.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11CloseTail.St
 def VmErrorsProbeVE11.ve11CloseTail.@STEP@ : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
   [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
-    LeanIn.Runtime.Conn → VmErrorsProbeVE11.ve11CloseTail.St → IO Unit :=
+    LeanIn.Runtime.Conn → LeanIn.Task.Local → VmErrorsProbeVE11.ve11CloseTail.St → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
-    c st =>
+    c __asyncLocal st =>
   match st with
   | VmErrorsProbeVE11.ve11CloseTail.St.s1 __asyncErr1 __asyncDone __asyncAbort =>
     have _observed := __asyncErr1;
@@ -1747,16 +1773,16 @@ def VmErrorsProbeVE11.ve11CloseTail.run : [LeanIn.Runtime.IntoRaise VmErrorsProb
     LeanIn.Runtime.Conn → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
     c __asyncDone =>
-  VmErrorsProbeVE11.ve11CloseTail.@STEP@ c
+  VmErrorsProbeVE11.ve11CloseTail.@STEP@ c { }
     (VmErrorsProbeVE11.ve11CloseTail.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
 private inductive VmErrorsProbeVE11.ve11Private.St : Type
 number of parameters: 0
 constructors:
 _private.VmErrorsProbeVE11.0.VmErrorsProbeVE11.ve11Private.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11Private.St
 private def VmErrorsProbeVE11.ve11Private.@STEP@ : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
-  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11Private.St → IO Unit :=
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → LeanIn.Task.Local → VmErrorsProbeVE11.ve11Private.St → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
-    c st =>
+    c __asyncLocal st =>
   match st with
   | VmErrorsProbeVE11.ve11Private.St.s0 __asyncDone __asyncAbort => do
     __asyncDone.fail VmErrorsProbeVE11.SessionError.failed
@@ -1766,7 +1792,7 @@ private def VmErrorsProbeVE11.ve11Private.run : [LeanIn.Runtime.IntoRaise VmErro
     Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
     c __asyncDone =>
-  VmErrorsProbeVE11.ve11Private.@STEP@ c
+  VmErrorsProbeVE11.ve11Private.@STEP@ c { }
     (VmErrorsProbeVE11.ve11Private.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
 EOF
 )"
@@ -1822,6 +1848,18 @@ EOF
     setup_error "VE11: the detector accepted a runWithAbort call with no abort-destination argument" \
       "the detector's own control, not the VE11 Then"
   fi
+  # runWithAbort call with no hidden local argument.
+  near="$(printf '%s\n' "$good" | sed 's/^    VmErrorsProbeVE11\.ve11Callee\.runWithAbort c __asyncLocal$/    VmErrorsProbeVE11.ve11Callee.runWithAbort c/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a runWithAbort call with no hidden-local argument" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # step declaration with no hidden local parameter.
+  near="$(printf '%s\n' "$good" | sed 's/Unit → LeanIn\.Task\.Local → VmErrorsProbeVE11\.ve11Callee\.St → IO Unit/Unit → VmErrorsProbeVE11.ve11Callee.St → IO Unit/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a step declaration with no hidden-local parameter" \
+      "the detector's own control, not the VE11 Then"
+  fi
   # runWithAbort call substituting the unscoped destination for the caller's __asyncAbort.
   near="$(printf '%s\n' "$good" | sed 's/^      __asyncAbort$/      LeanIn.Async.AbortDestination.unscoped/')"
   if ve11_dump_ok "$near"; then
@@ -1852,8 +1890,8 @@ EOF
     setup_error "VE11: the detector accepted a close-tail branch failing without the typed error" \
       "the detector's own control, not the VE11 Then"
   fi
-  checks=14
-  printf 'VE11 control: the detector accepted a well-formed generated dump and rejected %s near misses: missing, mistyped or reordered abort-destination field, out-of-order state pattern bind, a third or swapped CompletionOf field, ve11Callee.run instead of runWithAbort, a runWithAbort call omitting or substituting the caller abort, a public run without the unscoped seed, an applied __asyncAbort in a step, and close-tail branches jumping to catch or failing without the typed error\n' "$checks"
+  checks=15
+  printf 'VE11 control: the detector accepted a well-formed generated dump and rejected %s near misses: missing, mistyped or reordered abort-destination field, out-of-order state pattern bind, a third or swapped CompletionOf field, ve11Callee.run instead of runWithAbort, a runWithAbort call omitting the hidden local or substituting the caller abort, a step declaration omitting the hidden local, a public run without the unscoped seed, an applied __asyncAbort in a step, and close-tail branches jumping to catch or failing without the typed error\n' "$checks"
 }
 
 ve11_emit_decls() {
@@ -1977,7 +2015,7 @@ check_ve11() {
       'example : LeanIn.Async.AbortDestination = (IO.Error → IO Unit) := rfl' \
       '#check VmErrorsProbeVE11.ve11Caller.run' \
       'example : (c : Unit) → (__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit) → IO Unit := VmErrorsProbeVE11.ve11Caller.run' \
-      'example : (c : Unit) → (__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit) → (__asyncAbort : LeanIn.Async.AbortDestination) → IO Unit := VmErrorsProbeVE11.ve11Caller.runWithAbort' \
+      'example : (c : Unit) → (__asyncLocal : LeanIn.Task.Local) → (__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit) → (__asyncAbort : LeanIn.Async.AbortDestination) → IO Unit := VmErrorsProbeVE11.ve11Caller.runWithAbort' \
       '#check VmErrorsProbeVE11.ve11Callee.runWithAbort' \
       '#check VmErrorsProbeVE11.ve11Caller.runWithAbort' \
       '#check VmErrorsProbeVE11.ve11ThrowInTry.runWithAbort' \

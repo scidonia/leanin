@@ -215,10 +215,21 @@ generated `step` bodies; the generated declaration family is unchanged.
   operands. Ready outcomes — `.sent`, `.value x`, `.closed` (send and recv), or `true` — continue
   directly in-step with the typed result: `SendResult`, `RecvResult α` or `Unit`, with no
   `Task.Cancel`, synthetic `Task.Ctx`, operation context or stop registration.
+- **Task-local propagation (0.35.0).** Compiled non-pinned op-route awaits emit the existing
+  `Machine.awaitOp` over the public `Machine.ContextRoute (L ρ)` `{ local, push }` route value
+  (`ContextRoute.mk __asyncLocal push`), with a specialized LeanIn `Awaitable` instance reading
+  `route.local`, a low-priority generic compatibility fallback ignoring local, and a generic
+  `StdAsync` `ContextRoute L Unit` instance; no classifier name, effect verb, public helper def or
+  awaitability row is added. Pinned bodies call the local-first `PinnedConnRoute.awaitOp
+  __asyncLocal …`; eager helpers accept and forward the local; direct public `LeanIn.Async.awaitOp`
+  and `Ctx.unbound` keep empty. There is no machine-level dynamic `withLocal`; #325 `Pinned.spawn`
+  owner-lane behavior is preserved.
 - **Wrapped fallback.** `.full`, `.empty` or `false` falls back to the existing blocking wrapper
   (`Channel.send`/`Channel.recv`, `Mutex.lock`, `Semaphore.acquire`) through
-  `Machine.awaitOp push … k fail` for a non-pinned machine or
-  `(LeanIn.Runtime.PinnedConn.route c).awaitOp push … k fail __asyncAbort` for a pinned body. The
+  `Machine.awaitOp (Machine.ContextRoute.mk __asyncLocal push) … k fail` for a non-pinned machine or
+  `(LeanIn.Runtime.PinnedConn.route c).awaitOp __asyncLocal push … k fail __asyncAbort` for a pinned
+  body (the hidden entry `Local` is carried from the entry `ctx.«local»`; compatibility
+  `PinnedConnRoute.newOpCtx`/`opCtx` keep their signatures and use bound local else `{}`). The
   fallback therefore retains the existing parking, wake, closed settlement, cancellation, cleanup and
   owner-stop behaviour unchanged.
 - **Pinned body and Tier-1 timeout bodies.** A pinned body's ready continuation executes inline on

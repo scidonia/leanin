@@ -1127,8 +1127,8 @@ run_scope_pin() {
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
     "37047948913661e4d2189b2ab06d395ab8268fd4cec11485db4378c252001c7e"
-    "ed0fe693e3b969e3f90ac4c9e5ba332d7d04a6adf431810de41504518167637b"
-    "2a0861e735edd1a238e47b1e47b54560899e15809a365217483dcfa9f0648cf4"
+    "814072198123dfee7ed197742bd074a2c19d176d3761455d3b8ca56c74ba24a9"
+    "97c27f73f626c07aa110d95f72eb1abdc767ffa9d6498ff7b88abc7482403418"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
     "a0a263903231f6e056ae0bf3962a7322dafa645b06725dcf9ab32d3c27565259"
     "1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a"
@@ -1566,7 +1566,7 @@ scope_allow[docs/releases/0.30.0.md]=1
     scope_allow[tests/channel-mailbox-contract.md]=1
     scope_allow[tests/channel-owner-route-contract.sh]=1
     scope_allow[tests/channel-owner-route-contract.md]=1
-    # Machine-await documentation paths updated for the D42 last-entry pin.
+    # Machine-await documentation paths updated for the D43 last-entry pin.
     scope_allow[tests/machine-await-contract.sh]=1
     scope_allow[tests/machine-await-contract.md]=1
     # P292 pinned owner-lane and owner-cell contract and measurement paths.
@@ -1792,6 +1792,28 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[docs/releases/0.34.0.md]=1
     scope_allow[docs/releases/0.34.1.md]=1
     scope_allow[docs/releases/0.34.2.md]=1
+    # P327 hidden Local, ContextRoute, TraceContext and Service contract/doc paths.
+    scope_allow[LeanIn/Async/Machine.lean]=1
+    scope_allow[LeanIn/Async/Service.lean]=1
+    scope_allow[LeanIn/Async/StdAsync.lean]=1
+    scope_allow[LeanIn/Net/Process.lean]=1
+    scope_allow[LeanIn/Task/Basic.lean]=1
+    scope_allow[LeanIn/TraceContext.lean]=1
+    scope_allow[docs/design/08-service.md]=1
+    scope_allow[tests/local-propagation-contract.lean]=1
+    scope_allow[tests/local-propagation-contract.md]=1
+    scope_allow[tests/local-propagation-contract.sh]=1
+    scope_allow[tests/machine-bracket-contract.sh]=1
+    scope_allow[tests/machine-bracket-contract.md]=1
+    scope_allow[tests/machine-composition-contract.sh]=1
+    scope_allow[tests/machine-composition-contract.md]=1
+    scope_allow[tests/native-abort-contract.md]=1
+    scope_allow[tests/vm-errors-contract.md]=1
+    scope_allow[tests/async-diagnostics/unthreaded-param.lean]=1
+    scope_allow[tests/pinned-recv/PR-bf-caller.lean]=1
+    scope_allow[tests/trace-context-contract.lean]=1
+    scope_allow[tests/trace-context-contract.md]=1
+    scope_allow[tests/trace-context-contract.sh]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
