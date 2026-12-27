@@ -27,6 +27,13 @@ A compiled body can also await a pending computation. `Machine.awaitOp` is that 
 neutrally: the route and the pending computation are the backend's, selected by an `Awaitable` instance, so
 the same body can be driven by the LeanIn executor or by `Std.Async`. The LeanIn instance is the guarded
 `Task.Async` runner in `LeanIn.Async`; `LeanIn.Async.StdAsync` supplies the stock-runtime instance.
+`Machine.awaitOp` stays the direct/context-less compatibility path (existing custom `Awaitable` instances
+compile unchanged). Compiled lowering wraps the authored route and the machine's hidden `__asyncLocal` into a
+route value — `Machine.ContextRoute.mk __asyncLocal push` — and calls the existing `Machine.awaitOp`, so an
+awaited operation observes the entry `Local`, while a direct caller or a context-less entry keeps the
+default-empty behavior. `ContextRoute` is a plain route structure, not a new classifier-recognized top-level
+name, effect verb or awaitability row: the compiler still recognizes the existing `awaitOp` spellings and
+emits `Machine.awaitOp` from them.
 
 The LeanIn adapter stays where it was: `LeanIn.Async.Op.leanIn` builds the interface over a
 `LeanIn.Runtime.Conn`, and `LeanIn.Async.awaitOp` starts a LeanIn `Task.Async` from the executor's inject. The
@@ -95,6 +102,25 @@ class Awaitable (ρ : Type) (op : Type) (α : outParam Type) where
   connection route and observes that owner lane. -/
   await : ρ → op → (α → IO Unit) → (IO.Error → IO Unit) → IO Unit
 
+/-- A route paired with the ambient `Local` a compiled machine threads into its awaited operation. Compiled
+lowering wraps the authored route into `Machine.ContextRoute.mk __asyncLocal push` and calls the existing
+`Machine.awaitOp`; a backend supplies an `Awaitable` instance for the route value, while existing custom routes
+remain compatible through the low-priority fallback instance below (which delegates to the underlying `push`).
+This is a plain route structure, not a new classifier-recognized top-level name, effect verb or awaitability
+row. -/
+structure ContextRoute (L : Type) (ρ : Type) where
+  /-- The local value carried from the compiled machine's hidden `__asyncLocal` runner parameter. -/
+  «local» : L
+  /-- The underlying backend route (the executor's inject for LeanIn). -/
+  push : ρ
+
+/-- The compatibility fallback: an existing `Awaitable` route serves a `ContextRoute` by delegating to its
+underlying `push` and ignoring the local value. It has low priority so a backend's specialized instance for
+the route value wins. -/
+instance (priority := low) {L ρ op α : Type} [Awaitable ρ op α] :
+    Awaitable (ContextRoute L ρ) op α where
+  await := fun route op resume fail => Awaitable.await route.push op resume fail
+
 /-- **The backend-neutral awaiting form.** A compiled body writes
 `await (LeanIn.Async.Machine.awaitOp push op)`; the generator appends the machine's continuation and its
 failure channel, and the `Awaitable` instance for the route and computation starts it. The continuation
@@ -108,6 +134,10 @@ Under the LeanIn instance a non-pinned compiled machine's awaited computation ru
 operation context, so the task-op worker and owner-lane observations (`Task.Async.currentOwnerLane?`,
 `Task.Async.worker?`) answer `none` there; a `PinnedConn`-carried pinned body lowers through
 `(PinnedConn.route c).awaitOp` with the bound connection owner-lane context and observes that lane.
+This is the direct/context-less compatibility path for custom and existing `Awaitable` instances and direct
+callers; compiled lowering of both source spellings wraps the route and hidden local into
+`Machine.ContextRoute.mk __asyncLocal push` and calls this same `Machine.awaitOp`. It does not add a new
+classifier-recognized top-level name, effect verb or awaitability row.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def awaitOp {ρ op α : Type} [Awaitable ρ op α] (push : ρ) (op : op) (resume : α → IO Unit)
     (fail : IO.Error → IO Unit) : IO Unit :=

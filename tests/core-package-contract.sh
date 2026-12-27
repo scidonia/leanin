@@ -5020,9 +5020,9 @@ def cp9_check(root):
             d41_last_detail = "no ### D headings found"
         else:
             last = d_headings[-1]
-            d41_last_ok = last["title"].startswith("D42")
-            d41_last_detail = f"last register heading is {last['title'][:40]!r}, expected D42"
-    record("decisionsD42LastEntry", d41_last_ok, d41_last_detail)
+            d41_last_ok = last["title"].startswith("D43")
+            d41_last_detail = f"last register heading is {last['title'][:40]!r}, expected D43"
+    record("decisionsD43LastEntry", d41_last_ok, d41_last_detail)
 
     d36_ok = False
     d36_detail = "missing docs/decisions.md"

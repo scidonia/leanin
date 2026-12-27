@@ -284,8 +284,8 @@ job and keep answering according to their persisted state.
 `shutdownAndWait`), scoped to the subject block carrying both `BlockingToken` and cooperative blocking rather
 than anywhere in the file; the async-guide section anchors, scoped to its `BlockingToken`/cooperative-blocking
 subject section; the design-06 paragraph linking the token contract and the shutdown limit; the design-13
-task-layer/no-new-native-seam paragraph; the D13 later additive note for issue #311 with the retained `D42 is
-this register's last entry` sentence and no D43+ entry; the README and AGENTS contract command/path and
+task-layer/no-new-native-seam paragraph; the D13 later additive note for issue #311 with the retained `D43 is
+this register's last entry` sentence and no D44+ entry; the README and AGENTS contract command/path and
 ownership/limits phrase on a subject-bearing line or bounded subject block; and pin agreement (DC1 census
 totals over the current scope, the CIG4/DM6/MD7 awaitability-table row count and region hash, and the EL8
 design-13 hash and owned path list). Check that the contract files and subject-touching documentation lines
@@ -295,7 +295,7 @@ detector and the subject-block note detector, including rejection of a generic-t
 record line matches:
 
 ```
-record:blockingcancel|case=BC9|interfaceRows=7|interfacePresent=ok|guideLifecycle=ok|guideOwnership=ok|guideSettlement=ok|guideLimits=ok|guideFuse=ok|design06=ok|design13=ok|decisionsD13Note=ok|d42Last=ok|readme=ok|agents=ok|censusMatch=ok|cig4Match=ok|dm6Match=ok|md7Match=ok|el8Match=ok|processFree=ok|localPathFree=ok|affirmative=ok|nearMiss=rejected
+record:blockingcancel|case=BC9|interfaceRows=7|interfacePresent=ok|guideLifecycle=ok|guideOwnership=ok|guideSettlement=ok|guideLimits=ok|guideFuse=ok|design06=ok|design13=ok|decisionsD13Note=ok|d43Last=ok|readme=ok|agents=ok|censusMatch=ok|cig4Match=ok|dm6Match=ok|md7Match=ok|el8Match=ok|processFree=ok|localPathFree=ok|affirmative=ok|nearMiss=rejected
 ```
 
 **Why.** The advertised token surface, its limits and the pin sources that keep the interface table and

@@ -13,6 +13,9 @@
 #   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP2
 #   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP3
 #   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP4
+#   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP5
+#   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP5-base
+#   nix develop -c bash tests/pinned-recv-fastpath-contract.sh FP6
 #
 # FP1 measures the closed-connection no-controls recvWithPinned fallback arm at N=0 and N=1 on
 # both the isolated base archive of ef137cc and the current head tree, in fresh Valgrind callgrind
@@ -22,7 +25,13 @@
 # validated record line. FP4 is a pure-text read-only detector over the tracked P319 docs and pin
 # files; it builds nothing, runs no caller, clock or network, and checks the required claims,
 # affirmative controls, OWN11 line-count pin and self-control, dogfood/lock-scope pins and the
-# lock-free absence detector with a same-run positive control.
+# lock-free absence detector with a same-run positive control. FP5 compiles the native owner-wait slot probe
+# (tests/pinned-owner-lane/OWN15-slot-probe.c) with a temporary -DPINNED_CELL_TEST object of c/pinned_cell.c and
+# asserts the strict single-line record; FP5-base extracts base 1640384f into external mktemp scratch and prints
+# the absence-evidence, detector-validity-control and equivalent-exposure observation lines. FP6 measures the live
+# open-route and closed-connection no-controls fallback arms at N=0/N=1 on base e9e06d3 and the current worktree,
+# extends the callgrind symbols with np_owner_wait_register/commit/seal, and drives the public behavior caller
+# with the 24 measurement values.
 #
 # Base archive for head FP1: when LEANIN_PINNED_RECV_FASTPATH_BASE_REPO names an isolated base
 # checkout it is used directly; otherwise, in a git checkout that contains ef137cc, `git archive`
@@ -43,15 +52,19 @@ cd "$repo_root" || {
 }
 
 readonly base_commit="ef137ccf2d1094b676d24a6b7203f97bfd24a287"
+readonly fp5_base_commit="1640384ff664d64f75256c5df079621af6342efb"
+readonly fp5_base_short="1640384f"
+readonly fp6_base_commit="e9e06d327d5d6075f378596bf64b87c8796d4ae2"
+readonly fp6_base_short="e9e06d3"
 readonly scenario="${1:-}"
 readonly build_watchdog="${LEANIN_PINNED_RECV_FASTPATH_BUILD_WATCHDOG:-1800}"
 readonly measure_watchdog="${LEANIN_PINNED_RECV_FASTPATH_MEASURE_WATCHDOG:-600}"
 readonly run_watchdog="${LEANIN_PINNED_RECV_FASTPATH_WATCHDOG:-300}"
 
 case "$scenario" in
-  FP1 | FP2 | FP3 | FP4) ;;
+  FP1 | FP2 | FP3 | FP4 | FP5 | FP5-base | FP6) ;;
   *)
-    printf 'setup error: usage: %s FP1|FP2|FP3|FP4\n' "$0" >&2
+    printf 'setup error: usage: %s FP1|FP2|FP3|FP4|FP5|FP5-base|FP6\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -103,7 +116,7 @@ readonly -a FP1_KEYS=(
   baseCancelWatchDelta headCancelWatchDelta
   baseMutexNewDelta headMutexNewDelta
   fallbackCount
-  headAllocReduced lockResidualClosedTwelve lockResidualUnchanged
+  headAllocReduced lockResidualHeadTen lockResidualReduced
   leafObserverRetained cancelWatchAbsent noFreshMutex
   done
 )
@@ -170,8 +183,12 @@ readonly -a FP4_KEYS=(
   perfP319RejectedWatch perfP319NoLockFreeClaim perfP319NoLosslessClaim
   perfP319NoWallRatio perfP319CancelNewDeferred perfP319NoApiChange
   perfP319SectionOrder
-  pconnP319Heading pconnFallbackCells pconnClosedLockTwelve
-  pconnLeafRetained pconnCancelNewDeferred
+  perfP319ContinuationHeading perfP319ContinuationProvenance
+  perfP319ContinuationClosedTen perfP319ContinuationLiveDerivation
+  perfP319ContinuationOwnerWait perfP319ContinuationResidual
+  perfP319ContinuationLimits
+  pconnP319Heading pconnFallbackCells pconnClosedLockTen
+  pconnContinuationLink pconnLeafRetained pconnCancelNewDeferred
   ifacePublicRowsUnchanged ifaceNoNewAwaitability
   own11NetLineCount own11PinnedLineCount
   own11LineCountMatch own11SelfControlMatch own11DocLiteralMatch
@@ -187,12 +204,120 @@ readonly -a FP4_KINDS=(
   bit bit bit
   bit bit bit
   bit
-  bit bit bit
-  bit bit
+  bit bit bit bit bit bit bit
+  bit bit bit bit bit bit
   bit bit
   nat nat
   bit bit bit
   bit bit bit
+  done
+)
+
+readonly -a FP5_KEYS=(
+  ctlPinnedCellNew ctlPinnedCellQueue ctlFinalizerCounter probeCapacity probeOobMax
+  regIdOk regSlot regGen regPhase regResidual regMt regRc regFinalizedBeforeDrop
+  cancelResult cancelResidual cancelPhase cancelGenKept cancelRcAfterCell
+  cancelFinalizedBeforeCallerDrop cancelFinalizedAfterCallerDrop repeatCancel repeatCancelResidual
+  reuseSameSlot reuseGenDelta staleCommitRefused staleCancelRefused reusePhase reuseRc reuseMt
+  reuseCancelResult
+  decodeRefusedCount decodeSlotUnchanged decodeAfterCancelCommit decodeCancelResult
+  commitOwnerResult commitOwnerDepth commitOwnerReady commitOwnerPhase commitOwnerResidual
+  commitOldFinalizedBefore commitOldFinalizedAfter
+  commitNewMt commitNewRc commitNewFinalizedBeforeTake commitRepeatResult commitRepeatRc
+  commitRepeatMt commitTakenCount commitTakenTagMatches commitSecondTakeNone commitNewFinalizedDelta
+  commitForeignResult commitForeignReady commitForeignDepth commitForeignPhase
+  commitForeignOldFinalizedDelta commitForeignNewMt commitForeignNewRc commitForeignTakenTagMatches
+  commitForeignFinalizedDelta
+  sealResultCount sealClosing sealResidual sealAllEmpty sealReady sealDepth sealRepeatCount
+  sealRepeatDepth
+  sealRefuseRegister sealRefusePayloadMt sealRefusePayloadRc sealCommitOld sealCancelOld
+  sealTakenCount sealTakenBothTags sealThirdTakeNone sealFinalizedDelta
+  fullRegistered fullDistinctSlots fullResidual fullExtraResult fullExtraMt fullExtraRc
+  fullExtraFinalizedBeforeDrop fullCancelAccepted fullResidualAfterCancel fullFinalizedAfterCancel
+  fullExtraFinalizedAfterDrop fullReuseResultNonzero fullReuseCancel fullReuseFinalized
+  teardownLiveRegistered teardownDestroyed teardownClosing teardownResidual teardownTombstones
+  teardownFinalizedBeforeDestroy teardownFinalizedAfterDestroy teardownLateRegister
+  teardownLateRegisterMt teardownLateRegisterRc teardownLateCommit teardownLateCancel
+  teardownLateSeal teardownRepeatDestroyDelta teardownShellDropDelta
+  shellLiveRegisterOk shellDropFinalizedDelta reentrantCommitClose reentrantTakenNewTag
+  raceCommitWinnerCount raceCommitLoserResult raceCommitDepth raceCommitLoserMt raceCommitLoserRc
+  raceCommitTakenMatchesWinner raceCommitSecondTakeNone raceCommitFinalizedDelta
+  raceCancelCommitResult raceCancelCancelResult raceCancelDepth raceCancelTakenMatches
+  raceCancelNewRc raceCancelNewMt raceCancelRegisteredFinalizedDelta raceCancelFinalizedDelta
+  raceSealRounds raceSealRegisteredTotal raceSealCommitWinsTotal raceSealSealWinsTotal
+  raceSealQueueTotal raceSealTakenTotal raceSealUniqueTaken raceSealAllocatedTotal
+  raceSealFinalizedTotal raceSealLosersUntouched raceSealBadRounds raceSealHangFree
+  dualSealSum dualSealDepth dualSealTakenCount dualSealUniqueTags dualSealFinalized dualSealResidual
+  dualSealClosing dualSealThirdTakeNone
+  stressRounds stressRegistered stressRegisterFailures stressCommits stressCancels
+  stressLeftRegistered stressSealed stressQueued stressTaken stressUniqueTaken stressAllocated
+  stressFinalized stressRefusalsUntouched stressHangFree
+  done
+)
+readonly -a FP5_KINDS=(
+  bit bit bit nat bit
+  bit nat nat nat nat nat nat nat
+  nat nat nat bit nat nat nat nat nat
+  bit nat nat nat nat nat nat nat
+  nat bit nat nat
+  nat nat nat nat nat nat nat
+  nat nat nat nat nat nat nat bit bit nat
+  nat nat nat nat nat nat nat bit nat
+  nat nat nat bit nat nat nat nat
+  nat nat nat nat nat nat bit bit nat
+  nat nat nat nat nat nat nat nat nat nat nat bit nat nat
+  nat nat nat nat nat nat nat nat nat nat nat nat nat nat nat
+  bit nat bit bit
+  nat nat nat nat nat bit bit nat
+  nat nat nat bit nat nat nat nat
+  nat nat nat nat nat nat nat nat nat bit nat bit
+  nat nat nat nat nat nat nat bit
+  nat nat nat nat nat nat nat nat nat nat nat nat bit bit
+  done
+)
+
+readonly -a FP6_KEYS=(
+  ownerTid
+  liveFallbackCount closedFallbackCount
+  baseLiveLockDelta headLiveLockDelta
+  headLiveLeafWatchDelta headLiveLeafUnwatchDelta headLiveCancelWatchDelta headLiveMutexNewDelta
+  baseLiveOwnerWaitRegisterDelta headLiveOwnerWaitRegisterDelta
+  baseLiveOwnerWaitCommitDelta headLiveOwnerWaitCommitDelta
+  baseLiveOwnerWaitSealTotal headLiveOwnerWaitSealTotal
+  baseClosedLockDelta headClosedLockDelta
+  headClosedLeafWatchDelta headClosedLeafUnwatchDelta headClosedCancelWatchDelta headClosedMutexNewDelta
+  baseClosedOwnerWaitRegisterDelta headClosedOwnerWaitRegisterDelta
+  baseClosedOwnerWaitCommitDelta headClosedOwnerWaitCommitDelta
+  liveClass liveHex liveLen liveCount liveTid
+  lateHex lateLen lateCount lateTid
+  splitFirstHex splitFirstLen splitRestHex splitRestLen splitFirstCount splitRestCount
+  cancelClass cancelErrKind cancelCount cancelAfterLate cancelTid
+  closeClass closeErrKind closeCount closeAfterLate closeTid
+  firstWinClass firstWinHex firstWinLen firstWinCount firstWinAfterClose
+  withqClass withqHex withqLen withqCount withqTid
+  postStopClass postStopErrKind postStopCount postStopStopping postStopTid
+  done
+)
+readonly -a FP6_KINDS=(
+  nat
+  nat nat
+  nat nat
+  nat nat nat nat
+  nat nat
+  nat nat
+  nat nat
+  nat nat
+  nat nat nat nat
+  nat nat
+  nat nat
+  shapeClass hex nat nat nat
+  hex nat nat nat
+  hex nat hex nat nat nat
+  shapeClass errKind nat nat nat
+  shapeClass errKind nat nat nat
+  shapeClass hex nat nat nat
+  shapeClass hex nat nat nat
+  shapeClass errKind nat bit nat
   done
 )
 
@@ -219,6 +344,8 @@ load_record_file() {
     FP2) keys=("${FP2_KEYS[@]}"); kinds=("${FP2_KINDS[@]}") ;;
     FP3) keys=("${FP3_KEYS[@]}"); kinds=("${FP3_KINDS[@]}") ;;
     FP4) keys=("${FP4_KEYS[@]}"); kinds=("${FP4_KINDS[@]}") ;;
+    FP5) keys=("${FP5_KEYS[@]}"); kinds=("${FP5_KINDS[@]}") ;;
+    FP6) keys=("${FP6_KEYS[@]}"); kinds=("${FP6_KINDS[@]}") ;;
     *) setup_error "unknown record case id: $case_id" ;;
   esac
   [ "${#tokens[@]}" -eq "$((2 + ${#keys[@]}))" ] ||
@@ -361,6 +488,8 @@ build_valid_record() {
     FP2) keys=("${FP2_KEYS[@]}"); kinds=("${FP2_KINDS[@]}") ;;
     FP3) keys=("${FP3_KEYS[@]}"); kinds=("${FP3_KINDS[@]}") ;;
     FP4) keys=("${FP4_KEYS[@]}"); kinds=("${FP4_KINDS[@]}") ;;
+    FP5) keys=("${FP5_KEYS[@]}"); kinds=("${FP5_KINDS[@]}") ;;
+    FP6) keys=("${FP6_KEYS[@]}"); kinds=("${FP6_KINDS[@]}") ;;
   esac
   rec="record:pinnedRecvFastpath|case=$case_id"
   for i in "${!keys[@]}"; do
@@ -382,7 +511,7 @@ record_loader_selftest() {
   local dir="$tmp/selftest" valid rc
   mkdir -p "$dir" || setup_error "cannot create the record-loader self-test directory"
 
-  for case_id in FP1 FP2 FP3 FP4; do
+  for case_id in FP1 FP2 FP3 FP4 FP5 FP6; do
     valid="$(build_valid_record "$case_id")"
     printf '%s\n' "$valid" >"$dir/valid_$case_id"
     load_record_file_selftest_case "$dir/valid_$case_id" "$case_id" "a well-formed $case_id record" accept
@@ -473,6 +602,42 @@ record_loader_selftest() {
   printf '%s\n' "${valid/|ctlPerfP300Heading=1|ctlPerfP302Heading=1/|ctlPerfP302Heading=1|ctlPerfP300Heading=1}" \
     >"$dir/fp4_reordered"
   load_record_file_selftest_case "$dir/fp4_reordered" FP4 "reordered FP4 keys" reject
+  printf '%s\n' "${valid/|perfP319ContinuationHeading=1/}" >"$dir/fp4_continuation_missing"
+  load_record_file_selftest_case "$dir/fp4_continuation_missing" FP4 "a missing FP4 continuation key" reject
+  printf '%s\n' "${valid/|pconnContinuationLink=1/|pconnContinuationLink=2}" >"$dir/bad_fp4_cont_bit"
+  load_record_file_selftest_case "$dir/bad_fp4_cont_bit" FP4 "a non-bit FP4 continuation value" reject
+
+  valid="$(build_valid_record FP5)"
+  printf '%s\n' "${valid/|ctlPinnedCellNew=1/|ctlPinnedCellNew=2}" >"$dir/bad_fp5_bit"
+  load_record_file_selftest_case "$dir/bad_fp5_bit" FP5 "a non-bit FP5 value" reject
+  printf '%s\n' "${valid/|probeCapacity=1/|probeCapacity=abc}" >"$dir/bad_fp5_nat"
+  load_record_file_selftest_case "$dir/bad_fp5_nat" FP5 "a non-decimal FP5 counter" reject
+  printf '%s\n' "${valid/|probeCapacity=1/}" >"$dir/fp5_missing"
+  load_record_file_selftest_case "$dir/fp5_missing" FP5 "a missing FP5 key" reject
+  printf '%s\n' "${valid/|done=1/|extra=1|done=1}" >"$dir/fp5_extra"
+  load_record_file_selftest_case "$dir/fp5_extra" FP5 "an extra FP5 key" reject
+  printf '%s\n' "${valid/|ctlPinnedCellNew=1|ctlPinnedCellQueue=1/|ctlPinnedCellQueue=1|ctlPinnedCellNew=1}" \
+    >"$dir/fp5_reordered"
+  load_record_file_selftest_case "$dir/fp5_reordered" FP5 "reordered FP5 keys" reject
+
+  valid="$(build_valid_record FP6)"
+  printf '%s\n' "${valid/|postStopStopping=1/|postStopStopping=2}" >"$dir/bad_fp6_bit"
+  load_record_file_selftest_case "$dir/bad_fp6_bit" FP6 "a non-bit FP6 value" reject
+  printf '%s\n' "${valid/|ownerTid=1/|ownerTid=abc}" >"$dir/bad_fp6_nat"
+  load_record_file_selftest_case "$dir/bad_fp6_nat" FP6 "a non-decimal FP6 counter" reject
+  printf '%s\n' "${valid/|liveClass=data/|liveClass=bogus}" >"$dir/bad_fp6_class"
+  load_record_file_selftest_case "$dir/bad_fp6_class" FP6 "an out-of-domain FP6 shapeClass" reject
+  printf '%s\n' "${valid/|cancelErrKind=none/|cancelErrKind=bogus}" >"$dir/bad_fp6_err"
+  load_record_file_selftest_case "$dir/bad_fp6_err" FP6 "an out-of-domain FP6 errKind" reject
+  printf '%s\n' "${valid/|liveHex=00/|liveHex=0}" >"$dir/bad_fp6_hex"
+  load_record_file_selftest_case "$dir/bad_fp6_hex" FP6 "odd-length FP6 hex" reject
+  printf '%s\n' "${valid/|ownerTid=1/}" >"$dir/fp6_missing"
+  load_record_file_selftest_case "$dir/fp6_missing" FP6 "a missing FP6 key" reject
+  printf '%s\n' "${valid/|done=1/|extra=1|done=1}" >"$dir/fp6_extra"
+  load_record_file_selftest_case "$dir/fp6_extra" FP6 "an extra FP6 key" reject
+  printf '%s\n' "${valid/|ownerTid=1|liveFallbackCount=1/|liveFallbackCount=1|ownerTid=1}" \
+    >"$dir/fp6_reordered"
+  load_record_file_selftest_case "$dir/fp6_reordered" FP6 "reordered FP6 keys" reject
   ( assert_num_field_eq ownerTid 0 "selftest wrong count" ) >/dev/null 2>&1
   rc=$?
   [ "$rc" -eq 1 ] ||
@@ -546,6 +711,81 @@ measure_loader_selftest() {
     setup_error "measurement-loader self-test: a non-decimal n was not rejected with exit 2 (got $rc)"
 }
 
+LIVE_MEASURE_N=0
+LIVE_MEASURE_RECEIVES=0
+live_measure_load_record() {
+  local file="$1" expect_n="$2"
+  local -a lines=() tokens=()
+  local line n rec er
+  [ -f "$file" ] || setup_error "live measurement record capture is absent: $file"
+  mapfile -t lines <"$file" || setup_error "cannot read live measurement capture: $file"
+  [ "${#lines[@]}" -eq 1 ] ||
+    setup_error "live measurement expected exactly one stdout line, found ${#lines[@]}" \
+      "$(head -n 5 "$file" 2>/dev/null)"
+  line="${lines[0]}"
+  case "$line" in
+    '|'* | *'|' | *'||'*) setup_error "live measurement record has an empty member" "record=[$line]" ;;
+  esac
+  IFS='|' read -r -a tokens <<<"$line"
+  [ "${#tokens[@]}" -eq 6 ] ||
+    setup_error "live measurement record has ${#tokens[@]} members, expected 6" "record=[$line]"
+  [ "${tokens[0]}" = "pinnedRecvFastpathMeasure" ] ||
+    setup_error "live measurement record does not begin with pinnedRecvFastpathMeasure" "record=[$line]"
+  [ "${tokens[1]}" = "mode=live" ] ||
+    setup_error "live measurement record member 1 is not mode=live" "record=[$line]"
+  case "${tokens[2]}" in n=*) n="${tokens[2]#n=}" ;; *) setup_error "live measurement member 2 is not n=<N>" "record=[$line]" ;; esac
+  case "${tokens[3]}" in receives=*) rec="${tokens[3]#receives=}" ;; *) setup_error "live measurement member 3 is not receives=<N>" "record=[$line]" ;; esac
+  case "${tokens[4]}" in errors=*) er="${tokens[4]#errors=}" ;; *) setup_error "live measurement member 4 is not errors=<N>" "record=[$line]" ;; esac
+  [ "${tokens[5]}" = "done=1" ] ||
+    setup_error "live measurement record does not end with done=1" "record=[$line]"
+  is_nat "$n" || setup_error "live measurement n is not decimal: [$n]"
+  is_nat "$rec" || setup_error "live measurement receives is not decimal: [$rec]"
+  is_nat "$er" || setup_error "live measurement errors is not decimal: [$er]"
+  [ "$n" -eq "$expect_n" ] ||
+    setup_error "live measurement n=$n does not match requested $expect_n" "record=[$line]"
+  [ "$rec" -eq "$expect_n" ] ||
+    setup_error "live measurement receives=$rec does not match requested $expect_n" "record=[$line]"
+  [ "$er" -eq 0 ] ||
+    setup_error "live measurement errors=$er is not zero" "record=[$line]"
+  LIVE_MEASURE_N="$n"
+  LIVE_MEASURE_RECEIVES="$rec"
+}
+
+live_measure_loader_selftest() {
+  local dir="$tmp/selftest" rc
+  mkdir -p "$dir" || setup_error "cannot create the live-measurement self-test directory"
+  printf 'pinnedRecvFastpathMeasure|mode=live|n=1|receives=1|errors=0|done=1\n' >"$dir/lm_valid"
+  ( live_measure_load_record "$dir/lm_valid" 1 ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] ||
+    setup_error "live-measurement self-test: a well-formed record was rejected with exit $rc"
+  printf 'pinnedRecvFastpathMeasure|mode=live|n=1|receives=1|errors=0\n' >"$dir/lm_no_done"
+  ( live_measure_load_record "$dir/lm_no_done" 1 ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "live-measurement self-test: a missing done was not rejected with exit 2 (got $rc)"
+  printf 'pinnedRecvFastpathMeasure|mode=closed|n=1|receives=1|errors=0|done=1\n' >"$dir/lm_mode"
+  ( live_measure_load_record "$dir/lm_mode" 1 ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "live-measurement self-test: a wrong mode was not rejected with exit 2 (got $rc)"
+  printf 'pinnedRecvFastpathMeasure|mode=live|n=1|receives=0|errors=0|done=1\n' >"$dir/lm_receives"
+  ( live_measure_load_record "$dir/lm_receives" 1 ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "live-measurement self-test: a receives mismatch was not rejected with exit 2 (got $rc)"
+  printf 'pinnedRecvFastpathMeasure|mode=live|n=1|receives=1|errors=1|done=1\n' >"$dir/lm_errors"
+  ( live_measure_load_record "$dir/lm_errors" 1 ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "live-measurement self-test: nonzero errors was not rejected with exit 2 (got $rc)"
+  printf 'pinnedRecvFastpathMeasure|mode=live|n=x|receives=1|errors=0|done=1\n' >"$dir/lm_bad_nat"
+  ( live_measure_load_record "$dir/lm_bad_nat" 1 ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 2 ] ||
+    setup_error "live-measurement self-test: a non-decimal n was not rejected with exit 2 (got $rc)"
+}
+
 readonly -a CG_SYMBOLS=(
   np_atomic_u64_new
   lean_st_mk_ref
@@ -555,6 +795,9 @@ readonly -a CG_SYMBOLS=(
   lp_leanin_LeanIn_Runtime_Leaf_watchCancel
   lp_leanin_LeanIn_Runtime_Leaf_unwatchCancel
   lp_leanin_LeanIn_Task_Cancel_watch
+  np_owner_wait_register
+  np_owner_wait_commit
+  np_owner_wait_seal
 )
 
 cg_build_queries() {
@@ -810,6 +1053,37 @@ run_callgrind_measure() {
   fi
 }
 
+declare -A LIVE_RECEIVES_BY_TAG=()
+
+run_callgrind_live_measure() {
+  local binary="$1" tree_tag="$2" n="$3" out_key="$4"
+  local cg="$tmp/cg-${tree_tag}-${n}.cg"
+  local log="$tmp/cg-${tree_tag}-${n}.log"
+  local err="$tmp/cg-${tree_tag}-${n}.err"
+  local parsed="$tmp/cg-${tree_tag}-${n}.parsed" rc
+  timeout --kill-after=10 "$measure_watchdog" valgrind --tool=callgrind --quiet \
+    --callgrind-out-file="$cg" "$binary" measure-live "$n" >"$log" 2>"$err"
+  rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    setup_error "live callgrind measurement $tree_tag N=$n did not finish within ${measure_watchdog}s" \
+      "$(tail -n 20 "$log" 2>/dev/null)" "$(tail -n 20 "$err" 2>/dev/null)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    setup_error "live callgrind measurement $tree_tag N=$n exited $rc" \
+      "$(tail -n 20 "$log" 2>/dev/null)" "$(tail -n 20 "$err" 2>/dev/null)"
+  fi
+  [ -s "$cg" ] || setup_error "callgrind produced no live dump for $tree_tag N=$n: $cg"
+  live_measure_load_record "$log" "$n"
+  LIVE_RECEIVES_BY_TAG[$out_key]="$LIVE_MEASURE_RECEIVES"
+  cg_parse_file "$cg" "$cg_queries" "$parsed"
+  CG_OUT[$out_key]="$parsed"
+  if [ -n "$scratch_dir" ]; then
+    mkdir -p "$scratch_dir" || setup_error "cannot create scratch retention directory: $scratch_dir"
+    cp "$cg" "$log" "$err" "$parsed" "$scratch_dir/" ||
+      setup_error "cannot retain live scratch files for $tree_tag N=$n"
+  fi
+}
+
 resolve_base_tree() {
   local env_base="${LEANIN_PINNED_RECV_FASTPATH_BASE_REPO:-}"
   if [ -n "$env_base" ]; then
@@ -827,6 +1101,18 @@ resolve_base_tree() {
     return 0
   fi
   base_tree="$repo_root"
+}
+
+resolve_fp6_base_tree() {
+  if [ -e "$repo_root/.git" ] &&
+      git -C "$repo_root" cat-file -e "${fp6_base_commit}^{commit}" 2>/dev/null; then
+    fp6_base_tree="$tmp/fp6-base-repo"
+    mkdir -p "$fp6_base_tree" || setup_error "cannot create the FP6 base archive directory"
+    git -C "$repo_root" archive "$fp6_base_commit" | tar -x -C "$fp6_base_tree" ||
+      setup_error "cannot extract the FP6 base archive $fp6_base_commit"
+  else
+    fp6_base_tree="$repo_root"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -848,7 +1134,7 @@ run_fp1() {
   local b_r0 b_r1 h_r0 h_r1 b_r_d h_r_d
   local b_lock h_lock b_watch h_watch b_unwatch h_unwatch
   local b_cancel h_cancel b_mnew h_mnew
-  local b_cell h_cell fb head_alloc_reduced lock_closed_twelve lock_unchanged
+  local b_cell h_cell fb head_alloc_reduced lock_head_ten lock_reduced
   local leaf_retained cancel_absent no_mutex
 
   cg_get "${CG_OUT[base0]}" np_atomic_u64_new; b_a0="$CG_VALUE"
@@ -918,10 +1204,10 @@ run_fp1() {
   fb=$((MEASURE_FALLBACKS_BY_TAG[head1] - MEASURE_FALLBACKS_BY_TAG[head0]))
   head_alloc_reduced=0
   [ "$h_cell" -eq "$((b_cell - 2))" ] && head_alloc_reduced=1
-  lock_closed_twelve=0
-  [ "$h_lock" -eq 12 ] && [ "$b_lock" -eq 12 ] && lock_closed_twelve=1
-  lock_unchanged=0
-  [ "$h_lock" -eq "$b_lock" ] && lock_unchanged=1
+  lock_head_ten=0
+  [ "$h_lock" -eq 10 ] && [ "$b_lock" -eq 12 ] && lock_head_ten=1
+  lock_reduced=0
+  [ "$h_lock" -eq "$((b_lock - 2))" ] && lock_reduced=1
   leaf_retained=0
   [ "$h_watch" -eq 1 ] && [ "$h_unwatch" -eq 1 ] && [ "$b_watch" -eq 1 ] && \
     [ "$b_unwatch" -eq 1 ] && leaf_retained=1
@@ -944,8 +1230,8 @@ run_fp1() {
   rec="$rec|baseCancelWatchDelta=$b_cancel|headCancelWatchDelta=$h_cancel"
   rec="$rec|baseMutexNewDelta=$b_mnew|headMutexNewDelta=$h_mnew"
   rec="$rec|fallbackCount=$fb"
-  rec="$rec|headAllocReduced=$head_alloc_reduced|lockResidualClosedTwelve=$lock_closed_twelve"
-  rec="$rec|lockResidualUnchanged=$lock_unchanged"
+  rec="$rec|headAllocReduced=$head_alloc_reduced|lockResidualHeadTen=$lock_head_ten"
+  rec="$rec|lockResidualReduced=$lock_reduced"
   rec="$rec|leafObserverRetained=$leaf_retained|cancelWatchAbsent=$cancel_absent"
   rec="$rec|noFreshMutex=$no_mutex|done=1"
   printf '%s\n' "$rec" >"$tmp/fp1-record"
@@ -957,7 +1243,7 @@ run_fp1() {
   assert_num_field_gt headAtomicNewDelta 0 "head atomic allocation slope is not positive"
   assert_num_field_gt headRefNewDelta 0 "head ref allocation slope is not positive"
   assert_num_field_gt headCellDelta 0 "head cell slope is not positive"
-  assert_num_field_eq headBasemutexLockDelta 12 "head closed-arm basemutex lock residual is not twelve"
+  assert_num_field_eq headBasemutexLockDelta 10 "head closed-arm basemutex lock residual is not ten"
   assert_num_field_eq baseBasemutexLockDelta 12 "base closed-arm basemutex lock residual is not twelve"
   assert_num_field_eq headLeafWatchDelta 1 "head Leaf.watchCancel observer is not retained once"
   assert_num_field_eq headLeafUnwatchDelta 1 "head Leaf.unwatchCancel observer is not retained once"
@@ -979,8 +1265,8 @@ run_fp1() {
     "head cell delta is not atomic plus ref delta"
   assert_num_field_sum baseCellDelta baseAtomicNewDelta baseRefNewDelta \
     "base cell delta is not atomic plus ref delta"
-  assert_num_field_relation headBasemutexLockDelta baseBasemutexLockDelta 0 \
-    "head closed-arm basemutex lock residual differs from base"
+  assert_num_field_relation headBasemutexLockDelta baseBasemutexLockDelta -2 \
+    "head closed-arm basemutex lock residual is not two below base"
 
   # Absence fields after affirmative controls and exact allocation values.
   assert_num_field_eq headCancelWatchDelta 0 "head Task.Cancel.watch slope is not zero"
@@ -988,8 +1274,8 @@ run_fp1() {
   assert_num_field_eq headMutexNewDelta 0 "head fresh mutex/condvar slope is not zero"
   assert_num_field_eq baseMutexNewDelta 0 "base fresh mutex/condvar slope is not zero"
   assert_num_field_eq headAllocReduced 1 "headAllocReduced is not one"
-  assert_num_field_eq lockResidualClosedTwelve 1 "lockResidualClosedTwelve is not one"
-  assert_num_field_eq lockResidualUnchanged 1 "lockResidualUnchanged is not one"
+  assert_num_field_eq lockResidualHeadTen 1 "lockResidualHeadTen is not one"
+  assert_num_field_eq lockResidualReduced 1 "lockResidualReduced is not one"
   assert_num_field_eq leafObserverRetained 1 "leafObserverRetained is not one"
   assert_num_field_eq cancelWatchAbsent 1 "cancelWatchAbsent is not one"
   assert_num_field_eq noFreshMutex 1 "noFreshMutex is not one"
@@ -1145,7 +1431,7 @@ run_fp3() {
   assert_field_same taskCancelTid ownerTid "Task.Task.cancel did not resume on the owner thread"
   assert_num_field_eq leafWatchDelta 1 "Leaf.watchCancel slope is not one"
   assert_num_field_eq leafUnwatchDelta 1 "Leaf.unwatchCancel slope is not one"
-  assert_num_field_eq closedBasemutexLockDelta 12 "closed-arm basemutex lock residual is not twelve"
+  assert_num_field_eq closedBasemutexLockDelta 10 "closed-arm basemutex lock residual is not ten"
 
   # Absence/ordering fields after affirmative controls.
   assert_num_field_eq bareCancelResumeBeforeData 0 "bare Cancel.cancel resumed the parked receive before data"
@@ -1225,9 +1511,12 @@ run_fp4() {
   done
 
   local perf_sec="$tmp/fp4-perf-p319.txt"
+  local perf_cont_sec="$tmp/fp4-perf-p319-continuation.txt"
   local pconn_sec="$tmp/fp4-pconn-p319.txt"
   local repin_sec="$tmp/fp4-dog-repin.txt"
+  local repin_new_sec="$tmp/fp4-dog-repin-new.txt"
   fp4_section "$perf" '^## P319:' "$perf_sec"
+  fp4_section "$perf" '^## P319 continuation:' "$perf_cont_sec"
   fp4_section "$pconn" '^## Cross-thread fast-receive allocation trim [(]P319[)]$' "$pconn_sec"
 
   local h_p295='## P295: owner-lane eager pinned send fast path (measured on 02a6d90 against 494592a)'
@@ -1235,6 +1524,7 @@ run_fp4() {
   local h_p300='## P300: owner-lane no-controls eager receive/settlement fast path (measured on df0a20b against f9f2456)'
   local h_p302='## P302: bounded client-Pinned internal fast paths (measured on 04014d2 against 13f76e66)'
   local h_p319='## P319: cross-thread FastRecvState fallback allocation trim (measured on ad4c04d against ef137cc)'
+  local h_p319_cont='## P319 continuation: native owner-close wait slots and stop-registration partial (measured on 9e7146f against e9e06d3)'
   local h_a255='## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)'
   local h_pconn_eager='## The owner-lane direct raw receive fast path'
   local h_pconn_p319='## Cross-thread fast-receive allocation trim (P319)'
@@ -1318,28 +1608,62 @@ run_fp4() {
   if fp4_has "$perf_sec" "$l_cancelnew"; then p_cancelnew=1; fi
   if fp4_has "$perf_sec" "$l_noapi"; then p_noapi=1; fi
 
-  local p302ln p319ln a255ln p_order=0
+  local l_c_prov='The measured runtime commit is `9e7146f7218e4ba3fc99ec173ceb377660642fee` (`9e7146f`); the measured base commit is `e9e06d327d5d6075f378596bf64b87c8796d4ae2` (`e9e06d3`).'
+  local l_c_closed='On the closed-connection no-controls fallback arm, `lean_io_basemutex_lock` is `12 -> 10` (base -> head), removing the same two Executor inject-cell locks and retaining the closed-socket `Io.recvWithdrawable -> recvRawTicket` submission locks and the `Leaf` observer locks.'
+  local l_c_live='- `lean_io_basemutex_lock`: `8 -> 6` (base -> head); the scaffold carries `3` continuation-wrapper `Std.Mutex.atomically` locks from `runDriving lam2` on both sides, so the fallback-only derivation is `(8 - 3) -> (6 - 3) = 5 -> 3`, removing the `2` Executor inject-cell locks (`onStopItem` registration and `commitStopItemCore` commit) and leaving the `3` `Leaf` observer-table locks;'
+  local l_c_leaf='- `Leaf.watchCancel` / `Leaf.unwatchCancel`: `1` / `1` on both sides (context-cancellation observer retained);'
+  local l_c_cancelwatch='- `Task.Cancel.watch`: `0` on both sides;'
+  local l_c_mutexnew='- `Std.Mutex.new` / `lean_io_basemutex_new`: `0` on both sides.'
+  local l_c_reg='- `np_owner_wait_register`: `0 -> 1` and `np_owner_wait_commit`: `0 -> 1` per receive;'
+  local l_c_seal='- `np_owner_wait_seal`: total `0 -> 1` per process from `Executor.stop`;'
+  local l_c_res='- a foreign-origin close-slot commit wakes through the existing inject cell (`pinnedBroadcasts` and `cv.notifyAll`) plus `runWorkerWake`, so the cross-thread/foreign commit wake path keeps that inject-cell residual;'
+  local l_c_res2='- the closed-connection arm retains its submission/registry locks: `Leaf.watchCancel` table `3`, `publishSubmitted` `3`, and `ProcessWaits.register` folded mutex family `4`; the base `12` also included `tryPushPinnedRaw` `2`, the two Executor inject-cell locks (`onStopItem` registration and `commitStopItemCore` commit) removed on head, so head is `10`;'
+  local l_c_tab='- the native table-full fallback path is covered by the native probe but is not staged as a public-boundary scenario (the serialized single-connection public receive cannot deterministically fill 16 slots);'
+  local l_c_nostrict='There is no strict lock-free sequential receive claim; the native owner-close wait-slot partial removes the two Executor inject-cell locks on the normal owner-lane path only.'
+  local l_c_nolossless='There is no lossless-cancelable receive promise: withdrawing the Lean registration cannot recall a native read already accepted by a loop.'
+  local l_c_callgrind='Callgrind serializes execution and models no cache hierarchy.'
+  local l_c_nowall='No wall-time, throughput, ratio or threshold claim is made.'
+  local l_c_noapi='No public API, signature, awaitability, typed-outcome or consumer semantic change is made.'
+  local l_c_cancelnew='- downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations remain deferred.'
+  local c_heading=0 c_prov=0 c_closed=0 c_live=0 c_ownerwait=0 c_res=0 c_limits=0
+  if fp4_has_exact1 "$perf" "$h_p319_cont" && \
+      [ "$(grep -c '^## P319 continuation:' "$perf" 2>/dev/null || true)" -eq 1 ]; then
+    c_heading=1
+  fi
+  if fp4_has "$perf_cont_sec" "$l_c_prov"; then c_prov=1; fi
+  if fp4_has "$perf_cont_sec" "$l_c_closed"; then c_closed=1; fi
+  if fp4_all_has "$perf_cont_sec" "$l_c_live" "$l_c_leaf" "$l_c_cancelwatch" "$l_c_mutexnew"; then c_live=1; fi
+  if fp4_all_has "$perf_cont_sec" "$l_c_reg" "$l_c_seal"; then c_ownerwait=1; fi
+  if fp4_all_has "$perf_cont_sec" "$l_c_res" "$l_c_res2" "$l_c_tab"; then c_res=1; fi
+  if fp4_all_has "$perf_cont_sec" "$l_c_nostrict" "$l_c_nolossless" "$l_c_callgrind" \
+      "$l_c_nowall" "$l_c_noapi" "$l_c_cancelnew"; then c_limits=1; fi
+
+  local p302ln p319ln p319cln a255ln p_order=0
   p302ln="$(grep -nFx -- "$h_p302" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
   p319ln="$(grep -nFx -- "$h_p319" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
+  p319cln="$(grep -nFx -- "$h_p319_cont" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
   a255ln="$(grep -nFx -- "$h_a255" "$perf" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
-  if [ "$p_heading" -eq 1 ] &&
+  if [ "$p_heading" -eq 1 ] && [ "$c_heading" -eq 1 ] &&
       fp4_has_exact1 "$perf" "$h_p295" && fp4_has_exact1 "$perf" "$h_p297" &&
       fp4_has_exact1 "$perf" "$h_p300" && fp4_has_exact1 "$perf" "$h_p302" &&
       fp4_has_exact1 "$perf" "$h_a255" &&
-      is_nat "${p302ln:-}" && is_nat "${p319ln:-}" && is_nat "${a255ln:-}" &&
-      [ "$p302ln" -lt "$p319ln" ] && [ "$p319ln" -lt "$a255ln" ]; then
+      is_nat "${p302ln:-}" && is_nat "${p319ln:-}" && is_nat "${p319cln:-}" && is_nat "${a255ln:-}" &&
+      [ "$p302ln" -lt "$p319ln" ] && [ "$p319ln" -lt "$p319cln" ] &&
+      [ "$p319cln" -lt "$a255ln" ]; then
     p_order=1
   fi
 
   local l_pc_heading='## Cross-thread fast-receive allocation trim (P319)'
   local l_pc_fallback='allocates two cells — one packed claim/done atomic word plus one cleanup `IO.Ref` — instead of four (`laneClaim`, separate `action`/`doneCell` atomics and `cleanup`); the owner-lane branch keeps `laneClaim`+`cleanup` and is unchanged.'
-  local l_pc_closed='On the closed-connection callgrind arm, the record is `12` `lean_io_basemutex_lock` per fallback (including `Io.recvWithdrawable -> recvRawTicket` submission locks) while the live open-route fast path retains `5` locks, stated separately.'
+  local l_pc_closed='On the closed-connection callgrind arm, the record is `10` `lean_io_basemutex_lock` per fallback (down from `12`, including `Io.recvWithdrawable -> recvRawTicket` submission locks) while the live open-route scaffold measures `8 -> 6` locks (`3` continuation-wrapper locks constant on both sides, so the fallback-only derivation is `5 -> 3`: the two Executor inject-cell locks removed, leaving the `3` Leaf observer-table locks and the foreign close-slot commit wake inject residual), stated separately.'
+  local l_pc_link='The bounded record and explicit residuals are in [docs/PERFORMANCE.md](PERFORMANCE.md) under the [P319 continuation section](PERFORMANCE.md#p319-continuation-native-owner-close-wait-slots-and-stop-registration-partial-measured-on-9e7146f-against-e9e06d3).'
   local l_pc_leaf='The `Leaf.watchCancel`/`Leaf.unwatchCancel` context-cancellation observer remains, and no strict lock-free sequential receive claim is made.'
   local l_pc_cancelnew='Downstream inline `Task.Cancel.new` and its two `Std.Mutex` allocations are deferred; no public API or signature change is made.'
-  local pc_heading=0 pc_fallback=0 pc_closed=0 pc_leaf=0 pc_cancelnew=0
+  local pc_heading=0 pc_fallback=0 pc_closed_ten=0 pc_link=0 pc_leaf=0 pc_cancelnew=0
   if fp4_has_exact1 "$pconn" "$l_pc_heading"; then pc_heading=1; fi
   if fp4_has "$pconn_sec" "$l_pc_fallback"; then pc_fallback=1; fi
-  if fp4_has "$pconn_sec" "$l_pc_closed"; then pc_closed=1; fi
+  if fp4_has "$pconn_sec" "$l_pc_closed"; then pc_closed_ten=1; fi
+  if fp4_has "$pconn_sec" "$l_pc_link"; then pc_link=1; fi
   if fp4_has "$pconn_sec" "$l_pc_leaf"; then pc_leaf=1; fi
   if fp4_has "$pconn_sec" "$l_pc_cancelnew"; then pc_cancelnew=1; fi
 
@@ -1360,9 +1684,9 @@ run_fp4() {
 
   local own_match=0 own_self=0 own_doc=0
   if [ "$net_lines" -eq "$pin_val" ]; then own_match=1; fi
-  if [ "$pin_val" -eq 10042 ] && \
-      fp4_has "$own11" 'lines10042' && \
-      fp4_has "$own11" 'own11_check_field "$lc" linecount 10042'; then
+  if [ "$pin_val" -eq 10072 ] && \
+      fp4_has "$own11" 'lines10072' && \
+      fp4_has "$own11" 'own11_check_field "$lc" linecount 10072'; then
     own_self=1
   fi
   if [ "$c_pconn" -eq 1 ] && [ "$c_iface" -eq 1 ] && [ "$c_p300" -eq 1 ] && \
@@ -1371,7 +1695,7 @@ run_fp4() {
   fi
 
   local dog_ok=1 dog_sum=0 spec m v sh_line sh_val md_val
-  for spec in "M1:285" "M2:312" "M3a:854" "M3b:593"; do
+  for spec in "M1:295" "M2:321" "M3a:875" "M3b:641"; do
     m="${spec%%:*}"
     v="${spec##*:}"
     dog_sum=$((dog_sum + v))
@@ -1387,7 +1711,7 @@ run_fp4() {
     ' "$dogmd")"
     [ "${sh_val:-}" = "$v" ] && [ "${md_val:-}" = "$v" ] || dog_ok=0
   done
-  [ "$dog_sum" -eq 2044 ] || dog_ok=0
+  [ "$dog_sum" -eq 2132 ] || dog_ok=0
   awk '
     /^### Re-pin \(2026-12-23\) — P319 pinned receive fast-path contract fixtures census$/ { f = 1; next }
     f && /^### / { exit }
@@ -1399,6 +1723,20 @@ run_fp4() {
       ! fp4_has "$dogmd" '### Re-pin (2026-12-23) — 0.32.0 merge with P302 bounded client-Pinned fast-path contract fixtures census'; then
     dog_ok=0
   fi
+  awk '
+    /^### Re-pin \(2026-12-27\) — P319 pinned receive fast-path FP6 fixture census$/ { f = 1; next }
+    f && /^### / { exit }
+    f { print }
+  ' "$dogmd" >"$repin_new_sec"
+  if ! [ -s "$repin_new_sec" ] ||
+      ! fp4_has "$dogmd" '### Re-pin (2026-12-27) — P319 pinned receive fast-path FP6 fixture census' ||
+      ! fp4_has "$repin_new_sec" '295/321/875/641' ||
+      ! fp4_has "$repin_new_sec" '2131 -> 2132' ||
+      ! fp4_has "$repin_new_sec" 'M1 = 295`, `M2 = 321`, `M3a = 875`, `M3b = 641`' ||
+      ! fp4_has "$repin_new_sec" 'tests/pinned-recv-fastpath-contract.lean' ||
+      ! fp4_has "$repin_new_sec" '0/0/0/1'; then
+    dog_ok=0
+  fi
 
   local lock_ok=1 p
   for p in tests/pinned-recv-fastpath-contract.lean tests/pinned-recv-fastpath-contract.md \
@@ -1408,8 +1746,10 @@ run_fp4() {
 
   local no_strict=0
   if fp4_has "$perf_sec" 'no strict lock-free' && \
+      fp4_has "$perf_cont_sec" 'no strict lock-free' && \
       fp4_has "$pconn_sec" 'no strict lock-free' && \
-      fp4_lockfree_clean "$perf_sec" && fp4_lockfree_clean "$pconn_sec"; then
+      fp4_lockfree_clean "$perf_sec" && fp4_lockfree_clean "$perf_cont_sec" && \
+      fp4_lockfree_clean "$pconn_sec"; then
     no_strict=1
   fi
 
@@ -1438,9 +1778,17 @@ run_fp4() {
   fp4[perfP319CancelNewDeferred]="$p_cancelnew"
   fp4[perfP319NoApiChange]="$p_noapi"
   fp4[perfP319SectionOrder]="$p_order"
+  fp4[perfP319ContinuationHeading]="$c_heading"
+  fp4[perfP319ContinuationProvenance]="$c_prov"
+  fp4[perfP319ContinuationClosedTen]="$c_closed"
+  fp4[perfP319ContinuationLiveDerivation]="$c_live"
+  fp4[perfP319ContinuationOwnerWait]="$c_ownerwait"
+  fp4[perfP319ContinuationResidual]="$c_res"
+  fp4[perfP319ContinuationLimits]="$c_limits"
   fp4[pconnP319Heading]="$pc_heading"
   fp4[pconnFallbackCells]="$pc_fallback"
-  fp4[pconnClosedLockTwelve]="$pc_closed"
+  fp4[pconnClosedLockTen]="$pc_closed_ten"
+  fp4[pconnContinuationLink]="$pc_link"
   fp4[pconnLeafRetained]="$pc_leaf"
   fp4[pconnCancelNewDeferred]="$pc_cancelnew"
   fp4[ifacePublicRowsUnchanged]="$iface_public"
@@ -1490,9 +1838,17 @@ run_fp4() {
   assert_field_eq perfP319CancelNewDeferred 1 "the P319 deferred Task.Cancel.new claim differs"
   assert_field_eq perfP319NoApiChange 1 "the P319 no-API-change claim differs"
   assert_field_eq perfP319SectionOrder 1 "the P319 section order or existing headings differ"
+  assert_field_eq perfP319ContinuationHeading 1 "the P319 continuation PERFORMANCE heading is absent or not unique"
+  assert_field_eq perfP319ContinuationProvenance 1 "the P319 continuation provenance line differs"
+  assert_field_eq perfP319ContinuationClosedTen 1 "the P319 continuation closed-arm lock claim differs"
+  assert_field_eq perfP319ContinuationLiveDerivation 1 "the P319 continuation live slope/reduction claim differs"
+  assert_field_eq perfP319ContinuationOwnerWait 1 "the P319 continuation owner-wait slope claim differs"
+  assert_field_eq perfP319ContinuationResidual 1 "the P319 continuation residual claim differs"
+  assert_field_eq perfP319ContinuationLimits 1 "the P319 continuation limit claims differ"
   assert_field_eq pconnP319Heading 1 "the pinned-conn P319 heading is absent or not unique"
   assert_field_eq pconnFallbackCells 1 "the pinned-conn P319 cell claim differs"
-  assert_field_eq pconnClosedLockTwelve 1 "the pinned-conn P319 closed-arm lock claim differs"
+  assert_field_eq pconnClosedLockTen 1 "the pinned-conn P319 closed-arm lock claim differs"
+  assert_field_eq pconnContinuationLink 1 "the pinned-conn P319 continuation link differs"
   assert_field_eq pconnLeafRetained 1 "the pinned-conn P319 Leaf claim differs"
   assert_field_eq pconnCancelNewDeferred 1 "the pinned-conn P319 deferred cancellation claim differs"
   assert_field_eq ifacePublicRowsUnchanged 1 "the interface public receive rows or default literal changed"
@@ -1501,13 +1857,701 @@ run_fp4() {
   # Pins, consistency and absence.
   assert_num_field_relation own11NetLineCount own11PinnedLineCount 0 \
     "OWN11 pinned line count differs from LeanIn/Runtime/Net.lean"
-  assert_num_field_eq own11PinnedLineCount 10042 "OWN11 pinned line count is not 10042"
+  assert_num_field_eq own11PinnedLineCount 10072 "OWN11 pinned line count is not 10072"
   assert_field_eq own11LineCountMatch 1 "OWN11 line-count match is not one"
-  assert_field_eq own11SelfControlMatch 1 "OWN11 self-control does not use the 10042 literal"
+  assert_field_eq own11SelfControlMatch 1 "OWN11 self-control does not use the 10072 literal"
   assert_field_eq own11DocLiteralMatch 1 "OWN11 documentation literal anchors differ"
   assert_field_eq dogfoodPinConsistent 1 "dogfood census pins are inconsistent"
   assert_field_eq lockScopePinConsistent 1 "lock SCOPE allowlist is missing a P319 path"
   assert_field_eq noStrictLockFreeInP319 1 "P319 sections contain a positive strict lock-free claim"
+
+  printf '%s\n' "$RECORD_LINE"
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Scenario FP5 — native owner-wait slot state-machine probe
+# ---------------------------------------------------------------------------
+fp5_build_probe() {
+  local src_tree="$1" tag="$2"
+  command -v lean >/dev/null 2>&1 || setup_error "lean is not on PATH; run this script through the dev shell"
+  command -v leanc >/dev/null 2>&1 || setup_error "leanc is not on PATH; run this script through the dev shell"
+  local cc="${CC:-cc}"
+  command -v "$cc" >/dev/null 2>&1 || setup_error "C compiler '$cc' is not on PATH"
+  local inc
+  inc="$(lean --print-prefix)/include"
+  [ -f "$src_tree/c/pinned_cell.c" ] || setup_error "$tag tree lacks c/pinned_cell.c: $src_tree"
+  [ -f "$src_tree/tests/pinned-owner-lane/OWN15-slot-probe.c" ] ||
+    setup_error "$tag tree lacks the OWN15-slot-probe.c fixture"
+  local cell_o="$tmp/${tag}-fp5-pinned_cell_test.o"
+  local probe_o="$tmp/${tag}-fp5-probe.o"
+  local exe="$tmp/${tag}-fp5-probe"
+  bounded_build "$cc" -O2 -fPIC -pthread -DPINNED_CELL_TEST -I"$inc" -c \
+    -o "$cell_o" "$src_tree/c/pinned_cell.c" >"$tmp/${tag}-fp5-cell.log" 2>&1 ||
+    setup_error "the $tag pinned_cell.c test object did not compile" \
+      "$(tail -n 30 "$tmp/${tag}-fp5-cell.log")"
+  bounded_build "$cc" -O2 -fPIC -pthread -I"$inc" -c \
+    -o "$probe_o" "$src_tree/tests/pinned-owner-lane/OWN15-slot-probe.c" \
+    >"$tmp/${tag}-fp5-probe.log" 2>&1 ||
+    setup_error "the $tag FP5 probe did not compile" \
+      "$(tail -n 30 "$tmp/${tag}-fp5-probe.log")"
+  bounded_build leanc -O2 -pthread -o "$exe" "$probe_o" "$cell_o" -luv \
+    >"$tmp/${tag}-fp5-link.log" 2>&1 ||
+    setup_error "the $tag FP5 probe did not link" \
+      "$(tail -n 30 "$tmp/${tag}-fp5-link.log")"
+  [ -x "$exe" ] || setup_error "the $tag FP5 probe executable was not produced"
+  printf '%s' "$exe"
+}
+
+run_fp5() {
+  local exe
+  exe="$(fp5_build_probe "$repo_root" head)"
+  timeout --kill-after=10 "$run_watchdog" "$exe" >"$tmp/fp5-record.log" 2>"$tmp/fp5-record.err"
+  local rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    setup_error "the FP5 probe did not finish within ${run_watchdog}s" \
+      "$(tail -n 20 "$tmp/fp5-record.log" 2>/dev/null)" \
+      "$(tail -n 20 "$tmp/fp5-record.err" 2>/dev/null)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    setup_error "the FP5 probe exited $rc" \
+      "$(tail -n 30 "$tmp/fp5-record.log" 2>/dev/null)" \
+      "$(tail -n 30 "$tmp/fp5-record.err" 2>/dev/null)"
+  fi
+  load_record_file "$tmp/fp5-record.log" FP5
+  if [ -n "$scratch_dir" ]; then
+    mkdir -p "$scratch_dir" || setup_error "cannot create scratch retention directory: $scratch_dir"
+    cp "$tmp/fp5-record.log" "$tmp/fp5-record.err" "$tmp/head-fp5-cell.log" \
+      "$tmp/head-fp5-probe.log" "$tmp/head-fp5-link.log" "$scratch_dir/" ||
+      setup_error "cannot retain FP5 scratch files"
+  fi
+
+  # Affirmative controls first, then deterministic state-machine fields.
+  while read -r key want; do
+    assert_num_field_eq "$key" "$want" "FP5 field $key"
+  done <<'FP5_EXACT_EOF'
+ctlPinnedCellNew 1
+ctlPinnedCellQueue 1
+ctlFinalizerCounter 1
+probeCapacity 16
+probeOobMax 1
+regIdOk 1
+regPhase 2
+regResidual 1
+regMt 1
+regRc 2
+regFinalizedBeforeDrop 0
+cancelResult 1
+cancelResidual 0
+cancelPhase 0
+cancelGenKept 1
+cancelRcAfterCell 1
+cancelFinalizedBeforeCallerDrop 0
+cancelFinalizedAfterCallerDrop 1
+repeatCancel 0
+repeatCancelResidual 0
+reuseSameSlot 1
+reuseGenDelta 1
+staleCommitRefused 0
+staleCancelRefused 0
+reusePhase 2
+reuseRc 2
+reuseMt 1
+reuseCancelResult 1
+decodeRefusedCount 8
+decodeSlotUnchanged 1
+decodeAfterCancelCommit 0
+decodeCancelResult 1
+commitOwnerResult 1
+commitOwnerDepth 1
+commitOwnerReady 0
+commitOwnerPhase 0
+commitOwnerResidual 0
+commitOldFinalizedBefore 0
+commitOldFinalizedAfter 1
+commitNewMt 1
+commitNewRc 2
+commitNewFinalizedBeforeTake 0
+commitRepeatResult 0
+commitRepeatRc 2
+commitRepeatMt 1
+commitTakenCount 1
+commitTakenTagMatches 1
+commitSecondTakeNone 1
+commitNewFinalizedDelta 1
+commitForeignResult 2
+commitForeignReady 1
+commitForeignDepth 1
+commitForeignPhase 0
+commitForeignOldFinalizedDelta 1
+commitForeignNewMt 1
+commitForeignNewRc 2
+commitForeignTakenTagMatches 1
+commitForeignFinalizedDelta 1
+sealResultCount 2
+sealClosing 1
+sealResidual 0
+sealAllEmpty 1
+sealReady 1
+sealDepth 2
+sealRepeatCount 0
+sealRepeatDepth 2
+sealRefuseRegister 0
+sealRefusePayloadMt 0
+sealRefusePayloadRc 1
+sealCommitOld 0
+sealCancelOld 0
+sealTakenCount 2
+sealTakenBothTags 1
+sealThirdTakeNone 1
+sealFinalizedDelta 2
+fullRegistered 16
+fullDistinctSlots 16
+fullResidual 16
+fullExtraResult 0
+fullExtraMt 0
+fullExtraRc 1
+fullExtraFinalizedBeforeDrop 0
+fullCancelAccepted 16
+fullResidualAfterCancel 0
+fullFinalizedAfterCancel 16
+fullExtraFinalizedAfterDrop 1
+fullReuseResultNonzero 1
+fullReuseCancel 1
+fullReuseFinalized 1
+teardownLiveRegistered 2
+teardownDestroyed 1
+teardownClosing 1
+teardownResidual 0
+teardownTombstones 16
+teardownFinalizedBeforeDestroy 0
+teardownFinalizedAfterDestroy 2
+teardownLateRegister 0
+teardownLateRegisterMt 0
+teardownLateRegisterRc 1
+teardownLateCommit 0
+teardownLateCancel 0
+teardownLateSeal 0
+teardownRepeatDestroyDelta 0
+teardownShellDropDelta 0
+shellLiveRegisterOk 1
+shellDropFinalizedDelta 1
+reentrantCommitClose 1
+reentrantTakenNewTag 1
+raceCommitWinnerCount 1
+raceCommitLoserResult 0
+raceCommitDepth 1
+raceCommitLoserMt 0
+raceCommitLoserRc 1
+raceCommitTakenMatchesWinner 1
+raceCommitSecondTakeNone 1
+raceCommitFinalizedDelta 3
+raceCancelTakenMatches 1
+raceCancelRegisteredFinalizedDelta 1
+raceCancelFinalizedDelta 2
+raceSealRounds 64
+raceSealRegisteredTotal 1024
+raceSealQueueTotal 1024
+raceSealTakenTotal 1024
+raceSealUniqueTaken 1024
+raceSealAllocatedTotal 2048
+raceSealFinalizedTotal 2048
+raceSealLosersUntouched 1
+raceSealBadRounds 0
+raceSealHangFree 1
+dualSealSum 16
+dualSealDepth 16
+dualSealTakenCount 16
+dualSealUniqueTags 16
+dualSealFinalized 16
+dualSealResidual 0
+dualSealClosing 1
+dualSealThirdTakeNone 1
+stressRounds 1024
+stressRefusalsUntouched 1
+stressHangFree 1
+FP5_EXACT_EOF
+
+  local reg_slot
+  reg_slot="$(rec_get regSlot)"
+  [ "$reg_slot" -lt 16 ] ||
+    assertion_failed "FP5 field regSlot is not below 16 (field regSlot=$reg_slot)"
+  assert_num_field_ge regGen 1 "FP5 field regGen is below one"
+
+  local a b c d
+  a="$(rec_get raceCancelCommitResult)"
+  b="$(rec_get raceCancelCancelResult)"
+  [ "$((a + b))" -eq 1 ] ||
+    assertion_failed "FP5 race cancel winner bits do not sum to one (commit=$a, cancel=$b)"
+  assert_field_same raceCancelDepth raceCancelCommitResult \
+    "FP5 race cancel depth does not match the commit winner bit"
+  assert_num_field_relation raceCancelNewRc raceCancelCommitResult 1 \
+    "FP5 race cancel new item rc is not one plus the commit winner bit"
+  assert_field_same raceCancelNewMt raceCancelCommitResult \
+    "FP5 race cancel new item MT does not match the commit winner bit"
+
+  a="$(rec_get raceSealCommitWinsTotal)"
+  b="$(rec_get raceSealSealWinsTotal)"
+  [ "$((a + b))" -eq 1024 ] ||
+    assertion_failed "FP5 race seal commit and seal wins do not sum to 1024 (commit=$a, seal=$b)"
+
+  a="$(rec_get stressRegistered)"
+  b="$(rec_get stressRegisterFailures)"
+  [ "$((a + b))" -eq 1024 ] ||
+    assertion_failed "FP5 stress registered plus register failures is not 1024 (registered=$a, failures=$b)"
+  a="$(rec_get stressRegistered)"
+  b="$(rec_get stressCommits)"
+  c="$(rec_get stressCancels)"
+  d="$(rec_get stressLeftRegistered)"
+  [ "$a" -eq "$((b + c + d))" ] ||
+    assertion_failed "FP5 stress registered is not commits plus cancels plus left registered (registered=$a, commits=$b, cancels=$c, left=$d)"
+  assert_field_same stressSealed stressLeftRegistered \
+    "FP5 stress sealed count does not match left registered"
+  assert_num_field_sum stressQueued stressCommits stressSealed \
+    "FP5 stress queued depth is not commits plus sealed"
+  assert_field_same stressTaken stressQueued \
+    "FP5 stress taken count does not match queued depth"
+  assert_field_same stressUniqueTaken stressQueued \
+    "FP5 stress unique taken tags do not match queued depth"
+  assert_num_field_sum stressAllocated stressRounds stressCommits \
+    "FP5 stress allocated count is not rounds plus commits"
+  assert_field_same stressFinalized stressAllocated \
+    "FP5 stress finalized count does not match allocated"
+  assert_num_field_gt stressRegistered 0 "FP5 stress registered no attempts"
+
+  printf '%s\n' "$RECORD_LINE"
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Scenario FP5-base — new-surface absence observation at base 1640384f
+# ---------------------------------------------------------------------------
+fp5_grep_count() {
+  local file="$1" pattern="$2" n
+  n="$(grep -cE -- "$pattern" "$file" 2>/dev/null || true)"
+  is_nat "$n" || n=0
+  printf '%s' "$n"
+}
+
+run_fp5_base() {
+  command -v lean >/dev/null 2>&1 || setup_error "lean is not on PATH; run this script through the dev shell"
+  command -v leanc >/dev/null 2>&1 || setup_error "leanc is not on PATH; run this script through the dev shell"
+  local cc="${CC:-cc}"
+  command -v "$cc" >/dev/null 2>&1 || setup_error "C compiler '$cc' is not on PATH"
+  local inc
+  inc="$(lean --print-prefix)/include"
+  if ! git -C "$repo_root" cat-file -e "${fp5_base_commit}^{commit}" 2>/dev/null; then
+    setup_error "the repository does not contain base commit $fp5_base_commit for FP5-base"
+  fi
+  local base="$tmp/fp5-base"
+  mkdir -p "$base" || setup_error "cannot create the FP5-base extraction directory"
+  git -C "$repo_root" archive "$fp5_base_commit" | tar -x -C "$base" ||
+    setup_error "could not extract base revision $fp5_base_commit into $base"
+  local f
+  for f in c/pinned_cell.c LeanIn/Runtime/PinnedCell.lean LeanIn/Sched/Executor.lean \
+      LeanIn/Runtime/Net.lean; do
+    [ -f "$base/$f" ] || setup_error "the base archive lacks required file: $f"
+  done
+
+  local base_cell_o="$tmp/fp5-base-pinned_cell_test.o"
+  bounded_build "$cc" -O2 -fPIC -pthread -DPINNED_CELL_TEST -I"$inc" -c \
+    -o "$base_cell_o" "$base/c/pinned_cell.c" >"$tmp/fp5-base-cell.log" 2>&1 ||
+    setup_error "the base pinned_cell.c test object did not compile" \
+      "$(tail -n 30 "$tmp/fp5-base-cell.log")"
+
+  local base_fail=0
+
+  # (a) absence evidence: source search and link refusal on the same base object.
+  local search_out search_rc search_lines
+  search_out="$(cd "$base" && grep -rnE 'np_owner_wait_|owner_wait_|np_owner_wait_test_' \
+    c/pinned_cell.c LeanIn/Runtime/PinnedCell.lean LeanIn/Sched/Executor.lean \
+    LeanIn/Runtime/Net.lean 2>&1)"
+  search_rc=$?
+  search_lines=0
+  [ -n "$search_out" ] &&
+    search_lines="$(printf '%s\n' "$search_out" | wc -l | tr -d '[:space:]')"
+
+  cat >"$tmp/fp5-absence-probe.c" <<'FP5_ABSENCE_PROBE_C'
+#include <lean/lean.h>
+#include <stdint.h>
+extern uint64_t np_owner_wait_register(b_lean_obj_arg, lean_object *);
+extern uint64_t np_owner_wait_test_capacity(void);
+uint64_t (*volatile fp5_ref_register)(b_lean_obj_arg, lean_object *) = np_owner_wait_register;
+uint64_t (*volatile fp5_ref_capacity)(void) = np_owner_wait_test_capacity;
+int main(void) { return (fp5_ref_register == 0 || fp5_ref_capacity == 0) ? 1 : 0; }
+FP5_ABSENCE_PROBE_C
+  local abs_o="$tmp/fp5-absence-probe.o"
+  local abs_exe="$tmp/fp5-absence-probe"
+  bounded_build "$cc" -O2 -fPIC -pthread -I"$inc" -c -o "$abs_o" \
+    "$tmp/fp5-absence-probe.c" >"$tmp/fp5-absence-probe-compile.log" 2>&1 ||
+    setup_error "the FP5 absence probe did not compile" \
+      "$(tail -n 30 "$tmp/fp5-absence-probe-compile.log")"
+  bounded_build leanc -O2 -pthread -o "$abs_exe" "$abs_o" "$base_cell_o" -luv \
+    >"$tmp/fp5-absence-link.log" 2>&1
+  local abs_link_rc=$?
+  local undef_register=0 undef_capacity=0 link_refused=0
+  if grep -Eqi 'undefined' "$tmp/fp5-absence-link.log"; then
+    grep -q 'np_owner_wait_register' "$tmp/fp5-absence-link.log" && undef_register=1
+    grep -q 'np_owner_wait_test_capacity' "$tmp/fp5-absence-link.log" && undef_capacity=1
+  fi
+  if [ "$abs_link_rc" -ne 0 ] && [ "$undef_register" -eq 1 ] && [ "$undef_capacity" -eq 1 ]; then
+    link_refused=1
+  fi
+  printf 'base|rev=%s|role=absence-evidence|searchRc=%s|searchLines=%s|linkRc=%s|linkRefused=%s|undefinedRegister=%s|undefinedCapacity=%s|done=1\n' \
+    "$fp5_base_short" "$search_rc" "$search_lines" "$abs_link_rc" "$link_refused" \
+    "$undef_register" "$undef_capacity"
+  if [ "$search_rc" -ne 1 ] || [ "$search_lines" -ne 0 ] || [ "$abs_link_rc" -eq 0 ] ||
+      [ "$link_refused" -ne 1 ]; then
+    base_fail=1
+  fi
+
+  # (b) detector-validity control on the same grep and compile/link/run invocation shape.
+  local c_new lean_new lean_pc exec_pc net_env net_onstop
+  c_new="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(new\)')"
+  lean_new="$(fp5_grep_count "$base/LeanIn/Runtime/PinnedCell.lean" 'np_pinned_cell_new')"
+  lean_pc="$(fp5_grep_count "$base/LeanIn/Runtime/PinnedCell.lean" 'PinnedCell')"
+  exec_pc="$(fp5_grep_count "$base/LeanIn/Sched/Executor.lean" 'PinnedCell')"
+  net_env="$(fp5_grep_count "$base/LeanIn/Runtime/Net.lean" 'PinnedEnv')"
+  net_onstop="$(fp5_grep_count "$base/LeanIn/Runtime/Net.lean" 'onStopItem')"
+
+  cat >"$tmp/fp5-control-probe.c" <<'FP5_CONTROL_PROBE_C'
+#include <lean/lean.h>
+extern void lean_initialize_runtime_module(void);
+extern lean_object *np_pinned_cell_new(void);
+extern lean_object *np_pinned_cell_destroy(b_lean_obj_arg);
+int main(void) {
+  lean_initialize_runtime_module();
+  lean_object *r = np_pinned_cell_new();
+  if (r == 0 || lean_is_scalar(r) || !lean_io_result_is_ok(r)) {
+    if (r != 0) lean_dec(r);
+    return 1;
+  }
+  lean_object *cell = (lean_object *)lean_io_result_take_value(r);
+  (void)np_pinned_cell_destroy(cell);
+  lean_dec(cell);
+  return 0;
+}
+FP5_CONTROL_PROBE_C
+  local ctl_o="$tmp/fp5-control-probe.o"
+  local ctl_exe="$tmp/fp5-control-probe"
+  local ctl_compile_rc=0 ctl_link_rc=127 ctl_run_rc=127
+  bounded_build "$cc" -O2 -fPIC -pthread -I"$inc" -c -o "$ctl_o" \
+    "$tmp/fp5-control-probe.c" >"$tmp/fp5-control-compile.log" 2>&1
+  ctl_compile_rc=$?
+  if [ "$ctl_compile_rc" -ne 0 ]; then
+    setup_error "the FP5 control probe did not compile" \
+      "$(tail -n 30 "$tmp/fp5-control-compile.log")"
+  fi
+  bounded_build leanc -O2 -pthread -o "$ctl_exe" "$ctl_o" "$base_cell_o" -luv \
+    >"$tmp/fp5-control-link.log" 2>&1
+  ctl_link_rc=$?
+  if [ "$ctl_link_rc" -eq 0 ] && [ -x "$ctl_exe" ]; then
+    timeout --kill-after=10 "$run_watchdog" "$ctl_exe" \
+      >"$tmp/fp5-control-run.log" 2>"$tmp/fp5-control-run.err"
+    ctl_run_rc=$?
+    if [ "$ctl_run_rc" -eq 124 ] || [ "$ctl_run_rc" -eq 137 ]; then
+      setup_error "the FP5 control probe did not finish within ${run_watchdog}s" \
+        "$(tail -n 20 "$tmp/fp5-control-run.err" 2>/dev/null)"
+    fi
+  fi
+  printf 'base|rev=%s|role=detector-validity-control|cPinnedCellNewMatches=%s|leanPinnedCellNewMatches=%s|leanPinnedCellMatches=%s|executorPinnedCellMatches=%s|netPinnedEnvMatches=%s|netOnStopItemMatches=%s|controlCompileRc=%s|controlLinkRc=%s|controlRunRc=%s|done=1\n' \
+    "$fp5_base_short" "$c_new" "$lean_new" "$lean_pc" "$exec_pc" "$net_env" "$net_onstop" \
+    "$ctl_compile_rc" "$ctl_link_rc" "$ctl_run_rc"
+  if [ "$c_new" -lt 1 ] || [ "$lean_new" -lt 1 ] || [ "$lean_pc" -lt 1 ] ||
+      [ "$exec_pc" -lt 1 ] || [ "$net_env" -lt 1 ] || [ "$net_onstop" -lt 1 ] ||
+      [ "$ctl_compile_rc" -ne 0 ] || [ "$ctl_link_rc" -ne 0 ] || [ "$ctl_run_rc" -ne 0 ]; then
+    base_fail=1
+  fi
+
+  # (c) equivalent exposure under other names and zero owner-wait slot-table exposure.
+  local c_new_eq c_push_owner c_push_after c_take c_close c_destroy
+  local lean_ops exec_onstop exec_commit
+  c_new_eq="$c_new"
+  c_push_owner="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(push_owner\)')"
+  c_push_after="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(push_after_close\)')"
+  c_take="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(take\)')"
+  c_close="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(close\)')"
+  c_destroy="$(fp5_grep_count "$base/c/pinned_cell.c" 'NP_CELL\(destroy\)')"
+  lean_ops="$(fp5_grep_count "$base/LeanIn/Runtime/PinnedCell.lean" 'np_pinned_cell_')"
+  exec_onstop="$(fp5_grep_count "$base/LeanIn/Sched/Executor.lean" 'onStopItem')"
+  exec_commit="$(fp5_grep_count "$base/LeanIn/Sched/Executor.lean" 'commitStopItemCore')"
+  local exp_out exp_count=0
+  exp_out="$(cd "$base" && grep -rEin 'owner_?wait|ownerWait|OwnerWait|wait_?slot|WaitSlot|waitSlot|wait_?table|WaitTable' \
+    c/pinned_cell.c LeanIn/Runtime/PinnedCell.lean LeanIn/Sched/Executor.lean \
+    LeanIn/Runtime/Net.lean 2>&1 || true)"
+  [ -n "$exp_out" ] &&
+    exp_count="$(printf '%s\n' "$exp_out" | wc -l | tr -d '[:space:]')"
+  is_nat "$exp_count" || exp_count=0
+  local eq_boundary=0
+  if [ "$c_new_eq" -ge 1 ] && [ "$c_push_owner" -ge 1 ] && [ "$c_push_after" -ge 1 ] &&
+      [ "$c_take" -ge 1 ] && [ "$c_close" -ge 1 ] && [ "$c_destroy" -ge 1 ] &&
+      [ "$lean_ops" -ge 1 ] && [ "$exec_onstop" -ge 1 ] && [ "$exec_commit" -ge 1 ] &&
+      [ "$net_env" -ge 1 ] && [ "$net_onstop" -ge 1 ] && [ "$exp_count" -eq 0 ]; then
+    eq_boundary=1
+  fi
+  printf 'base|rev=%s|role=equivalent-exposure|cNewMatches=%s|cPushOwnerMatches=%s|cPushAfterCloseMatches=%s|cTakeMatches=%s|cCloseMatches=%s|cDestroyMatches=%s|leanPinnedCellOpsMatches=%s|executorOnStopItemMatches=%s|executorCommitStopItemCoreMatches=%s|netPinnedEnvMatches=%s|netOnStopItemMatches=%s|slotWaitTableExposureCount=%s|equivalentBoundary=%s|done=1\n' \
+    "$fp5_base_short" "$c_new_eq" "$c_push_owner" "$c_push_after" "$c_take" "$c_close" \
+    "$c_destroy" "$lean_ops" "$exec_onstop" "$exec_commit" "$net_env" "$net_onstop" \
+    "$exp_count" "$eq_boundary"
+  if [ "$eq_boundary" -ne 1 ]; then
+    base_fail=1
+  fi
+
+  if [ -n "$scratch_dir" ]; then
+    mkdir -p "$scratch_dir" || setup_error "cannot create scratch retention directory: $scratch_dir"
+    cp "$tmp/fp5-base-cell.log" "$tmp/fp5-absence-link.log" "$tmp/fp5-control-link.log" \
+      "$scratch_dir/" 2>/dev/null || true
+  fi
+  exit "$base_fail"
+}
+
+# ---------------------------------------------------------------------------
+# Scenario FP6 — sequential empty-buffer fallback behavior, lock reduction and residual
+# ---------------------------------------------------------------------------
+run_fp6() {
+  local head_tree="$repo_root"
+  local fp6_base_tree
+  resolve_fp6_base_tree
+  prepare_tree "$head_tree" head
+  prepare_tree "$fp6_base_tree" base
+  cg_build_queries "$cg_queries"
+  run_callgrind_live_measure "$tmp/base-caller" base-live 0 baseLive0
+  run_callgrind_live_measure "$tmp/base-caller" base-live 1 baseLive1
+  run_callgrind_live_measure "$tmp/head-caller" head-live 0 headLive0
+  run_callgrind_live_measure "$tmp/head-caller" head-live 1 headLive1
+  run_callgrind_measure "$tmp/base-caller" base-closed 0 baseClosed0
+  run_callgrind_measure "$tmp/base-caller" base-closed 1 baseClosed1
+  run_callgrind_measure "$tmp/head-caller" head-closed 0 headClosed0
+  run_callgrind_measure "$tmp/head-caller" head-closed 1 headClosed1
+
+  local live_fb closed_fb
+  live_fb=$((LIVE_RECEIVES_BY_TAG[headLive1] - LIVE_RECEIVES_BY_TAG[headLive0]))
+  closed_fb=$((MEASURE_FALLBACKS_BY_TAG[headClosed1] - MEASURE_FALLBACKS_BY_TAG[headClosed0]))
+
+  local base_live_lock head_live_lock base_live_leaf_watch head_live_leaf_watch
+  local base_live_leaf_unwatch head_live_leaf_unwatch
+  local base_live_cancel_watch head_live_cancel_watch
+  local base_live_mutex_new head_live_mutex_new
+  local base_live_ow_reg head_live_ow_reg base_live_ow_commit head_live_ow_commit
+  local base_live_seal head_live_seal
+  local base_closed_lock head_closed_lock
+  local base_closed_leaf_watch head_closed_leaf_watch
+  local base_closed_leaf_unwatch head_closed_leaf_unwatch
+  local base_closed_cancel_watch head_closed_cancel_watch
+  local base_closed_mutex_new head_closed_mutex_new
+  local base_closed_ow_reg head_closed_ow_reg base_closed_ow_commit head_closed_ow_commit
+  local v0 v1
+
+  cg_get "${CG_OUT[baseLive0]}" lean_io_basemutex_lock; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseLive1]}" lean_io_basemutex_lock; v1="$CG_VALUE"
+  base_live_lock=$((v1 - v0))
+  cg_get "${CG_OUT[headLive0]}" lean_io_basemutex_lock; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headLive1]}" lean_io_basemutex_lock; v1="$CG_VALUE"
+  head_live_lock=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseLive0]}" lp_leanin_LeanIn_Runtime_Leaf_watchCancel; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseLive1]}" lp_leanin_LeanIn_Runtime_Leaf_watchCancel; v1="$CG_VALUE"
+  base_live_leaf_watch=$((v1 - v0))
+  cg_get "${CG_OUT[headLive0]}" lp_leanin_LeanIn_Runtime_Leaf_watchCancel; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headLive1]}" lp_leanin_LeanIn_Runtime_Leaf_watchCancel; v1="$CG_VALUE"
+  head_live_leaf_watch=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseLive0]}" lp_leanin_LeanIn_Runtime_Leaf_unwatchCancel; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseLive1]}" lp_leanin_LeanIn_Runtime_Leaf_unwatchCancel; v1="$CG_VALUE"
+  base_live_leaf_unwatch=$((v1 - v0))
+  cg_get "${CG_OUT[headLive0]}" lp_leanin_LeanIn_Runtime_Leaf_unwatchCancel; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headLive1]}" lp_leanin_LeanIn_Runtime_Leaf_unwatchCancel; v1="$CG_VALUE"
+  head_live_leaf_unwatch=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseLive0]}" lp_leanin_LeanIn_Task_Cancel_watch; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseLive1]}" lp_leanin_LeanIn_Task_Cancel_watch; v1="$CG_VALUE"
+  base_live_cancel_watch=$((v1 - v0))
+  cg_get "${CG_OUT[headLive0]}" lp_leanin_LeanIn_Task_Cancel_watch; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headLive1]}" lp_leanin_LeanIn_Task_Cancel_watch; v1="$CG_VALUE"
+  head_live_cancel_watch=$((v1 - v0))
+
+  cg_mutex_new_total "${CG_OUT[baseLive0]}"; v0="$CG_VALUE"
+  cg_mutex_new_total "${CG_OUT[baseLive1]}"; v1="$CG_VALUE"
+  base_live_mutex_new=$((v1 - v0))
+  cg_mutex_new_total "${CG_OUT[headLive0]}"; v0="$CG_VALUE"
+  cg_mutex_new_total "${CG_OUT[headLive1]}"; v1="$CG_VALUE"
+  head_live_mutex_new=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseLive0]}" np_owner_wait_register; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseLive1]}" np_owner_wait_register; v1="$CG_VALUE"
+  base_live_ow_reg=$((v1 - v0))
+  cg_get "${CG_OUT[headLive0]}" np_owner_wait_register; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headLive1]}" np_owner_wait_register; v1="$CG_VALUE"
+  head_live_ow_reg=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseLive0]}" np_owner_wait_commit; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseLive1]}" np_owner_wait_commit; v1="$CG_VALUE"
+  base_live_ow_commit=$((v1 - v0))
+  cg_get "${CG_OUT[headLive0]}" np_owner_wait_commit; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headLive1]}" np_owner_wait_commit; v1="$CG_VALUE"
+  head_live_ow_commit=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseLive1]}" np_owner_wait_seal; base_live_seal="$CG_VALUE"
+  cg_get "${CG_OUT[headLive1]}" np_owner_wait_seal; head_live_seal="$CG_VALUE"
+
+  cg_get "${CG_OUT[baseClosed0]}" lean_io_basemutex_lock; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseClosed1]}" lean_io_basemutex_lock; v1="$CG_VALUE"
+  base_closed_lock=$((v1 - v0))
+  cg_get "${CG_OUT[headClosed0]}" lean_io_basemutex_lock; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headClosed1]}" lean_io_basemutex_lock; v1="$CG_VALUE"
+  head_closed_lock=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseClosed0]}" lp_leanin_LeanIn_Runtime_Leaf_watchCancel; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseClosed1]}" lp_leanin_LeanIn_Runtime_Leaf_watchCancel; v1="$CG_VALUE"
+  base_closed_leaf_watch=$((v1 - v0))
+  cg_get "${CG_OUT[headClosed0]}" lp_leanin_LeanIn_Runtime_Leaf_watchCancel; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headClosed1]}" lp_leanin_LeanIn_Runtime_Leaf_watchCancel; v1="$CG_VALUE"
+  head_closed_leaf_watch=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseClosed0]}" lp_leanin_LeanIn_Runtime_Leaf_unwatchCancel; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseClosed1]}" lp_leanin_LeanIn_Runtime_Leaf_unwatchCancel; v1="$CG_VALUE"
+  base_closed_leaf_unwatch=$((v1 - v0))
+  cg_get "${CG_OUT[headClosed0]}" lp_leanin_LeanIn_Runtime_Leaf_unwatchCancel; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headClosed1]}" lp_leanin_LeanIn_Runtime_Leaf_unwatchCancel; v1="$CG_VALUE"
+  head_closed_leaf_unwatch=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseClosed0]}" lp_leanin_LeanIn_Task_Cancel_watch; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseClosed1]}" lp_leanin_LeanIn_Task_Cancel_watch; v1="$CG_VALUE"
+  base_closed_cancel_watch=$((v1 - v0))
+  cg_get "${CG_OUT[headClosed0]}" lp_leanin_LeanIn_Task_Cancel_watch; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headClosed1]}" lp_leanin_LeanIn_Task_Cancel_watch; v1="$CG_VALUE"
+  head_closed_cancel_watch=$((v1 - v0))
+
+  cg_mutex_new_total "${CG_OUT[baseClosed0]}"; v0="$CG_VALUE"
+  cg_mutex_new_total "${CG_OUT[baseClosed1]}"; v1="$CG_VALUE"
+  base_closed_mutex_new=$((v1 - v0))
+  cg_mutex_new_total "${CG_OUT[headClosed0]}"; v0="$CG_VALUE"
+  cg_mutex_new_total "${CG_OUT[headClosed1]}"; v1="$CG_VALUE"
+  head_closed_mutex_new=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseClosed0]}" np_owner_wait_register; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseClosed1]}" np_owner_wait_register; v1="$CG_VALUE"
+  base_closed_ow_reg=$((v1 - v0))
+  cg_get "${CG_OUT[headClosed0]}" np_owner_wait_register; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headClosed1]}" np_owner_wait_register; v1="$CG_VALUE"
+  head_closed_ow_reg=$((v1 - v0))
+
+  cg_get "${CG_OUT[baseClosed0]}" np_owner_wait_commit; v0="$CG_VALUE"
+  cg_get "${CG_OUT[baseClosed1]}" np_owner_wait_commit; v1="$CG_VALUE"
+  base_closed_ow_commit=$((v1 - v0))
+  cg_get "${CG_OUT[headClosed0]}" np_owner_wait_commit; v0="$CG_VALUE"
+  cg_get "${CG_OUT[headClosed1]}" np_owner_wait_commit; v1="$CG_VALUE"
+  head_closed_ow_commit=$((v1 - v0))
+
+  timeout --kill-after=10 "$run_watchdog" "$tmp/head-caller" FP6 \
+    "$live_fb" "$closed_fb" \
+    "$base_live_lock" "$head_live_lock" \
+    "$head_live_leaf_watch" "$head_live_leaf_unwatch" "$head_live_cancel_watch" \
+    "$head_live_mutex_new" \
+    "$base_live_ow_reg" "$head_live_ow_reg" \
+    "$base_live_ow_commit" "$head_live_ow_commit" \
+    "$base_live_seal" "$head_live_seal" \
+    "$base_closed_lock" "$head_closed_lock" \
+    "$head_closed_leaf_watch" "$head_closed_leaf_unwatch" "$head_closed_cancel_watch" \
+    "$head_closed_mutex_new" \
+    "$base_closed_ow_reg" "$head_closed_ow_reg" \
+    "$base_closed_ow_commit" "$head_closed_ow_commit" \
+    >"$tmp/fp6-caller.log" 2>"$tmp/fp6-caller.err"
+  local rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    setup_error "the FP6 behavior caller did not finish within ${run_watchdog}s" \
+      "$(tail -n 20 "$tmp/fp6-caller.log" 2>/dev/null)" \
+      "$(tail -n 20 "$tmp/fp6-caller.err" 2>/dev/null)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    setup_error "the FP6 behavior caller exited $rc" \
+      "$(tail -n 30 "$tmp/fp6-caller.log" 2>/dev/null)" \
+      "$(tail -n 30 "$tmp/fp6-caller.err" 2>/dev/null)"
+  fi
+  load_record_file "$tmp/fp6-caller.log" FP6
+
+  # Affirmative controls and behavior first.
+  assert_num_field_gt ownerTid 0 "FP6 ownerTid is not positive"
+  assert_field_eq liveClass data "FP6 live receive did not complete as data"
+  assert_field_eq liveHex 6c6976652d6f6b21 "FP6 live receive hex differs from live-ok!"
+  assert_num_field_eq liveLen 8 "FP6 live receive length is not eight"
+  assert_num_field_eq liveCount 1 "FP6 live receive did not settle exactly once"
+  assert_field_same liveTid ownerTid "FP6 live receive did not resume on the owner thread"
+  assert_field_eq lateHex 6c61746521 "FP6 late receive hex differs from late!"
+  assert_num_field_eq lateLen 5 "FP6 late receive length is not five"
+  assert_num_field_eq lateCount 1 "FP6 late receive was not returned exactly once"
+  assert_field_same lateTid ownerTid "FP6 late receive did not resume on the owner thread"
+  assert_field_eq splitFirstHex 3031323334353637 "FP6 split first hex differs from 01234567"
+  assert_num_field_eq splitFirstLen 8 "FP6 split first length is not eight"
+  assert_field_eq splitRestHex 38396162636465666768696a "FP6 split remainder hex differs from 89abcdefghij"
+  assert_num_field_eq splitRestLen 12 "FP6 split remainder length is not twelve"
+  assert_num_field_eq splitFirstCount 1 "FP6 split first call did not settle once"
+  assert_num_field_eq splitRestCount 1 "FP6 split remainder call did not settle once"
+  assert_field_eq cancelClass error "FP6 parked cancellation did not complete as error"
+  assert_field_eq cancelErrKind cancelled "FP6 parked cancellation error is not cancelled"
+  assert_num_field_eq cancelCount 1 "FP6 parked cancellation did not settle exactly once"
+  assert_num_field_eq cancelAfterLate 1 "FP6 late peer data changed the parked cancellation count"
+  assert_field_same cancelTid ownerTid "FP6 parked cancellation did not resume on the owner thread"
+  assert_field_eq closeClass error "FP6 owner close did not complete as error"
+  assert_field_eq closeErrKind closed "FP6 owner close error is not closed"
+  assert_num_field_eq closeCount 1 "FP6 owner close did not settle exactly once"
+  assert_num_field_eq closeAfterLate 1 "FP6 late peer data changed the owner close count"
+  assert_field_same closeTid ownerTid "FP6 owner close did not resume on the owner thread"
+  assert_field_eq firstWinClass data "FP6 read-vs-close did not complete as data"
+  assert_field_eq firstWinHex 66697273742d77696e "FP6 first-win hex differs from first-win"
+  assert_num_field_eq firstWinLen 9 "FP6 first-win length is not nine"
+  assert_num_field_eq firstWinCount 1 "FP6 first-win read did not settle exactly once"
+  assert_num_field_eq firstWinAfterClose 1 "FP6 owner stop produced a second settlement after the read win"
+  assert_field_eq withqClass data "FP6 recvWith? control did not complete as data"
+  assert_field_eq withqHex 77697468712d6f6b "FP6 recvWith? control hex differs from withq-ok"
+  assert_num_field_eq withqLen 8 "FP6 recvWith? control length is not eight"
+  assert_num_field_eq withqCount 1 "FP6 recvWith? control did not settle exactly once"
+  assert_field_same withqTid ownerTid "FP6 recvWith? control did not resume on the owner thread"
+  assert_field_eq postStopClass error "FP6 post-stop receive did not complete as error"
+  assert_field_eq postStopErrKind cancelled "FP6 post-stop receive error is not cancelled"
+  assert_num_field_eq postStopCount 1 "FP6 post-stop receive did not settle exactly once"
+  assert_num_field_eq postStopStopping 1 "FP6 post-stop stopping control is not one"
+  assert_field_same postStopTid ownerTid "FP6 post-stop receive did not resume on the owner thread"
+
+  # Measurement last, so the base observation fails at these assertions.
+  assert_num_field_eq liveFallbackCount 1 "FP6 live fallback count is not one"
+  assert_num_field_eq closedFallbackCount 1 "FP6 closed fallback count is not one"
+  assert_num_field_eq baseLiveLockDelta 8 "FP6 base live lock delta is not eight"
+  assert_num_field_eq headLiveLockDelta 6 "FP6 head live lock delta is not six"
+  assert_num_field_relation headLiveLockDelta baseLiveLockDelta -2 \
+    "FP6 head live lock delta is not base minus two"
+  assert_num_field_eq headLiveLeafWatchDelta 1 "FP6 head live Leaf.watchCancel slope is not one"
+  assert_num_field_eq headLiveLeafUnwatchDelta 1 "FP6 head live Leaf.unwatchCancel slope is not one"
+  assert_num_field_eq headLiveCancelWatchDelta 0 "FP6 head live Task.Cancel.watch slope is not zero"
+  assert_num_field_eq headLiveMutexNewDelta 0 "FP6 head live mutex/condvar slope is not zero"
+  assert_num_field_eq baseLiveOwnerWaitRegisterDelta 0 \
+    "FP6 base live np_owner_wait_register slope is not zero"
+  assert_num_field_eq headLiveOwnerWaitRegisterDelta 1 \
+    "FP6 head live np_owner_wait_register slope is not one"
+  assert_num_field_eq baseLiveOwnerWaitCommitDelta 0 \
+    "FP6 base live np_owner_wait_commit slope is not zero"
+  assert_num_field_eq headLiveOwnerWaitCommitDelta 1 \
+    "FP6 head live np_owner_wait_commit slope is not one"
+  assert_num_field_eq baseLiveOwnerWaitSealTotal 0 \
+    "FP6 base live np_owner_wait_seal total is not zero"
+  assert_num_field_eq headLiveOwnerWaitSealTotal 1 \
+    "FP6 head live np_owner_wait_seal total is not one"
+  assert_num_field_eq baseClosedLockDelta 12 "FP6 base closed lock residual is not twelve"
+  assert_num_field_eq headClosedLockDelta 10 "FP6 head closed lock residual is not ten"
+  assert_num_field_relation headClosedLockDelta baseClosedLockDelta -2 \
+    "FP6 head closed lock delta is not base minus two"
+  assert_num_field_eq headClosedLeafWatchDelta 1 "FP6 head closed Leaf.watchCancel slope is not one"
+  assert_num_field_eq headClosedLeafUnwatchDelta 1 "FP6 head closed Leaf.unwatchCancel slope is not one"
+  assert_num_field_eq headClosedCancelWatchDelta 0 "FP6 head closed Task.Cancel.watch slope is not zero"
+  assert_num_field_eq headClosedMutexNewDelta 0 "FP6 head closed mutex/condvar slope is not zero"
+  assert_num_field_eq baseClosedOwnerWaitRegisterDelta 0 \
+    "FP6 base closed np_owner_wait_register slope is not zero"
+  assert_num_field_eq headClosedOwnerWaitRegisterDelta 1 \
+    "FP6 head closed np_owner_wait_register slope is not one"
+  assert_num_field_eq baseClosedOwnerWaitCommitDelta 0 \
+    "FP6 base closed np_owner_wait_commit slope is not zero"
+  assert_num_field_eq headClosedOwnerWaitCommitDelta 1 \
+    "FP6 head closed np_owner_wait_commit slope is not one"
 
   printf '%s\n' "$RECORD_LINE"
   exit 0
@@ -1520,6 +2564,7 @@ cg_queries="$tmp/cg-queries"
 
 record_loader_selftest
 measure_loader_selftest
+live_measure_loader_selftest
 cg_parser_selftest
 
 case "$scenario" in
@@ -1527,4 +2572,7 @@ case "$scenario" in
   FP2) run_fp2 ;;
   FP3) run_fp3 ;;
   FP4) run_fp4 ;;
+  FP5) run_fp5 ;;
+  FP5-base) run_fp5_base ;;
+  FP6) run_fp6 ;;
 esac

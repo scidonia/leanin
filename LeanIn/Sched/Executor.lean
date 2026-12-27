@@ -218,6 +218,56 @@ structure CarrierCounters where
   busyNanos : Nat := 0
 deriving Inhabited, Repr
 
+/-- Aggregate task lifecycle counters for one metered executor. The three fields are independent relaxed atomic
+additions read with acquire loads, so a snapshot is a sequence of readings rather than one instant; each value is a
+native 64-bit counter that wraps modulo `2^64`. No clock is read. -/
+structure TaskLifecycleCounters where
+  /-- Spawned task handles counted at admission or launch. -/
+  spawn     : Nat := 0
+  /-- Spawned tasks whose root step body was entered. -/
+  firstFire : Nat := 0
+  /-- Spawned task tokens whose first-wins settlement was recorded. -/
+  settle    : Nat := 0
+deriving Inhabited, Repr, BEq
+
+/-- **One metered executor's lifecycle counter cells.** Three native 64-bit atomics behind a private constructor:
+each note is one relaxed atomic add and wraps modulo `2^64`, a read is three independent acquire loads, and no
+operation takes a mutex or reads a clock. Allocation happens only at construction. -/
+structure TaskLifecycle where
+  private mk ::
+  private spawnCell     : LeanIn.Runtime.AtomicUInt64
+  private firstFireCell : LeanIn.Runtime.AtomicUInt64
+  private settleCell    : LeanIn.Runtime.AtomicUInt64
+
+/-- Allocate one lifecycle counter set: three zero-initialized native atomic words. -/
+def TaskLifecycle.new : IO TaskLifecycle := do
+  let spawnCell ← LeanIn.Runtime.AtomicUInt64.new 0
+  let firstFireCell ← LeanIn.Runtime.AtomicUInt64.new 0
+  let settleCell ← LeanIn.Runtime.AtomicUInt64.new 0
+  return ⟨spawnCell, firstFireCell, settleCell⟩
+
+/-- Record one counted spawn. -/
+def TaskLifecycle.noteSpawn (lc : TaskLifecycle) : IO Unit := do
+  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed lc.spawnCell (1 : UInt64)
+  pure ()
+
+/-- Record one counted first firing. -/
+def TaskLifecycle.noteFirstFire (lc : TaskLifecycle) : IO Unit := do
+  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed lc.firstFireCell (1 : UInt64)
+  pure ()
+
+/-- Record one counted settlement. -/
+def TaskLifecycle.noteSettle (lc : TaskLifecycle) : IO Unit := do
+  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed lc.settleCell (1 : UInt64)
+  pure ()
+
+/-- Read the three lifecycle counters as independent acquire loads. -/
+def TaskLifecycle.read (lc : TaskLifecycle) : IO TaskLifecycleCounters := do
+  let spawn := (← LeanIn.Runtime.AtomicUInt64.loadAcquire lc.spawnCell).toNat
+  let firstFire := (← LeanIn.Runtime.AtomicUInt64.loadAcquire lc.firstFireCell).toNat
+  let settle := (← LeanIn.Runtime.AtomicUInt64.loadAcquire lc.settleCell).toNat
+  return { spawn, firstFire, settle }
+
 namespace Executor
 
 /-- **What an executor enqueue did.** A result rather than a discarded value because the two outcomes differ to
@@ -653,6 +703,8 @@ structure Executor (α : Type) (cap : Nat) where
   /-- Whether a carrier accumulates `counters`. Off for `Executor.new`, on for a metered executor: the
   default item path pays one test of this field and neither a lock nor a clock read. -/
   private metered           : Bool
+  /-- Optional aggregate task lifecycle counters, present only on a metered executor. -/
+  private lifecycle         : Option TaskLifecycle
   /-- Per-carrier accumulators, one entry per carrier, index `i` for worker `i`. Written by a carrier when
   it starts and around each item it runs, and read by a metrics read; a read copies a few scalars per
   carrier, mutates nothing and notifies nobody; holding the counters lock can nevertheless contend with
@@ -777,6 +829,7 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            pollPendingMirror := pollPendingMirror
            injectPendingMirror := injectPendingMirror
            metered           := false
+           lifecycle         := none
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
            carrierWake       := ← IO.mkRef (none : Option (BaseIO Unit))
            homeStates        := hms
@@ -814,16 +867,28 @@ def Executor.identifies (e : Executor α cap) (who : Executor.WorkerId) (i : Nat
 /-- **Whether this executor accumulates per-carrier counters.** A read of the one flag the item path tests. -/
 def Executor.isMetered (e : Executor α cap) : Bool := e.metered
 
+/-- **This executor's optional lifecycle counter set**, present only on an executor built metered. -/
+def Executor.taskLifecycle? (e : Executor α cap) : Option TaskLifecycle := e.lifecycle
+
+/-- **Read this executor's aggregate task lifecycle counters**, or `none` for an executor built plain. The metered
+read takes three independent acquire loads and neither mutates nor notifies anything. -/
+def Executor.lifecycleCounters (e : Executor α cap) : IO (Option TaskLifecycleCounters) := do
+  match e.lifecycle with
+  | none => pure none
+  | some lc => pure (some (← TaskLifecycle.read lc))
+
 /-- **Accrue a carrier's busy time**, for the driver's own metered path: one counters section. -/
 def Executor.accrueAt (e : Executor α cap) (i : Nat) (busy : Nat) : IO Unit :=
   e.counters.atomically do
     let cs ← get
     set (countersAt i (fun c => { c with fired := c.fired + 1, busyNanos := c.busyNanos + busy }) cs)
 
-/-- **An executor that accumulates per-carrier counters.** `Executor.new` leaves metering off. -/
+/-- **An executor that accumulates per-carrier and aggregate task lifecycle counters.** `Executor.new` leaves
+metering off. -/
 def Executor.newMetered (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) := do
   let e ← Executor.new α cap workers
-  return { e with metered := true }
+  let lifecycle ← TaskLifecycle.new
+  return { e with metered := true, lifecycle := some lifecycle }
 
 /-- Worker `i`'s pool cell, taken modulo the carrier count. The executor carries the proof that its worker array
 is nonempty, so the modulo index is always in range and there is no fallback cell. -/
@@ -1670,6 +1735,67 @@ private def Executor.commitStopItemOwner (e : Executor α cap) (who : Executor.W
     | .unbound     => pure (false, false)
   e.commitStopItemCore who id x ownerOrigin (some admitted)
 
+/-- The bit that marks a native owner-close wait-slot id, separating it from the small inject stop-hook
+numbers. A native id packs the slot generation and index below this tag bit. -/
+private def closeSlotTag : Nat := 2 ^ 63
+
+/-- **Register a close settlement through the native wait-slot table when the owner lane can take it.**
+The item is borrowed by the native registration: on success C retains its own reference and returns a tagged
+slot id; on refusal — closing, destroyed, table full or generation bound — the borrowed item is untouched and
+the existing inject registration (`Executor.onStopItem`) retains the same admitted-lane, post-close and identity
+semantics. A worker identity that does not name this executor's worker is refused before either table is
+touched. -/
+def Executor.registerCloseSlot (e : Executor α cap) (who : Executor.WorkerId) (x : α) :
+    BaseIO (Option Nat) := do
+  if e.identifies who who.index then
+    let slotId ← LeanIn.Runtime.PinnedCell.registerWait (e.pinnedCell who.index) x
+    if slotId != 0 then
+      return some slotId.toNat
+    else
+      e.onStopItem who x
+  else
+    return none
+
+/-- **Wake the owner of an accepted foreign-origin close-slot commit.** The close-path append already published
+the cell's readiness under the submission mutex; this runs the shared-cell broadcast and the installed lane
+wakes, exactly as the foreign inject commit does. It is the residual inject-cell section of the foreign path;
+the owner-origin fast commit never reaches it. -/
+private def Executor.wakeForeignCloseSlotCommit (e : Executor α cap) (worker : Nat) : BaseIO Unit := do
+  e.inject.atomicallyBoth fun hotRef coldRef => do
+    let hot ← hotRef.get
+    if 0 < hot.parked then
+      let cold ← coldRef.get
+      coldRef.set { cold with pinnedBroadcasts := cold.pinnedBroadcasts + 1 }
+      e.cv.notifyAll
+  e.runWorkerWake worker
+
+/-- **Commit a close-slot settlement with the lane-rechecked owner-origin spelling.** A tagged native id is
+claimed on the owner's cell once: the owner-lane classification selects the lock-free owner FIFO append (return
+code `1`, no inject cell, broadcast or wake) and any other caller takes the close-path foreign append (return
+code `2`, readiness published) followed by the shared-cell broadcast and installed wake. A native claim refused
+by its slot returns `refused`: the stop seal already owns the closed settlement, so no item is pushed twice. An
+untagged id comes from the inject fallback and takes the existing `Executor.commitStopItemOwner` transition
+unchanged. -/
+def Executor.commitCloseSlotOwner (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α) :
+    BaseIO Executor.PinnedAdmission := do
+  if id >= closeSlotTag then
+    if !e.identifies who who.index then
+      return .refused
+    let ownerOrigin ←
+      match ← LeanIn.Sched.LaneProvenance.classify e.instanceId (who.index % e.workerCount) with
+      | .exact => pure true
+      | _ => pure false
+    let code ← LeanIn.Runtime.PinnedCell.commitWait (e.pinnedCell who.index) id.toUInt64 x
+      (if ownerOrigin then 1 else 0)
+    if code == 0 then
+      return .refused
+    else
+      if code == 2 then
+        e.wakeForeignCloseSlotCommit who.index
+      return .accepted
+  else
+    e.commitStopItemOwner who id x
+
 /-- **Commit a settlement that may arrive from any thread**, retiring the registration in the same transition:
 the foreign-origin spelling of `Executor.commitStopItemCore`. The lane becomes ready and, with a waiter parked,
 one broadcast is counted and every parked carrier is woken. The caller's lane admission is read only after the
@@ -1748,14 +1874,21 @@ def Executor.setWorkerWake (e : Executor α cap) (i : Nat) (wake : Option (BaseI
     IO (Option (BaseIO Unit)) :=
   (e.workerWakeSlot i).modifyGet fun prev => (prev, wake)
 
-/-- **Shutdown: close foreign pinned admission, then set the flag under the shared lock and wake every parked
-carrier.**
+/-- **Shutdown: close foreign pinned admission, seal the owner-close wait slots, then set the flag under the
+shared lock and wake every parked carrier.**
 
 Admission closes first, in every worker's cell and under that cell's submission mutex. It is not what orders an
 append against the flag — an admitted push may append after the close — but it makes the cell's exclusion
 decisive: a push reads the cell's admission word inside the same mutex it holds across its append, so the owner's
 stop-path drain either follows the append or, when it came first, the push's own admission read observes the
-close and refuses. The flag itself is set under the shared lock, so a park either sees it or is refused.
+close and refuses.
+
+The native close-slot tables are sealed next, before `stopping` is published: each cell's seal closes its table
+so later registrations fall back to the inject section, claims every live registration and pushes its closed
+settlement after close, and waits for in-flight commits and pushes to finish, while a registration that falls
+back during the seal is ordered with the inject section below. The flag itself is then set under the shared lock,
+with every inject stop hook queued in the same section, so a park either sees it or is refused and no owner can
+observe the close before its settlement is queued.
 
 Two wakes follow the published close: the shared cell's `notifyAll`, for a carrier parked on this executor, and
 every installed per-worker wake (`Executor.setWorkerWake`) and the installed `Executor.setCarrierWake`
@@ -1769,6 +1902,12 @@ def Executor.stop (e : Executor α cap) : IO Unit := do
   -- it is visible to the final drain; one that arrives after reads the closed word and is refused.
   for i in List.range e.workers.size do
     LeanIn.Runtime.PinnedCell.closeAdmission (e.pinnedCell i)
+  -- Every native close-slot table seals before `stopping` is published. A seal refuses later native
+  -- registrations (they fall back to the inject section below), claims each live registration and pushes its
+  -- closed settlement after close, and waits for in-flight commits and pushes to retire, so every fast
+  -- settlement is queued before the close is observable and a late fast commit or cancel is refused.
+  for i in List.range e.workers.size do
+    let _ ← LeanIn.Runtime.PinnedCell.sealWait (e.pinnedCell i)
   -- **The registrations and the close are one section.** Every registered settlement item is placed on its
   -- owner's pinned lane inside this section — the lane push and its readiness word, with no second entry into
   -- the shared cell — before `stopping` is published, so no owner can observe the close before its settlement

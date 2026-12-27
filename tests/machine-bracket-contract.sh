@@ -621,14 +621,14 @@ inductive MbDump.finHost.finally.St : Type
 number of parameters: 0
 constructors:
 MbDump.finHost.finally.St.s0 : Nat → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → (Unit → IO Unit) → (MbDump.MbError → IO Unit) → Async.AbortDestination → MbDump.finHost.finally.St
-def MbDump.finHost.finally.step : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → MbDump.finHost.finally.St → IO Unit :=
-fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c st =>
+def MbDump.finHost.finally.step : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Task.Local → MbDump.finHost.finally.St → IO Unit :=
+fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c __asyncLocal st =>
   match st with
   | MbDump.finHost.finally.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort =>
     if (alpha == 0) = true then __asyncFail MbDump.MbError.finalizerRefused else if beta = true then __asyncDone () else __asyncDone ()
-def MbDump.finHost.finally.run : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Nat → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → (Unit → IO Unit) → (MbDump.MbError → IO Unit) → Async.AbortDestination → IO Unit :=
-fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c alpha beta rec push __asyncDone __asyncFail __asyncAbort =>
-  MbDump.finHost.finally.step c (MbDump.finHost.finally.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)
+def MbDump.finHost.finally.run : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Task.Local → Nat → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → (Unit → IO Unit) → (MbDump.MbError → IO Unit) → Async.AbortDestination → IO Unit :=
+fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c __asyncLocal alpha beta rec push __asyncDone __asyncFail __asyncAbort =>
+  MbDump.finHost.finally.step c __asyncLocal (MbDump.finHost.finally.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)
 EOF
 )"
   mb1_finalizer_ok "$good" ||
@@ -673,12 +673,12 @@ EOF
     setup_error "MB1: the dump detector accepted a wrong direct continuation type" \
       "the detector's own control, not the MB1 Then"
   fi
-  near="${good/Unit → Nat → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → (Unit → IO Unit) → (MbDump.MbError → IO Unit) → Async.AbortDestination → IO Unit :=/Unit → Nat → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → (Unit → IO Unit) → (MbDump.MbError → IO Unit) → Async.AbortDestination → IO Unit :=}"
+  near="${good/Unit → Task.Local → Nat → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → (Unit → IO Unit) → (MbDump.MbError → IO Unit) → Async.AbortDestination → IO Unit :=/Unit → Task.Local → Nat → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → (Unit → IO Unit) → (MbDump.MbError → IO Unit) → Async.AbortDestination → IO Unit :=}"
   if mb1_finalizer_ok "$near"; then
     setup_error "MB1: the dump detector accepted a finalizer run missing a field" \
       "the detector's own control, not the MB1 Then"
   fi
-  near="${good/MbDump.finHost.finally.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)/MbDump.finHost.finally.St.s0 beta alpha rec push __asyncDone __asyncFail __asyncAbort)}"
+  near="${good/MbDump.finHost.finally.step c __asyncLocal (MbDump.finHost.finally.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)/MbDump.finHost.finally.step c __asyncLocal (MbDump.finHost.finally.St.s0 beta alpha rec push __asyncDone __asyncFail __asyncAbort)}"
   if mb1_finalizer_ok "$near"; then
     setup_error "MB1: the dump detector accepted a finalizer run applying state-0 fields out of order" \
       "the detector's own control, not the MB1 Then"
@@ -716,7 +716,11 @@ mb1_finalizer_ok() {
   [ "${fields[6]}" = "Async.AbortDestination" ] || return 1
 
   case "$step_flat" in
-    "def MbDump.finHost.finally.step : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → MbDump.finHost.finally.St → IO Unit :="*) ;;
+    "def MbDump.finHost.finally.step : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Task.Local → MbDump.finHost.finally.St → IO Unit :="*) ;;
+    *) return 1 ;;
+  esac
+  case "$step_flat" in
+    *"fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c __asyncLocal st =>"*) ;;
     *) return 1 ;;
   esac
   case "$step_flat" in
@@ -736,15 +740,15 @@ mb1_finalizer_ok() {
   fi
 
   case "$run_flat" in
-    "def MbDump.finHost.finally.run : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Nat → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → (Unit → IO Unit) → (MbDump.MbError → IO Unit) → Async.AbortDestination → IO Unit :="*) ;;
+    "def MbDump.finHost.finally.run : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Task.Local → Nat → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → (Unit → IO Unit) → (MbDump.MbError → IO Unit) → Async.AbortDestination → IO Unit :="*) ;;
     *) return 1 ;;
   esac
   case "$run_flat" in
-    *"c alpha beta rec push __asyncDone __asyncFail __asyncAbort =>"*) ;;
+    *"c __asyncLocal alpha beta rec push __asyncDone __asyncFail __asyncAbort =>"*) ;;
     *) return 1 ;;
   esac
   case "$run_flat" in
-    *"MbDump.finHost.finally.step c (MbDump.finHost.finally.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)"*) ;;
+    *"MbDump.finHost.finally.step c __asyncLocal (MbDump.finHost.finally.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)"*) ;;
     *) return 1 ;;
   esac
 
@@ -795,66 +799,66 @@ EOF
 
 mb2_dump_canonical() {
   cat <<'EOF'
-def MbDump.finHost.step : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → MbDump.finHost.St → IO Unit :=
-fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c st => pure ()
-def MbDump.finHost.runWithAbort : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → Async.AbortDestination → IO Unit :=
-fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c alpha unused beta rec push __asyncDone __asyncAbort =>
+def MbDump.finHost.step : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Task.Local → MbDump.finHost.St → IO Unit :=
+fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c __asyncLocal st => pure ()
+def MbDump.finHost.runWithAbort : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Task.Local → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → Async.AbortDestination → IO Unit :=
+fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c __asyncLocal alpha unused beta rec push __asyncDone __asyncAbort =>
   Async.finallyDirect
-    (fun __asyncBodyDone __asyncBodyAbort => MbDump.finHost.step c (MbDump.finHost.St.s0 alpha unused beta rec push __asyncBodyDone __asyncBodyAbort))
-    (fun __asyncFinDone __asyncFinFail __asyncFinAbort => MbDump.finHost.finally.run c alpha beta rec push __asyncFinDone __asyncFinFail __asyncFinAbort)
+    (fun __asyncBodyDone __asyncBodyAbort => MbDump.finHost.step c __asyncLocal (MbDump.finHost.St.s0 alpha unused beta rec push __asyncBodyDone __asyncBodyAbort))
+    (fun __asyncFinDone __asyncFinFail __asyncFinAbort => MbDump.finHost.finally.run c __asyncLocal alpha beta rec push __asyncFinDone __asyncFinFail __asyncFinAbort)
     __asyncDone __asyncAbort
 def MbDump.finHost.run : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → IO Unit :=
 fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c alpha unused beta rec push __asyncDone =>
-  MbDump.finHost.runWithAbort c alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped
+  MbDump.finHost.runWithAbort c { } alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped
 def MbDump.finHost.spawnWithAbort : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → (Task.Item → BaseIO Unit) → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.AbortDestination → IO (Runtime.RawCell (Except MbDump.MbError Nat)) :=
-fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c alpha unused beta rec push_1 __asyncAbort => do
+fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c __asyncLocal alpha unused beta rec push_1 __asyncAbort => do
   let cell ← Runtime.RawCell.new
-  push_1 (Task.Item.ofAction (MbDump.finHost.runWithAbort c alpha unused beta rec push_1 { done := fun v => cell.resolve (Except.ok v), fail := fun e => cell.resolve (Except.error e) } __asyncAbort))
+  push_1 (Task.Item.ofAction (MbDump.finHost.runWithAbort c __asyncLocal alpha unused beta rec push_1 { done := fun v => cell.resolve (Except.ok v), fail := fun e => cell.resolve (Except.error e) } __asyncAbort))
   pure cell
 def MbDump.finHost.spawnAwaitWithAbort : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → (Task.Item → BaseIO Unit) → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → Async.AbortDestination → IO Unit :=
-fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c alpha unused beta rec push_1 __asyncDone __asyncAbort =>
-  push_1 (Task.Item.ofAction (MbDump.finHost.runWithAbort c alpha unused beta rec push_1 __asyncDone __asyncAbort))
+fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c __asyncLocal alpha unused beta rec push_1 __asyncDone __asyncAbort =>
+  push_1 (Task.Item.ofAction (MbDump.finHost.runWithAbort c __asyncLocal alpha unused beta rec push_1 __asyncDone __asyncAbort))
 def MbDump.finHost.spawn : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → (Task.Item → BaseIO Unit) → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → IO (Runtime.RawCell (Except MbDump.MbError Nat)) :=
 fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c alpha unused beta rec push_1 =>
-  MbDump.finHost.spawnWithAbort push_1 c alpha unused beta rec push_1 Async.AbortDestination.unscoped
+  MbDump.finHost.spawnWithAbort push_1 c { } alpha unused beta rec push_1 Async.AbortDestination.unscoped
 def MbDump.finHost.spawnAwait : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → (Task.Item → BaseIO Unit) → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → IO Unit :=
 fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c alpha unused beta rec push_1 __asyncDone =>
-  MbDump.finHost.spawnAwaitWithAbort push_1 c alpha unused beta rec push_1 __asyncDone Async.AbortDestination.unscoped
+  MbDump.finHost.spawnAwaitWithAbort push_1 c { } alpha unused beta rec push_1 __asyncDone Async.AbortDestination.unscoped
 def MbDump.finHost : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Task.EAsync MbDump.MbError Nat :=
 fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c alpha unused beta rec push =>
-  { step := fun k ctx => Async.finallyEntry (fun __asyncBodyDone __asyncBodyAbort => MbDump.finHost.step c (MbDump.finHost.St.s0 alpha unused beta rec push __asyncBodyDone __asyncBodyAbort)) (fun __asyncFinDone __asyncFinFail __asyncFinAbort => MbDump.finHost.finally.run c alpha beta rec push __asyncFinDone __asyncFinFail __asyncFinAbort) k Async.AbortDestination.unscoped ctx }
+  { step := fun k ctx => Async.finallyEntry (fun __asyncBodyDone __asyncBodyAbort => MbDump.finHost.step c ctx.local (MbDump.finHost.St.s0 alpha unused beta rec push __asyncBodyDone __asyncBodyAbort)) (fun __asyncFinDone __asyncFinFail __asyncFinAbort => MbDump.finHost.finally.run c ctx.local alpha beta rec push __asyncFinDone __asyncFinFail __asyncFinAbort) k Async.AbortDestination.unscoped ctx }
 def MbDump.pinHost : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Runtime.PinnedConn → Nat → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Task.EAsync MbDump.MbError Nat :=
 fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c alpha rec push =>
-  { step := fun k ctx => Async.finallyEntryPinned c (fun __asyncBodyDone __asyncBodyAbort => MbDump.pinHost.step c (MbDump.pinHost.St.s0 alpha rec push __asyncBodyDone __asyncBodyAbort)) (fun __asyncFinDone __asyncFinFail __asyncFinAbort => MbDump.pinHost.finally.run c alpha rec push __asyncFinDone __asyncFinFail __asyncFinAbort) k Async.AbortDestination.unscoped ctx }
+  { step := fun k ctx => Async.finallyEntryPinned c (fun __asyncBodyDone __asyncBodyAbort => MbDump.pinHost.step c ctx.local (MbDump.pinHost.St.s0 alpha rec push __asyncBodyDone __asyncBodyAbort)) (fun __asyncFinDone __asyncFinFail __asyncFinAbort => MbDump.pinHost.finally.run c ctx.local alpha rec push __asyncFinDone __asyncFinFail __asyncFinAbort) k Async.AbortDestination.unscoped ctx }
 inductive MbDump.plainHost.St : Type
 number of parameters: 0
 constructors:
 MbDump.plainHost.St.s0 : Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → Async.AbortDestination → MbDump.plainHost.St
-def MbDump.plainHost.step : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → MbDump.plainHost.St → IO Unit :=
-fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c st => pure ()
+def MbDump.plainHost.step : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Task.Local → MbDump.plainHost.St → IO Unit :=
+fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c __asyncLocal st => pure ()
 def MbDump.plainHost.run : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → IO Unit :=
 fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c alpha unused beta rec push __asyncDone =>
-  MbDump.plainHost.step c (MbDump.plainHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)
-def MbDump.plainHost.runWithAbort : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → Async.AbortDestination → IO Unit :=
-fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c alpha unused beta rec push __asyncDone __asyncAbort =>
-  MbDump.plainHost.step c (MbDump.plainHost.St.s0 alpha unused beta rec push __asyncDone __asyncAbort)
+  MbDump.plainHost.step c { } (MbDump.plainHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)
+def MbDump.plainHost.runWithAbort : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Task.Local → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → Async.AbortDestination → IO Unit :=
+fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c __asyncLocal alpha unused beta rec push __asyncDone __asyncAbort =>
+  MbDump.plainHost.step c __asyncLocal (MbDump.plainHost.St.s0 alpha unused beta rec push __asyncDone __asyncAbort)
 def MbDump.plainHost.spawnWithAbort : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → (Task.Item → BaseIO Unit) → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.AbortDestination → IO (Runtime.RawCell (Except MbDump.MbError Nat)) :=
-fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c alpha unused beta rec push_1 __asyncAbort => do
+fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c __asyncLocal alpha unused beta rec push_1 __asyncAbort => do
   let cell ← Runtime.RawCell.new
-  push_1 (Task.Item.ofAction (MbDump.plainHost.runWithAbort c alpha unused beta rec push_1 { done := fun v => cell.resolve (Except.ok v), fail := fun e => cell.resolve (Except.error e) } __asyncAbort))
+  push_1 (Task.Item.ofAction (MbDump.plainHost.runWithAbort c __asyncLocal alpha unused beta rec push_1 { done := fun v => cell.resolve (Except.ok v), fail := fun e => cell.resolve (Except.error e) } __asyncAbort))
   pure cell
 def MbDump.plainHost.spawnAwaitWithAbort : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → (Task.Item → BaseIO Unit) → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → Async.AbortDestination → IO Unit :=
-fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c alpha unused beta rec push_1 __asyncDone __asyncAbort =>
-  push_1 (Task.Item.ofAction (MbDump.plainHost.runWithAbort c alpha unused beta rec push_1 __asyncDone __asyncAbort))
+fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c __asyncLocal alpha unused beta rec push_1 __asyncDone __asyncAbort =>
+  push_1 (Task.Item.ofAction (MbDump.plainHost.runWithAbort c __asyncLocal alpha unused beta rec push_1 __asyncDone __asyncAbort))
 def MbDump.plainHost.spawn : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → (Task.Item → BaseIO Unit) → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → IO (Runtime.RawCell (Except MbDump.MbError Nat)) :=
 fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c alpha unused beta rec push_1 =>
-  MbDump.plainHost.spawnWithAbort push_1 c alpha unused beta rec push_1 Async.AbortDestination.unscoped
+  MbDump.plainHost.spawnWithAbort push_1 c { } alpha unused beta rec push_1 Async.AbortDestination.unscoped
 def MbDump.plainHost.spawnAwait : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → (Task.Item → BaseIO Unit) → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → IO Unit :=
 fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] push c alpha unused beta rec push_1 __asyncDone =>
-  MbDump.plainHost.spawnAwaitWithAbort push_1 c alpha unused beta rec push_1 __asyncDone Async.AbortDestination.unscoped
+  MbDump.plainHost.spawnAwaitWithAbort push_1 c { } alpha unused beta rec push_1 __asyncDone Async.AbortDestination.unscoped
 def MbDump.plainHost : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Task.EAsync MbDump.MbError Nat :=
 fun [Runtime.IntoRaise MbDump.MbError] [Runtime.OutOfRaise MbDump.MbError] c alpha unused beta rec push =>
-  { step := fun k ctx => MbDump.plainHost.run c alpha unused beta rec push { done := fun v => k (Except.ok v) ctx, fail := fun e => k (Except.error e) ctx } }
+  { step := fun k ctx => MbDump.plainHost.runWithAbort c ctx.local alpha unused beta rec push { done := fun v => k (Except.ok v) ctx, fail := fun e => k (Except.error e) ctx } Async.AbortDestination.unscoped }
 EOF
 }
 
@@ -922,14 +926,14 @@ mb2_dump_ok() {
   pin_entry_flat="$(mb_flat "$(mb_norm "$pin_entry")")"
 
   case "$fin_entry_flat" in *"Async.finallyEntry ("*) ;; *) return 1 ;; esac
-  case "$fin_entry_flat" in *"MbDump.finHost.step c (MbDump.finHost.St.s0 alpha unused beta rec push __asyncBodyDone __asyncBodyAbort)"*) ;; *) return 1 ;; esac
-  case "$fin_entry_flat" in *"MbDump.finHost.finally.run c alpha beta rec push __asyncFinDone __asyncFinFail __asyncFinAbort"*) ;; *) return 1 ;; esac
+  case "$fin_entry_flat" in *"MbDump.finHost.step c ctx.local (MbDump.finHost.St.s0 alpha unused beta rec push __asyncBodyDone __asyncBodyAbort)"*) ;; *) return 1 ;; esac
+  case "$fin_entry_flat" in *"MbDump.finHost.finally.run c ctx.local alpha beta rec push __asyncFinDone __asyncFinFail __asyncFinAbort"*) ;; *) return 1 ;; esac
   case "$fin_entry_flat" in *"Async.AbortDestination.unscoped"*) ;; *) return 1 ;; esac
   case "$fin_entry_flat" in *"finallyEntryPinned"*) return 1 ;; esac
   case "$fin_step_flat" in *"MbDump.finHost.finally.run"* | *"Async.finallyDirect"*) return 1 ;; esac
 
   case "$fin_rwa_flat" in
-    *"Unit → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → Async.AbortDestination → IO Unit :="*) ;;
+    *"Unit → Task.Local → Nat → String → Bool → MbDump.MbRecorder → (Task.Item → BaseIO Unit) → Async.CompletionOf MbDump.MbError Nat → Async.AbortDestination → IO Unit :="*) ;;
     *) return 1 ;;
   esac
   case "$fin_rwa_flat" in *"Async.finallyDirect "* ) ;; *) return 1 ;; esac
@@ -939,33 +943,33 @@ mb2_dump_ok() {
   [ "${args[2]}" = "__asyncDone" ] || return 1
   [ "${args[3]}" = "__asyncAbort" ] || return 1
   case "${args[0]}" in
-    *"(fun __asyncBodyDone __asyncBodyAbort =>"*"MbDump.finHost.step c (MbDump.finHost.St.s0 alpha unused beta rec push __asyncBodyDone __asyncBodyAbort)"*) ;;
+    *"(fun __asyncBodyDone __asyncBodyAbort =>"*"MbDump.finHost.step c __asyncLocal (MbDump.finHost.St.s0 alpha unused beta rec push __asyncBodyDone __asyncBodyAbort)"*) ;;
     *) return 1 ;;
   esac
   case "${args[1]}" in
-    *"(fun __asyncFinDone __asyncFinFail __asyncFinAbort =>"*"MbDump.finHost.finally.run c alpha beta rec push __asyncFinDone __asyncFinFail __asyncFinAbort)"*) ;;
+    *"(fun __asyncFinDone __asyncFinFail __asyncFinAbort =>"*"MbDump.finHost.finally.run c __asyncLocal alpha beta rec push __asyncFinDone __asyncFinFail __asyncFinAbort)"*) ;;
     *) return 1 ;;
   esac
   case "$fin_rwa_flat" in *"finallyEntry"*) return 1 ;; esac
 
   case "$fin_run_flat" in
-    *"MbDump.finHost.runWithAbort c alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped"*) ;;
+    *"MbDump.finHost.runWithAbort c { } alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped"*) ;;
     *) return 1 ;;
   esac
   case "$fin_run_flat" in *"finallyDirect"* | *"finallyEntry"* | *"MbDump.finHost.finally.run"*) return 1 ;; esac
 
-  case "$fin_swa_flat" in *"MbDump.finHost.runWithAbort c alpha unused beta rec push_1"*) ;; *) return 1 ;; esac
+  case "$fin_swa_flat" in *"MbDump.finHost.runWithAbort c __asyncLocal alpha unused beta rec push_1"*) ;; *) return 1 ;; esac
   case "$fin_swa_flat" in *"cell.resolve (Except.ok v)"*"cell.resolve (Except.error e)"*"__asyncAbort"*) ;; *) return 1 ;; esac
   case "$fin_swa_flat" in *"finallyDirect"* | *"finallyEntry"* | *"MbDump.finHost.finally.run"*) return 1 ;; esac
-  case "$fin_sawa_flat" in *"MbDump.finHost.runWithAbort c alpha unused beta rec push_1 __asyncDone __asyncAbort"*) ;; *) return 1 ;; esac
+  case "$fin_sawa_flat" in *"MbDump.finHost.runWithAbort c __asyncLocal alpha unused beta rec push_1 __asyncDone __asyncAbort"*) ;; *) return 1 ;; esac
   case "$fin_sawa_flat" in *"finallyDirect"* | *"finallyEntry"* | *"MbDump.finHost.finally.run"*) return 1 ;; esac
 
   case "$fin_spawn_flat" in
-    *"MbDump.finHost.spawnWithAbort push_1 c alpha unused beta rec push_1 Async.AbortDestination.unscoped"*) ;;
+    *"MbDump.finHost.spawnWithAbort push_1 c { } alpha unused beta rec push_1 Async.AbortDestination.unscoped"*) ;;
     *) return 1 ;;
   esac
   case "$fin_spawna_flat" in
-    *"MbDump.finHost.spawnAwaitWithAbort push_1 c alpha unused beta rec push_1 __asyncDone Async.AbortDestination.unscoped"*) ;;
+    *"MbDump.finHost.spawnAwaitWithAbort push_1 c { } alpha unused beta rec push_1 __asyncDone Async.AbortDestination.unscoped"*) ;;
     *) return 1 ;;
   esac
 
@@ -1002,25 +1006,25 @@ mb2_dump_ok() {
     *) return 1 ;;
   esac
   case "$plain_step_flat" in
-    "def MbDump.plainHost.step : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → MbDump.plainHost.St → IO Unit :="*) ;;
+    "def MbDump.plainHost.step : [Runtime.IntoRaise MbDump.MbError] → [Runtime.OutOfRaise MbDump.MbError] → Unit → Task.Local → MbDump.plainHost.St → IO Unit :="*) ;;
     *) return 1 ;;
   esac
   case "$plain_run_flat" in
-    *"MbDump.plainHost.step c (MbDump.plainHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)"*) ;;
+    *"MbDump.plainHost.step c { } (MbDump.plainHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)"*) ;;
     *) return 1 ;;
   esac
   case "$plain_run_flat" in *"runWithAbort"* | *"finally"*) return 1 ;; esac
   case "$plain_rwa_flat" in
-    *"MbDump.plainHost.step c (MbDump.plainHost.St.s0 alpha unused beta rec push __asyncDone __asyncAbort)"*) ;;
+    *"MbDump.plainHost.step c __asyncLocal (MbDump.plainHost.St.s0 alpha unused beta rec push __asyncDone __asyncAbort)"*) ;;
     *) return 1 ;;
   esac
   local plain_rwa_body="${plain_rwa_flat#*:= }"
   case "$plain_rwa_body" in *"runWithAbort"* | *"finally"*) return 1 ;; esac
-  case "$plain_swa_flat" in *"MbDump.plainHost.runWithAbort c alpha unused beta rec push_1"*) ;; *) return 1 ;; esac
+  case "$plain_swa_flat" in *"MbDump.plainHost.runWithAbort c __asyncLocal alpha unused beta rec push_1"*) ;; *) return 1 ;; esac
   case "$plain_swa_flat" in *"cell.resolve (Except.ok v)"*"cell.resolve (Except.error e)"*"__asyncAbort"*) ;; *) return 1 ;; esac
-  case "$plain_sawa_flat" in *"MbDump.plainHost.runWithAbort c alpha unused beta rec push_1 __asyncDone __asyncAbort"*) ;; *) return 1 ;; esac
+  case "$plain_sawa_flat" in *"MbDump.plainHost.runWithAbort c __asyncLocal alpha unused beta rec push_1 __asyncDone __asyncAbort"*) ;; *) return 1 ;; esac
   case "$plain_entry_flat" in
-    *"MbDump.plainHost.run c alpha unused beta rec push { done :="*"fail :="*) ;;
+    *"MbDump.plainHost.runWithAbort c ctx.local alpha unused beta rec push { done :="*"fail :="*) ;;
     *) return 1 ;;
   esac
   case "$plain_entry_flat" in *"Task.EAsync MbDump.MbError Nat"*) ;; *) return 1 ;; esac
@@ -1038,7 +1042,7 @@ mb2_detector_controls() {
     setup_error "MB2: the helper detector rejected a well-formed helper report" \
       "the detector's own control, not the MB2 Then"
 
-  near="${good_dump/MbDump.finHost.runWithAbort c alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped/MbDump.finHost.step c (MbDump.finHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)}"
+  near="${good_dump/MbDump.finHost.runWithAbort c { } alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped/MbDump.finHost.step c { } (MbDump.finHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)}"
   if mb2_dump_ok "$near"; then
     setup_error "MB2: the dump detector accepted a finalizer host whose run bypasses runWithAbort" \
       "the detector's own control, not the MB2 Then"
@@ -1048,12 +1052,12 @@ mb2_detector_controls() {
     setup_error "MB2: the dump detector accepted a runWithAbort not calling finallyDirect" \
       "the detector's own control, not the MB2 Then"
   fi
-  near="${good_dump/MbDump.finHost.finally.run c alpha beta rec push/MbDump.finHost.other.run c alpha beta rec push}"
+  near="${good_dump/MbDump.finHost.finally.run c __asyncLocal alpha beta rec push/MbDump.finHost.other.run c __asyncLocal alpha beta rec push}"
   if mb2_dump_ok "$near"; then
     setup_error "MB2: the dump detector accepted a finalizer lambda pointing at the wrong family" \
       "the detector's own control, not the MB2 Then"
   fi
-  near="${good_dump/MbDump.finHost.finally.run c alpha beta rec push/MbDump.finHost.finally.run c beta alpha rec push}"
+  near="${good_dump/MbDump.finHost.finally.run c __asyncLocal alpha beta rec push/MbDump.finHost.finally.run c __asyncLocal beta alpha rec push}"
   if mb2_dump_ok "$near"; then
     setup_error "MB2: the dump detector accepted a finalizer lambda with the wrong capture order" \
       "the detector's own control, not the MB2 Then"
@@ -1073,7 +1077,7 @@ mb2_detector_controls() {
     setup_error "MB2: the dump detector accepted a plain host carrying a .finally family" \
       "the detector's own control, not the MB2 Then"
   fi
-  near="${good_dump/MbDump.plainHost.step c (MbDump.plainHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)/MbDump.plainHost.runWithAbort c alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped}"
+  near="${good_dump/MbDump.plainHost.step c { } (MbDump.plainHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)/MbDump.plainHost.runWithAbort c { } alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped}"
   if mb2_dump_ok "$near"; then
     setup_error "MB2: the dump detector accepted a plain host departing from the direct step shape" \
       "the detector's own control, not the MB2 Then"

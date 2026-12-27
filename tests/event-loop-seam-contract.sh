@@ -391,12 +391,44 @@ readonly -a merged_collector_paths=(
   tests/pinned-spawn-first-step-contract.lean
   tests/pinned-spawn-first-step-contract.md
   tests/pinned-spawn-first-step-contract.sh
+  # P329 opt-in metered task-lifecycle counters contract and protected path.
+  LeanIn/Task/Basic.lean
+  tests/task-lifecycle-counters-contract.lean
+  tests/task-lifecycle-counters-contract.md
+  tests/task-lifecycle-counters-contract.sh
+  # P319 owner-wait slice and v0.34.2 release-note paths.
+  LeanIn/Runtime/PinnedCell.lean
+  tests/pinned-owner-lane/OWN15-slot-probe.c
+  docs/releases/0.34.2.md
+  docs/releases/0.35.0.md
   # P322 base-diff documentation paths already present at the item base dcc0bdc (absent at EL8 base 56fa140).
   docs/notes/LeanIn_AsyncFilesystem_Design.md
   docs/notes/LeanIn_OwnerWait_Lockfree_Design.md
   docs/releases/0.33.0.md
   docs/releases/0.34.0.md
   docs/releases/0.34.1.md
+  # P327 hidden Local propagation, ContextRoute, TraceContext and Service local-aware handler paths.
+  LeanIn/Async/Machine.lean
+  LeanIn/Async/Service.lean
+  LeanIn/Async/StdAsync.lean
+  LeanIn/Net/Process.lean
+  LeanIn/Task/Basic.lean
+  LeanIn/TraceContext.lean
+  docs/design/08-service.md
+  tests/local-propagation-contract.lean
+  tests/local-propagation-contract.md
+  tests/local-propagation-contract.sh
+  tests/trace-context-contract.lean
+  tests/trace-context-contract.md
+  tests/trace-context-contract.sh
+  tests/machine-bracket-contract.sh
+  tests/machine-bracket-contract.md
+  tests/machine-composition-contract.sh
+  tests/machine-composition-contract.md
+  tests/native-abort-contract.md
+  tests/vm-errors-contract.md
+  tests/async-diagnostics/unthreaded-param.lean
+  tests/pinned-recv/PR-bf-caller.lean
 )
 
 scenario="${1:-}"
@@ -3293,8 +3325,8 @@ run_el8() {
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
   rt_base="c149e88ced86aa7b2b095c30f7862c426cb63cffc27fd15816e926a36a5662e6"
-  # docs/design/13-runtime-contract.md is re-pinned after the P323 minimal asynchronous filesystem namespace documentation update (following the P322 minimal asynchronous filesystem bridge, combined 0.32.0 S316 submitted cancel/drain, issue #317 owner-lane readiness, P302 bounded client-Pinned fast-path and issue #311 cooperative blocking cancellation token documentation updates); hash comparator controls are unchanged.
-  d13_base="7407fc87e21ee7dc6334b3e46a1a14f19b5616bcf23e6df0073ed46455ef1e23"
+  # docs/design/13-runtime-contract.md is re-pinned after the P329 opt-in metered task-lifecycle counters documentation update (following the P323 minimal asynchronous filesystem namespace documentation update, the P322 minimal asynchronous filesystem bridge, combined 0.32.0 S316 submitted cancel/drain, issue #317 owner-lane readiness, P302 bounded client-Pinned fast-path and issue #311 cooperative blocking cancellation token documentation updates); hash comparator controls are unchanged.
+  d13_base="ec9cc15ca3e13ce3c2a4a3d6df361f1e9e456ff452bba2d2e01fc2a60a4de7e8"
   rt_work="$(hash_of_file "$rt_rel")"
   d13_work="$(hash_of_file "$d13_rel")"
   printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2

@@ -81,20 +81,23 @@ well as the current structure.
    (the child continuation's `.ok ()` arm) delivers `__asyncDone.fail`, not `__asyncAbort`,
    confirming the two channels remain distinct.
 3. `nbParent.step`'s state-0 body invokes `nbChild.spawnAwaitWithAbort` (not public
-   `nbChild.spawnAwait`) and passes the parent state's `__asyncAbort` as the final argument.
-   The adjacent single-use `nbSpawnParent.step` invokes `nbChild.spawnAwaitWithAbort` with four call
-   arguments (the completion record and the caller's `__asyncAbort` last), with no
-   `nbChild.spawnWithAbort`, no bare `nbChild.spawn` and no `AbortDestination.unscoped` in that
-   step. The non-adjacent `nbSpawnDelayedParent.step` invokes `nbChild.spawnWithAbort` with three
-   call arguments whose last is the caller's `__asyncAbort`, with no `nbChild.spawnAwaitWithAbort`,
-   no bare `nbChild.spawn`, no `AbortDestination.unscoped`, and awaits the cell handle later in its
-   step.
-4. Generated `nbChild.spawnWithAbort` and `nbChild.spawnAwaitWithAbort` each take a final
-   `(__asyncAbort : LeanIn.Async.AbortDestination)` parameter and start the child through
-   `nbChild.runWithAbort` with that parameter; `nbChild.runWithAbort` carries the destination into
-   state 0. Public `nbChild.spawn`/`nbChild.spawnAwait` keep their base signatures without an
-   `AbortDestination` parameter and delegate to the with-abort variants with
-   `LeanIn.Async.AbortDestination.unscoped`; public `nbChild.run` still seeds
+   `nbChild.spawnAwait`) with the connection, the hidden local, the completion record, and the parent
+   state's `__asyncAbort` as the final argument. The adjacent single-use `nbSpawnParent.step` invokes
+   `nbChild.spawnAwaitWithAbort` with five call arguments (the connection, the hidden local, the
+   completion record and the caller's `__asyncAbort` last), with no `nbChild.spawnWithAbort`, no bare
+   `nbChild.spawn` and no `AbortDestination.unscoped` in that step. The non-adjacent
+   `nbSpawnDelayedParent.step` invokes `nbChild.spawnWithAbort` with four call arguments (the
+   connection, the hidden local, and the caller's `__asyncAbort` last), with no
+   `nbChild.spawnAwaitWithAbort`, no bare `nbChild.spawn`, no `AbortDestination.unscoped`, and awaits
+   the cell handle later in its step.
+4. Generated `nbChild.spawnWithAbort` and `nbChild.spawnAwaitWithAbort` each take the hidden
+   `(__asyncLocal : LeanIn.Task.Local)` after the connection and a final
+   `(__asyncAbort : LeanIn.Async.AbortDestination)` parameter, and start the child through
+   `nbChild.runWithAbort` with the hidden local and that abort destination; `nbChild.runWithAbort`
+   takes the hidden local after the connection and carries the destination into state 0. Public
+   `nbChild.spawn`/`nbChild.spawnAwait` keep their base signatures without an `AbortDestination`
+   parameter and delegate to the with-abort variants with an empty `{ }` local after the connection
+   and `LeanIn.Async.AbortDestination.unscoped`; public `nbChild.run` still seeds the empty local and
    `AbortDestination.unscoped`.
 The dump detector rejects near misses by its own self-controls (missing/renamed `__asyncAbort`
 application, error arm calling `__asyncDone.fail` or jumping to catch, public or adjacent

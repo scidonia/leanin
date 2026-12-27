@@ -186,7 +186,7 @@ docs/decisions.md|decisions-recv-when-start|when a read must start
 docs/decisions.md|decisions-session-gates-direct|Session and stream synchronous owner gates use direct `Pinned.liftIO` steps with the exact owner refusal
 docs/decisions.md|decisions-owner-lane-cell|session and stream owner-only state lives in `OwnerLaneCell` cells published at creation with `markOnPublish` and never destroyed
 docs/decisions.md|decisions-std-mutex|the `PinnedClient` lifecycle `State`, `suffix` and private `PinnedSlot` remain `Std.Mutex`-guarded
-docs/decisions.md|decisions-d42-last-entry|and D42 is this register's last entry
+docs/decisions.md|decisions-d43-last-entry|and D43 is this register's last entry
 README.md|readme-no-public-change|no public signature, typed outcome, awaitability-row, opacity or refusal-text change
 README.md|readme-eager-write-plan|attempt one owner-lane eager write through `Io.ownerWritePlan`
 README.md|readme-partial-prefix|exact partial-prefix remainder fallback

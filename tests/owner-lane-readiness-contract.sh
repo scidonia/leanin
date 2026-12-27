@@ -1559,9 +1559,9 @@ docs_pins_pure() {
   # 5 decisions.md
   need_lit docs/decisions.md '(issue #317)' "decisions issue #317" || return 1
   need_lit docs/decisions.md 'PinnedConnReadiness' "decisions PinnedConnReadiness" || return 1
-  need_lit docs/decisions.md "D42 is this register's last entry" "decisions D42 control" || return 1
-  if grep -qE '^###? D4[3-9]' "$root/docs/decisions.md"; then
-    printf 'docs/pins Then failed: docs/decisions.md contains a D43+ decision heading\n' >&2
+  need_lit docs/decisions.md "D43 is this register's last entry" "decisions D43 control" || return 1
+  if grep -qE '^###? D4[4-9]|^###? D[5-9][0-9]' "$root/docs/decisions.md"; then
+    printf 'docs/pins Then failed: docs/decisions.md contains a D44+ decision heading\n' >&2
     return 1
   fi
   # 6 AGENTS.md / README.md
@@ -1691,7 +1691,7 @@ make_docs_fixture() {
   } >"$dir/docs/design/13-runtime-contract.md"
   {
     printf '%s\n' 'entry (issue #317) PinnedConnReadiness'
-    printf '%s\n' "D42 is this register's last entry"
+    printf '%s\n' "D43 is this register's last entry"
   } >"$dir/docs/decisions.md"
   {
     printf '%s\n' 'The owner-lane readiness contract is `tests/owner-lane-readiness-contract.md` with `tests/owner-lane-readiness-contract.sh` OLR1–OLR13'
@@ -1741,17 +1741,17 @@ docs_pins_self_control() {
   docs_pins_pure "$mut" >/dev/null 2>&1; rc=$?
   [ "$rc" -eq 1 ] || setup_error "OLR13 detector self-control: class-change mutation returned $rc, expected 1"
   rm -rf "$mut"
-  # missing D42 sentence
+  # missing D43 sentence
   cp -r "$base" "$mut"
-  grep -vF "D42 is this register's last entry" "$base/docs/decisions.md" >"$mut/docs/decisions.md"
+  grep -vF "D43 is this register's last entry" "$base/docs/decisions.md" >"$mut/docs/decisions.md"
   docs_pins_pure "$mut" >/dev/null 2>&1; rc=$?
-  [ "$rc" -eq 1 ] || setup_error "OLR13 detector self-control: missing-D42 mutation returned $rc, expected 1"
+  [ "$rc" -eq 1 ] || setup_error "OLR13 detector self-control: missing-D43 mutation returned $rc, expected 1"
   rm -rf "$mut"
-  # injected D43 heading
+  # injected D44 heading
   cp -r "$base" "$mut"
-  printf '%s\n' '## D43 synthetic decision' >>"$mut/docs/decisions.md"
+  printf '%s\n' '## D44 synthetic decision' >>"$mut/docs/decisions.md"
   docs_pins_pure "$mut" >/dev/null 2>&1; rc=$?
-  [ "$rc" -eq 1 ] || setup_error "OLR13 detector self-control: D43 mutation returned $rc, expected 1"
+  [ "$rc" -eq 1 ] || setup_error "OLR13 detector self-control: D44 mutation returned $rc, expected 1"
   rm -rf "$mut"
   # off-by-one OWN11 line count
   cp -r "$base" "$mut"

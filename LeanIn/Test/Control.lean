@@ -14232,7 +14232,7 @@ private def mbRunAbort (side : MbPairSide) : IO UInt32 := do
     match side with
     | .compiled =>
         ⟨fun k ctx =>
-          (mbHost.runWithAbort mbAbortOps "body-abort" rec push mbImmediateGate)
+          (mbHost.runWithAbort mbAbortOps ctx.«local» "body-abort" rec push mbImmediateGate)
             ({ done := fun v => k (.ok v) ctx, fail := fun e => k (.error e) ctx } :
                 LeanIn.Async.CompletionOf MbSessionError Unit)
             (fun reason => do

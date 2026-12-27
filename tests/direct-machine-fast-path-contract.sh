@@ -6852,41 +6852,61 @@ EOF
       then_failed "DM6 decisions historical preservation Then: historical heading is missing or changed" \
         "heading=[$needle]"
   done
-  grep -Fq "and D42 is this register's last entry" "$decisions" ||
-    then_failed "DM6 decisions register Then: the last-entry sentence does not name D42"
-  printf 'dm6|decisions|d39=present|d33-d36-d38=preserved|last-entry=D42|status=ok\n'
+  grep -Fq "and D43 is this register's last entry" "$decisions" ||
+    then_failed "DM6 decisions register Then: the last-entry sentence does not name D43"
+  printf 'dm6|decisions|d39=present|d33-d36-d38=preserved|last-entry=D43|status=ok\n'
 
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"
   dm6_require_file "DM6 census page" "$census_md"
-  grep -Fxq 'check_equal "total M1" "$total_m1" 296' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M1=296"
-  grep -Fxq 'check_equal "total M2" "$total_m2" 321' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M2=321"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 299' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=299"
+  grep -Fxq 'check_equal "total M2" "$total_m2" 329' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M2=329"
   grep -Fxq 'check_equal "total M3a" "$total_m3a" 879' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M3a=879"
-  grep -Fxq 'check_equal "total M3b" "$total_m3b" 652' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3b=652"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 674' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=674"
   for needle in \
-    '| M1 | 296 |' \
-    '| M2 | 321 |' \
+    '| M1 | 299 |' \
+    '| M2 | 329 |' \
     '| M3a | 879 |' \
-    '| M3b | 652 |' \
-    'Sum of the four marker-line counts: 2148.' \
-    'M1=296 M2=321 M3a=879 M3b=652' \
-    'M1 = 296`, `M2 = 321`, `M3a = 879`, `M3b = 652`' \
+    '| M3b | 674 |' \
+    'Sum of the four marker-line counts: 2181.' \
+    'M1=299 M2=329 M3a=879 M3b=674' \
+    'M1 = 299`, `M2 = 329`, `M3a = 879`, `M3b = 674`' \
+    'tests/task-lifecycle-counters-contract.lean' \
+    'tests/task-lifecycle-counters-contract.sh' \
+    '1/0/0/12' \
+    '0/0/0/1' \
     'tests/iowake-multicarrier-contract.lean' \
     'tests/iowake-multicarrier-contract.sh' \
-    '1/0/0/12' \
     '0/0/4/0' \
     '1/0/4/12' \
-    '250 -> 252' \
-    '252 scope files' \
+    'tests/pinned-recv-fastpath-contract.lean' \
+    'tests/pinned-recv-fastpath-contract.sh' \
+    'tests/local-propagation-contract.lean' \
+    'tests/local-propagation-contract.sh' \
+    'tests/trace-context-contract.lean' \
+    'tests/trace-context-contract.sh' \
+    '2/4/0/8' \
+    '0/1/0/0' \
+    '2/8/0/8' \
+    '4/8/4/34' \
     '295/321/875/640' \
+    '299/329/879/674' \
+    '2131 -> 2181' \
+    '250 -> 258' \
+    '258 scope files' \
+    '296/321/875/653' \
     '296/321/879/652' \
-    '2131 -> 2148' \
-    'M1=295 M2=321 M3a=875 M3b=640' \
-    'M1 = 295`, `M2 = 321`, `M3a = 875`, `M3b = 640`' \
+    '295/321/875/641' \
+    '297/329/875/648' \
+    '2131 -> 2149' \
+    '2145' \
+    '2148' \
+    '2132' \
+    '2149' \
     'tests/filesystem-namespace-contract.lean' \
     'tests/filesystem-namespace-contract.sh' \
     '4/5/1/19' \
@@ -6971,7 +6991,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=296|m2=321|m3a=879|m3b=652|sum=2148|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=299|m2=329|m3a=879|m3b=674|sum=2181|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \

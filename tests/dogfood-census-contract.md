@@ -29,31 +29,16 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 296 |
-| M2 | 321 |
+| M1 | 299 |
+| M2 | 329 |
 | M3a | 879 |
-| M3b | 652 |
+| M3b | 674 |
 
-Sum of the four marker-line counts: 2148.
+Sum of the four marker-line counts: 2181.
 
-### Re-pin (2026-12-27) — P332 cross-carrier IoSource wake contract fixtures census
+### Re-pin (2026-12-27) — merged census with task-lifecycle counters, cross-carrier IoSource wake, P319 fast-path and P327 local/context fixtures
 
-The P332 cross-carrier IoSource wake contract adds the two scope files
-`tests/iowake-multicarrier-contract.lean` and `tests/iowake-multicarrier-contract.sh` to the
-unchanged detector scope `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under
-`LC_ALL=C` (scope files `250 -> 252`, 252 scope files); the base revision carried 250 scope
-files. `tests/iowake-multicarrier-contract.lean` contributes `1/0/0/12` (M1 +1 continuation
-lambda, M2 +0 direct continuation invocations, M3a +0 typed `Task.EAsync` declarations, M3b +12
-typed `Task.Async` declarations) and `tests/iowake-multicarrier-contract.sh` contributes
-`0/0/4/0` (four embedded typed `Task.EAsync` lines), for a combined P332 contribution of
-`1/0/4/12`. Old -> new pinned values from the P323-era totals `295/321/875/640` ->
-`296/321/879/652`: M1 `295 -> 296`, M2 `321 -> 321`, M3a `875 -> 879`, M3b `640 -> 652`, sum
-`2131 -> 2148`, scope files `250 -> 252`. The unchanged detector over the scope reports
-`252 296 321 879 652`: M1 `296`, M2 `321`, M3a `879`, M3b `652`. Current fixture totals:
-`M1 = 296`, `M2 = 321`, `M3a = 879`, `M3b = 652`. The P323 and earlier re-pin entries remain
-recorded as history; the detector, affirmative needles, ported files and migrated-surface arms
-are unchanged and still hold. Measured on 2026-12-27; `DC1` exits 0 with
-`M1=296 M2=321 M3a=879 M3b=652`.
+The merged tree adds eight scope files to the unchanged detector scope `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C`: the task-lifecycle-counters contract adds `tests/task-lifecycle-counters-contract.lean` contributing `1/0/0/12` and `tests/task-lifecycle-counters-contract.sh` contributing `0/0/0/1` (combined `1/0/0/13`); the cross-carrier IoSource wake contract adds `tests/iowake-multicarrier-contract.lean` contributing `1/0/0/12` and `tests/iowake-multicarrier-contract.sh` contributing `0/0/4/0` (combined `1/0/4/12`); the P319 pinned receive fast-path FP6 addition modifies existing `tests/pinned-recv-fastpath-contract.lean` by `0/0/0/1` with `tests/pinned-recv-fastpath-contract.sh` contributing `0/0/0/0`; and the P327 local-propagation/context work adds `tests/local-propagation-contract.lean` contributing `2/4/0/8`, `tests/local-propagation-contract.sh` contributing `0/1/0/0`, and `tests/trace-context-contract.lean` and `tests/trace-context-contract.sh` each contributing `0/0/0/0`, plus `tests/machine-bracket-contract.sh` contributing `0/1/0/0` and `tests/vm-errors-contract.sh` contributing `0/2/0/0` (combined P327 contribution `2/8/0/8`), for a total contribution of `4/8/4/34`. The P323 pinned note recorded 248 scope files; the base carried 250 and the merged tree has 258 scope files. Old -> new pinned values from the P323 totals `295/321/875/640` -> `299/329/879/674`: M1 `295 -> 299`, M2 `321 -> 329`, M3a `875 -> 879`, M3b `640 -> 674`, sum `2131 -> 2181`, measured scope files `250 -> 258` (`258` total; `250` before the additions). The unmerged branch figures `296/321/875/653` (sum `2145`, 252 scope files), `296/321/879/652` (sum `2148`, 252 scope files), `295/321/875/641` (sum `2132`, 248 scope files), and `297/329/875/648` (sum `2149`, 254 scope files, `2131 -> 2149`) are withdrawn and superseded by these combined values. The unchanged detector over the scope reports `258 299 329 879 674`: M1 `299`, M2 `329`, M3a `879`, M3b `674`. Current fixture totals: `M1 = 299`, `M2 = 329`, `M3a = 879`, `M3b = 674`. The P323 and earlier re-pin entries remain recorded as history; the detector, affirmative needles, ported files and migrated-surface arms are unchanged and still hold. Measured on 2026-12-27; `DC1` exits 0 with `M1=299 M2=329 M3a=879 M3b=674`.
 
 ### Re-pin (2026-12-23) — P323 asynchronous filesystem namespace contract fixtures census
 
@@ -1426,7 +1411,7 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 296`, `M2 = 321`, `M3a = 879`, `M3b = 652`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 299`, `M2 = 329`, `M3a = 879`, `M3b = 674`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 

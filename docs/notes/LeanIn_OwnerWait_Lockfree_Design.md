@@ -3,8 +3,31 @@
 Scope: a design and feasibility note for a native lock-free primitive covering the remaining #319
 fallback locks in the sequential empty-buffer pinned receive path (`LeanIn/Runtime/Net.lean`,
 `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Leaf.lean`, `LeanIn/Sched/Executor.lean`, `c/netuv.c`,
-`c/pinned_cell.c`). This is a source-grounded engineering argument tied to the code, not an
-implemented capability and not a proof.
+`c/pinned_cell.c`). This is a source-grounded engineering argument tied to the code, not a proof;
+the Stage 0 native owner-close wait-slot state machine and the Stage 1 stop-registration-only
+partial are now implemented (see **Implemented slice status** below), while the full primitive is
+not implemented.
+
+## Implemented slice status (2026-12-27)
+
+The implemented portion is Stage 0 (the native owner-close wait-slot state machine in
+`c/pinned_cell.c` / `LeanIn/Runtime/PinnedCell.lean`: a bounded `16`-slot generation/phase table
+with register/cancel/commit/seal and sequentially consistent arbitration) and the Stage 1
+stop-registration-only partial wired into `fastControlledRecv` (`LeanIn/Runtime/Net.lean` and
+`LeanIn/Sched/Executor.lean`): the no-controls receive registers its close settlement on the owner
+lane's native wait slot and commits its single settlement through the owner FIFO append, and
+`Executor.stop` seals every worker cell's wait slots before publishing `stopping`. The normal
+owner-origin path removes the two Executor inject-cell locks on the live fallback scaffold
+(`8 -> 6`, fallback-only `5 -> 3`) and on the closed-connection arm (`12 -> 10`). The `Leaf`
+cancel observer is retained (`Leaf.watchCancel`/`Leaf.unwatchCancel` still `1/1`): the Stage 2
+native cancel-observer table is not implemented. A foreign-origin close-slot commit still uses the
+inject cell (`pinnedBroadcasts`/`cv.notifyAll`) plus `runWorkerWake`, which remains the measured
+foreign commit wake residual; the native table-full path falls back to the inject registration and
+is covered by the native probe rather than a public-boundary scenario. The historical `5` live and
+`12` closed rows in sections 2–9 are the pre-implementation design baseline; the current measured
+record and residuals are in `docs/PERFORMANCE.md` under the P319 continuation section. No full
+primitive is implemented, no strict lock-free sequential receive claim is made, and no lossless
+cancel, recall, or wall-time/ratio/threshold claim is made.
 
 ## 1. Goal, scope and non-goals
 
@@ -20,10 +43,12 @@ cost, and what remains unanswered.
 synchronous buffered bytes or repeatable end of stream are available: the operation must arbitrate
 a native read completion, the owner executor's close (`Executor.stop`), the operation context's
 cancellation token, and any caller stop or deadline, and settle exactly one typed outcome on the
-connection's owner lane. Today the no-controls fallback still takes two Executor inject-cell locks
-(`onStopItem` and `commitStopItemCore`) and three Leaf observer-table locks (`Leaf.watchCancel` two
-sections and `Leaf.unwatchCancel` one); the closed-connection arm additionally takes raw
-submission/registry locks.
+connection's owner lane. Before this slice, the no-controls fallback took two Executor inject-cell
+locks (`onStopItem` and `commitStopItemCore`); the implemented stop-registration partial removes
+those two locks on the normal owner-origin fallback path and retains them only on the
+table-full/untagged/refusal fallback route. It still takes three Leaf observer-table locks
+(`Leaf.watchCancel` two sections and `Leaf.unwatchCancel` one), and the closed-connection arm
+additionally takes raw submission/registry locks.
 
 Repository scope: this note adds only `docs/notes/LeanIn_OwnerWait_Lockfree_Design.md`. No
 production Lean or C file, test, pin, manifest, toolchain file, existing design page, performance
@@ -49,6 +74,14 @@ Non-goals:
 - No weak-memory, linearizability, progress or fairness proof.
 
 ## 2. Reconciled #319 evidence and residual sites
+
+**Historical baseline (pre-implementation).** The inline lock and cell counts in sections 2–9 are
+the design-note snapshot recorded before the Stage 0 / Stage 1 stop-registration partial landed.
+The implemented slice's measurements are in `docs/PERFORMANCE.md` under the P319 continuation
+section: the closed-connection arm is `12 -> 10`, the live scaffold is `8 -> 6` with the
+fallback-only derivation `5 -> 3`, and the `3` Leaf observer-table locks plus the foreign commit
+wake inject residual remain. The `5` live and `12` closed rows below are retained as the historical
+baseline, not the current measured result.
 
 ### 2.1 Live open-route sequential empty-buffer fallback
 
@@ -86,15 +119,25 @@ basemutex locks that observer takes (`docs/PERFORMANCE.md:6956-6960`).
 
 ### 2.2 Closed-connection arm
 
-On the closed-connection no-controls fallback arm, P319.2 records **12** `lean_io_basemutex_lock` on
-both base and head, with the observed breakdown:
+On the closed-connection no-controls fallback arm, the historical P319.2 baseline records **12**
+`lean_io_basemutex_lock` on both base and head of that record, with the observed breakdown (this
+table is the historical base P319.2 attribution, before the P319 continuation):
 
 | Residual | Count | Note |
 | --- | ---: | --- |
 | `Leaf.watchCancel` table | 3 | Context-cancellation observer registration and cleanup |
 | `publishSubmitted` | 3 | Closed socket still takes `Io.recvWithdrawable -> recvRawTicket`, adding submission locks |
 | `ProcessWaits.register` / folded generic mutex family | 4 | Recorded folded ICF generic family on the closed arm |
-| `tryPushPinnedRaw` | 2 | Foreign pin-cell admission/readiness and shared-cell notification |
+| `tryPushPinnedRaw` | 2 | Base attribution: foreign pin-cell admission/readiness and shared-cell notification (the two Executor inject-cell locks, `onStopItem` registration and `commitStopItemCore` commit, removed by the P319 continuation) |
+
+The P319 continuation removes the two Executor inject-cell locks from this path. In the base `12`
+breakdown those are the `tryPushPinnedRaw` `2` entries — `onStopItem` registration and
+`commitStopItemCore` commit — so the head closed arm is **10** = `Leaf.watchCancel` `3` +
+`publishSubmitted` `3` + `ProcessWaits.register` `4`. The `tryPushPinnedRaw` `2` row is the
+historical base P319.2 attribution (not separately tracked by FP6's symbol list), so head
+attribution is given only as the recorded closed-arm slope `10` = `Leaf.watchCancel` `3` +
+`publishSubmitted` `3` + `ProcessWaits.register` `4`; no head `tryPushPinnedRaw` caller claim is
+made here.
 
 The closed arm therefore includes `Io.recvWithdrawable`'s fallback into `recvRawTicket`
 (`LeanIn/Runtime/Io.lean:9583-9610`, `:9655-9695`), which is where the `publishSubmitted` and

@@ -33,8 +33,10 @@ failure. A backend that needs the native error at the caller keeps it where it c
 **Awaiting a pending computation.** A compiled body's `await (LeanIn.Async.Machine.awaitOp push op)` is
 resolved by the `LeanIn.Async.Machine.Awaitable` instance declared here: the route is `Unit` (the stock
 runtime needs no inject) and the computation is a `Std.Async.Async`, so the suspension runs on the stock
-runtime and the machine's continuation receives its `Except IO.Error` result to match on. A step that throws
-after the await goes to the machine's failure channel.
+runtime and the machine's continuation receives its `Except IO.Error` result to match on. The generic
+`LeanIn.Async.Machine.Awaitable (LeanIn.Async.Machine.ContextRoute L Unit)` instance ignores the local value,
+so compiled lowering to `Machine.awaitOp (Machine.ContextRoute.mk __asyncLocal push) op` resolves for any `L`
+without a LeanIn `Task` import. A step that throws after the await goes to the machine's failure channel.
 
 **A continuation that throws.** The interface's callbacks return `IO Unit`, so a machine step that throws has
 no channel of its own. `Ops.interface` delivers it to the sink its caller supplies, and `drive` supplies the
@@ -88,6 +90,14 @@ inject — and the pending computation is a `Std.Async.Async`. Its `Except IO.Er
 machine unchanged, and a continuation that throws goes to the machine's failure channel. -/
 instance {α : Type} :
     LeanIn.Async.Machine.Awaitable Unit (Std.Async.Async α) (Except IO.Error α) where
+  await := fun _ a resume fail => awaitResult a resume fail
+
+/-- The `Std.Async` backend for a context route: generic over the local type `L` and ignoring it, because the
+stock runtime has no ambient context. The underlying route is `Unit` and the computation's `Except IO.Error`
+result is delivered unchanged through `awaitResult`. This module stays free of `LeanIn.Task`/runtime imports. -/
+instance {L : Type} {α : Type} :
+    LeanIn.Async.Machine.Awaitable (LeanIn.Async.Machine.ContextRoute L Unit)
+      (Std.Async.Async α) (Except IO.Error α) where
   await := fun _ a resume fail => awaitResult a resume fail
 
 /-- **The machine's interface over `Std.Async` operations.** `onError` receives an error thrown by the

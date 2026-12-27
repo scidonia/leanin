@@ -195,14 +195,16 @@ in order, `alpha : Nat`, `beta : Bool`, `rec : MbDump.MbRecorder`,
 `push : Task.Item → BaseIO Unit`, `__asyncDone : Unit → IO Unit`,
 `__asyncFail : MbDump.MbError → IO Unit`, `__asyncAbort : Async.AbortDestination`; the connection
 `c` and unused parameter `unused` do not appear as state fields. `MbDump.finHost.finally.step` has
-`[IntoRaise MbDump.MbError] [OutOfRaise MbDump.MbError] (c : Unit) : ... St → IO Unit`, applies
-`__asyncDone ()` directly on its return branch and `__asyncFail MbDump.MbError.finalizerRefused`
-directly on its throw branch, with no `.done`/`.fail` field access.
-`MbDump.finHost.finally.run` carries the same instances and parameters `(c : Unit) (alpha : Nat)
-(beta : Bool) (rec : MbDump.MbRecorder) (push : Task.Item → BaseIO Unit) (__asyncDone : Unit → IO
-Unit) (__asyncFail : MbDump.MbError → IO Unit) (__asyncAbort : Async.AbortDestination) : IO Unit`,
-and applies `finally.step c (finally.St.s0 alpha beta rec push __asyncDone __asyncFail
-__asyncAbort)`. No finalizer declaration contains `CompletionOf`, `RawCell` or `Task.EAsync`.
+`[IntoRaise MbDump.MbError] [OutOfRaise MbDump.MbError] (c : Unit)
+(__asyncLocal : Task.Local) : ... St → IO Unit`, applies `__asyncDone ()` directly on its return
+branch and `__asyncFail MbDump.MbError.finalizerRefused` directly on its throw branch, with no
+`.done`/`.fail` field access.
+`MbDump.finHost.finally.run` carries the same instances and parameters `(c : Unit)
+(__asyncLocal : Task.Local) (alpha : Nat) (beta : Bool) (rec : MbDump.MbRecorder) (push :
+Task.Item → BaseIO Unit) (__asyncDone : Unit → IO Unit) (__asyncFail : MbDump.MbError → IO Unit)
+(__asyncAbort : Async.AbortDestination) : IO Unit`, and applies `finally.step c __asyncLocal
+(finally.St.s0 alpha beta rec push __asyncDone __asyncFail __asyncAbort)`. No finalizer declaration
+contains `CompletionOf`, `RawCell` or `Task.EAsync`.
 
 The fixture's structural detector accepts a canonical dump and rejects a field reorder, a missing
 capture, inclusion of `c`/`unused`, a `CompletionOf`/`RawCell`/`Task.EAsync` occurrence, `.done`/
@@ -244,28 +246,31 @@ public helpers and the task-layer factoring relation.
 **When.** The fixture elaborates `mb-dump.lean` and `mb-helper.lean` and parses their emitted
 structural blocks and helper records.
 
-**Then.** Parsed structure holds for `MbDump.finHost`: `runWithAbort` takes `(c) params
-(__asyncDone : CompletionOf MbError Nat) (__asyncAbort : AbortDestination) : IO Unit` and its body is
-`Async.finallyDirect` applied to a body lambda applying `MbDump.finHost.step c
+**Then.** Parsed structure holds for `MbDump.finHost`: `runWithAbort` takes `(c)
+(__asyncLocal : Task.Local) params (__asyncDone : CompletionOf MbError Nat)
+(__asyncAbort : AbortDestination) : IO Unit` and its body is `Async.finallyDirect` applied to a body
+lambda applying `MbDump.finHost.step c __asyncLocal
 (MbDump.finHost.St.s0 alpha unused beta rec push __asyncBodyDone __asyncBodyAbort)`, a finalizer
-lambda applying `MbDump.finHost.finally.run c alpha beta rec push __asyncFinDone __asyncFinFail
-__asyncFinAbort`, then `__asyncDone` and `__asyncAbort`; `run` calls `runWithAbort c alpha unused
-beta rec push __asyncDone Async.AbortDestination.unscoped`; `spawnWithAbort` and
-`spawnAwaitWithAbort` call `runWithAbort` with their completion cell/destination and no direct
-finalizer call; `spawn`/`spawnAwait` call their `WithAbort` variants with
-`Async.AbortDestination.unscoped`; the public entry `MbDump.finHost` is a `Task.EAsync` whose body
-calls `Async.finallyEntry`; `MbDump.pinHost`'s entry body calls `Async.finallyEntryPinned` with `c`
+lambda applying `MbDump.finHost.finally.run c __asyncLocal alpha beta rec push __asyncFinDone
+__asyncFinFail __asyncFinAbort`, then `__asyncDone` and `__asyncAbort`; `run` calls `runWithAbort c
+{ } alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped`; `spawnWithAbort` and
+`spawnAwaitWithAbort` call `runWithAbort c __asyncLocal` with their completion cell/destination and
+no direct finalizer call; `spawn`/`spawnAwait` call their `WithAbort` variants with an empty local
+after the connection and `Async.AbortDestination.unscoped`; the public entry `MbDump.finHost` is a
+`Task.EAsync` whose body calls `Async.finallyEntry` passing `ctx.local` as the hidden local to the
+step and finalizer lambdas; `MbDump.pinHost`'s entry body calls `Async.finallyEntryPinned` with `c`
 as first argument and `AbortDestination.unscoped`; `finHost.step` contains no call to
 `finally.run` or `finallyDirect`.
 
 For `MbDump.plainHost`: no `MbDump.plainHost.finally` declarations exist; no plainHost block
 references `finallyDirect`, `finallyEntry`, `finallyEntryPinned` or `.finally.`; `plainHost.St.s0`
-keeps the base-emitted captured fields; `plainHost.run` applies `plainHost.step c (plainHost.St.s0
-alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)` directly;
-`plainHost.runWithAbort` applies `plainHost.step c (plainHost.St.s0 alpha unused beta rec push
-__asyncDone __asyncAbort)` directly; `plainHost.spawnWithAbort` and `plainHost.spawnAwaitWithAbort`
-call `plainHost.runWithAbort`; the public entry body calls `plainHost.run c alpha unused beta rec
-push { done := ..., fail := ... }`.
+keeps the base-emitted captured fields; `plainHost.run` applies `plainHost.step c { }
+(plainHost.St.s0 alpha unused beta rec push __asyncDone Async.AbortDestination.unscoped)` directly;
+`plainHost.runWithAbort` applies `plainHost.step c __asyncLocal (plainHost.St.s0 alpha unused beta
+rec push __asyncDone __asyncAbort)` directly; `plainHost.spawnWithAbort` and
+`plainHost.spawnAwaitWithAbort` call `plainHost.runWithAbort c __asyncLocal`; the public entry body
+calls `plainHost.runWithAbort c ctx.local alpha unused beta rec push { done := ..., fail := ... }
+Async.AbortDestination.unscoped`.
 
 Helper records bind `LeanIn.Async.finallyDirect`, `LeanIn.Async.finallyEntry`,
 `LeanIn.Async.finallyEntryPinned` and `LeanIn.Task.Async.finallyWith` as present, public, kind
@@ -1075,9 +1080,9 @@ structural check; no executable under test, socket, clock or network.
 `LeanIn/Net/Process.lean` declares `private async def reapMachine (c : Unit) (slot : IO.Ref (Option
 Process)) (pubCell : Task.Join (Option (Task.Task LaunchValue))) (push : Task.Item → BaseIO Unit) :
 Unit`; `withSpawn` and `withSpawnPinned` build `Async.finallyWith (bracketBody ...) (fun handoff
-cleanupCtx _fresh => reapMachine.runWithAbort () slot pubCell cleanupCtx.resumeShared { done := ...,
-fail := ... } (fun e => ...))`. The probe emits parsed records naming constants, kind, visibility and
-reference counts.
+cleanupCtx _fresh => reapMachine.runWithAbort () cleanupCtx.«local» slot pubCell
+cleanupCtx.resumeShared { done := ..., fail := ... } (fun e => ...))`. The probe emits parsed records
+naming constants, kind, visibility and reference counts.
 
 **When.** The probe enumerates `LeanIn.Net.Process` environment constants for the compiled
 `reapMachine` family and the old CPS `reap`, and counts references inside the `withSpawn` and

@@ -3,6 +3,7 @@ module
 public import Std
 public import LeanIn.Runtime.AtomicUInt64
 public import LeanIn.Sched.Executor
+public import LeanIn.TraceContext
 
 
 public import Std.Sync.Mutex
@@ -247,6 +248,8 @@ private structure CancelImpl where
   stepFailure : Option (IO.Error → IO Unit)
   /-- One-shot cancellation waits registered on this token, drained once when cancellation is requested. -/
   waits : Std.Mutex WaitState
+  /-- The metered executor's lifecycle counter set this token settles into, or `none` for an unmetered token. -/
+  lifecycle : Option Sched.TaskLifecycle := none
 
 /-- The operations behind a cancellation token, kept in a private spec so the public type has no public
 eliminator: no `cases` can reach the flag, id, root marker, settlement cell or step-failure handler behind a
@@ -330,7 +333,8 @@ outside this file names the word. -/
 @[extern "np_atomic_u64_increment_checked"]
 private opaque incrementChecked (cell : @& LeanIn.Runtime.AtomicUInt64) : BaseIO UInt64
 
-private def mint (root : Bool) (stepFailure : Option (IO.Error → IO Unit)) : IO Cancel := do
+private def mint (root : Bool) (stepFailure : Option (IO.Error → IO Unit))
+    (lifecycle : Option Sched.TaskLifecycle) : IO Cancel := do
   let some cell ← counter.get
     | throw (IO.userError "LeanIn.Task.Cancel: the id allocator was initialized without a cell")
   let prior ← incrementChecked cell
@@ -341,16 +345,16 @@ private def mint (root : Bool) (stepFailure : Option (IO.Error → IO Unit)) : I
   let n : Nat := prior.toNat
   let flag ← LeanIn.Runtime.AtomicUInt64.new 0
   return Cancel.ofImpl ⟨flag, n, root, ← Std.Mutex.new ({} : CancelSettlement),
-    stepFailure, ← Std.Mutex.new ({} : WaitState)⟩
+    stepFailure, ← Std.Mutex.new ({} : WaitState), lifecycle⟩
 
 /-- A token for an ordinary computation or a nested spawn: its cell is settled by whoever wins, but it is not a
 direct root, registers no outer-cell observer, and carries no step-failure handler.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
-def new : IO Cancel := mint false none
+def new : IO Cancel := mint false none none
 
 /-- A token for a direct root: its settlement observers are the root's cleanup and terminal callbacks.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
-def newRoot : IO Cancel := mint true none
+def newRoot : IO Cancel := mint true none none
 
 /-- **The step-failure-aware mint used for guarded tokens.** It carries the handler that a failing step reports
 to: the finally combinators and `Task.onCancel` mint a finalizer's cleanup token to report to its counted slot,
@@ -358,10 +362,21 @@ and the guarded `Awaitable` instance in `LeanIn.Async` mints an awaited operatio
 raw throw to the machine's failure channel. The handler is fixed at that point, so a token that carries none
 allocates no handler state and its steps rethrow to their carrier as before.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
-def freshCleanup (handler : IO.Error → IO Unit) : IO Cancel := mint false (some handler)
+def freshCleanup (handler : IO.Error → IO Unit) : IO Cancel :=
+  mint false (some handler) none
 
 /-- Whether this token is a direct root's. -/
 def isRoot (c : Cancel) : Bool := (Cancel.toImpl c).root
+
+/-- Attach the metered lifecycle counter set to a token: returns the token unchanged for `none`, and otherwise a
+view sharing the same token state with the field set. -/
+def withLifecycle (c : Cancel) (lifecycle : Option Sched.TaskLifecycle) : Cancel :=
+  match lifecycle with
+  | none => c
+  | some _ => Cancel.ofImpl { Cancel.toImpl c with lifecycle := lifecycle }
+
+/-- The metered executor's lifecycle counter set carried by this token, or `none` for an unmetered token. -/
+def lifecycle? (c : Cancel) : Option Sched.TaskLifecycle := (Cancel.toImpl c).lifecycle
 
 /-- **The token's identity**: what a question about one computation asks, and what attributes a registration to
 the token it was made for. An id only has to distinguish the tokens alive at one moment. -/
@@ -484,6 +499,9 @@ failure overrides the provisional aggregate in the stored result. Waiter-deliver
 store and do not change it, but the first observer, settlement, or waiter-delivery failure is returned to the
 cancellation caller. A failure neither undoes publication nor skips the remaining work. -/
 private def runPublication (c : Cancel) (p : CleanupPublish) : IO (Option IO.Error) := do
+  match Cancel.lifecycle? c with
+  | some lc => lc.noteSettle
+  | none => pure ()
   let mut failure : Option IO.Error := none
   for (_, f) in p.observers do
     try
@@ -602,7 +620,10 @@ private def settleCompletedOrDefer (c : Cancel) (publish : IO Unit) : IO Complet
       return CompletedDecision.observers false s.observers
   match decision with
   | .lost => return .lost
-  | .observers clearReservation observers =>
+  | .observers clearReservation observers => do
+      match Cancel.lifecycle? c with
+      | some lc => lc.noteSettle
+      | none => pure ()
       return .publish (← runSettlementObservers observers .completed) clearReservation
   | .deferred => return .deferred
 
@@ -634,7 +655,10 @@ private def drainDeferredCompleted (c : Cancel) (publish : IO Unit) : IO (Option
     return (some s.observers)
   match taken? with
   | none => pure none
-  | some observers =>
+  | some observers => do
+      match Cancel.lifecycle? c with
+      | some lc => lc.noteSettle
+      | none => pure ()
       let observerFailure ← runSettlementObservers observers .completed
       let publishFailure ←
         try
@@ -905,7 +929,11 @@ def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
         return some s.observers
   match observers? with
   | none => return (false, none)
-  | some observers => return (true, ← runSettlementObservers observers o)
+  | some observers => do
+      match Cancel.lifecycle? c with
+      | some lc => lc.noteSettle
+      | none => pure ()
+      return (true, ← runSettlementObservers observers o)
 
 /-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def set (c : Cancel) : BaseIO Unit :=
@@ -1159,7 +1187,8 @@ def Item.fire (it : Item) : IO Unit := it.fireWith 0
 /-- **What a computation carries ambiently, and its children inherit.** A request id, a deadline and a tracing
 context — the values a log line or a deadline check reads without every signature between them gaining a
 parameter. Nothing in the task layer or the runtime reads these fields: the runtime schedules, and a caller's log
-line or a caller's deadline check reads them.
+line or a caller's deadline check reads them. `traceContext` is the typed W3C trace context; `trace` is the
+legacy string field kept for compatibility.
 
 A typed record rather than a heterogeneous store keyed by name: a reader and a writer of a key agree by type
 rather than by convention, and the value is one immutable copy a child takes at its spawn site rather than a map
@@ -1169,8 +1198,14 @@ structure Local where
   requestId : Nat := 0
   /-- An absolute monotonic-nanosecond instant, or none. Nothing here reads it; W13's clock decides it. -/
   deadline : Option Nat := none
-  /-- A tracing context: the one string a log line quotes. -/
+  /-- Legacy tracing context: the one string a log line quotes. Deprecated in favor of `traceContext`; readers
+  prefer `traceContext` when it is non-absent and fall back to this legacy `trace` string only when
+  `traceContext` is absent. LeanIn itself reads neither field. -/
   trace : String := ""
+  /-- The typed W3C trace context; absent when both its trace id halves and its span id are zero, even if its
+  flags or `traceState` are non-zero. Readers prefer this over the legacy `trace` string when it is
+  non-absent. LeanIn itself does not read it. -/
+  traceContext : TraceContext := {}
 
 /-- **The identity state a context fires under**, keyed by firing index. Opaque: the type name is public only
 because the context's public field and default name it, while its constructor and both fields are private — so a
@@ -1282,6 +1317,10 @@ structure Ctx where
   lookup at the firing index, because worker `0` of one executor is not worker `0` of another. The token's
   representation is opaque, so a caller can pass one on but cannot derive one from the worker index. -/
   executorToken : Option LeanIn.Sched.Executor.OwnerToken
+  /-- **The metered executor's lifecycle counter set this context carries**, or `none` for a plain executor,
+  `Ctx.unbound`, and synthetic contexts. `Ctx.at` sets it from its lifecycle parameter; `Ctx.rebind` and record
+  updates preserve it. -/
+  lifecycle : Option Sched.TaskLifecycle := none
   /-- The worker index this context claims, read as a carrier index only when `workerKnown` is true. `Ctx.at`
   sets it at the firing index and `Ctx.rebind` moves it to the worker that fires the step, so a computation's
   scheduling identity follows the worker that ran it rather than the worker that created it. It is scheduling
@@ -1345,7 +1384,8 @@ def Ctx.at (cancel : Cancel) (table : Nat → Item → BaseIO Unit) (shared : It
     (executorToken : Sched.Executor.OwnerToken) (l : Local) (i : Nat)
     (resumeSharedAdmission : Option (Item → BaseIO Sched.Executor.PinnedAdmission) := none)
     (ownerStop : Option (Sched.Executor.OwnerStop Item) := none)
-    (ownerIdentities : Nat → Option Sched.Executor.WorkerId := fun _ => none) : Ctx :=
+    (ownerIdentities : Nat → Option Sched.Executor.WorkerId := fun _ => none)
+    (lifecycle : Option Sched.TaskLifecycle := none) : Ctx :=
   -- The input is worker identities, not capabilities, so no settlement method is reachable through it. An entry
   -- is accepted only when it names this context's executor *and* its normalized worker index is the firing key it
   -- was looked up under; a forged entry naming another lane leaves that key without an identity. No capability is
@@ -1359,8 +1399,8 @@ def Ctx.at (cancel : Cancel) (table : Nat → Item → BaseIO Unit) (shared : It
   { cancel := cancel, resume := table i, routeAt := table, resumeShared := shared,
     resumeSharedAdmission := resumeSharedAdmission, ownerStop := ownerStop,
     ownerState := some state,
-    ownerWake := some ownerWake, executorToken := some executorToken, «local» := l, worker := i,
-    workerKnown := true }
+    ownerWake := some ownerWake, executorToken := some executorToken, lifecycle := lifecycle,
+    «local» := l, worker := i, workerKnown := true }
 
 /-- **The same context, with the local route read for the worker that fires the step about to run.** This is
 what makes a route fire-time: the context travels — its token, its ambient context, the route table, the
@@ -1910,9 +1950,16 @@ handle may have, and the token's settlement decides the one that writes.
 def Async.spawn (a : Async α) : Async (Task α) := ⟨fun k ctx => do
   let cell ← Join.new
   let cancel ← Cancel.new
-  ctx.resume (Item.ofIndexed (some cancel) (fun i =>
+  let cancel := Cancel.withLifecycle cancel ctx.lifecycle
+  match ctx.lifecycle with
+  | some lc => lc.noteSpawn
+  | none => pure ()
+  ctx.resume (Item.ofIndexed (some cancel) (fun i => do
+    match ctx.lifecycle with
+    | some lc => lc.noteFirstFire
+    | none => pure ()
     a.step (fun v ctx' => settleCompleted ⟨cell, cancel⟩ ctx'.resume v)
-           { ctx.rebind i with cancel := cancel }))
+           { ctx.rebind i with cancel := cancel, lifecycle := ctx.lifecycle }))
   k ⟨cell, cancel⟩ ctx⟩
 
 /-- **Start a computation as a direct root, and settle its cell only after the result is ready.** This is the
@@ -1933,11 +1980,18 @@ def Async.spawnRoot (a : Async α) (resultReady : α → Async Unit) : Async (Ta
   ⟨fun k ctx => do
     let cell ← Join.new
     let cancel ← Cancel.newRoot
-    ctx.resume (Item.ofIndexed (some cancel) (fun i =>
+    let cancel := Cancel.withLifecycle cancel ctx.lifecycle
+    match ctx.lifecycle with
+    | some lc => lc.noteSpawn
+    | none => pure ()
+    ctx.resume (Item.ofIndexed (some cancel) (fun i => do
+      match ctx.lifecycle with
+      | some lc => lc.noteFirstFire
+      | none => pure ()
       a.step (fun v ctx' =>
         (resultReady v).step (fun _ ctx'' =>
           settleCompleted ⟨cell, cancel⟩ ctx''.resume v) ctx')
-        { ctx.rebind i with cancel := cancel }))
+        { ctx.rebind i with cancel := cancel, lifecycle := ctx.lifecycle }))
     k ⟨cell, cancel⟩ ctx⟩
 
 /-- **The value, if it is already there.** A resolved handle's value is read with an acquire load of the

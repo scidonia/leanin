@@ -382,7 +382,7 @@ public def withSpawn (file : String) (args : Array String := #[]) (cwd : String 
     let wrapped := LeanIn.Task.Async.finallyWith
       (bracketBody slot pubCell launch body)
       (fun handoff cleanupCtx _fresh =>
-        reapMachine.runWithAbort () slot pubCell cleanupCtx.resumeShared
+        reapMachine.runWithAbort () cleanupCtx.«local» slot pubCell cleanupCtx.resumeShared
           { done := fun () => handoff (.ok ()), fail := fun e => handoff (.error e) }
           (fun e => handoff (.error e)))
       (some (fun _ e => .error e))
@@ -412,7 +412,7 @@ public def withSpawnPinned (file : String) (args : Array String := #[]) (cwd : S
     let wrapped := LeanIn.Task.Async.finallyWith
       (bracketBody slot pubCell launch body)
       (fun handoff cleanupCtx _fresh =>
-        reapMachine.runWithAbort () slot pubCell cleanupCtx.resumeShared
+        reapMachine.runWithAbort () cleanupCtx.«local» slot pubCell cleanupCtx.resumeShared
           { done := fun () => handoff (.ok ()), fail := fun e => handoff (.error e) }
           (fun e => handoff (.error e)))
       (some (fun _ e => .error e))
