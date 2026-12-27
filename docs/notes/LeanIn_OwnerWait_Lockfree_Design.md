@@ -43,10 +43,12 @@ cost, and what remains unanswered.
 synchronous buffered bytes or repeatable end of stream are available: the operation must arbitrate
 a native read completion, the owner executor's close (`Executor.stop`), the operation context's
 cancellation token, and any caller stop or deadline, and settle exactly one typed outcome on the
-connection's owner lane. Today the no-controls fallback still takes two Executor inject-cell locks
-(`onStopItem` and `commitStopItemCore`) and three Leaf observer-table locks (`Leaf.watchCancel` two
-sections and `Leaf.unwatchCancel` one); the closed-connection arm additionally takes raw
-submission/registry locks.
+connection's owner lane. Before this slice, the no-controls fallback took two Executor inject-cell
+locks (`onStopItem` and `commitStopItemCore`); the implemented stop-registration partial removes
+those two locks on the normal owner-origin fallback path and retains them only on the
+table-full/untagged/refusal fallback route. It still takes three Leaf observer-table locks
+(`Leaf.watchCancel` two sections and `Leaf.unwatchCancel` one), and the closed-connection arm
+additionally takes raw submission/registry locks.
 
 Repository scope: this note adds only `docs/notes/LeanIn_OwnerWait_Lockfree_Design.md`. No
 production Lean or C file, test, pin, manifest, toolchain file, existing design page, performance
@@ -131,9 +133,11 @@ table is the historical base P319.2 attribution, before the P319 continuation):
 The P319 continuation removes the two Executor inject-cell locks from this path. In the base `12`
 breakdown those are the `tryPushPinnedRaw` `2` entries — `onStopItem` registration and
 `commitStopItemCore` commit — so the head closed arm is **10** = `Leaf.watchCancel` `3` +
-`publishSubmitted` `3` + `ProcessWaits.register` `4`. The `tryPushPinnedRaw` caller count itself is
-constant at `2` in both head `N=0` and head `N=1` runs (per-fallback slope `0` at head), so it is
-not a head residual addition.
+`publishSubmitted` `3` + `ProcessWaits.register` `4`. The `tryPushPinnedRaw` `2` row is the
+historical base P319.2 attribution (not separately tracked by FP6's symbol list), so head
+attribution is given only as the recorded closed-arm slope `10` = `Leaf.watchCancel` `3` +
+`publishSubmitted` `3` + `ProcessWaits.register` `4`; no head `tryPushPinnedRaw` caller claim is
+made here.
 
 The closed arm therefore includes `Io.recvWithdrawable`'s fallback into `recvRawTicket`
 (`LeanIn/Runtime/Io.lean:9583-9610`, `:9655-9695`), which is where the `publishSubmitted` and
