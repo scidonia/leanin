@@ -219,11 +219,27 @@ generated `step` bodies; the generated declaration family is unchanged.
   `Machine.awaitOp` over the public `Machine.ContextRoute (L ρ)` `{ local, push }` route value
   (`ContextRoute.mk __asyncLocal push`), with a specialized LeanIn `Awaitable` instance reading
   `route.local`, a low-priority generic compatibility fallback ignoring local, and a generic
-  `StdAsync` `ContextRoute L Unit` instance; no classifier name, effect verb, public helper def or
-  awaitability row is added. Pinned bodies call the local-first `PinnedConnRoute.awaitOp
-  __asyncLocal …`; eager helpers accept and forward the local; direct public `LeanIn.Async.awaitOp`
-  and `Ctx.unbound` keep empty. There is no machine-level dynamic `withLocal`; #325 `Pinned.spawn`
-  owner-lane behavior is preserved.
+  `StdAsync` `ContextRoute L Unit` instance; that compiled op-route lowering adds no classifier name,
+  effect verb, public helper def or awaitability row. Pinned bodies call the local-first
+  `PinnedConnRoute.awaitOp __asyncLocal …`; eager helpers accept and forward the local; direct public
+  `LeanIn.Async.awaitOp` and `Ctx.unbound` keep empty. There is still no machine-level dynamic
+  `withLocal`; #325 `Pinned.spawn` owner-lane behavior is preserved.
+- **Pinned-monad local context (issue #334).** `Pinned.local : Pinned Task.Local` (source spelling
+  `Pinned.«local»`) reads the ambient local of the enclosing pinned environment and
+  `Pinned.withLocal : Task.Local → Pinned α → Pinned α` installs a value in both that environment and
+  the step `Task.Ctx` for its scope with lexical restore on the continuation, leaving the outer
+  environment unchanged, matching `Task.Async.withLocal`. Both are additive `pinned` awaitability
+  rows with no `Awaitable` instance, classifier name or effect verb. The private `PinnedEnv.local`
+  field defaults to `{}` and is seeded from the firing step's `Task.Ctx.«local»` at every Pinned
+  entry that constructs `PinnedEnv`; `Pinned.bind`/`handle`/`ret`/`fail` thread the environment unchanged,
+  and derived `Task.Ctx`/`Task.Item` contexts in `Pinned.spawn`, `Pinned.await`/`awaitTask`/`awaitShared`/`cancelShared`,
+  `Pinned.finally`/`finallyEntryPinned`, `Pinned.placeOn`, `PinnedConn.route` and leaf/stop/receive/
+  send operations carry it, so a compiled pinned-body machine or hand-written `Task.EAsync` wrapper
+  inside `Pinned.withLocal` observes the installed local in `ctx.«local»`. A keep-alive handler
+  installs each request with `Pinned.withLocal` without re-seeding the connection-wide environment;
+  existing Pinned signatures, refusals and settlement behavior are unchanged. Evidence:
+  `tests/local-propagation-contract.md` LP13–LP20 (`new surface` at pinned base
+  `919801f4aae2acb81992d727fce05d5dc84fe33e`, pinned green).
 - **Wrapped fallback.** `.full`, `.empty` or `false` falls back to the existing blocking wrapper
   (`Channel.send`/`Channel.recv`, `Mutex.lock`, `Semaphore.acquire`) through
   `Machine.awaitOp (Machine.ContextRoute.mk __asyncLocal push) … k fail` for a non-pinned machine or
