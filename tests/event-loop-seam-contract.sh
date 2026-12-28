@@ -401,6 +401,7 @@ readonly -a merged_collector_paths=(
   tests/pinned-owner-lane/OWN15-slot-probe.c
   docs/releases/0.34.2.md
   docs/releases/0.35.0.md
+  docs/releases/0.36.0.md
   # P322 base-diff documentation paths already present at the item base dcc0bdc (absent at EL8 base 56fa140).
   docs/notes/LeanIn_AsyncFilesystem_Design.md
   docs/notes/LeanIn_OwnerWait_Lockfree_Design.md
