@@ -2313,11 +2313,12 @@ README group asserts the command range/index row with `OWN8`/`OWN9`/`OWN10`/`OWN
 eager single/vector fast-path summary and the no-controls eager buffered receive summaries; the Net.lean group
 asserts both borrowed `uv_try_write`/`uv_try_writev` no-copy limits, `no per-send stop
 registration/mutex/wake`, the `(WH7 unchanged)` fallback, `no general zero-copy or async-borrow promise`, the old
-stale phrase absent with a `def sendOnDeliverRoute` affirmative control and line count `10152` (the final
+stale phrase absent with a `def sendOnDeliverRoute` affirmative control and line count `10190` (the final
 `LeanIn/Runtime/Net.lean` line count: the P302 merge left it at `10042`, the P319 continuation added `30`
 lines (`10042 -> 10072`), the merged P329/P332 local/lifecycle additions added `59` lines
-(`10072 -> 10131`), and the P327 hidden-Local/pinned-route changes added `21` lines
-(`10131 -> 10152`); base `13f76e66` is `9641` and P302 item head `04014d2` was `9650` under
+(`10072 -> 10131`), the P327 hidden-Local/pinned-route changes added `21` lines
+(`10131 -> 10152`), and the Pinned.local/Pinned.withLocal entry/context changes added `38` lines
+(`10152 -> 10190`); base `13f76e66` is `9641` and P302 item head `04014d2` was `9650` under
 `wc -l LeanIn/Runtime/Net.lean`); the P295/P297
 group asserts the exact P295 and P297 headings once each, the top-level order `## P280:` < `## P292:` <
 `## O290:` < `## P295:` < `## P297:` < `## P300:` < `## P302:` < `## A255:` < exact `## 21.` < exact `## 22.` as the last
@@ -2385,7 +2386,7 @@ scratch:
 - the literal checker: two required phrases are accepted and a removed phrase is rejected with exit 1;
 - the stale-absence control: the old phrase absent with its affirmative control present is accepted and the
   injected old phrase is rejected with exit 1;
-- the line-count control: 10152 lines are accepted and 10151 lines are rejected with exit 1;
+- the line-count control: 10190 lines are accepted and 10189 lines are rejected with exit 1;
 - the Net.lean stale-absence control: a file with only `def sendOnDeliverRoute` is accepted and injecting the
   old phrase is rejected with exit 1;
 - the P300 record schema self-control: a synthetic 46-run record with the exact header, all seven eager modes

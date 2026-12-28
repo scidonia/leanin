@@ -1299,6 +1299,16 @@ cig4_decode_awaitability_table() {
       print "| `LeanIn.Runtime.PinnedConn.observeReadiness` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |"
       next
     }
+    index($0, "| `LeanIn.Runtime.Pinned.liftIO` |") == 1 {
+      print
+      print "| `LeanIn.Runtime.Pinned.local` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |"
+      next
+    }
+    index($0, "| `LeanIn.Runtime.Pinned.spawn` |") == 1 {
+      print
+      print "| `LeanIn.Runtime.Pinned.withLocal` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |"
+      next
+    }
     index($0, "| `LeanIn.Runtime.Submitted.start` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |") == 1 {
       print
       print "| `LeanIn.Runtime.Submitted.cancel` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |"
@@ -1551,12 +1561,12 @@ cig4_detect() { # <root> <scratch> <log>; returns 0 held, 1 own-Then failure, 2 
       "$iface" >"$scratch/cig4.awaitability.table" || return 2
     if_rows="$(grep -c '^| ' "$scratch/cig4.awaitability.table" || true)"
     if_sha="$(sha256sum "$scratch/cig4.awaitability.table" | awk '{print $1}')" || return 2
-    if [ "$if_rows" -ne 695 ]; then
-      printf 'docs/interface.md: awaitability table has %s rows, expected 695\n' "$if_rows" >>"$log"
+    if [ "$if_rows" -ne 697 ]; then
+      printf 'docs/interface.md: awaitability table has %s rows, expected 697\n' "$if_rows" >>"$log"
       missing=1
     fi
-    if [ "$if_sha" != "40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937" ]; then
-      printf 'docs/interface.md: awaitability table sha256 %s, expected 40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937\n' \
+    if [ "$if_sha" != "d2aac02a7e4ec2073eaeb62ca55ab894c6ce4062bda37de35f0869535d9bc67b" ]; then
+      printf 'docs/interface.md: awaitability table sha256 %s, expected d2aac02a7e4ec2073eaeb62ca55ab894c6ce4062bda37de35f0869535d9bc67b\n' \
         "$if_sha" >>"$log"
       missing=1
     fi

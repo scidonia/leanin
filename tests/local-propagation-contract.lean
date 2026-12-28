@@ -941,4 +941,651 @@ public def main : IO UInt32 := do
     return 2
 -- @row-end LP12
 
+-- @row LP13
+private structure LP13Obs where
+  defaultTag : String
+  scopedTag : String
+  afterTag : String
+  ctxScopedTag : String
+  ctxAfterTag : String
+
+private def LP13Obs.sentinel (tag : String) : LP13Obs :=
+  { defaultTag := tag, scopedTag := tag, afterTag := tag, ctxScopedTag := tag, ctxAfterTag := tag }
+
+private def lp13Body : Runtime.Pinned LP13Obs := do
+  let defaultLocal ← Runtime.Pinned.«local»
+  let scopedPinned : Runtime.Pinned (String × String) := do
+    let l ← Runtime.Pinned.«local»
+    let t ← Runtime.Pinned.awaitTask
+      (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+    return (localTag l, localTag t)
+  let (scopedTag, ctxScopedTag) ← Runtime.Pinned.withLocal entryLocal scopedPinned
+  let afterTag ← Runtime.Pinned.«local»
+  let ctxAfterTag ← Runtime.Pinned.awaitTask
+    (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+  return LP13Obs.mk (localTag defaultLocal) scopedTag (localTag afterTag) ctxScopedTag (localTag ctxAfterTag)
+
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let c ← Runtime.startCarriers e 1
+    waitOwnerTid c 0
+    let obsCell ← Std.Mutex.new (none : Option LP13Obs)
+    let empty : LeanIn.Task.Local := {}
+    let caller : LeanIn.Task.Async Unit := do
+      let started ← LeanIn.Task.Async.withLocal empty
+        (Runtime.Pinned.startOn e 0 lp13Body)
+      match started with
+      | .error _ =>
+          LeanIn.Task.Async.ofIO do
+            obsCell.atomically do set (some (LP13Obs.sentinel "refused"))
+      | .ok h =>
+          let s ← Runtime.PinnedEntry.await h
+          match s with
+          | .completed o =>
+              LeanIn.Task.Async.ofIO do
+                obsCell.atomically do set (some o)
+          | _ =>
+              LeanIn.Task.Async.ofIO do
+                obsCell.atomically do set (some (LP13Obs.sentinel "failed"))
+    spawnBodyWait e 0 caller
+    let obs := match ← obsCell.atomically do pure (← get) with
+      | some o => o
+      | none => LP13Obs.sentinel "none"
+    Runtime.Carriers.stop c
+    Runtime.Carriers.join c
+    let settlement :=
+      if obs.defaultTag == "none" || obs.defaultTag == "refused" ||
+          obs.defaultTag == "failed" then "incomplete" else "completed"
+    emit "LP13" [("entry", localTag empty), ("defaultLocal", obs.defaultTag),
+      ("scoped", obs.scopedTag), ("after", obs.afterTag), ("ctxScoped", obs.ctxScopedTag),
+      ("ctxAfter", obs.ctxAfterTag), ("settlement", settlement)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP13: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP13
+
+-- @row LP14
+private def lp14Body : Runtime.Pinned LeanIn.Task.Local :=
+  Runtime.Pinned.«local»
+
+private def lp14StartAndRead {cap : Nat} (e : Runtime.Executor cap) (useStart : Bool)
+    (firing : LeanIn.Task.Local) : LeanIn.Task.Async String := do
+  let started ← LeanIn.Task.Async.withLocal firing
+    (if useStart then Runtime.Pinned.start e lp14Body
+     else Runtime.Pinned.startOn e 0 lp14Body)
+  match started with
+  | .error _ => return "refused"
+  | .ok h =>
+      let s ← Runtime.PinnedEntry.await h
+      match s with
+      | .completed l => return localTag l
+      | _ => return "incomplete"
+
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let c ← Runtime.startCarriers e 1
+    waitOwnerTid c 0
+    let obsCell ← Std.Mutex.new (none : Option (String × String × String))
+    let caller : LeanIn.Task.Async Unit := do
+      let current ← lp14StartAndRead e true entryLocal
+      let explicit ← lp14StartAndRead e false entryLocal
+      let emptyControl ← lp14StartAndRead e false ({} : LeanIn.Task.Local)
+      LeanIn.Task.Async.ofIO do
+        obsCell.atomically do set (some (current, explicit, emptyControl))
+    spawnBodyWait e 0 caller
+    let (currentSeeded, explicitSeeded, emptyControl) :=
+      match ← obsCell.atomically do pure (← get) with
+      | some obs => obs
+      | none => ("none", "none", "none")
+    Runtime.Carriers.stop c
+    Runtime.Carriers.join c
+    let isTag (s : String) : Bool := s != "refused" && s != "incomplete" && s != "none"
+    let settlement :=
+      if isTag currentSeeded && isTag explicitSeeded && isTag emptyControl then "completed"
+      else "incomplete"
+    emit "LP14" [("entry", localTag entryLocal), ("currentSeeded", currentSeeded),
+      ("explicitSeeded", explicitSeeded), ("emptyControl", emptyControl),
+      ("settlement", settlement)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP14: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP14
+
+-- @row LP15
+private structure LP15InnerObs where
+  outer : LeanIn.Task.Local
+  inner : LeanIn.Task.Local
+  bindInner : LeanIn.Task.Local
+  afterBind : LeanIn.Task.Local
+  afterRet : LeanIn.Task.Local
+  handler : LeanIn.Task.Local
+  afterError : LeanIn.Task.Local
+
+private def lp15InnerBlock : Runtime.Pinned LP15InnerObs := do
+  let outer ← Runtime.Pinned.«local»
+  let inner ← Runtime.Pinned.withLocal childSpan Runtime.Pinned.«local»
+  let (bindInner, afterBind) ← Runtime.Pinned.bind
+    (Runtime.Pinned.withLocal childSpan Runtime.Pinned.«local»)
+    (fun v => do
+      let after ← Runtime.Pinned.«local»
+      return (v, after))
+  let _ ← Runtime.Pinned.withLocal childSpan (Runtime.Pinned.ret ())
+  let afterRet ← Runtime.Pinned.«local»
+  let handler ← Runtime.Pinned.handle
+    (Runtime.Pinned.withLocal childSpan
+      (Runtime.Pinned.fail (α := LeanIn.Task.Local) (IO.userError "lp15-boom")))
+    (fun _ => Runtime.Pinned.«local»)
+  let afterError ← Runtime.Pinned.«local»
+  return LP15InnerObs.mk outer inner bindInner afterBind afterRet handler afterError
+
+private structure LP15Obs where
+  atEntry : String
+  outer : String
+  inner : String
+  bindInner : String
+  afterBind : String
+  afterRet : String
+  handler : String
+  afterError : String
+  afterOuter : String
+
+private def LP15Obs.sentinel (tag : String) : LP15Obs :=
+  { atEntry := tag, outer := tag, inner := tag, bindInner := tag,
+    afterBind := tag, afterRet := tag, handler := tag, afterError := tag, afterOuter := tag }
+
+private def lp15Body : Runtime.Pinned LP15Obs := do
+  let atEntry ← Runtime.Pinned.«local»
+  let innerObs ← Runtime.Pinned.withLocal entryLocal lp15InnerBlock
+  let afterOuter ← Runtime.Pinned.«local»
+  return LP15Obs.mk (localTag atEntry) (localTag innerObs.outer) (localTag innerObs.inner)
+    (localTag innerObs.bindInner) (localTag innerObs.afterBind) (localTag innerObs.afterRet)
+    (localTag innerObs.handler) (localTag innerObs.afterError) (localTag afterOuter)
+
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let c ← Runtime.startCarriers e 1
+    waitOwnerTid c 0
+    let obsCell ← Std.Mutex.new (none : Option LP15Obs)
+    let empty : LeanIn.Task.Local := {}
+    let caller : LeanIn.Task.Async Unit := do
+      let started ← LeanIn.Task.Async.withLocal empty
+        (Runtime.Pinned.startOn e 0 lp15Body)
+      match started with
+      | .error _ =>
+          LeanIn.Task.Async.ofIO do
+            obsCell.atomically do set (some (LP15Obs.sentinel "refused"))
+      | .ok h =>
+          let s ← Runtime.PinnedEntry.await h
+          match s with
+          | .completed o =>
+              LeanIn.Task.Async.ofIO do
+                obsCell.atomically do set (some o)
+          | _ =>
+              LeanIn.Task.Async.ofIO do
+                obsCell.atomically do set (some (LP15Obs.sentinel "failed"))
+    spawnBodyWait e 0 caller
+    let obs := match ← obsCell.atomically do pure (← get) with
+      | some o => o
+      | none => LP15Obs.sentinel "none"
+    Runtime.Carriers.stop c
+    Runtime.Carriers.join c
+    let settlement :=
+      if obs.atEntry == "none" || obs.atEntry == "refused" ||
+          obs.atEntry == "failed" then "incomplete" else "completed"
+    emit "LP15" [("entry", localTag empty), ("atEntry", obs.atEntry),
+      ("outer", obs.outer), ("inner", obs.inner), ("bindInner", obs.bindInner),
+      ("afterBind", obs.afterBind), ("afterRet", obs.afterRet),
+      ("handler", obs.handler), ("afterError", obs.afterError),
+      ("afterOuter", obs.afterOuter), ("settlement", settlement)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP15: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP15
+
+
+-- @row LP16
+private structure LP16Inner where
+  spawnPinned : String
+  spawnCtx : String
+  awaitSharedPinned : String
+  awaitSharedCtx : String
+  afterSharedPinned : String
+  afterSharedCtx : String
+  cancelStatus : String
+  cancelledPinned : String
+  cancelledCtx : String
+
+private structure LP16Obs where
+  entry : String
+  spawnPinned : String
+  spawnCtx : String
+  awaitSharedPinned : String
+  awaitSharedCtx : String
+  afterSharedPinned : String
+  afterSharedCtx : String
+  cancelStatus : String
+  cancelledPinned : String
+  cancelledCtx : String
+  afterScope : String
+
+private def LP16Obs.sentinel (tag : String) : LP16Obs :=
+  { entry := tag, spawnPinned := tag, spawnCtx := tag, awaitSharedPinned := tag,
+    awaitSharedCtx := tag, afterSharedPinned := tag, afterSharedCtx := tag,
+    cancelStatus := tag, cancelledPinned := tag, cancelledCtx := tag, afterScope := tag }
+
+private def lp16Child : Runtime.Pinned (String × String) := do
+  let p ← Runtime.Pinned.«local»
+  let c ← Runtime.Pinned.awaitTask
+    (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+  return (localTag p, localTag c)
+
+private def lp16Inner : Runtime.Pinned LP16Inner := do
+  let cancelCell ← Runtime.Pinned.liftIO (Std.Mutex.new (none : Option (String × String)))
+  let child ← Runtime.Pinned.spawn lp16Child
+  let spawnResult ← Runtime.Pinned.await child
+  let (spawnPinned, spawnCtx) := spawnResult
+  let child2 ← Runtime.Pinned.spawn lp16Child
+  let sharedResult ← Runtime.Pinned.awaitShared (Runtime.Pinned.detach child2)
+  let (awaitSharedPinned, awaitSharedCtx) := sharedResult
+  let afterSharedPinned ← Runtime.Pinned.«local»
+  let afterSharedCtx ← Runtime.Pinned.awaitTask
+    (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+  let pending ← Runtime.Pinned.spawn
+    (Runtime.Pinned.awaitTask (⟨fun _ _ => pure ()⟩ : LeanIn.Task.Async Unit))
+  let cancelUnit ← Runtime.Pinned.awaitShared
+    (Runtime.Pinned.cancelShared pending (IO.userError "lp16-cancel"))
+  let cancelStatus := match cancelUnit with
+    | () => "ok"
+  let _ ← Runtime.Pinned.handle (Runtime.Pinned.await pending)
+    (fun _ => do
+      let p ← Runtime.Pinned.«local»
+      let c ← Runtime.Pinned.awaitTask
+        (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+      Runtime.Pinned.liftIO do
+        cancelCell.atomically do set (some (localTag p, localTag c)))
+  let cancelResult ← Runtime.Pinned.liftIO (cancelCell.atomically do pure (← get))
+  let (cancelledPinned, cancelledCtx) := match cancelResult with
+    | some pair => pair
+    | none => ("none", "none")
+  return LP16Inner.mk spawnPinned spawnCtx awaitSharedPinned
+    awaitSharedCtx (localTag afterSharedPinned) (localTag afterSharedCtx)
+    cancelStatus cancelledPinned cancelledCtx
+
+private def lp16Body : Runtime.Pinned LP16Obs := do
+  let entry ← Runtime.Pinned.«local»
+  let inner ← Runtime.Pinned.withLocal entryLocal lp16Inner
+  let afterScope ← Runtime.Pinned.«local»
+  return LP16Obs.mk (localTag entry) inner.spawnPinned inner.spawnCtx
+    inner.awaitSharedPinned inner.awaitSharedCtx inner.afterSharedPinned inner.afterSharedCtx
+    inner.cancelStatus inner.cancelledPinned inner.cancelledCtx (localTag afterScope)
+
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let c ← Runtime.startCarriers e 1
+    waitOwnerTid c 0
+    let obsCell ← Std.Mutex.new (none : Option LP16Obs)
+    let empty : LeanIn.Task.Local := {}
+    let caller : LeanIn.Task.Async Unit := do
+      let started ← LeanIn.Task.Async.withLocal empty
+        (Runtime.Pinned.startOn e 0 lp16Body)
+      match started with
+      | .error _ =>
+          LeanIn.Task.Async.ofIO do
+            obsCell.atomically do set (some (LP16Obs.sentinel "refused"))
+      | .ok h =>
+          let s ← Runtime.PinnedEntry.await h
+          match s with
+          | .completed o =>
+              LeanIn.Task.Async.ofIO do
+                obsCell.atomically do set (some o)
+          | _ =>
+              LeanIn.Task.Async.ofIO do
+                obsCell.atomically do set (some (LP16Obs.sentinel "failed"))
+    spawnBodyWait e 0 caller
+    let obs := match ← obsCell.atomically do pure (← get) with
+      | some o => o
+      | none => LP16Obs.sentinel "none"
+    Runtime.Carriers.stop c
+    Runtime.Carriers.join c
+    let settlement :=
+      if obs.entry == "none" || obs.entry == "refused" ||
+          obs.entry == "failed" then "incomplete" else "completed"
+    emit "LP16" [("entry", obs.entry), ("spawnPinned", obs.spawnPinned),
+      ("spawnCtx", obs.spawnCtx), ("awaitSharedPinned", obs.awaitSharedPinned),
+      ("awaitSharedCtx", obs.awaitSharedCtx), ("afterSharedPinned", obs.afterSharedPinned),
+      ("afterSharedCtx", obs.afterSharedCtx), ("cancelStatus", obs.cancelStatus),
+      ("cancelledPinned", obs.cancelledPinned), ("cancelledCtx", obs.cancelledCtx),
+      ("afterScope", obs.afterScope), ("settlement", settlement)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP16: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP16
+
+-- @row LP17
+private def lp17PinnedIO {α : Type} (act : IO α) : Runtime.Pinned α :=
+  Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync
+    (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)))
+
+private def lp17PinnedDerivedLocal : Runtime.Pinned LeanIn.Task.Local :=
+  Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync
+    (LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»))
+
+private def lp17Setter (obsCell : Std.Mutex (List (String × String)))
+    (pairs : List (String × String)) : Runtime.Pinned Unit :=
+  lp17PinnedIO do
+    obsCell.atomically do modify fun xs => xs ++ pairs
+
+private def lp17PlaceBody : LeanIn.Task.EAsync IO.Error String := do
+  let l ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»
+  return localTag l
+
+private def lp17Handler (obsCell : Std.Mutex (List (String × String))) :
+    Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+  let connEntry ← Runtime.Pinned.«local»
+  let _ ← lp17Setter obsCell [("connEntry", localTag connEntry)]
+  let _ ← Runtime.Pinned.withLocal entryLocal (do
+    let awaitTaskPinned ← Runtime.Pinned.«local»
+    let awaitTaskCtx ← Runtime.Pinned.awaitTask
+      (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+    let finBody ← Runtime.Pinned.finally
+      (do
+        let p ← Runtime.Pinned.«local»
+        let c ← Runtime.Pinned.awaitTask
+          (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+        pure (localTag p, localTag c))
+      (do
+        let p ← Runtime.Pinned.«local»
+        let c ← Runtime.Pinned.awaitTask
+          (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+        lp17Setter obsCell [("finallyFinPinned", localTag p),
+          ("finallyFinCtx", localTag c)])
+    let placed ← Runtime.Pinned.placeOn 0 .strict lp17PlaceBody
+    let placeBody := match placed with
+      | .ok tag => tag
+      | .error err => "error:" ++ errText err
+    let leafResult ← Runtime.PinnedConn.awaitLeaf (α := String) pc
+      (fun resume => resume (.value "leaf"))
+    let leafValue := match leafResult with
+      | .value v => v
+      | .error err => "error:" ++ errText err
+      | .abort err => "abort:" ++ errText err
+    let leafPinned ← Runtime.Pinned.«local»
+    let leafCtx ← Runtime.Pinned.awaitTask
+      (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+    let _ ← lp17Setter obsCell [
+      ("awaitTaskPinned", localTag awaitTaskPinned), ("awaitTaskCtx", localTag awaitTaskCtx),
+      ("finallyBodyPinned", finBody.1), ("finallyBodyCtx", finBody.2),
+      ("placeBody", placeBody), ("leafValue", leafValue),
+      ("leafPinned", localTag leafPinned), ("leafCtx", localTag leafCtx)]
+    let _ ← Runtime.PinnedConn.close pc
+    let recvPinned ← Runtime.Pinned.«local»
+    let recvCtx ← lp17PinnedDerivedLocal
+    lp17Setter obsCell [
+      ("recvPinned", localTag recvPinned), ("recvCtx", localTag recvCtx)])
+  let afterScopePinned ← Runtime.Pinned.«local»
+  let afterScopeCtx ← lp17PinnedDerivedLocal
+  lp17Setter obsCell [
+    ("afterScopePinned", localTag afterScopePinned),
+    ("afterScopeCtx", localTag afterScopeCtx)]
+
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let hooks ← Runtime.Hooks.new
+    let obsCell ← Std.Mutex.new ([] : List (String × String))
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      let addrText := match addr with
+        | .v4 a => s!"127.0.0.1:{a.port}"
+        | .v6 _ => "127.0.0.1:0"
+      say s!"lp|ready={addrText}"
+    let handler := lp17Handler obsCell
+    let _ ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true announce handler
+    let fields ← obsCell.atomically do pure (← get)
+    let lookup (key : String) (fallback : String) : String :=
+      match fields.find? (fun (k, _) => k == key) with
+      | some (_, v) => v
+      | none => fallback
+    let connEntry := lookup "connEntry" "none"
+    let settlement :=
+      if connEntry == "none" then "incomplete" else "completed"
+    emit "LP17" [("entry", localTag entryLocal), ("connEntry", connEntry),
+      ("awaitTaskPinned", lookup "awaitTaskPinned" "none"),
+      ("awaitTaskCtx", lookup "awaitTaskCtx" "none"),
+      ("finallyBodyPinned", lookup "finallyBodyPinned" "none"),
+      ("finallyBodyCtx", lookup "finallyBodyCtx" "none"),
+      ("finallyFinPinned", lookup "finallyFinPinned" "none"),
+      ("finallyFinCtx", lookup "finallyFinCtx" "none"),
+      ("placeBody", lookup "placeBody" "none"),
+      ("leafValue", lookup "leafValue" "none"),
+      ("leafPinned", lookup "leafPinned" "none"),
+      ("leafCtx", lookup "leafCtx" "none"),
+      ("recvPinned", lookup "recvPinned" "none"),
+      ("recvCtx", lookup "recvCtx" "none"),
+      ("afterScopePinned", lookup "afterScopePinned" "none"),
+      ("afterScopeCtx", lookup "afterScopeCtx" "none"),
+      ("settlement", settlement)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP17: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP17
+
+-- @row LP18
+private def lp18LocalA : LeanIn.Task.Local := { requestId := 22, trace := "lp-A" }
+private def lp18LocalB : LeanIn.Task.Local := { requestId := 44, trace := "lp-B" }
+
+private def lp18ReadBoth : Runtime.Pinned (String × String) := do
+  let p ← Runtime.Pinned.«local»
+  let c ← Runtime.Pinned.awaitTask
+    (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+  return (localTag p, localTag c)
+
+private structure LP18Obs where
+  entry : String
+  connEntry : String
+  requestAPinned : String
+  requestACtx : String
+  between : String
+  requestBPinned : String
+  requestBCtx : String
+  connAfter : String
+  ctxAfter : String
+
+private def LP18Obs.sentinel (tag : String) : LP18Obs :=
+  { entry := tag, connEntry := tag, requestAPinned := tag, requestACtx := tag,
+    between := tag, requestBPinned := tag, requestBCtx := tag,
+    connAfter := tag, ctxAfter := tag }
+
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let hooks ← Runtime.Hooks.new
+    let obsCell ← Std.Mutex.new (none : Option LP18Obs)
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      let addrText := match addr with
+        | .v4 a => s!"127.0.0.1:{a.port}"
+        | .v6 _ => "127.0.0.1:0"
+      say s!"lp|ready={addrText}"
+    let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+      let connEntry ← Runtime.Pinned.«local»
+      let (requestAPinned, requestACtx) ← Runtime.Pinned.withLocal lp18LocalA lp18ReadBoth
+      let between ← Runtime.Pinned.«local»
+      let (requestBPinned, requestBCtx) ← Runtime.Pinned.withLocal lp18LocalB lp18ReadBoth
+      let connAfter ← Runtime.Pinned.«local»
+      let ctxAfter ← Runtime.Pinned.awaitTask
+        (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+      let _ ← Runtime.PinnedConn.liftIO do
+        obsCell.atomically do
+          set (some (LP18Obs.mk (localTag ({} : LeanIn.Task.Local)) (localTag connEntry)
+            requestAPinned requestACtx (localTag between) requestBPinned requestBCtx
+            (localTag connAfter) (localTag ctxAfter)))
+      pure ()
+    let _ ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true announce handler
+    let obs := match ← obsCell.atomically do pure (← get) with
+      | some o => o
+      | none => LP18Obs.sentinel "none"
+    let settlement :=
+      if obs.connEntry == "none" then "incomplete" else "completed"
+    emit "LP18" [("entry", localTag ({} : LeanIn.Task.Local)), ("connEntry", obs.connEntry),
+      ("requestAPinned", obs.requestAPinned), ("requestACtx", obs.requestACtx),
+      ("between", obs.between), ("requestBPinned", obs.requestBPinned),
+      ("requestBCtx", obs.requestBCtx), ("connAfter", obs.connAfter),
+      ("ctxAfter", obs.ctxAfter), ("settlement", settlement)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP18: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP18
+
+-- @row LP19
+private async def lp19Machine (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (finSeen : Std.Mutex (List String)) :
+    LeanIn.Task.Local := do
+  finally do
+    let l : LeanIn.Task.Local := await (LeanIn.Async.awaitOp push LeanIn.Task.Async.«local»)
+    (do finSeen.atomically do modify fun xs => xs ++ ["fin:" ++ localTag l])
+    return ()
+  let l : LeanIn.Task.Local := await (LeanIn.Async.awaitOp push LeanIn.Task.Async.«local»)
+  return l
+
+private structure LP19Obs where
+  entry : String
+  body : String
+  fin : String
+  controlBody : String
+  controlFin : String
+
+private def LP19Obs.sentinel (tag : String) : LP19Obs :=
+  { entry := tag, body := tag, fin := tag, controlBody := tag, controlFin := tag }
+
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let hooks ← Runtime.Hooks.new
+    let push := Runtime.sharedPush e
+    let obsCell ← Std.Mutex.new (none : Option LP19Obs)
+    let finScoped ← Std.Mutex.new ([] : List String)
+    let finControl ← Std.Mutex.new ([] : List String)
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      let addrText := match addr with
+        | .v4 a => s!"127.0.0.1:{a.port}"
+        | .v6 _ => "127.0.0.1:0"
+      say s!"lp|ready={addrText}"
+    let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+      let route := Runtime.PinnedConn.route pc
+      let scopedResult ← Runtime.Pinned.withLocal entryLocal
+        (route.run (fun pc' => lp19Machine pc' push finScoped))
+      let body := match scopedResult with
+        | .ok l => localTag l
+        | .error err => "error:" ++ errText err
+      let finScopedXs ← Runtime.PinnedConn.liftIO (finScoped.atomically do get)
+      let control ← route.run (fun pc' => lp19Machine pc' push finControl)
+      let controlBody := match control with
+        | .ok l => localTag l
+        | .error err => "error:" ++ errText err
+      let finControlXs ← Runtime.PinnedConn.liftIO (finControl.atomically do get)
+      let _ ← Runtime.PinnedConn.liftIO do
+        obsCell.atomically do
+          set (some (LP19Obs.mk (localTag entryLocal) body
+            (String.intercalate "," finScopedXs) controlBody
+            (String.intercalate "," finControlXs)))
+      pure ()
+    let _ ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true announce handler
+    let obs := match ← obsCell.atomically do pure (← get) with
+      | some o => o
+      | none => LP19Obs.sentinel "none"
+    let settlement :=
+      if obs.body == "none" then "incomplete" else "completed"
+    emit "LP19" [("entry", localTag entryLocal), ("body", obs.body), ("fin", obs.fin),
+      ("controlBody", obs.controlBody), ("controlFin", obs.controlFin),
+      ("settlement", settlement)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP19: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP19
+
+-- @row LP20
+private def lp20Wrapper : LeanIn.Task.EAsync IO.Error String :=
+  LeanIn.Task.EAsync.ofAsync do
+    let l ← LeanIn.Task.Async.«local»
+    return localTag l
+
+private def lp20Render : Except IO.Error String → String
+  | .ok tag => "ok:" ++ tag
+  | .error err => "error:" ++ errText err
+
+private structure LP20Obs where
+  entry : String
+  scopedValue : String
+  afterScopedPinned : String
+  afterScopedCtx : String
+  outside : String
+
+private def LP20Obs.sentinel (tag : String) : LP20Obs :=
+  { entry := tag, scopedValue := tag, afterScopedPinned := tag,
+    afterScopedCtx := tag, outside := tag }
+
+private def lp20Body : Runtime.Pinned LP20Obs := do
+  let entry ← Runtime.Pinned.«local»
+  let (scopedValue, afterScopedPinned, afterScopedCtx) ←
+    Runtime.Pinned.withLocal entryLocal (do
+      let scopedResult ← Runtime.Pinned.awaitTask lp20Wrapper
+      let afterScopedPinned ← Runtime.Pinned.«local»
+      let afterScopedCtx ← Runtime.Pinned.awaitTask
+        (LeanIn.Task.Async.«local» : LeanIn.Task.Async LeanIn.Task.Local)
+      return (lp20Render scopedResult, localTag afterScopedPinned, localTag afterScopedCtx))
+  let outside ← Runtime.Pinned.awaitTask lp20Wrapper
+  return LP20Obs.mk (localTag entry) scopedValue afterScopedPinned afterScopedCtx
+    (lp20Render outside)
+
+public def main : IO UInt32 := do
+  try
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let c ← Runtime.startCarriers e 1
+    waitOwnerTid c 0
+    let obsCell ← Std.Mutex.new (none : Option LP20Obs)
+    let empty : LeanIn.Task.Local := {}
+    let caller : LeanIn.Task.Async Unit := do
+      let started ← LeanIn.Task.Async.withLocal empty
+        (Runtime.Pinned.startOn e 0 lp20Body)
+      match started with
+      | .error _ =>
+          LeanIn.Task.Async.ofIO do
+            obsCell.atomically do set (some (LP20Obs.sentinel "refused"))
+      | .ok h =>
+          let s ← Runtime.PinnedEntry.await h
+          match s with
+          | .completed o =>
+              LeanIn.Task.Async.ofIO do
+                obsCell.atomically do set (some o)
+          | _ =>
+              LeanIn.Task.Async.ofIO do
+                obsCell.atomically do set (some (LP20Obs.sentinel "failed"))
+    spawnBodyWait e 0 caller
+    let obs := match ← obsCell.atomically do pure (← get) with
+      | some o => o
+      | none => LP20Obs.sentinel "none"
+    Runtime.Carriers.stop c
+    Runtime.Carriers.join c
+    let settlement :=
+      if obs.entry == "none" || obs.entry == "refused" ||
+          obs.entry == "failed" then "incomplete" else "completed"
+    emit "LP20" [("entry", obs.entry), ("scoped", obs.scopedValue),
+      ("afterScopedPinned", obs.afterScopedPinned), ("afterScopedCtx", obs.afterScopedCtx),
+      ("outside", obs.outside), ("settlement", settlement)]
+    return 0
+  catch e =>
+    IO.eprintln s!"LP20: SETUP ERROR: {errText e}"
+    return 2
+-- @row-end LP20
+
 

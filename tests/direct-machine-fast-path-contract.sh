@@ -6254,13 +6254,13 @@ EOF
   if_sha="$(sha256sum "$d6/interface.table" | awk '{print $1}')"
   if_headings="$(grep -c '^#### ' "$d6/interface.table" || true)"
   if_rows="$(grep -c '^| ' "$d6/interface.table" || true)"
-  [ "$if_sha" = '40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937' ] ||
+  [ "$if_sha" = 'd2aac02a7e4ec2073eaeb62ca55ab894c6ce4062bda37de35f0869535d9bc67b' ] ||
     then_failed "DM6 interface awaitability table Then: class/row region changed" \
-      "sha256=$if_sha" "expected_sha256=40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937"
+      "sha256=$if_sha" "expected_sha256=d2aac02a7e4ec2073eaeb62ca55ab894c6ce4062bda37de35f0869535d9bc67b"
   [ "$if_headings" -eq 10 ] ||
     then_failed "DM6 interface awaitability table Then: expected 10 class headings, got $if_headings"
-  [ "$if_rows" -eq 695 ] ||
-    then_failed "DM6 interface awaitability table Then: expected 695 table lines, got $if_rows"
+  [ "$if_rows" -eq 697 ] ||
+    then_failed "DM6 interface awaitability table Then: expected 697 table lines, got $if_rows"
   for needle in '#### machine-op' '#### machine-direct' '#### cps-only' '#### io'; do
     grep -Fxq -- "$needle" "$d6/interface.table" ||
       then_failed "DM6 interface awaitability table Then: required class heading is absent" "heading=[$needle]"
@@ -6859,22 +6859,22 @@ EOF
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"
   dm6_require_file "DM6 census page" "$census_md"
-  grep -Fxq 'check_equal "total M1" "$total_m1" 299' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M1=299"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 301' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=301"
   grep -Fxq 'check_equal "total M2" "$total_m2" 329' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M2=329"
-  grep -Fxq 'check_equal "total M3a" "$total_m3a" 879' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3a=879"
-  grep -Fxq 'check_equal "total M3b" "$total_m3b" 674' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3b=674"
+  grep -Fxq 'check_equal "total M3a" "$total_m3a" 881' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3a=881"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 695' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=695"
   for needle in \
-    '| M1 | 299 |' \
+    '| M1 | 301 |' \
     '| M2 | 329 |' \
-    '| M3a | 879 |' \
-    '| M3b | 674 |' \
-    'Sum of the four marker-line counts: 2181.' \
-    'M1=299 M2=329 M3a=879 M3b=674' \
-    'M1 = 299`, `M2 = 329`, `M3a = 879`, `M3b = 674`' \
+    '| M3a | 881 |' \
+    '| M3b | 695 |' \
+    'Sum of the four marker-line counts: 2206.' \
+    'M1=301 M2=329 M3a=881 M3b=695' \
+    'M1 = 301`, `M2 = 329`, `M3a = 881`, `M3b = 695`' \
     'tests/task-lifecycle-counters-contract.lean' \
     'tests/task-lifecycle-counters-contract.sh' \
     '1/0/0/12' \
@@ -6889,13 +6889,14 @@ EOF
     'tests/local-propagation-contract.sh' \
     'tests/trace-context-contract.lean' \
     'tests/trace-context-contract.sh' \
-    '2/4/0/8' \
+    '3/4/2/27' \
+    '1/1/0/2' \
     '0/1/0/0' \
-    '2/8/0/8' \
-    '4/8/4/34' \
+    '4/8/2/29' \
+    '6/8/6/55' \
     '295/321/875/640' \
-    '299/329/879/674' \
-    '2131 -> 2181' \
+    '301/329/881/695' \
+    '2131 -> 2206' \
     '250 -> 258' \
     '258 scope files' \
     '296/321/875/653' \
@@ -6991,7 +6992,7 @@ EOF
     'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=299|m2=329|m3a=879|m3b=674|sum=2181|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=301|m2=329|m3a=881|m3b=695|sum=2206|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \
