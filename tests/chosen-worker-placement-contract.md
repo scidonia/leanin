@@ -305,6 +305,8 @@ keeps 22 numbered headings 1..22 with a unique `## A255:` heading and one unnumb
 in its usage and exits 2 on an unknown selector; no timing or throughput assertion appears in the fixture as a
 pass condition.
 
+The issue #338 re-pin on 2026-12-30 moves the awaitability table extraction to 10 class headings, 701 table lines, 681 parsed `LeanIn.*` rows and sha256 `2754ca43138afae9c2a2b74b1cc068535663e1f64e97c4144dee2ae18b16be4f` after adding the two `io` rows `LeanIn.Runtime.servePinnedListener` and `LeanIn.Net.Unix.servePinnedListener`, superseding the issue #337 699-line / 679-row / `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed` values above as history; the 10 class headings, 21 machine-direct rows and 82-row refusal table/hash `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719` are unchanged.
+
 **Same-run affirmative controls.** The static detectors find existing rows
 `LeanIn.Runtime.Carriers.loopObservations` and `LeanIn.Runtime.serveSingleOwner`, headings
 `### Awaitability table` and `## 9. Refusal messages`, the unchanged 82-row refusal table with exact identity

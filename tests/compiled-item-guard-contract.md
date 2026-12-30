@@ -375,6 +375,8 @@ fixture's outer `try/catch`, and leaves the subject child's `Join` cell unresolv
 assertion fails with exit 1. This is an assertion red, not a skip, missing fixture, compile/link failure,
 setup error, timeout or hang. The external watchdog bounds only unintended hangs and is not a red.
 
+The issue #338 re-pin on 2026-12-30 moves the `docs/interface.md` awaitability table block extraction to 10 class headings, 701 table rows, 681 parsed `LeanIn.*` rows and sha256 `2754ca43138afae9c2a2b74b1cc068535663e1f64e97c4144dee2ae18b16be4f` after adding the two `io` rows `LeanIn.Runtime.servePinnedListener` and `LeanIn.Net.Unix.servePinnedListener`, superseding the issue #337 699-row / `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed` values above as history; the refusal table remains 82 rows with sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`, and CIG4 expects the 701-row table and new hash.
+
 **CIG4 reachability and base observation.** **Reachability: `red`** at the nominated pre-S2 base
 `cf60163ab43fafdde64e8ec4df33198fc481a413`. The revised fixture bytes are copied into an isolated
 `git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
