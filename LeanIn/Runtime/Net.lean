@@ -10187,4 +10187,29 @@ end StreamJobOwner
 
 end LeanIn.Runtime
 
+namespace LeanIn.Net.Unix
+
+/-- **Owner-lane pinned peer credentials.** Requires the calling step's owner lane through the existing Pinned
+guard before the query, so a foreign or unbound caller is refused through the Pinned `IO.Error` lane refusal
+naming `PinnedConn.peerCredentials` and never receives credentials. On the owner lane, a stopped owner route or a
+closed connection answers `.error (.unavailable "the connection is closed")`, and a live query returns the same
+typed `Except PeerCredentialsError PeerCredentials` as `LeanIn.Net.Unix.peerCredentials` as a value: unavailable
+and unsupported outcomes are values on the pinned channel, not thrown errors.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def pinnedPeerCredentials (pc : LeanIn.Runtime.PinnedConn) :
+    LeanIn.Runtime.Pinned (Except PeerCredentialsError PeerCredentials) :=
+  LeanIn.Runtime.Pinned.ofRun fun env =>
+    ⟨fun k ctx => do
+      (LeanIn.Runtime.PinnedConn.requireOwner pc "PinnedConn.peerCredentials").step (fun r ctx' => do
+        match r with
+        | .error e => k (.error e) ctx'
+        | .ok () => do
+            if !(← env.routeLive) || (← LeanIn.Runtime.PinnedConn.isClosed pc) then
+              k (.ok (.error (.unavailable "the connection is closed"))) ctx'
+            else
+              (peerCredentials (LeanIn.Runtime.PinnedConn.raw pc)).step (fun outcome ctx'' =>
+                k (.ok outcome) ctx'') ctx') ctx⟩
+
+end LeanIn.Net.Unix
+
 end

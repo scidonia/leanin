@@ -536,7 +536,7 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (695 table rows after the sixteen
+- The issue #337 re-pin on 2026-12-30 pins the awaitability region at 10 class headings, 699 table rows, 679 parsed `LeanIn.*` rows and sha256 `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed`. `docs/interface.md` keeps its awaitability table region pinned (current extraction 699 table rows, sha256 `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed`, with the additive `LeanIn.Net.Unix.peerCredentials` `machine-op` and `LeanIn.Net.Unix.pinnedPeerCredentials` `pinned` rows, after the sixteen
   P305 per-worker ownership binding and chosen-worker stream-job rows:
   `LeanIn.Runtime.WorkerBinding.forWorker`, `.current`, `.ownsCurrent`, `.requireCurrent`, `.run`,
   `LeanIn.Runtime.OwnerSession.new`, `.step`, `.stepOnOwner`, `.close`, `.isClosed?`, and

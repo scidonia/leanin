@@ -35,9 +35,10 @@ offers.
 The surface is POSIX `AF_UNIX` filesystem-path sockets. This repository has no Windows build target, and
 `uv_pipe_t` means a Windows named pipe there rather than a filesystem path; that meaning is out of scope for
 this route until `scidonia/leanin#60`, and no Windows or named-pipe semantics are promised. Abstract-namespace
-names, descriptor passing and peer credential or address properties are likewise outside this route. The
-accepted and connected handles carry bytes; the carrier's existing `Conn` observations remain the only
-ownership information they expose.
+names, descriptor passing and address properties remain outside this route. Peer credentials are exposed by
+`peerCredentials` and `pinnedPeerCredentials`, which return the connected socket's fail-closed `SO_PEERCRED`
+snapshot or a typed `PeerCredentialsError`; the accepted and connected handles still carry bytes, and no raw
+descriptor, FFI handle or default identity is exposed.
 
 ## Binding and the path's lifetime
 

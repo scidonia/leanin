@@ -537,6 +537,27 @@ typedef struct {
   unsigned char packed[19];
 } peer_snap_t;
 
+/* One connection's captured peer credentials, written once on the loop thread when the connection is
+   established and published, cleared and copied under `sub_lock`, so a foreign reader never touches the live
+   handle. `status` is `UNIX_CRED_OK` with `uid`/`gid`/`pid`, `UNIX_CRED_UNSUPPORTED` for a build without
+   `SO_PEERCRED`, or `UNIX_CRED_UNAVAILABLE` with the shim reason and `errno` of a refused capture. */
+#define UNIX_CRED_OK 0
+#define UNIX_CRED_UNSUPPORTED 1
+#define UNIX_CRED_UNAVAILABLE 2
+#define UNIX_CRED_REASON_NONE 0
+#define UNIX_CRED_REASON_GETSOCKOPT 1
+#define UNIX_CRED_REASON_FILENO 2
+typedef struct {
+  int valid;
+  int status;
+  int reason;
+  int32_t err;
+  uint32_t full_id;
+  uint32_t uid;
+  uint32_t gid;
+  uint32_t pid;
+} unix_cred_snap_t;
+
 /* Encode a socket address as `[family][address bytes][port, big endian]`: family 4 with four address bytes, or
    family 6 with sixteen, and an unsupported address as zero length. */
 static size_t pack_sockaddr_bytes(const struct sockaddr *sa, unsigned char out[19]) {
@@ -1161,6 +1182,9 @@ struct loop_ctx {
   /* Per-slot peer snapshot, indexed like `conns`. Its publish, clear and copy all take `sub_lock`, so a
      foreign reader copies a coherent record without touching connection state. */
   peer_snap_t peers[MAX_CONN];
+  /* Per-slot peer-credential snapshot, indexed like `conns` and published, cleared and copied under the same
+     `sub_lock`. */
+  unix_cred_snap_t creds[MAX_CONN];
   /* The original key-only raw registry (NR2): one replaceable entry per `(slot, operation)`, unchanged. */
   lean_object *raw_legacy[MAX_RAW];
   size_t raw_legacy_count;
@@ -1798,6 +1822,69 @@ static int peer_snapshot_copy(loop_ctx *ctx, uint32_t idx, peer_snap_t *out) {
   return out->valid;
 }
 
+/* Capture a newly established connection's peer credentials on the loop thread and publish them for the
+   foreign getter. The descriptor is read locally through `uv_fileno` and never exposed; a failed `getsockopt`
+   records its errno and no credential value. A build without `SO_PEERCRED` records the unsupported status
+   instead of zero credentials. */
+static void unix_cred_snapshot_capture(loop_ctx *ctx, conn_t *c) {
+  if (c->idx < 0 || c->idx >= MAX_CONN || !ctx->mutex_up) return;
+  unix_cred_snap_t rec;
+  memset(&rec, 0, sizeof(rec));
+  rec.valid = 1;
+  rec.full_id = c->id;
+#if defined(SO_PEERCRED)
+  uv_os_fd_t fd = (uv_os_fd_t)-1;
+  int fr = uv_fileno(conn_handle(c), &fd);
+  if (fr != 0 || (int)fd < 0) {
+    rec.status = UNIX_CRED_UNAVAILABLE;
+    rec.reason = UNIX_CRED_REASON_FILENO;
+    rec.err = fr != 0 ? -fr : EBADF;
+  } else {
+    struct ucred uc;
+    socklen_t len = sizeof(uc);
+    memset(&uc, 0, sizeof(uc));
+    if (getsockopt((int)fd, SOL_SOCKET, SO_PEERCRED, &uc, &len) != 0) {
+      rec.status = UNIX_CRED_UNAVAILABLE;
+      rec.reason = UNIX_CRED_REASON_GETSOCKOPT;
+      rec.err = errno;
+    } else if (len != sizeof(uc)) {
+      rec.status = UNIX_CRED_UNAVAILABLE;
+      rec.reason = UNIX_CRED_REASON_GETSOCKOPT;
+      rec.err = EIO;
+    } else {
+      rec.status = UNIX_CRED_OK;
+      rec.uid = (uint32_t)uc.uid;
+      rec.gid = (uint32_t)uc.gid;
+      rec.pid = (uint32_t)uc.pid;
+    }
+  }
+#else
+  rec.status = UNIX_CRED_UNSUPPORTED;
+  rec.reason = UNIX_CRED_REASON_NONE;
+  rec.err = 0;
+#endif
+  uv_mutex_lock(&ctx->sub_lock);
+  ctx->creds[c->idx] = rec;
+  uv_mutex_unlock(&ctx->sub_lock);
+}
+
+/* Clear a slot's peer-credential record before the slot is released or reused, so a retained identity for the
+   previous occupant cannot read the next occupant's credentials. */
+static void unix_cred_snapshot_clear(loop_ctx *ctx, uint32_t idx) {
+  if (idx >= MAX_CONN || !ctx->mutex_up) return;
+  uv_mutex_lock(&ctx->sub_lock);
+  memset(&ctx->creds[idx], 0, sizeof(ctx->creds[idx]));
+  uv_mutex_unlock(&ctx->sub_lock);
+}
+
+/* Copy one slot's peer-credential record under its lock. Returns 1 when the copied record is valid. */
+static int unix_cred_snapshot_copy(loop_ctx *ctx, uint32_t idx, unix_cred_snap_t *out) {
+  if (idx >= MAX_CONN || !ctx->mutex_up) return 0;
+  uv_mutex_lock(&ctx->sub_lock);
+  *out = ctx->creds[idx];
+  uv_mutex_unlock(&ctx->sub_lock);
+  return out->valid;
+}
 /* The one key mapping the raw registry uses: `(slot, operation)` to `slot * RAW_OPS + operation`. It is
    injective over every supported pair (slot < MAX_CONN, operation < RAW_OPS), cannot overflow the table, and
    refuses anything outside that range, so two different operations or connections can never share an entry. */
@@ -3380,6 +3467,7 @@ static conn_t *slot_alloc(loop_ctx *ctx) {
          legacy wrapper takes to snapshot them and the clear paths take to retire a slot, for every context
          including 0. The surrounding peer-snapshot and lifecycle work stays outside it. */
       peer_snapshot_clear(ctx, (uint32_t)i);
+      unix_cred_snapshot_clear(ctx, (uint32_t)i);
       if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
       memset(&ctx->conns[i], 0, sizeof(conn_t));
       ctx->conns[i].used = 1;
@@ -3407,6 +3495,7 @@ static void on_close(uv_handle_t *h) {
   free(c->pipe);
   c->pipe = NULL;
   peer_snapshot_clear(ctx, (uint32_t)c->idx);
+  unix_cred_snapshot_clear(ctx, (uint32_t)c->idx);
   if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
   /* A slot retired with a move's commit reservation still outstanding releases it here: the commit can no
      longer consume it, so leaving it would shrink the loop's usable queue for good. */
@@ -3443,6 +3532,7 @@ static void on_open_fail_close(uv_handle_t *h) {
   free(c->pipe);
   c->pipe = NULL;
   peer_snapshot_clear(ctx, (uint32_t)c->idx);
+  unix_cred_snapshot_clear(ctx, (uint32_t)c->idx);
   if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
   c->used = 0;
   c->delivered_valid = 0; c->delivered_n = 0; c->delivered_ticket = 0;
@@ -3611,6 +3701,7 @@ static void proc_slot_release_uninitialized(loop_ctx *ctx, proc_t *p) {
 /* Release a connection slot whose handle was never initialized to libuv. Mirrors the malloc-failure path in
    `SUB_PIPE_OPEN`: with no initialized handle there is no close callback to release the slot. */
 static void conn_slot_release_uninitialized(loop_ctx *ctx, conn_t *c) {
+  unix_cred_snapshot_clear(ctx, (uint32_t)c->idx);
   if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
   c->used = 0;
   c->id = 0;
@@ -4230,6 +4321,7 @@ static void on_pipe_conn(uv_stream_t *server, int status) {
   uv_pipe_t *p = malloc(sizeof(*p));
   if (p == NULL) {
     /* No handle was initialized for this slot, so it is released here rather than through a close callback. */
+    unix_cred_snapshot_clear(ctx, (uint32_t)c->idx);
     if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
     c->used = 0; c->id = 0; c->owner = NULL;
     if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
@@ -4250,6 +4342,7 @@ static void on_pipe_conn(uv_stream_t *server, int status) {
     return;
   }
   ctx->cnt[CNT_ACCEPT]++;
+  unix_cred_snapshot_capture(ctx, c);
   push_ev(ctx, EV_ACCEPT, (uint64_t)c->id, 0, 0);
 }
 
@@ -4286,6 +4379,7 @@ static void on_pipe_connect(uv_connect_t *req, int status) {
     pipe_cr_release(cr);
     return;
   }
+  unix_cred_snapshot_capture(ctx, c);
   push_ev(ctx, EV_CONNECT, (uint64_t)c->id, token, cr->ticket);
   pipe_cr_release(cr);
 }
@@ -5347,6 +5441,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     if (p == NULL) {
       /* No handle was initialized for this slot, so it is released here rather than through a close callback. */
       int cr = close_owned_fd(fd);
+      unix_cred_snapshot_clear(ctx, (uint32_t)c->idx);
       if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
       c->used = 0; c->id = 0; c->owner = NULL;
       if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
@@ -5366,6 +5461,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       push_ev(ctx, EV_PIPE_OPEN_FAIL, (uint64_t)(int64_t)(cr != 0 ? cr : r), s->token, s->ticket);
       return;
     }
+    unix_cred_snapshot_capture(ctx, c);
     push_ev(ctx, EV_PIPE_OPEN, (uint64_t)c->id, s->token, s->ticket);
     return;
   }
@@ -5562,6 +5658,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     uv_pipe_t *p = malloc(sizeof(*p));
     if (p == NULL) {
       free(s->p);
+      unix_cred_snapshot_clear(ctx, (uint32_t)nc->idx);
       if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
       nc->used = 0; nc->id = 0; nc->owner = NULL;
       if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
@@ -5573,6 +5670,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
     if (init != 0) {
       free(p);
       free(s->p);
+      unix_cred_snapshot_clear(ctx, (uint32_t)nc->idx);
       if (ctx->mutex_up) uv_mutex_lock(&ctx->sub_lock);
       nc->used = 0; nc->id = 0; nc->owner = NULL;
       if (ctx->mutex_up) uv_mutex_unlock(&ctx->sub_lock);
@@ -5708,6 +5806,9 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       proc_result_store(ctx, s->token, r, fail_id, fail_pid, 0, 0, 0, cleanup_kill);
     } else {
       p->pid = (uint32_t)p->handle.pid;
+      for (int i = 0; i < 3; i++)
+        if (pipes[i] != NULL)
+          unix_cred_snapshot_capture(ctx, (conn_t *)pipes[i]->data);
       proc_result_store(ctx, s->token, 0, p->id, p->pid,
                         conn_ids[0], conn_ids[1], conn_ids[2], 0);
     }
@@ -7945,6 +8046,70 @@ LEAN_EXPORT lean_object *np_uv_ctx_peer_snapshot(uint64_t handle, uint32_t full_
   lean_object *arr = lean_alloc_sarray(1, n, n);
   if (n != 0) memcpy(lean_sarray_cptr(arr), snap.packed, n);
   CTX_RETURN(lean_io_result_mk_ok(arr));
+}
+
+/* The encoded peer-credential record: `[0, uid, gid, pid]` with four big-endian bytes per field for a captured
+ * identity, `[1]` when the build has no `SO_PEERCRED`, or `[2, reason, errno]` with one reason byte and four
+ * big-endian errno bytes when a capture was refused. */
+static lean_object *peer_cred_unsupported_bytes(void) {
+  lean_object *arr = lean_alloc_sarray(1, 1, 1);
+  lean_sarray_cptr(arr)[0] = 1;
+  return arr;
+}
+
+#if defined(SO_PEERCRED)
+static void peer_cred_put_be32(unsigned char *p, uint32_t v) {
+  p[0] = (unsigned char)(v >> 24);
+  p[1] = (unsigned char)(v >> 16);
+  p[2] = (unsigned char)(v >> 8);
+  p[3] = (unsigned char)(v & 0xFF);
+}
+
+static lean_object *peer_cred_unavailable_bytes(unsigned char reason, uint32_t err) {
+  lean_object *arr = lean_alloc_sarray(1, 6, 6);
+  unsigned char *p = lean_sarray_cptr(arr);
+  p[0] = 2;
+  p[1] = reason;
+  peer_cred_put_be32(p + 2, err);
+  return arr;
+}
+
+static lean_object *peer_cred_success_bytes(uint32_t uid, uint32_t gid, uint32_t pid) {
+  lean_object *arr = lean_alloc_sarray(1, 13, 13);
+  unsigned char *p = lean_sarray_cptr(arr);
+  p[0] = 0;
+  peer_cred_put_be32(p + 1, uid);
+  peer_cred_put_be32(p + 5, gid);
+  peer_cred_put_be32(p + 9, pid);
+  return arr;
+}
+#endif
+
+/* The connected socket's captured peer credentials for the connection whose full public identity is `full_id`.
+ * The record is written once on the owning loop thread when the connection is established and copied here under
+ * `sub_lock`, so a retained identity whose slot was reused cannot read the successor's credentials and no live
+ * descriptor is touched. A connection with no captured record answers unavailable with reason 0, never
+ * default credentials; a capture that was refused answers with its reason and errno. */
+LEAN_EXPORT lean_object *np_uv_ctx_peer_credentials(uint64_t handle, uint32_t full_id) {
+#if !defined(SO_PEERCRED)
+  (void)handle;
+  (void)full_id;
+  return lean_io_result_mk_ok(peer_cred_unsupported_bytes());
+#else
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(peer_cred_unavailable_bytes(0, 0));
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  unix_cred_snap_t snap;
+  lean_object *out;
+  if (!unix_cred_snapshot_copy(ctx, idx, &snap) || snap.full_id != full_id)
+    out = peer_cred_unavailable_bytes(0, 0);
+  else if (snap.status == UNIX_CRED_UNSUPPORTED)
+    out = peer_cred_unsupported_bytes();
+  else if (snap.status == UNIX_CRED_OK)
+    out = peer_cred_success_bytes(snap.uid, snap.gid, snap.pid);
+  else
+    out = peer_cred_unavailable_bytes((unsigned char)snap.reason, (uint32_t)snap.err);
+  CTX_RETURN(lean_io_result_mk_ok(out));
+#endif
 }
 
 LEAN_EXPORT lean_object *np_uv_err_name(uint32_t code) {
