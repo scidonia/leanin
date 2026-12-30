@@ -542,7 +542,7 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
     existing cell+`RawCell.await` path under the immediate-only collapse rule, and
     `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
-  - `docs/interface.md` §4 awaitability table has 10 class headings and 695 table rows, including
+  - The issue #337 re-pin on 2026-12-30 pins the awaitability region at 10 class headings, 699 table rows, 679 parsed `LeanIn.*` rows and sha256 `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed`. `docs/interface.md` §4 awaitability table has 10 class headings and 699 table rows (current extraction sha256 `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed`, with the additive `LeanIn.Net.Unix.peerCredentials` `machine-op` and `LeanIn.Net.Unix.pinnedPeerCredentials` `pinned` rows), including
     the ten bounded stream-job queue rows `LeanIn.Runtime.StreamJob.push`/`awaitOwner` (`machine-op`)
     and `new`/`attachOwner`/`tryPush`/`takeBatch`/`settle`/`close`/`cancel`/`destroy` (`io`),
     the seven owner-lane arms rows `LeanIn.Runtime.Submitted.start`/`cancel`/`drain`/`cancelAndDrain`/
@@ -663,9 +663,13 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D43.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 299`, `M2 = 329`, `M3a = 879`, `M3b = 674`, the page's pinned table and sum carry the
-    same four values and sum `2181` (258 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for the 2026-12-27 merged census
+    `M1 = 303`, `M2 = 331`, `M3a = 896`, `M3b = 695`, the page's pinned table and sum carry the
+    same four values and sum `2225` (260 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-30 Unix
+    peer-credentials contract fixtures re-pin
+    (`tests/unix-peer-credentials-contract.lean` contributes `2/2/15/0` and
+    `tests/unix-peer-credentials-contract.sh` contributes `0/0/0/0`; old totals `301/329/881/695` ->
+    `303/331/896/695`, sum `2206` -> `2225`, scope `258 -> 260` files), the 2026-12-27 merged census
     of the task-lifecycle-counters contract fixtures re-pin
     (`tests/task-lifecycle-counters-contract.lean` contributes `1/0/0/12` and
     `tests/task-lifecycle-counters-contract.sh` contributes `0/0/0/1`), the cross-carrier IoSource

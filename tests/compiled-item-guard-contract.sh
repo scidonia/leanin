@@ -1299,6 +1299,16 @@ cig4_decode_awaitability_table() {
       print "| `LeanIn.Runtime.PinnedConn.observeReadiness` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |"
       next
     }
+    index($0, "| `LeanIn.Net.Unix.connectPinned` |") == 1 {
+      print
+      print "| `LeanIn.Net.Unix.peerCredentials` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |"
+      next
+    }
+    index($0, "| `LeanIn.Net.Tcp.StreamHandle.responseBody` |") == 1 {
+      print
+      print "| `LeanIn.Net.Unix.pinnedPeerCredentials` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |"
+      next
+    }
     index($0, "| `LeanIn.Runtime.Pinned.liftIO` |") == 1 {
       print
       print "| `LeanIn.Runtime.Pinned.local` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |"
@@ -1561,12 +1571,12 @@ cig4_detect() { # <root> <scratch> <log>; returns 0 held, 1 own-Then failure, 2 
       "$iface" >"$scratch/cig4.awaitability.table" || return 2
     if_rows="$(grep -c '^| ' "$scratch/cig4.awaitability.table" || true)"
     if_sha="$(sha256sum "$scratch/cig4.awaitability.table" | awk '{print $1}')" || return 2
-    if [ "$if_rows" -ne 697 ]; then
-      printf 'docs/interface.md: awaitability table has %s rows, expected 697\n' "$if_rows" >>"$log"
+    if [ "$if_rows" -ne 699 ]; then
+      printf 'docs/interface.md: awaitability table has %s rows, expected 699\n' "$if_rows" >>"$log"
       missing=1
     fi
-    if [ "$if_sha" != "d2aac02a7e4ec2073eaeb62ca55ab894c6ce4062bda37de35f0869535d9bc67b" ]; then
-      printf 'docs/interface.md: awaitability table sha256 %s, expected d2aac02a7e4ec2073eaeb62ca55ab894c6ce4062bda37de35f0869535d9bc67b\n' \
+    if [ "$if_sha" != "1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed" ]; then
+      printf 'docs/interface.md: awaitability table sha256 %s, expected 1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed\n' \
         "$if_sha" >>"$log"
       missing=1
     fi
