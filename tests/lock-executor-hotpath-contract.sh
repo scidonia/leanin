@@ -1794,6 +1794,7 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[docs/releases/0.34.2.md]=1
     scope_allow[docs/releases/0.35.0.md]=1
     scope_allow[docs/releases/0.36.0.md]=1
+    scope_allow[docs/releases/0.37.0.md]=1
     # P327 hidden Local, ContextRoute, TraceContext and Service contract/doc paths.
     scope_allow[LeanIn/Async/Machine.lean]=1
     scope_allow[LeanIn/Async/Service.lean]=1
