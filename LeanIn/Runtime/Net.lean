@@ -8218,6 +8218,68 @@ private def runOnPinned (lp : Io.CarrierLoop) (e : Executor cap)
     let _ ← e.setWorkerWake 0 wakePrev
     pure ()
 
+/-- The pre-start checks shared by `servePinned` and `servePinnedListener`, in order: the caller owns `lp`,
+the calling thread has a registered carrier loop, and the supplied executor is not stopping. -/
+private def pinnedServePreflight (lp : Io.CarrierLoop) (e : Executor cap) :
+    IO (Option PinnedServeRefusal) := do
+  let callerTid := (← IO.getTID).toNat
+  match ← lp.ownerTid? with
+  | none => return some .nonOwner
+  | some owner =>
+      unless owner == callerTid do
+        return some .nonOwner
+  unless ← Io.ownsCarrierLoop do
+    return some .unregisteredThread
+  if ← e.isStopping then
+    return some .stoppedLane
+  return none
+
+/-- **The post-bind pinned serve body shared by `servePinned` and `servePinnedListener`.** Allocates the one
+close attempt, queries the route and the caller-supplied endpoint (lazily, so an endpoint query failure takes
+the same rollback as the announce), announces endpoint and route, drives the pinned serving program on the
+caller's loop, then closes the listener once after the result and applies any queued close work. A startup or
+driver exception closes the listener at most once and applies the queue twice before it is rethrown, with a
+cleanup failure appended as context. -/
+private def servePinnedOnListener (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
+    (l : Listener) (count? : Option Nat) {α : Type}
+    (endpoint : IO α) (announce : α → ListenerRoute → IO Unit)
+    (body : PinnedConn → Pinned Unit) : IO (Except PinnedServeFailure Unit) := do
+  let closeAttempt ← newServeCloseAttempt
+  try
+    let ep ← endpoint
+    let route ← Listener.routeOf l
+    announce ep route
+    let result ← runOnPinned lp e
+      (fun session => servePinnedProgram e hooks l closeAttempt count? session body)
+    let closedAlready ← closeAttempt.get
+    closeListenerOnce closeAttempt l
+    unless closedAlready do
+      let _ ← Io.npUvRunNowait
+      let _ ← Io.npUvRunNowait
+    pure result
+  catch err =>
+    let closeFailure? : Option IO.Error ←
+      try
+        closeListenerOnce closeAttempt l
+        pure none
+      catch closeError => pure (some closeError)
+    -- A close can queue part of its work and then fail, and a program that already attempted the close can
+    -- still leave submissions behind when the driver fails. Apply the queue twice, as `runOn` does on finish.
+    let pumpOnce : IO (Option IO.Error) :=
+      try
+        let _ ← Io.npUvRunNowait
+        pure none
+      catch pumpError => pure (some pumpError)
+    let firstPump ← pumpOnce
+    let secondPump ← pumpOnce
+    let cleanupFailure? :=
+      (closeFailure?.orElse (fun _ => firstPump)).orElse (fun _ => secondPump)
+    match cleanupFailure? with
+    | none => throw err
+    | some cleanupError =>
+        throw (.userError
+          s!"{err}; the post-bind listener rollback also failed: {cleanupError}")
+
 /-- **Serve one listener on the caller's own carrier loop with pinned per-connection bodies.** The caller creates
 and registers `lp` through `Runtime.withCarrierLoop`; this route binds `addr` on that same loop, announces the
 bound address and its route, and accepts on it while its calling thread drives worker `0`'s lane on `lp`. It
@@ -8260,52 +8322,59 @@ def servePinned (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
     (addr : Std.Net.SocketAddress) (count? : Option Nat)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
     (body : PinnedConn → Pinned Unit) : IO (Except PinnedServeFailure Unit) := do
-  let callerTid := (← IO.getTID).toNat
-  match ← lp.ownerTid? with
-  | none => return .error (.refused .nonOwner)
-  | some owner =>
-      unless owner == callerTid do
-        return .error (.refused .nonOwner)
-  unless ← Io.ownsCarrierLoop do
-    return .error (.refused .unregisteredThread)
-  if ← e.isStopping then
-    return .error (.refused .stoppedLane)
+  match ← pinnedServePreflight lp e with
+  | some refusal => return .error (.refused refusal)
+  | none => pure ()
   let l ← Listener.bind addr
-  let closeAttempt ← newServeCloseAttempt
-  try
-    let boundAddr ← Listener.sockName l
-    let route ← Listener.routeOf l
-    announce boundAddr route
-    let result ← runOnPinned lp e
-      (fun session => servePinnedProgram e hooks l closeAttempt count? session body)
-    let closedAlready ← closeAttempt.get
-    closeListenerOnce closeAttempt l
-    unless closedAlready do
-      let _ ← Io.npUvRunNowait
-      let _ ← Io.npUvRunNowait
-    pure result
-  catch err =>
-    let closeFailure? : Option IO.Error ←
-      try
-        closeListenerOnce closeAttempt l
-        pure none
-      catch closeError => pure (some closeError)
-    -- A close can queue part of its work and then fail, and a program that already attempted the close can
-    -- still leave submissions behind when the driver fails. Apply the queue twice, as `runOn` does on finish.
-    let pumpOnce : IO (Option IO.Error) :=
-      try
-        let _ ← Io.npUvRunNowait
-        pure none
-      catch pumpError => pure (some pumpError)
-    let firstPump ← pumpOnce
-    let secondPump ← pumpOnce
-    let cleanupFailure? :=
-      (closeFailure?.orElse (fun _ => firstPump)).orElse (fun _ => secondPump)
-    match cleanupFailure? with
-    | none => throw err
-    | some cleanupError =>
-        throw (.userError
-          s!"{err}; the post-bind listener rollback also failed: {cleanupError}")
+  servePinnedOnListener lp e hooks l count? (Listener.sockName l) announce body
+
+/-- **Serve one already-bound listener on the caller's own carrier loop with pinned per-connection bodies.**
+The caller creates and registers `lp` through `Runtime.withCarrierLoop` and binds `l` on that same loop (for a
+path listener, `LeanIn.Net.Unix.listener`); this route announces the caller's `endpoint` and the listener's
+route, then accepts on `l` while its calling thread drives worker `0`'s lane on `lp`. It creates, registers,
+stops and frees no loop and starts no carrier, so the loop survives the call and a later operation on it stays
+the caller's to issue. `endpoint` is the caller-supplied announcement value and `announce` receives it
+unchanged with the route: no address is queried, and no IP address is fabricated for a path listener.
+
+**Typed pre-start refusals.** Before announcing or closing the supplied listener, the call checks the supplied
+loop and thread shape in order: `.nonOwner` when `lp` has no owner or is owned by another thread;
+`.unregisteredThread` when the calling thread owns `lp` but has not registered a carrier loop for itself; and
+`.stoppedLane` when the supplied executor is stopping. A refused call returns `.error (.refused ...)`, calls no
+announce, launches no body and leaves the supplied listener untouched for the caller to use or close.
+
+**Accept and launch shape.** The serving program runs on worker `0`'s pinned lane of the calling loop, so its
+accept continuation stays on the calling thread rather than on a carrier at index `1+`. Each accepted
+connection gets a private serving body slot and a stop registration under worker `0`'s `OwnerStop` capability
+before its body is launched. The body's pinned delivery route is installed before its first step through the
+same installation core `Conn.servePinned` uses, and the body runs on the accepting worker's owner lane through
+`PinnedConn.serve`'s close-on-return/failure lifetime. The launch is non-blocking: the accept loop continues
+while a body stays parked, and every admitted body's actual terminal is awaited through the private slot and
+the owner-poll session before the call returns.
+
+**Stop, failure and close.** A body failure records the group terminal error and stops accepting before the
+body's connection closes. When the executor stops while a body is in flight, the drain waits for that body's
+actual terminal rather than for the stop mark. If a later accepted connection finds worker `0`'s admission
+closed after stop, its connection is closed without launching a body and, after draining the bodies already
+admitted, the call reports `.error (.refused .stoppedLane)`. `count? = some n` admits at most `n` connections
+without accepting further connections; `count? = some 0` returns without accepting; `count? = none` accepts
+until an accept, launch or body failure stops it or the accept side is stopped.
+
+The serving result keeps `Runtime.serveShared`'s precedence: the first recorded terminal handler, accept,
+install or launch failure is primary, a refused accept stop is appended as context, then a drained body error;
+the listener is closed once after the drain, with its close failure appended to a serving failure or reported
+alone. A failed installation closes that accepted connection and ends the accept loop. Route queries and
+`announce` remain startup `IO` exceptions with the same at-most-once listener close and two-pump rollback as
+`Runtime.serveShared`; a root refused before the program is admitted closes the listener once and returns
+`.error (.refused .stoppedLane)`.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def servePinnedListener (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
+    (l : Listener) (count? : Option Nat) {α : Type}
+    (endpoint : α) (announce : α → ListenerRoute → IO Unit)
+    (body : PinnedConn → Pinned Unit) : IO (Except PinnedServeFailure Unit) := do
+  match ← pinnedServePreflight lp e with
+  | some refusal => return .error (.refused refusal)
+  | none => pure ()
+  servePinnedOnListener lp e hooks l count? (pure endpoint) announce body
 
 /-- **The typed reasons a rehomed serve call refuses or fails.** `.refused` carries a placement or lane refusal
 before a listener is bound or while a connection is being transferred; `.failed` carries an ordinary serving
