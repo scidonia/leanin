@@ -288,9 +288,9 @@ sub heading_slugs {
   return %h;
 }
 
-# --- C export extraction: guard-aware preprocessor over the seven seam files ---------------------
+# --- C export extraction: guard-aware preprocessor over the eight seam files ---------------------
 
-my @c_files = qw(c/netuv.c leanin-core/c/sync_core.c c/lane_handoff_common.c c/lane_handoff_spsc.c c/lane_handoff_mpsc.c c/pinned_cell.c c/stream_job.c);
+my @c_files = qw(c/netuv.c leanin-core/c/sync_core.c c/lane_handoff_common.c c/lane_handoff_spsc.c c/lane_handoff_mpsc.c c/pinned_cell.c c/stream_job.c leanin-core/c/file_core.c);
 my %test_bench_macros = map { $_ => 1 } qw(NATIVE_SYNC_TEST PINNED_CELL_TEST PINNED_CELL_BENCH_ONLY);
 # Only the known target platform guard is modeled, with its explicit defined/value pair.
 # Other predefined platform/compiler macros stay unmodeled: they evaluate as undefined/0
@@ -795,6 +795,7 @@ my @fixed_lean_files = qw(
   LeanIn/Task/Sync.lean
   LeanIn/Task/Basic.lean
   leanin-core/LeanInCore/Native/SyncCore.lean
+  leanin-core/LeanInCore/Native/FileCore.lean
 );
 my %fixed_lean_set = map { $_ => 1 } @fixed_lean_files;
 
@@ -1130,7 +1131,8 @@ for my $n (sort keys %union_names) {
 # --- affirmative byte-pinned controls on the same detectors -------------------------------------
 
 for my $p (qw(np_uv_read np_ctx_raw_register np_pinned_cell_new
-              np_uv_affinity_set np_uv_affinity_get np_uv_pipe_test_configure_next_pair)) {
+              np_uv_affinity_set np_uv_affinity_get np_uv_pipe_test_configure_next_pair
+              np_file_open np_file_error_message)) {
   fail("affirmative primitive control missing from extracted C exports: $p") unless exists $c_names->{$p};
   fail("affirmative primitive control missing from registry: $p") unless exists $registry{$p};
 }
@@ -1419,7 +1421,7 @@ run_fi1() {
   declarations="$(fact "$work/facts" declarations)"
   refs="$(fact "$work/facts" contractRefs)"
   links="$(fact "$work/facts" markdownLinks)"
-  printf 'fi1|role=affirmative-control|root=%s|primitives=np_uv_read,np_ctx_raw_register,np_pinned_cell_new,np_uv_affinity_set,np_uv_affinity_get,np_uv_pipe_test_configure_next_pair|excluded=np_pinned_cell_is_destroyed,np_sync_test_*,np_pinned_probe_*|declarations=ObjInv,WakeInv,IoSeamInv|scenarioHeadings=C1,C4|status=accepted|done=1\n' "$repo_root"
+  printf 'fi1|role=affirmative-control|root=%s|primitives=np_uv_read,np_ctx_raw_register,np_pinned_cell_new,np_uv_affinity_set,np_uv_affinity_get,np_uv_pipe_test_configure_next_pair,np_file_open,np_file_error_message|excluded=np_pinned_cell_is_destroyed,np_sync_test_*,np_pinned_probe_*|declarations=ObjInv,WakeInv,IoSeamInv|scenarioHeadings=C1,C4|status=accepted|done=1\n' "$repo_root"
   printf 'fi1|role=map-closure|root=%s|surfaces=%s|obligations=%s|modelDeclarations=%s|contractRefs=%s|markdownLinks=%s|accepted=1|done=1\n' \
     "$repo_root" "$surfaces" "$obligations" "$declarations" "$refs" "$links"
   printf 'fi1|role=primitive-registry|root=%s|cPrimitives=%s|leanPrimitives=%s|registryRows=%s|exactEquality=1|done=1\n' \
@@ -1479,6 +1481,16 @@ run_fi1() {
   cp -R "$pristine" "$case_dir" || setup_error "cannot copy isolated tree for unregistered Lean extern control"
   printf '\n@[extern "np_synthetic_unregistered_extern"]\nopaque syntheticUnregisteredExtern : IO Unit\n' >>"$case_dir/LeanIn/Runtime/Io.lean"
   run_negative "unregistered-lean-extern" "$case_dir" "unregistered Lean extern: np_synthetic_unregistered_extern"
+
+  case_dir="$tmp/fi1-case-unregistered-file-core-c-export"
+  cp -R "$pristine" "$case_dir" || setup_error "cannot copy isolated tree for unregistered file_core C export control"
+  printf '\nLEAN_EXPORT lean_object *np_file_synthetic_unregistered_export(void) { return lean_box(0); }\n' >>"$case_dir/leanin-core/c/file_core.c"
+  run_negative "unregistered-file-core-c-export" "$case_dir" "unregistered C export: np_file_synthetic_unregistered_export"
+
+  case_dir="$tmp/fi1-case-unregistered-file-core-lean-extern"
+  cp -R "$pristine" "$case_dir" || setup_error "cannot copy isolated tree for unregistered file_core Lean extern control"
+  printf '\n@[extern "np_file_synthetic_unregistered_extern"]\nopaque syntheticFileUnregisteredExtern : IO Unit\n' >>"$case_dir/leanin-core/LeanInCore/Native/FileCore.lean"
+  run_negative "unregistered-file-core-lean-extern" "$case_dir" "unregistered Lean extern: np_file_synthetic_unregistered_extern"
 
   case_dir="$tmp/fi1-case-missing-obligation"
   cp -R "$pristine" "$case_dir" || setup_error "cannot copy isolated tree for missing obligation control"

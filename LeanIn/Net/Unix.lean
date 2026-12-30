@@ -35,9 +35,10 @@ offers.
 The surface is POSIX `AF_UNIX` filesystem-path sockets. This repository has no Windows build target, and
 `uv_pipe_t` means a Windows named pipe there rather than a filesystem path; that meaning is out of scope for
 this route until `scidonia/leanin#60`, and no Windows or named-pipe semantics are promised. Abstract-namespace
-names, descriptor passing and peer credential or address properties are likewise outside this route. The
-accepted and connected handles carry bytes; the carrier's existing `Conn` observations remain the only
-ownership information they expose.
+names, descriptor passing and address properties remain outside this route. Peer credentials are exposed by
+`peerCredentials` and `pinnedPeerCredentials`, which return the connected socket's fail-closed `SO_PEERCRED`
+snapshot or a typed `PeerCredentialsError`; the accepted and connected handles still carry bytes, and no raw
+descriptor, FFI handle or default identity is exposed.
 
 ## Binding and the path's lifetime
 
@@ -145,6 +146,25 @@ does not close the listener.
 def servePinned (e : Runtime.Executor cap) (hooks : Runtime.Hooks) (l : Listener) (n : Nat)
     (body : Runtime.PinnedConn → Runtime.Pinned Unit) : Task.EAsync IO.Error Unit :=
   Runtime.servePinnedJoin e hooks (Listener.toImpl l).inner n body
+
+/-- **Serve one already-bound path listener on the caller's own carrier loop until stop, failure or a
+connection bound.** The listener-generic long-lived route for path endpoints beside `listener`: the listener is
+unwrapped to its runtime listener with the exact `ByteArray` path stored at bind, and
+`Runtime.servePinnedListener` announces that path unchanged with the listener's route on the calling owner's
+carrier loop. Each accepted connection's body runs as `Runtime.PinnedConn → Runtime.Pinned Unit` on the
+accepting worker's owner lane with the shared close-on-return/failure lifetime; every admitted body is awaited
+before the call returns. `count? = some n` admits at most `n` connections, `some 0` announces and returns
+without accepting, and `none` accepts until failure or stop. The listener is closed once after the drain through
+the shared route, so the bound path is unlinked only when it still resolves to the identity the bind recorded;
+pre-start refusals announce and close nothing.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def servePinnedListener (lp : Runtime.Io.CarrierLoop) (e : Runtime.Executor cap)
+    (hooks : Runtime.Hooks) (l : Listener) (count? : Option Nat)
+    (announce : ByteArray → Runtime.ListenerRoute → IO Unit)
+    (body : Runtime.PinnedConn → Runtime.Pinned Unit) :
+    IO (Except Runtime.PinnedServeFailure Unit) :=
+  Runtime.servePinnedListener lp e hooks (Listener.toImpl l).inner count?
+    (Listener.toImpl l).path announce body
 
 end LeanIn.Net.Unix
 

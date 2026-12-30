@@ -579,6 +579,12 @@ not IPv6. -/
 when the shim holds no matching captured snapshot. -/
 @[extern "np_uv_ctx_peer_snapshot"] private opaque npUvCtxPeerSnapshot (ctx : UInt64) (id : UInt32) : IO ByteArray
 
+/-- The shim's encoded peer-credential record for the connection whose full identity is `id` on `ctx`: captured
+once on the owning loop thread when the connection was established. The record is decoded strictly in this file;
+a retained identity whose slot was released or reused answers unavailable rather than a successor's identity. -/
+@[extern "np_uv_ctx_peer_credentials"]
+private opaque npUvCtxPeerCredentials (ctx : UInt64) (id : UInt32) : IO ByteArray
+
 /-- The shim's opaque identity of the context whose connection table actually holds the live slot with public
 identity `id`, or 0 when no live slot carries it. -/
 @[extern "np_uv_conn_context_owner"] private opaque npUvConnContextOwner (id : UInt32) : IO UInt64
@@ -2446,6 +2452,13 @@ def peerAddr (c : Conn) : IO (Option Std.Net.SocketAddress) := do
   let ci := c.toImpl
   let raw ← npUvCtxPeerSnapshot ci.ctx ci.id
   return unpackSockAddr raw
+
+/-- A connection's recorded close state, native context and full identity, read for the peer-credential query
+in this file. -/
+private def connPeerCredentialInputs (c : Conn) : IO (Bool × UInt64 × UInt32) := do
+  let ci := c.toImpl
+  let closed ← ci.life.state.atomically do return (← get).closed
+  return (closed, ci.ctx, ci.id)
 
 namespace Io
 
@@ -11887,6 +11900,87 @@ that handle refuses.
 def npUvCtxFree (ctx : UInt64) : IO UInt32 := Io.freeContextSettled ctx
 
 end LeanIn.Runtime
+
+namespace LeanIn.Net.Unix
+
+/-- Kernel-asserted identity of the connected AF_UNIX peer, captured when the socket was accepted, connected
+or adopted. Immutable value; `pid` is diagnostic only, because the OS may reuse it. -/
+structure PeerCredentials where
+  /-- The peer's effective user identifier. -/
+  uid : UInt32
+  /-- The peer's effective group identifier. -/
+  gid : UInt32
+  /-- The peer's process identifier, diagnostic only and not an authorization identity. -/
+  pid : UInt32
+deriving Repr, BEq, DecidableEq
+
+/-- Fail-closed Unix peer-credential failure. -/
+inductive PeerCredentialsError where
+  /-- The host/shim does not provide `SO_PEERCRED`. -/
+  | unsupported
+  /-- The connection is closed, is not a Unix-domain socket, or the native query failed. -/
+  | unavailable (cause : String)
+deriving Repr, BEq, DecidableEq
+
+/-- Decode a big-endian 32-bit field at `off` in the shim's credential record. -/
+private def peerCredU32BE (raw : ByteArray) (off : Nat) : UInt32 :=
+  (raw[off]!.toUInt32 <<< 24) ||| (raw[off + 1]!.toUInt32 <<< 16) |||
+  (raw[off + 2]!.toUInt32 <<< 8) ||| raw[off + 3]!.toUInt32
+
+/-- Decode the shim's strict peer-credential record: `[0, uid, gid, pid]` (13 bytes) for captured credentials,
+`[1]` (1 byte) for a build without `SO_PEERCRED`, or `[2, reason, errno]` (6 bytes, one reason byte and four
+big-endian errno bytes) for an unavailable capture. Any other size, tag or reason is malformed. -/
+private def decodePeerCredentials (raw : ByteArray) :
+    Option (Except PeerCredentialsError PeerCredentials) :=
+  if raw.size == 13 && raw[0]! == 0 then
+    some (.ok {
+      uid := peerCredU32BE raw 1
+      gid := peerCredU32BE raw 5
+      pid := peerCredU32BE raw 9 })
+  else if raw.size == 1 && raw[0]! == 1 then
+    some (.error .unsupported)
+  else if raw.size == 6 && raw[0]! == 2 && raw[1]! <= 2 then
+    let reason := raw[1]!
+    let errno := peerCredU32BE raw 2
+    let cause :=
+      match reason with
+      | 0 => s!"SO_PEERCRED: no captured credential snapshot for this connection (errno {errno})"
+      | 1 => s!"SO_PEERCRED getsockopt failed with errno {errno}"
+      | _ => s!"SO_PEERCRED: the connection descriptor is unavailable (errno {errno})"
+    some (.error (.unavailable cause))
+  else
+    none
+
+/-- Query the captured peer credentials for a connection, refusing an accepted close before the native query
+and mapping a malformed shim record to an unavailable failure rather than a credential value. -/
+private def queryPeerCredentials (c : LeanIn.Runtime.Conn) :
+    IO (Except PeerCredentialsError PeerCredentials) := do
+  let (closed, ctx, id) ← LeanIn.Runtime.connPeerCredentialInputs c
+  if closed then
+    return .error (.unavailable "the connection is closed")
+  let raw ← LeanIn.Runtime.npUvCtxPeerCredentials ctx id
+  match decodePeerCredentials raw with
+  | some result => return result
+  | none => return .error (.unavailable "the shim returned a malformed peer-credential record")
+
+/-- **Read the connected socket's peer credentials.** The kernel's `SO_PEERCRED` identity is captured once on the
+owning loop thread when the socket was accepted, connected or adopted, and this query reads that snapshot. A
+connection whose close was accepted before the query answers `.error (.unavailable "the connection is closed")`;
+a non-Unix socket, a refused capture, or a missing snapshot answers `.error (.unavailable cause)` with a nonempty
+cause; a build without `SO_PEERCRED` answers `.error .unsupported`. A malformed shim record answers unavailable
+and never a credential value. No raw descriptor, FFI handle or native slot crosses this surface, and a failure
+never fabricates zero or environment-derived credentials. `pid` is diagnostic only.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def peerCredentials (c : LeanIn.Runtime.Conn) :
+    LeanIn.Task.EAsync PeerCredentialsError PeerCredentials :=
+  ⟨fun k ctx => do
+    let result : Except IO.Error (Except PeerCredentialsError PeerCredentials) ←
+      try pure (Except.ok (← queryPeerCredentials c)) catch e => pure (Except.error e)
+    match result with
+    | .ok outcome => k outcome ctx
+    | .error e => k (.error (.unavailable (toString e))) ctx⟩
+
+end LeanIn.Net.Unix
 
 /-! # The pipe-pair ends
 

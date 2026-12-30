@@ -1816,6 +1816,16 @@ scope_allow[tests/pinned-conn-contract.md]=1
     scope_allow[tests/trace-context-contract.lean]=1
     scope_allow[tests/trace-context-contract.md]=1
     scope_allow[tests/trace-context-contract.sh]=1
+    # Unix socket peer credentials, long-lived serve, connection decision and PipeTest paths (#337-#340).
+    scope_allow[LeanIn/Exe/PipeTest.lean]=1
+    scope_allow[LeanIn/Net/Unix.lean]=1
+    scope_allow[docs/notes/LeanIn_Unix_Connection_Abstraction.md]=1
+    scope_allow[tests/unix-long-lived-serve-contract.lean]=1
+    scope_allow[tests/unix-long-lived-serve-contract.md]=1
+    scope_allow[tests/unix-long-lived-serve-contract.sh]=1
+    scope_allow[tests/unix-peer-credentials-contract.lean]=1
+    scope_allow[tests/unix-peer-credentials-contract.md]=1
+    scope_allow[tests/unix-peer-credentials-contract.sh]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

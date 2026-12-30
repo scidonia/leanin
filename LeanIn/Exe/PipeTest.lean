@@ -221,7 +221,10 @@ private def LoopHunt.snapshot (h : LoopHunt) (act : IO Unit) : IO Unit := do
   let served ← Latch.new
   h.snapshots.atomically do
     modify (fun ps => ps.concat (do
-      try act finally served.signal))
+      try
+        act
+      finally
+        served.signal))
   served.wait
 
 /-- A failure a scenario reports apart: a premise it could not set up, or an operation's refusal. -/

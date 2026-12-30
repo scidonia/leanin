@@ -213,8 +213,8 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   bracket guarantee, the unchanged limits, and the `withSpawnPinned` unguarded hand-written
   `Async.finallyWith` / raw IO-lift step-`throw` boundary.
 - The `docs/interface.md` awaitability table block (same extraction as `direct-machine-fast-path-contract.sh`
-  `DM6`) has exactly `695` table rows and sha256
-  `40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937`; its refusal table has exactly `82`
+  `DM6`) has exactly `699` table rows and sha256
+  `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed`; its refusal table has exactly `82`
   rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`. The combined release
   tree adds the ten bounded stream-job queue rows (`LeanIn.Runtime.StreamJob.push`/`awaitOwner` `machine-op`;
   `new`, `attachOwner`, `tryPush`, `takeBatch`, `settle`, `close`, `cancel` and `destroy` `io`) plus the §4
@@ -301,9 +301,11 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   `task-op` rows and the two `LeanIn.Runtime.spawnBlockingEWithToken`/`spawnBlockingWithToken` `machine-op` rows,
   moving from the 688-row /
   `6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529` value to the 695-row /
-  `40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937` value. CIG4 asserts only
-  the awaitability table count/hash (695 rows,
-  `40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937`) and the unchanged refusal table
+  `40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937` value; the additive `LeanIn.Net.Unix.peerCredentials` (`machine-op`) and `LeanIn.Net.Unix.pinnedPeerCredentials` (`pinned`) rows move the extraction to the 699-row / `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed` value. The issue #337 re-pin on
+  2026-12-30 pins the awaitability region at 10 class headings, 699 table rows, 679 parsed `LeanIn.*` rows
+  and sha256 `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed`. CIG4 asserts only
+  the awaitability table count/hash (699 rows,
+  `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed`) and the unchanged refusal table
   (82 rows, `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), measured on 2026-12-23 with
   the unchanged extraction command
   `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
@@ -373,12 +375,14 @@ fixture's outer `try/catch`, and leaves the subject child's `Join` cell unresolv
 assertion fails with exit 1. This is an assertion red, not a skip, missing fixture, compile/link failure,
 setup error, timeout or hang. The external watchdog bounds only unintended hangs and is not a red.
 
+The issue #338 re-pin on 2026-12-30 moves the `docs/interface.md` awaitability table block extraction to 10 class headings, 701 table rows, 681 parsed `LeanIn.*` rows and sha256 `2754ca43138afae9c2a2b74b1cc068535663e1f64e97c4144dee2ae18b16be4f` after adding the two `io` rows `LeanIn.Runtime.servePinnedListener` and `LeanIn.Net.Unix.servePinnedListener`, superseding the issue #337 699-row / `1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed` values above as history; the refusal table remains 82 rows with sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`, and CIG4 expects the 701-row table and new hash.
+
 **CIG4 reachability and base observation.** **Reachability: `red`** at the nominated pre-S2 base
 `cf60163ab43fafdde64e8ec4df33198fc481a413`. The revised fixture bytes are copied into an isolated
 `git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
 accept the canonical set and reject every near miss, and the retained PR-g row prefix together with the
 interface refusal (`82` rows) table control hold. The interface awaitability table control now pins the
-  current 695-row table (`40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937`; the prior 688-row value `6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529` and the withdrawn P308 681-row pin `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` remain recorded as history), while that
+  current 699-row table (`1c85d950a6be98e82c17ecb810c13a5ed4bafcf0fca2539a900938e3d73625ed`; the prior 695-row value `40f40131229c70dc7c5bd668bb2f26bfe1e71b6a699c36fd375003475de68937`, the prior 688-row value `6b327388ce17a4f25cf81347e968b0bb229b97ffc573e88bf06c2e4bbcab1529` and the withdrawn P308 681-row pin `1ec15d56dd178d71d7b9f3f45918928d45f565bfd683c1642c2d447e4fc811b1` remain recorded as history), while that
   pre-C224 base carries the historical 573-row table
 (`92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`), so that control also fails there.
   The prior 633-row P303 pin `09cf6c50a76908b1aaa172f66d824440f3661e6fdd62b8bb33450eab6e28ba7a` remains
