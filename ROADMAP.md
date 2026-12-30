@@ -1,6 +1,6 @@
 # Roadmap: Unix-domain socket peer credentials and long-lived pinned serve
 
-Collector for the Unix-domain follow-up on v0.36.0: add fail-closed `SO_PEERCRED` peer credentials for filesystem-path Unix sockets (#337), a listener-generic long-lived pinned serve route sharing the IP and Unix lifecycle (#338 A2), and the Unix connection-abstraction decision for downstream HTTP client carriers (#338 A3). U1 and U2 serialize on the shared `LeanIn.Net.Unix`/`LeanIn.Runtime.Net` surface and its documentation and pin tests; U3 records the client-side design decision in a new design note without runtime changes.
+Collector for the Unix-domain follow-up on v0.36.0: add fail-closed `SO_PEERCRED` peer credentials for filesystem-path Unix sockets (#337), a listener-generic long-lived pinned serve route sharing the IP and Unix lifecycle (#338 A2), and the Unix connection-abstraction decision for downstream HTTP client carriers (#338 A3). U1 and U2 serialize on the shared `LeanIn.Net.Unix`/`LeanIn.Runtime.Net` surface and its documentation and pin tests; U3 records the client-side design decision in a new design note without runtime changes. U4 (#339) fixes the independent `PipeTest` compile blocker so the pipe contract can run, and U5 (#340) resolves the formal-impact `file_core`/`np_file_*` seam after U1's formal-impact map update; U2 and U5 touch disjoint paths and may run in parallel once U1 lands.
 
 ```json
 {
@@ -136,6 +136,56 @@ Collector for the Unix-domain follow-up on v0.36.0: add fail-closed `SO_PEERCRED
         "focused documentation/links check only; no runtime build or behavior change claimed"
       ],
       "commit": "docs: record Unix connection abstraction decision"
+    },
+    {
+      "id": "U4",
+      "issue": 339,
+      "title": "Fix PipeTest snapshot syntax so pipe contract runs",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "order": 4,
+      "dependsOn": [],
+      "overlap": "advisory",
+      "overlapNote": "Owns only LeanIn/Exe/PipeTest.lean and tests/pipe.sh/tests/pipe.md; shares no path with U1/U2/U5.",
+      "ownedPaths": [
+        "LeanIn/Exe/PipeTest.lean",
+        "tests/pipe.sh",
+        "tests/pipe.md"
+      ],
+      "outcome": "LeanIn/Exe/PipeTest.lean compiles at v0.36.0, nix develop -c lake build pipeTest succeeds, and tests/pipe.sh selectors C1, C8 and C9 run to their assertions instead of failing setup from a missing executable. The existing pipe-pair contract semantics remain unchanged.",
+      "evidence": [
+        "nix develop -c lake build pipeTest succeeds",
+        "nix develop -c bash tests/pipe.sh C1, C8 and C9 exit 0 with their expected scenario records; nearby pipe selectors remain green",
+        "focused diff inspection confirms only the PipeTest syntax correction and any required pipe contract documentation/license surface change"
+      ],
+      "commit": "net: fix PipeTest loop-hunt snapshot syntax"
+    },
+    {
+      "id": "U5",
+      "issue": 340,
+      "title": "Register file_core/np_file_* seam in formal-impact coverage",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "order": 5,
+      "dependsOn": [
+        "U1"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "Shares tests/formal-impact-contract.md and tests/formal-impact-contract.sh plus proof-strategy/primitive-theory documentation with U1; U1's np_uv_ctx_peer_credentials registry row and counts must land first, while U2 owns only serving/Unix/docs-interface paths and remains disjoint.",
+      "ownedPaths": [
+        "tests/formal-impact-contract.md",
+        "tests/formal-impact-contract.sh",
+        "docs/proof-strategy.md",
+        "docs/primitive-theory.md"
+      ],
+      "outcome": "The formal-impact coverage map and primitive registry account for the existing file_core/np_file_* seam (leanin-core/c/file_core.c and leanin-core/LeanInCore/Native/FileCore.lean) using a documented map/registry treatment and supporting evidence, without hiding unrelated primitives; tests/formal-impact-contract.sh FI1 and FI2 pass on the current tree, and the formal-impact documentation states the updated surface/path/primitive counts and scope.",
+      "contract": "tests/formal-impact-contract.sh FI1 and FI2: the coverage map and registry include the file_core seam or its explicit accepted disposition, every production native export and Lean extern resolves exactly once, FI1/FI2 return exit 0 on the current tree, and nearby fixture controls (including unregistered C export and Lean extern negatives) still reject their mutations.",
+      "evidence": [
+        "tests/formal-impact-contract.sh FI1 exit 0 and FI2 exit 0 on the current tree",
+        "formal-impact map/registry and proof-strategy/primitive-theory counts match the updated seam inventory",
+        "existing positive/negative fixture controls remain green and base observation records the previously missing seam"
+      ],
+      "commit": "tests: account for file_core seam in formal-impact coverage"
     }
   ]
 }
