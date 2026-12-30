@@ -402,6 +402,17 @@ readonly -a merged_collector_paths=(
   docs/releases/0.34.2.md
   docs/releases/0.35.0.md
   docs/releases/0.36.0.md
+  docs/releases/0.37.0.md
+  # Unix socket peer credentials, long-lived serve, connection decision and PipeTest paths.
+  LeanIn/Exe/PipeTest.lean
+  LeanIn/Net/Unix.lean
+  docs/notes/LeanIn_Unix_Connection_Abstraction.md
+  tests/unix-long-lived-serve-contract.lean
+  tests/unix-long-lived-serve-contract.md
+  tests/unix-long-lived-serve-contract.sh
+  tests/unix-peer-credentials-contract.lean
+  tests/unix-peer-credentials-contract.md
+  tests/unix-peer-credentials-contract.sh
   # P322 base-diff documentation paths already present at the item base dcc0bdc (absent at EL8 base 56fa140).
   docs/notes/LeanIn_AsyncFilesystem_Design.md
   docs/notes/LeanIn_OwnerWait_Lockfree_Design.md
